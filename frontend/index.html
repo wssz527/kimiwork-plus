@@ -67,6 +67,12 @@
         <button class="btn btn--primary btn--sm" id="update-banner-primary" type="button" data-update-action="download">立即下载并更新</button>
         <button class="btn btn--outline btn--sm" id="update-banner-notes" type="button">查看更新说明</button>
       </div>
+      <div class="banner banner--info update-banner" id="hotpatch-banner" hidden>
+        <svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>
+        <p id="hotpatch-banner-text" role="status"></p>
+        <button class="btn btn--primary btn--sm" id="hotpatch-banner-apply" type="button">立即应用（免重装）</button>
+        <button class="btn btn--outline btn--sm" id="hotpatch-banner-open" type="button">查看热更新</button>
+      </div>
       <div class="overview-dash" id="onboard-panel">
         <div class="overview-head">
           <div class="overview-head__title">
@@ -122,8 +128,10 @@
             <span class="compat-overview__verdict"><span class="dot" id="compat-dot" data-tone="neutral"></span><strong id="compat-summary">正在检查…</strong></span>
             <span class="compat-overview__version mono" id="compat-version" hidden></span>
           </div>
-          <p class="compat-overview__note" id="compat-note">启动与官方版本变化时自动执行只读自检（模型目录、账号接口、存储格式）。</p>
+          <p class="compat-overview__note" id="compat-note">启动与官方版本变化时自动执行底层目录、接口与存储能力只读自检。</p>
           <div class="compat-overview__actions">
+            <button class="btn btn--primary btn--sm" id="compat-check-updates" type="button" hidden>检查兼容更新</button>
+            <button class="btn btn--outline btn--sm" id="compat-copy-fingerprint" type="button" hidden>复制诊断指纹</button>
             <button class="btn btn--quiet btn--sm" id="compat-recheck" type="button" data-action="check-compatibility">重新自检</button>
             <button class="btn btn--quiet btn--sm" id="compat-details-link" type="button">查看诊断</button>
           </div>
@@ -138,10 +146,13 @@
             <div class="overview-card__foot"><button class="btn btn--quiet btn--sm" id="overview-switch-mode" type="button">切换网关 / 直连</button></div>
           </article>
 
-          <article class="overview-card">
+          <article class="overview-card" id="overview-work-card">
             <span class="overview-card__label">Work 接入</span>
             <p class="verdict overview-card__verdict" id="ob-verdict"><span class="dot" id="ob-verdict-dot" data-tone="neutral"></span><strong id="ob-verdict-word">读取中</strong></p>
             <p class="overview-card__meta" id="ob-verdict-note"></p>
+            <div class="overview-card__foot" id="overview-work-foot" hidden>
+              <button class="btn btn--primary btn--sm" id="overview-recover-btn" type="button" data-action="recover-integration">一键恢复接入</button>
+            </div>
           </article>
 
           <article class="overview-card">
@@ -174,7 +185,7 @@
             <span class="overview-card__label">最近异常与修复</span>
             <strong class="overview-card__value"><span class="dot" id="overview-issue-dot" data-tone="ok"></span><span id="overview-issue-title">状态正常</span></strong>
             <p class="overview-card__meta" id="overview-issue-note">最近没有未处理的连接或请求失败。</p>
-            <div class="overview-card__foot"><button class="btn btn--outline btn--sm" id="overview-issue-action" type="button" hidden>前往处理</button></div>
+            <div class="overview-card__foot"><button class="btn btn--outline btn--sm" id="overview-issue-action" type="button" hidden>前往处理</button><button class="btn btn--quiet btn--sm" id="overview-issue-secondary" type="button" hidden></button></div>
           </article>
         </div>
       </div>
@@ -191,39 +202,52 @@
 
       <section class="band" id="connections-panel"><div class="band__head"><div><h2 id="connection-heading">服务商连接</h2><p>密钥只写入本机系统凭据存储；保存后立即在本机网关生效，并自动同步到 Kimi Work。</p></div><button class="btn btn--primary" id="conns-add" type="button"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加服务商</button></div><p class="note note--warn" id="conns-unavailable" hidden>当前面板服务尚未提供多连接接口。</p><ul class="conns" id="conns-list"></ul><p class="empty" id="conns-empty" hidden><span class="empty__title">还没有连接</span><span class="empty__note">选择服务商并填写 API Key，点击测试连接即可自动识别协议与模型。</span></p><div class="conn-editor" id="conn-editor" hidden aria-labelledby="conn-editor-title"><div class="conn-editor__head"><h3 id="conn-editor-title">编辑连接</h3><button class="iconbtn" id="conn-editor-close" type="button" aria-label="取消编辑"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button></div><div class="field-row"><label class="field" for="ce-preset"><span class="field__label">服务商</span><select id="ce-preset"></select><span class="field__hint" id="ce-preset-hint">选择服务商会自动填充接口地址与默认标识。</span></label><label class="field" for="ce-key"><span class="field__label">API Key</span><input id="ce-key" class="mono" type="password" autocomplete="off" spellcheck="false" aria-describedby="ce-key-hint"><span class="field__hint" id="ce-key-hint">已保存的 Key 不会显示；未改地址时留空保持现有值。</span></label></div><fieldset class="field field--group"><legend class="field__label">接口协议</legend><label class="check"><input type="radio" id="ce-proto-auto" name="ce-protocol" value="auto"><span>自动识别（测活时检测）</span></label><label class="check"><input type="radio" id="ce-chat" name="ce-protocol" value="chat"><span>Chat Completions</span></label><label class="check"><input type="radio" id="ce-responses" name="ce-protocol" value="responses"><span>Responses</span></label><label class="check"><input type="radio" id="ce-anthropic" name="ce-protocol" value="anthropic"><span>Anthropic Messages</span></label><p class="field__hint" id="ce-protocol-hint">一条连接使用一种接口协议；不确定时选「自动识别」并测试连接。</p></fieldset><details class="growth-disclosure" id="ce-advanced"><summary>自定义接口地址 / 高级（自动填充，通常无需修改）</summary><div class="growth-disclosure__body"><div class="field-row"><label class="field" for="ce-name"><span class="field__label">显示名称</span><input id="ce-name" autocomplete="off" spellcheck="false" placeholder="DeepSeek 官方"><span class="field__hint" id="ce-name-hint">仅用于本机辨认。</span></label><label class="field" for="ce-id"><span class="field__label">连接标识</span><input id="ce-id" class="mono" autocomplete="off" spellcheck="false" placeholder="自动生成"><span class="field__hint">字母、数字、点、下划线与连字符。</span></label></div><label class="field" for="ce-base"><span class="field__label">API 基础地址</span><input id="ce-base" class="mono" type="url" autocomplete="off" spellcheck="false" placeholder="https://api.deepseek.com/v1"><span class="field__hint">HTTPS；本机回环可用 HTTP，不含凭证、查询参数或片段。</span></label><p class="field__hint" id="ce-keyenv-note">API Key 变量名按连接标识自动生成，凭证只写入本机系统凭据存储。</p></div></details><p class="note probe-note" id="ce-probe-result" role="status" hidden></p><div class="action-line action-line--start"><button class="btn btn--quiet" id="conn-editor-cancel" type="button">取消</button><button class="btn btn--outline" id="conn-editor-test" type="button"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span class="btn__label">测试连接并拉取模型</span></button><button class="btn btn--primary" id="conn-editor-apply" type="button">保存</button></div></div><div class="diff" id="conns-diff" hidden></div><p class="errors" id="conns-errors" hidden></p><div class="action-line" id="conns-legacy-bar" hidden><p class="draft" id="conns-draft">草稿与配置文件一致</p><button class="btn btn--quiet" id="conns-reset" type="button">还原为已保存值</button><button class="btn btn--outline" id="conns-usage" type="button">查看用量与额度</button><button class="btn btn--primary" id="conns-save" type="button" disabled>保存</button></div></section>
         <details class="onboard-disclosure" id="onboard-disclosure">
-          <summary><span>添加服务商向导</span><span class="summary-action">收起 / 展开</span></summary>
+          <summary><span>添加服务商与导入模型向导</span><span class="summary-action">收起 / 展开</span></summary>
           <div class="onboard-disclosure__body">
-            <ol class="steps steps--inline" id="onboard-steps"><li data-step="connection"><span>1. 选服务商与 Key</span></li><li data-step="catalogue"><span>2. 测活并勾选模型</span></li><li data-step="apply"><span>3. 保存生效</span></li><li data-step="sync"><span>4. 自动同步</span></li></ol>
+            <ol class="steps steps--inline steps--three" id="onboard-steps"><li data-step="connection"><span>1. 选服务商与 Key</span></li><li data-step="catalogue"><span>2. 连接加载或手动添加模型</span></li><li data-step="sync"><span>3. 保存并导入 Kimi Work</span></li></ol>
             <div id="onboard-form" class="onboard-form">
-              <div class="form-grid">
-                <label class="field" for="ob-preset"><span class="field__label">第一步：选择服务商</span><select id="ob-preset"></select><span class="field__hint" id="ob-preset-hint">选择服务商后自动填入地址与连接标识；自定义接口请选「自定义兼容接口」。</span></label>
-                <label class="field" for="ob-key"><span class="field__label">第二步：填写 API Key</span><input id="ob-key" class="mono" type="password" autocomplete="off" spellcheck="false" aria-describedby="ob-key-hint"><span class="field__hint" id="ob-key-hint">只写入本机系统凭据存储；未改地址的已保存连接可留空。</span></label>
-                <div class="field field--wide" id="ob-protocol-field"><span class="field__label">接口协议</span><div class="segmented" id="ob-protocol-group" role="group" aria-label="接口协议"><button id="ob-proto-auto" type="button" data-onboard-protocol="auto" aria-pressed="true">自动识别</button><button id="ob-proto-chat" type="button" data-onboard-protocol="chat" aria-pressed="false">Chat Completions</button><button id="ob-proto-responses" type="button" data-onboard-protocol="responses" aria-pressed="false">Responses</button><button id="ob-proto-anthropic" type="button" data-onboard-protocol="anthropic" aria-pressed="false">Anthropic Messages</button></div><span class="field__hint" id="ob-protocol-hint">默认自动识别；点「测试连接并拉取模型」会自动检测真实接口协议。</span></div>
+              <div class="onboard-provider-picker" id="ob-provider-picker">
+                <div class="onboard-provider-picker__head">
+                  <span class="field__label">第一步：选择服务商</span>
+                  <div class="search onboard-provider-picker__search"><svg class="icon search__icon" aria-hidden="true"><use href="#i-search"/></svg><input id="ob-preset-q" type="search" placeholder="快搜服务商，如 opencode / minimax / 阶跃 / 混元 / groq / ollama" autocomplete="off" spellcheck="false" aria-label="筛选服务商"></div>
+                </div>
+                <div class="provider-chips" id="ob-preset-chips" role="group" aria-label="常用服务商快捷入口"></div>
+                <p class="hint" id="ob-preset-filter-hint" hidden></p>
               </div>
+              <div class="form-grid">
+                <label class="field" for="ob-preset"><span class="field__label">全部服务商列表</span><select id="ob-preset"></select><span class="field__hint" id="ob-preset-hint">选择服务商后自动填入地址与连接标识；自定义接口请选「自定义兼容接口」。</span></label>
+                <label class="field" for="ob-key"><span class="field__label" id="ob-key-label">第二步：填写 API Key</span><input id="ob-key" class="mono" type="password" autocomplete="off" spellcheck="false" aria-describedby="ob-key-hint"><span class="field__hint" id="ob-key-hint">只写入本机系统凭据存储；未改地址的已保存连接可留空。</span></label>
+              </div>
+              <p class="note probe-note" id="ob-gateway-hint" data-tone="warn" role="status" hidden></p>
               <details class="growth-disclosure" id="ob-advanced-fields">
-                <summary>自定义接口地址 / 高级（自动填充，选自定义接口时展开）</summary>
+                <summary>自定义接口地址与协议（常规预设已自动配置，选自定义服务商时自动展开）</summary>
                 <div class="growth-disclosure__body">
                   <div class="form-grid">
                     <label class="field field--wide" for="ob-base"><span class="field__label">API 基础地址</span><input id="ob-base" class="mono" type="url" autocomplete="off" spellcheck="false" placeholder="https://api.deepseek.com/v1"><span class="field__hint">HTTPS；本机回环地址可用 HTTP。</span></label>
                     <label class="field" for="ob-name"><span class="field__label">显示名称</span><input id="ob-name" autocomplete="off" spellcheck="false" placeholder="自定义名称（选填）"></label>
                     <label class="field" for="ob-id"><span class="field__label">连接标识</span><input id="ob-id" class="mono" autocomplete="off" spellcheck="false" placeholder="按服务商自动生成"><span class="field__hint">字母、数字、点、下划线与连字符。</span></label>
+                    <div class="field field--wide" id="ob-protocol-field"><span class="field__label">接口协议</span><div class="segmented" id="ob-protocol-group" role="group" aria-label="接口协议"><button id="ob-proto-auto" type="button" data-onboard-protocol="auto" aria-pressed="true">自动识别</button><button id="ob-proto-chat" type="button" data-onboard-protocol="chat" aria-pressed="false">Chat Completions</button><button id="ob-proto-responses" type="button" data-onboard-protocol="responses" aria-pressed="false">Responses</button><button id="ob-proto-anthropic" type="button" data-onboard-protocol="anthropic" aria-pressed="false">Anthropic Messages</button></div><span class="field__hint" id="ob-protocol-hint">默认自动识别；点「连接并加载模型」会自动检测真实接口协议。</span></div>
                   </div>
                 </div>
               </details>
-              <div class="action-line action-line--start"><button class="btn btn--primary" id="ob-discover" type="button"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span class="btn__label">测试连接并拉取模型</span></button><button class="btn btn--quiet" id="ob-recommended" type="button">使用内置推荐模型</button><p class="hint" id="ob-recommended-hint" hidden></p><p class="hint" id="ob-discover-state">点击测试连接即可验证 Key、自动识别接口协议并拉取可用模型列表。</p></div>
+              <div class="action-line action-line--start"><button class="btn btn--primary" id="ob-discover" type="button"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span class="btn__label">连接并加载模型</span></button><button class="btn btn--quiet" id="ob-recommended" type="button">使用内置常用模型</button><p class="hint" id="ob-recommended-hint" hidden></p><p class="hint" id="ob-discover-state">填好服务商后点击「连接并加载模型」，也可直接在下方手动添加自定义模型 ID。</p></div>
               <p class="note probe-note" id="ob-probe-result" role="status" hidden></p>
               <div id="ob-catalogue" hidden>
-                <div class="list-heading"><p class="field__label">选择要启用的模型</p><p class="hint" id="ob-catalogue-count">—</p></div>
-                <p class="hint" id="ob-catalogue-note">搜索并勾选即可直接保存；上下文窗口与能力已按常见模型自动预填，展开项可按需微调。</p>
-                <div class="onboard__catalogue-tools"><div class="search"><svg class="icon search__icon" aria-hidden="true"><use href="#i-search"/></svg><input id="ob-model-q" type="search" placeholder="搜索上游 ID 或名称" autocomplete="off" spellcheck="false" aria-label="搜索上游模型目录"></div><button class="btn btn--outline btn--sm" id="ob-select-all" type="button">全选当前结果</button></div>
-                <p class="empty" id="ob-models-empty" hidden>没有匹配的模型，请更换关键词。</p>
+                <div class="list-heading"><p class="field__label">第三步：勾选模型或手动添加自定义模型</p><p class="hint" id="ob-catalogue-count">—</p></div>
+                <p class="hint" id="ob-catalogue-note">勾选模型或直接输入任意模型 ID 即可保存并导入；上下文窗口与能力已自动预填，展开项可按需微调。</p>
+                <div class="onboard__custom-add" id="ob-custom-add-bar">
+                  <input id="ob-custom-model-id" class="mono onboard__custom-input" type="text" placeholder="输入任意模型 ID，如 gpt-6.2-sol 或自定义路由名，回车添加" autocomplete="off" spellcheck="false" aria-label="手动添加自定义模型 ID">
+                  <button class="btn btn--outline btn--sm" id="ob-custom-model-add" type="button"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加</button>
+                </div>
+                <div class="onboard__catalogue-tools" id="ob-catalogue-tools"><div class="search"><svg class="icon search__icon" aria-hidden="true"><use href="#i-search"/></svg><input id="ob-model-q" type="search" placeholder="搜索上游 ID 或名称" autocomplete="off" spellcheck="false" aria-label="搜索上游模型目录"></div><button class="btn btn--outline btn--sm" id="ob-select-featured" type="button" hidden>仅选推荐</button><button class="btn btn--outline btn--sm" id="ob-select-all" type="button">全选当前结果</button></div>
+                <p class="empty" id="ob-models-empty" hidden>没有匹配的模型，请更换关键词，或在上方直接输入自定义模型 ID 添加。</p>
                 <ul class="onboard__models" id="ob-models"></ul>
                 <div class="action-line action-line--start onboard__batch" id="ob-batch"><label class="field field--inline" for="ob-batch-context"><span class="field__label">统一上下文窗口</span><input id="ob-batch-context" type="number" min="1" step="1" inputmode="numeric" placeholder="例如 131072"></label><button class="btn btn--outline btn--sm" id="ob-batch-context-apply" type="button">应用到已选模型</button></div>
                 <p class="hint">批量操作只修改已选草稿；已知模型会自动带出上下文与能力，未知模型默认 128K 上下文与工具调用。</p>
               </div>
               <p class="errors" id="ob-errors" hidden></p>
               <p class="errors" id="ob-save-errors" hidden></p>
-              <div class="action-line"><p class="draft" id="ob-draft">尚未保存</p><button class="btn btn--primary" id="ob-save" type="button" disabled>保存</button></div>
+              <div class="action-line"><p class="draft" id="ob-draft">尚未保存</p><button class="btn btn--primary" id="ob-save" type="button" disabled>保存并导入 Kimi Work</button></div>
             </div>
           </div>
         </details>
@@ -431,10 +455,10 @@
     <p class="hint" id="direct-mode-hint">模型更改保存后会自动同步。官方更新后如提示同步失败，可在下方重试。</p>
   </div>
   <label class="choice" for="auto-takeover-enabled" id="auto-takeover-choice">
-    <input type="checkbox" id="auto-takeover-enabled">
+    <input type="checkbox" id="auto-takeover-enabled" checked>
     <span class="choice__body">
       <span class="choice__title">官方更新或外部启动后自动重新接管</span>
-      <span class="choice__note">检测到非受管的官方 Kimi 正在运行且当前无活跃请求或任务写入时，自动平滑重启一次以恢复模型同步、思考翻译与多账号能力（不会强杀进程）。建议同时关闭官方 Kimi 自带的开机自启，改从本软件启动。</span>
+      <span class="choice__note">默认开启。检测到官方 Kimi 更新、版本升级或外部启动且当前无活跃请求或任务写入时，自动平滑重启接管并在官方版本升级时自动补导丢失的第三方模型，同时恢复思考翻译与多账号能力（不会强杀进程）。建议关闭官方 Kimi 自带的开机自启。</span>
     </span>
   </label>
   <p class="note" id="auto-takeover-state" role="status" hidden></p>
@@ -538,6 +562,32 @@
     <button class="btn btn--outline" id="upd-rollback" type="button" hidden>回退到上一版本</button>
     <a class="btn btn--quiet" id="upd-release-link" target="_blank" rel="noopener noreferrer" hidden>查看发布页</a>
   </div>
+  <section class="hotpatch-card" id="hotpatch-panel" aria-labelledby="hotpatch-heading">
+    <div class="hotpatch-card__head">
+      <div>
+        <h3 id="hotpatch-heading">轻量热更新 · 无需重装大包</h3>
+        <p class="hint">按需拉取最新服务商字典、界面修复、翻译脚本与兼容规则，秒级应用，不替换二进制大包。</p>
+      </div>
+      <div class="hotpatch-card__meta">
+        <span class="hotpatch-card__version-label">当前资源包</span>
+        <strong class="mono" id="hp-current">使用内置默认</strong>
+      </div>
+    </div>
+    <div class="hotpatch-card__scopes" id="hp-scopes" aria-label="热更新覆盖范围">
+      <span class="tag hp-scope" data-hp-scope="providers">供应商字典</span>
+      <span class="tag hp-scope" data-hp-scope="frontend">界面</span>
+      <span class="tag hp-scope" data-hp-scope="translation">翻译脚本</span>
+      <span class="tag hp-scope" data-hp-scope="compat">兼容规则</span>
+    </div>
+    <p class="hotpatch-card__status" role="status"><span class="dot" id="hp-dot" data-tone="neutral"></span><span id="hp-status">尚未检查热更新</span></p>
+    <p class="hotpatch-card__notes" id="hp-notes" hidden></p>
+    <p class="errors" id="hp-error" role="alert" hidden></p>
+    <div class="action-line action-line--start hotpatch-card__actions">
+      <button class="btn btn--outline btn--sm" id="hp-check" type="button"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>检查热更新</button>
+      <button class="btn btn--primary btn--sm" id="hp-apply" type="button" hidden>立即应用（免重装）</button>
+      <button class="btn btn--quiet btn--sm" id="hp-rollback" type="button" hidden>回退内置</button>
+    </div>
+  </section>
   <div id="migration-banner" hidden><p class="note" id="migration-note" role="status"></p><div class="action-line action-line--start" id="migration-actions" hidden><button class="btn btn--outline" id="migration-resume" type="button">授权并继续迁移旧凭据</button></div></div>
   <div class="action-line action-line--start"><button class="btn btn--quiet" id="service-enable" type="button">允许登录时启动</button><button class="btn btn--quiet" id="service-disable" type="button">禁止登录时启动</button></div>
   <div class="action-line action-line--start"><button class="btn btn--quiet btn--sm" id="settings-reopen-guide" type="button">重新显示总览新手引导</button></div>
@@ -560,7 +610,7 @@
           </section>
 
           <section class="band" id="compat-diagnostics-panel" aria-labelledby="compat-diag-heading">
-            <div class="band__head"><div><h2 id="compat-diag-heading">官方 Kimi 版本自检</h2><p id="diag-compat-sub">启动及检测到官方版本或内核变化时自动执行只读检查；受影响的功能会自动停止写入。</p></div><button class="btn btn--outline btn--sm" id="diag-compat-recheck" type="button" data-action="check-compatibility">立即自检</button></div>
+            <div class="band__head"><div><h2 id="compat-diag-heading">官方 Kimi 能力自检</h2><p id="diag-compat-sub">启动及检测到官方版本或内核变化时自动执行底层目录、接口与存储能力只读自检；受影响的功能会自动停止写入。</p></div><div class="action-line action-line--start"><button class="btn btn--primary btn--sm" id="diag-compat-check-updates" type="button" hidden>检查兼容更新</button><button class="btn btn--outline btn--sm" id="diag-compat-copy-fingerprint" type="button" hidden>复制诊断指纹</button><button class="btn btn--outline btn--sm" id="diag-compat-recheck" type="button" data-action="check-compatibility">立即自检</button></div></div>
             <dl class="facts facts--overview">
               <div class="fact"><dt>官方版本与内核</dt><dd><span class="dot" id="diag-compat-dot" data-tone="neutral"></span><span id="diag-compat-version">—</span></dd><p class="fact__sub" id="diag-compat-kernel">—</p></div>
               <div class="fact"><dt>模型目录探针</dt><dd id="diag-compat-catalog">—</dd><p class="fact__sub" id="diag-compat-catalog-sub">—</p></div>

@@ -1,7 +1,7 @@
-import { applyConnections, applyOnboardBatchContext, applyOnboardPreset, applyProviderPreset, cancelConnectionDelete, closeConnectionEditor, closeConnectionModelPicker, configReady, confirmConnectionDelete, connectionDefaultUpstreamProtocol, connectionDraftFrom, connectionsDirty, discoverConnectionEditorModels, discoverOnboardModels, draftConnectionProtocol, fillOnboardForm, fillOnboardPresets, formatApiErrorWithModels, openConnectionEditor, onboardEditingText, openOnboardWizard, readConnectionEditor, reloadConnectionModelPicker, renderConnection, renderConnectionEditor, renderConnections, renderOnboard, requestConnectionDelete, saveConnectionModelPicker, saveConnections, saveOnboard, savedConnectionsSignature, savedOnboardTarget, setConnectionPickerQuery, setOnboardProtocol, toggleConnectionModelPicker, toggleConnectionPickerItem, toggleConnectionPickerSelectAll, toggleFilteredOnboardModels, useRecommendedOnboardModels } from './app-connections.js';
+import { addConnectionPickerCustomModel, addOnboardCustomModel, applyConnections, applyOnboardBatchContext, applyOnboardPreset, applyProviderPreset, cancelConnectionDelete, closeConnectionEditor, closeConnectionModelPicker, configReady, confirmConnectionDelete, connectionDefaultUpstreamProtocol, connectionDraftFrom, connectionsDirty, discoverConnectionEditorModels, discoverOnboardModels, draftConnectionProtocol, fillOnboardForm, fillOnboardPresets, formatApiErrorWithModels, openConnectionEditor, onboardEditingText, openOnboardWizard, readConnectionEditor, reloadConnectionModelPicker, renderConnection, renderConnectionEditor, renderConnections, renderOnboard, requestConnectionDelete, saveConnectionModelPicker, saveConnections, saveOnboard, savedConnectionsSignature, savedOnboardTarget, selectFeaturedOnboardModels, setConnectionPickerQuery, setOnboardPresetQuery, setOnboardProtocol, toggleConnectionModelPicker, toggleConnectionPickerItem, toggleConnectionPickerSelectAll, toggleFilteredOnboardModels, useRecommendedOnboardModels } from './app-connections.js';
 import { $, ACTION_LABEL, ACTION_STATE, API, ApiError, KEY_STORE, POLL_MS, SUBTAB_STORE, VIEWS, VIEW_ALIASES, VIEW_COPY, VIEW_STORE, actionUUID, applyTheme, clearKey, dom, fmtTime, initTheme, initWindowChrome, mountUsageRequests, observeMasthead, postWailsMessage, readKey, reasonText, renderErrorList, request, revealWorkspaceSection, scrollMainToElement, setConnErrors, setHidden, setSubtab, setText, showGate, showToast, state } from './app-core.js';
 import { applyBudgetPreset, applyInferredModelDefaults, catalogueWith, chooseUpstreamProtocol, clearModelQuery, closeEditor, closePicker, diffValue, findModel, modelThreeWayDiff, onModelFilter, openEditor, openPicker, pickCandidate, pickerScope, readEditorFields, renderEditor, renderFailoverRows, renderModels, renderPicker, resetModelSignature, runConnectionCheck, runDiscovery, saveCatalogue, scheduleSearch, searchCandidates, suggestedRouteId, toggleEffortChoice, validateEditor } from './app-models.js';
-import { cancelIntegrationModeConfirm, confirmIntegrationMode, requestIntegrationModeConfirm, dismissQuickstartGuide, exportDiagnostics, isInFlight, previewServiceAction, refreshOverviewToday, renderActions, renderAutoTakeover, renderIntegrationMode, renderOperation, renderOverview, renderPreviewLifecycle, renderShell, renderUpdates, renderWorkspaceSync, reopenQuickstartGuide, resetIntegrationModeSignature, resetRecentSignature, runOverviewIssueAction, toggleQuickstartGuide, updateAction } from './app-overview.js';
+import { cancelIntegrationModeConfirm, checkCompatUpdates, confirmIntegrationMode, copyCompatFingerprint, requestIntegrationModeConfirm, dismissQuickstartGuide, exportDiagnostics, hotpatchAction, isInFlight, previewServiceAction, refreshOverviewToday, renderActions, renderAutoTakeover, renderHotpatch, renderIntegrationMode, renderOperation, renderOverview, renderPreviewLifecycle, renderShell, renderUpdates, renderWorkspaceSync, reopenQuickstartGuide, resetIntegrationModeSignature, resetRecentSignature, runOverviewIssueAction, toggleQuickstartGuide, updateAction } from './app-overview.js';
 import { appendPoolModel, discardDraft, draftFromSaved, pickEffort, pickModel, pickPoolDefault, pickRoleDefault, pickRoleModel, recomputeDraftDirty, removePoolModel, renderSubagents, resetSubagentSignatures, saveSubagentTarget, setMode } from './app-work.js';
 import { mountConversationsPage } from './app-conversations.js';
 
@@ -307,9 +307,11 @@ function editingBusy() {
       || ['ce-name', 'ce-id', 'ce-base', 'ce-key', 'ce-keyenv'].includes(active.id)));
   const connPickerActive = Boolean(state.connPicker && state.connPicker.connectionId
     && (state.connPicker.loading || state.connPicker.saving
-      || (active && active.dataset && ('connPickerQuery' in active.dataset || 'connPickerItem' in active.dataset))));
+      || (active && active.dataset && ('connPickerQuery' in active.dataset || 'connPickerItem' in active.dataset || 'connPickerCustomInput' in active.dataset))));
+  const onboardQuickInput = Boolean(active && (active === dom.onboardCustomModelId || active === dom.onboardPresetQuery));
   return Boolean(state.composing || state.modelsSaving || state.connsSaving || state.connDeletingId || state.subagentSaving
     || connPickerActive
+    || onboardQuickInput
     || (state.onboard && (state.onboard.saving || state.onboard.busy)) || onboardEditingText()
     || (state.conns && state.conns.editing && (state.conns.editing.discovering || connEditing)));
 }
@@ -364,7 +366,9 @@ async function runAction(action, profileMode) {
             ? (needsAutoLaunch
               ? '正在自动启动 Kimi Work 并同步模型配置，请稍候。'
               : '正在同步模型配置到 Kimi Work，请稍候。')
-            : '操作已提交，等待结果。';
+            : action === 'recover-integration'
+              ? '正在执行一键恢复接入，将按序定位官方 Kimi、自检、接管并补导模型…'
+              : '操作已提交，等待结果。';
     showToast(submitted, 'ok');
     /* 终态由 settlePending 在轮询读取到匹配 operation 时确认，避免重复提示。 */
     await loadState({ silent: true });
@@ -442,6 +446,10 @@ async function confirmActionResult(action, opId) {
     } else {
       showToast('已移除本产品接管的模型来源。服务商与模型仍保留，可随时重新同步接管。', 'ok');
     }
+    return;
+  }
+  if (action === 'recover-integration' && (op.state === 'done' || op.state === 'synced' || op.state === 'ready')) {
+    showToast('一键恢复接入已完成，模型目录已恢复就绪。', 'ok');
     return;
   }
   if (failed) {
@@ -801,13 +809,25 @@ function bindEvents() {
     setView('maintenance');
     revealWorkspaceSection('compat-diagnostics-panel');
   });
+  dom.compatCheckUpdates?.addEventListener('click', () => { void checkCompatUpdates(); });
+  dom.compatCopyFingerprint?.addEventListener('click', () => { void copyCompatFingerprint(state.data); });
+  $('diag-compat-check-updates')?.addEventListener('click', () => { void checkCompatUpdates(); });
+  $('diag-compat-copy-fingerprint')?.addEventListener('click', () => { void copyCompatFingerprint(state.data); });
+  dom.hotpatchBannerApply?.addEventListener('click', () => {
+    void hotpatchAction('apply').catch((error) => showToast(error.message || '应用热更包失败，当前运行未受影响。', 'error'));
+  });
+  dom.hotpatchBannerOpen?.addEventListener('click', () => {
+    setView('maintenance');
+    revealWorkspaceSection('hotpatch-panel');
+  });
   dom.overviewOpenModels?.addEventListener('click', () => setView('models'));
   dom.overviewOpenSubagents?.addEventListener('click', () => {
     setView('models');
     revealWorkspaceSection('sa-target-panel');
   });
   dom.overviewOpenUsage?.addEventListener('click', () => setView('usage'));
-  dom.overviewIssueAction?.addEventListener('click', runOverviewIssueAction);
+  dom.overviewIssueAction?.addEventListener('click', () => runOverviewIssueAction(state.overviewIssueAction));
+  dom.overviewIssueSecondary?.addEventListener('click', () => runOverviewIssueAction(state.overviewIssueSecondaryAction));
   dom.quickstartToggle?.addEventListener('click', toggleQuickstartGuide);
   dom.quickstartDismiss?.addEventListener('click', dismissQuickstartGuide);
   $('quickstart-step-1-action')?.addEventListener('click', () => {
@@ -978,6 +998,15 @@ function bindEvents() {
   if (updAutoCheck) updAutoCheck.addEventListener('change', async () => {
     try { await updateAction('/api/updates/settings', { autoCheck: updAutoCheck.checked }, updAutoCheck.checked ? '已开启自动检查更新。' : '已关闭自动检查更新。'); }
     catch (error) { showToast(error.message || '保存自动检查设置失败。', 'error'); }
+  });
+  dom.hpCheck?.addEventListener('click', () => {
+    void hotpatchAction('check').catch((error) => showToast(error.message || '检查热更新失败，当前运行未受影响。', 'error'));
+  });
+  dom.hpApply?.addEventListener('click', () => {
+    void hotpatchAction('apply').catch((error) => showToast(error.message || '应用热更包失败，当前运行未受影响。', 'error'));
+  });
+  dom.hpRollback?.addEventListener('click', () => {
+    void hotpatchAction('rollback').catch((error) => showToast(error.message || '回退热更包失败，当前运行未受影响。', 'error'));
   });
   const migrationResume = $('migration-resume');
   if (migrationResume) migrationResume.addEventListener('click', async () => {
@@ -1284,6 +1313,13 @@ function bindEvents() {
         toggleConnectionPickerSelectAll();
         return;
       }
+      if (node.dataset.connPickerCustomAdd) {
+        const cid = node.dataset.connPickerCustomAdd;
+        const host = dom.connsList.querySelector(`[data-conn-picker="${cid}"]`);
+        const input = host?.querySelector?.('[data-conn-picker-custom-input]');
+        addConnectionPickerCustomModel(cid, input?.value || '');
+        return;
+      }
       if (node.dataset.connPickerSave) {
         void saveConnectionModelPicker();
       }
@@ -1292,6 +1328,13 @@ function bindEvents() {
       const target = event.target;
       if (target && target.dataset && 'connPickerQuery' in target.dataset) {
         setConnectionPickerQuery(target.value);
+      }
+    });
+    dom.connsList.addEventListener('keydown', (event) => {
+      const target = event.target;
+      if (event.key === 'Enter' && target && target.dataset && target.dataset.connPickerCustomInput) {
+        event.preventDefault();
+        addConnectionPickerCustomModel(target.dataset.connPickerCustomInput, target.value);
       }
     });
     dom.connsList.addEventListener('change', (event) => {
@@ -1410,6 +1453,16 @@ function bindEvents() {
   });
 
   /* 接入向导：字段变化只更新本地提示，不改配置；两个主按钮才发请求。 */
+  if (dom.onboardPresetQuery) dom.onboardPresetQuery.addEventListener('input', () => {
+    setOnboardPresetQuery(dom.onboardPresetQuery.value);
+  });
+  if (dom.onboardPresetChips) dom.onboardPresetChips.addEventListener('click', (event) => {
+    const chip = event.target && event.target.closest ? event.target.closest('[data-onboard-preset-chip]') : null;
+    if (!chip) return;
+    const presetId = chip.dataset.onboardPresetChip || '';
+    if (dom.onboardPreset) dom.onboardPreset.value = presetId;
+    applyOnboardPreset(presetId);
+  });
   if (dom.onboardPreset) dom.onboardPreset.addEventListener('change', () => {
     applyOnboardPreset(dom.onboardPreset.value);
   });
@@ -1438,6 +1491,16 @@ function bindEvents() {
     state.onboard.query = dom.onboardModelQuery.value;
     renderOnboard();
   });
+  if (dom.onboardCustomModelAdd) dom.onboardCustomModelAdd.addEventListener('click', () => {
+    addOnboardCustomModel(dom.onboardCustomModelId?.value || '');
+  });
+  if (dom.onboardCustomModelId) dom.onboardCustomModelId.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      addOnboardCustomModel(dom.onboardCustomModelId.value);
+    }
+  });
+  if (dom.onboardSelectFeatured) dom.onboardSelectFeatured.addEventListener('click', selectFeaturedOnboardModels);
   if (dom.onboardSelectAll) dom.onboardSelectAll.addEventListener('click', toggleFilteredOnboardModels);
   if (dom.onboardProtocolGroup) dom.onboardProtocolGroup.addEventListener('click', (event) => {
     const button = event.target && event.target.closest ? event.target.closest('[data-onboard-protocol]') : null;
@@ -1534,9 +1597,13 @@ function adoptLocationKey() {
   state.picker = { open: false, models: null, query: '', state: null, checkedAt: null, source: null, reason: null,
     busy: false, seq: 0, hint: null, scope: null };
   /* 新会话属于另一份配置：向导里读到的目录与 Key 不能跨会话沿用。 */
-  state.onboard = { discovery: null, discoveryFor: null, seq: 0, busy: false, saving: false, touched: false, query: '', saveErrors: [], protocol: null, protocolMode: 'auto', upstreamProtocol: '', protocolTouched: false, probeResult: null };
+  state.onboard = { discovery: null, discoveryFor: null, seq: 0, busy: false, saving: false, touched: false, query: '', presetQuery: '', saveErrors: [], protocol: null, protocolMode: 'auto', upstreamProtocol: '', protocolTouched: false, probeResult: null };
   if (dom.onboardKey) dom.onboardKey.value = '';
   if (dom.onboardModelQuery) dom.onboardModelQuery.value = '';
+  if (dom.onboardPresetQuery) dom.onboardPresetQuery.value = '';
+  if (dom.onboardCustomModelId) dom.onboardCustomModelId.value = '';
+  state.hotpatchBusy = false;
+  state.overviewIssueSecondaryAction = null;
   state.applyUnsupported = false;
   state.applyRefusal = null;
   state.autoTakeoverSaving = false;
@@ -1676,6 +1743,7 @@ export {
   clearDisconnectConfirm,
   clearOnboardSaveErrors,
   handleSaveFailure,
+  loadProviders,
   loadState,
   maybeCheckUpdatesOnFocus,
   openUpdatesPanel,

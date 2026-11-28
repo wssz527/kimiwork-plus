@@ -771,15 +771,30 @@ function buildCandidateRow(model) {
     name.textContent = model.name;
     head.append(name);
   }
+  if (model.featured === true) {
+    const tag = document.createElement('span');
+    tag.className = 'tag tag--featured';
+    tag.textContent = '推荐';
+    head.append(tag);
+  }
 
   const facts = document.createElement('span');
   facts.className = 'candidate__facts';
   const parts = [];
-  if (model.contextWindow) parts.push('上下文 ' + fmtK(model.contextWindow));
-  if (model.maxOutputTokens) parts.push('输出 ' + fmtK(model.maxOutputTokens));
+  const ctxWindow = Number(model.contextWindow) > 0 ? Number(model.contextWindow) : (Number(model.limit?.context) > 0 ? Number(model.limit.context) : 0);
+  const maxOut = Number(model.maxOutputTokens) > 0 ? Number(model.maxOutputTokens) : (Number(model.limit?.output) > 0 ? Number(model.limit.output) : 0);
+  const modList = Array.isArray(model.inputModalities)
+    ? model.inputModalities
+    : (Array.isArray(model.modalities?.input) ? model.modalities.input : (Array.isArray(model.modalities) ? model.modalities : []));
+  const supportsVision = modList.some((entry) => {
+    const token = String(entry || '').trim().toLowerCase();
+    return token === 'image' || token === 'vision' || token.startsWith('image/');
+  });
+  if (ctxWindow) parts.push('上下文 ' + fmtK(ctxWindow));
+  if (maxOut) parts.push('输出 ' + fmtK(maxOut));
   if (model.tools === true) parts.push('工具');
   if (model.reasoning === true) parts.push('推理');
-  if (Array.isArray(model.inputModalities) && model.inputModalities.includes('image')) parts.push('视觉');
+  if (supportsVision) parts.push('视觉');
   if (Array.isArray(model.protocols) && model.protocols.length) parts.push('上游声明 ' + model.protocols.map(protocolLabel).join('/'));
   facts.textContent = parts.join(' · ') || '上游未提供能力信息';
 
@@ -821,19 +836,27 @@ function pickCandidate(upstreamId) {
   if (model) {
     if (model.name) draft.name = model.name;
     else if (inferred.name) draft.name = inferred.name;
-    if (model.contextWindow) {
-      draft.context = String(model.contextWindow);
-      draft.contextLimit = String(model.contextWindow);
+    const ctxWindow = Number(model.contextWindow) > 0 ? Number(model.contextWindow) : (Number(model.limit?.context) > 0 ? Number(model.limit.context) : 0);
+    const maxOut = Number(model.maxOutputTokens) > 0 ? Number(model.maxOutputTokens) : (Number(model.limit?.output) > 0 ? Number(model.limit.output) : 0);
+    const modList = Array.isArray(model.inputModalities)
+      ? model.inputModalities
+      : (Array.isArray(model.modalities?.input) ? model.modalities.input : (Array.isArray(model.modalities) ? model.modalities : null));
+    if (ctxWindow) {
+      draft.context = String(ctxWindow);
+      draft.contextLimit = String(ctxWindow);
     } else {
       draft.context = String(inferred.contextWindow);
       draft.contextLimit = '';
     }
     draft.tools = typeof model.tools === 'boolean' ? model.tools : inferred.tools;
     draft.reasoning = typeof model.reasoning === 'boolean' ? model.reasoning : inferred.reasoning;
-    draft.vision = Array.isArray(model.inputModalities)
-      ? model.inputModalities.includes('image')
+    draft.vision = Array.isArray(modList)
+      ? modList.some((entry) => {
+        const token = String(entry || '').trim().toLowerCase();
+        return token === 'image' || token === 'vision' || token.startsWith('image/');
+      })
       : inferred.inputModalities.includes('image');
-    if (model.maxOutputTokens) draft.output = String(model.maxOutputTokens);
+    if (maxOut) draft.output = String(maxOut);
     else if (inferred.maxOutputTokens) draft.output = String(inferred.maxOutputTokens);
     if (Array.isArray(model.reasoningEfforts) && model.reasoningEfforts.length) {
       draft.efforts = parseEfforts(model.reasoningEfforts).list;

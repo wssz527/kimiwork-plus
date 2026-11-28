@@ -8494,3 +8494,499 @@ test('auto-takeover renders toggle, status states, persists via POST /api/auto-t
     '检测到外部启动的官方 Kimi Work 正在运行。需要重启并接管一次，才能把最新模型配置同步到它的模型菜单。',
   );
 });
+
+/* ---------- v1.1.18：三步极简向导、自定义模型、纯能力契约、一键恢复接入与轻量热更新 ---------- */
+
+test('v1.1.18 providerPresetGroup classifies local, aggregator, cn and global presets and keyword filter keeps custom group', () => {
+  const presets = [
+    { id: 'opencode-go', name: 'OpenCode Go', requiresGateway: true },
+    { id: 'opencode-zen', name: 'OpenCode Zen' },
+    { id: 'opendesign', name: 'OpenDesign Cloud' },
+    { id: 'ollama', name: 'Ollama', region: 'local', kind: 'local', optionalApiKey: true },
+    { id: 'lmstudio', name: 'LM Studio', kind: 'local', optionalApiKey: true },
+    { id: 'minimax-cn', name: 'MiniMax 国内' },
+    { id: 'stepfun-cn', name: 'StepFun' },
+    { id: 'xiaomi-mimo-v2', name: 'Xiaomi MiMo' },
+    { id: 'tencent-hunyuan', name: 'Tencent Hunyuan' },
+    { id: 'baidu-qianfan', name: 'Baidu Qianfan' },
+    { id: 'modelscope', name: 'ModelScope' },
+    { id: 'minimax-global', name: 'MiniMax Global' },
+    { id: 'groq', name: 'Groq' },
+    { id: 'mistral', name: 'Mistral' },
+    { id: 'together', name: 'Together' },
+    { id: 'fireworks', name: 'Fireworks' },
+    { id: 'deepinfra', name: 'DeepInfra' },
+    { id: 'deepseek', name: 'DeepSeek', region: 'cn' },
+    { id: 'openai', name: 'OpenAI', region: 'global' },
+  ];
+  const connText = readFileSync(new URL('./app-connections.js', import.meta.url), 'utf8');
+  const constantsSlice = connText.slice(connText.indexOf('const PRESET_GROUP_ORDER ='), connText.indexOf('\nfunction providerPresetGroup('));
+  const aliasSlice = connText.slice(connText.indexOf('const PRESET_SEARCH_ALIASES ='), connText.indexOf('\nfunction providerPresetGroups('));
+  const code = [
+    constantsSlice,
+    aliasSlice,
+    ...['providerPresets', 'providerPresetGroup', 'providerPresetLabel', 'providerPresetGroups', 'syncGroupedPresetOptions', 'renderOnboardPresetChips'].map(sourceFunction),
+    'return { providerPresetGroup, providerPresetGroups, syncGroupedPresetOptions, renderOnboardPresetChips };',
+  ].join('\n');
+  const chipsHost = {
+    dataset: {},
+    children: [],
+    replaceChildren(...nodes) { this.children = nodes; },
+  };
+  const filterHint = { hidden: true, textContent: '' };
+  const dom = {
+    onboardPreset: { value: '', dataset: {}, children: [], replaceChildren(...c) { this.children = c; } },
+    onboardPresetChips: chipsHost,
+    onboardPresetFilterHint: filterHint,
+  };
+  const state = { providers: { presets }, onboard: { presetQuery: '' } };
+  globalThis.document = {
+    createElement: (tag) => ({
+      tagName: tag, className: '', textContent: '', value: '', label: '', dataset: {}, attrs: {}, children: [],
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      append(node) { this.children.push(node); },
+    }),
+  };
+  try {
+    const api = new Function('state', 'dom', 'setHidden', 'setText', 'fmtCount', code)(
+      state, dom,
+      (el, h) => { if (el) el.hidden = Boolean(h); },
+      (el, t) => { if (el) el.textContent = String(t ?? ''); },
+      String,
+    );
+    for (const id of ['opencode-go', 'opencode-zen', 'opendesign', 'ollama', 'lmstudio']) {
+      assert.equal(api.providerPresetGroup(presets.find(p => p.id === id)), '聚合与本地', id);
+    }
+    for (const id of ['minimax-cn', 'stepfun-cn', 'xiaomi-mimo-v2', 'tencent-hunyuan', 'baidu-qianfan', 'modelscope']) {
+      assert.equal(api.providerPresetGroup(presets.find(p => p.id === id)), '国内常用', id);
+    }
+    for (const id of ['minimax-global', 'groq', 'mistral', 'together', 'fireworks', 'deepinfra']) {
+      assert.equal(api.providerPresetGroup(presets.find(p => p.id === id)), '海外主流', id);
+    }
+
+    const stepGroups = api.providerPresetGroups('阶跃');
+    assert.deepEqual(stepGroups.map(g => g.label), ['国内常用', '自定义兼容接口']);
+    assert.deepEqual(stepGroups[0].options.map(o => o.value), ['stepfun-cn']);
+    assert.deepEqual(stepGroups.at(-1).options.map(o => o.value), ['']);
+
+    const hunyuanGroups = api.providerPresetGroups('混元');
+    assert.deepEqual(hunyuanGroups[0].options.map(o => o.value), ['tencent-hunyuan']);
+
+    api.renderOnboardPresetChips();
+    assert.ok(chipsHost.children.some(c => c.dataset.onboardPresetChip === 'opencode-go'));
+    assert.ok(chipsHost.children.some(c => c.dataset.onboardPresetChip === 'ollama'));
+    assert.equal(chipsHost.children.at(-1).dataset.onboardPresetChip, '');
+    assert.equal(chipsHost.children.at(-1).textContent, '自定义服务商');
+
+    state.onboard.presetQuery = 'opencode';
+    api.renderOnboardPresetChips();
+    assert.equal(filterHint.hidden, false);
+    assert.deepEqual(chipsHost.children.map(c => c.dataset.onboardPresetChip), ['opencode-go', 'opencode-zen', '']);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test('v1.1.18 wizard handles requiresGateway hint, optionalApiKey keyless local flow, soft fallback and custom model IDs', async () => {
+  const presets = [
+    {
+      id: 'opencode-go', name: 'OpenCode Go', baseURL: 'https://opencode.ai/go/v1',
+      protocols: ['chat'], requiresGateway: true,
+      models: [
+        { id: 'glm-5', name: 'GLM-5', featured: true, limit: { context: 1048576, output: 65536 }, modalities: { input: ['text', 'image/png'] }, reasoning: true, tools: true },
+        { id: 'mini-helper', name: 'Mini Helper', featured: false, contextWindow: 131072, tools: true },
+      ],
+    },
+    {
+      id: 'ollama', name: 'Ollama', baseURL: 'http://127.0.0.1:11434/v1',
+      protocols: ['chat'], region: 'local', kind: 'local', optionalApiKey: true,
+    },
+  ];
+  const state = {
+    data: { revision: 'rev-1', configuration: { state: 'ready' }, models: [], connections: { saved: [] } },
+    conns: { draft: [] },
+    onboard: { discovery: null, discoveryFor: null, seq: 0, busy: false, saving: false, touched: false, query: '', presetQuery: '', protocol: null, protocolMode: 'auto', upstreamProtocol: '', protocolTouched: false, probeResult: null },
+    providers: {
+      presets,
+      modelCatalogHints: [{ patterns: ['gpt-6.2-*'], name: 'GPT-6.2', contextWindow: 400000, maxOutputTokens: 32768, tools: true, reasoning: true, inputModalities: ['text', 'image'] }],
+    },
+  };
+  const dom = {
+    onboardPreset: { value: '', dataset: {} },
+    onboardPresetHint: { textContent: '' },
+    onboardGatewayHint: { hidden: true, textContent: '' },
+    onboardKey: { value: '', placeholder: '' },
+    onboardKeyLabel: { textContent: '' },
+    onboardKeyHint: { textContent: '' },
+    onboardBase: { value: '' },
+    onboardName: { value: '' },
+    onboardId: { value: '' },
+    onboardAdvancedFields: { open: false },
+    onboardErrors: { hidden: true },
+    onboardDiscoverState: { textContent: '' },
+    onboardCustomModelId: { value: '' },
+  };
+  const toasts = [];
+  const sourceHelpers = (() => {
+    const start = source.indexOf('const SOURCE_STAMP_PATTERN');
+    const end = source.indexOf('/* 预设目录在 providers.json', start);
+    return source.slice(start, end);
+  })();
+  const code = [
+    'const CONNECTION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;',
+    "const CONNECTION_ID_HINT = '标识无效';",
+    'const LOOPBACK = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);',
+    sourceHelpers,
+    ...['normalizeBaseURL', 'isAnthropicPreset', 'providerPresets', 'providerPreset', 'presetsSuggestedId',
+      'uniqueConnectionId', 'protocolList', 'connectionRowsOf', 'connectionProtocol', 'savedOnboardTarget',
+      'savedOnboardRow', 'staleSuggested', 'onboardSuggestedId', 'onboardSuggestedName', 'syncOnboardProtocolToDraft',
+      'onboardProtocol', 'onboardConnectionValues', 'onboardEndpointKey', 'syncOnboardEndpoint',
+      'presetOnboardModels', 'mergeOnboardPresetMetadata', 'matchCatalogHint', 'inferModelDefaults',
+      'onboardRowSource', 'onboardRowFrom', 'enrichProbeCatalogRow', 'preserveOnboardModelNames',
+      'probeBody', 'onboardModelRows', 'selectedOnboardModels', 'positiveInteger', 'routeIdFor',
+      'currentConnectionLimit', 'buildOnboardRow', 'previousOnboardModel', 'onboardExistingModels',
+      'protocolLabel', 'onboardProblems', 'onboardConnectionPayload', 'applyOnboardPreset',
+      'discoverOnboardModels', 'selectFeaturedOnboardModels', 'addOnboardCustomModel'].map(sourceFunction),
+    'const upstreamReasonText = c => c || "";',
+    'const markOnboardEdited = () => { state.onboard.touched = true; };',
+    'const clearOnboardSaveErrors = () => {};',
+    'const renderOnboard = () => {};',
+    'return { applyOnboardPreset, probeBody, onboardProblems, onboardConnectionPayload, discoverOnboardModels, selectFeaturedOnboardModels, addOnboardCustomModel, enrichProbeCatalogRow };',
+  ].join('\n');
+  const api = new Function('state', 'dom', 'API', 'request', 'setText', 'setHidden', 'showToast', 'fmtCount', code)(
+    state, dom, { connectionsProbe: '/api/connections/probe' },
+    async () => ({ ok: false, reason: 'discovery_http_error', message: '上游关闭了 /models' }),
+    (el, t) => { if (el) el.textContent = String(t ?? ''); },
+    (el, h) => { if (el) el.hidden = Boolean(h); },
+    (msg, tone) => toasts.push([msg, tone]),
+    String,
+  );
+
+  // OpenCode Go shows requiresGateway hint, folds advanced fields, and falls back to built-in featured models
+  dom.onboardPreset.value = 'opencode-go';
+  api.applyOnboardPreset('opencode-go');
+  assert.equal(dom.onboardGatewayHint.hidden, false);
+  assert.match(dom.onboardGatewayHint.textContent, /本机网关/);
+  assert.equal(dom.onboardAdvancedFields.open, false);
+
+  dom.onboardKey.value = 'sk-opencode';
+  await api.discoverOnboardModels();
+  assert.equal(state.onboard.discovery.fallback, true);
+  assert.equal(state.onboard.discovery.models.length, 2);
+  assert.match(dom.onboardDiscoverState.textContent, /未能读取上游目录，已载入该服务商常用模型/);
+  const glm5 = state.onboard.discovery.models.find(m => m.id === 'glm-5');
+  assert.equal(glm5.contextWindow, 1048576);
+  assert.equal(glm5.maxOutputTokens, 65536);
+  assert.equal(glm5.vision, true, 'MIME image/png must normalize to vision=true');
+  assert.equal(glm5.featured, true);
+
+  api.selectFeaturedOnboardModels();
+  assert.deepEqual(state.onboard.discovery.models.filter(m => m.selected).map(m => m.id), ['glm-5']);
+
+  // Manual custom model addition works immediately, infers defaults from hint, prepends and selects
+  const custom = api.addOnboardCustomModel('gpt-6.2-sol');
+  assert.equal(custom.id, 'gpt-6.2-sol');
+  assert.equal(custom.selected, true);
+  assert.equal(custom.manualAdded, true);
+  assert.equal(custom.contextWindow, 400000);
+  assert.equal(custom.maxOutputTokens, 32768);
+  assert.equal(custom.vision, true);
+  assert.equal(custom.reasoning, true);
+  assert.equal(state.onboard.discovery.models[0].id, 'gpt-6.2-sol');
+
+  // Ollama local preset allows keyless probe and save with loopback placeholder
+  dom.onboardPreset.value = 'ollama';
+  api.applyOnboardPreset('ollama');
+  assert.equal(dom.onboardGatewayHint.hidden, true);
+  assert.equal(dom.onboardKeyLabel.textContent, 'API Key（本机服务可留空）');
+  dom.onboardKey.value = '';
+  const probe = api.probeBody({
+    id: 'ollama', baseURL: 'http://127.0.0.1:11434/v1', apiKey: '', providerPresetId: 'ollama', optionalApiKey: true,
+  }, null);
+  assert.equal(probe.error, undefined);
+  assert.equal(probe.body.apiKey, undefined);
+  const check = api.onboardProblems({
+    models: [{ id: 'qwen3:32b', upstreamModelId: 'qwen3:32b', contextWindow: 131072, tools: true, selected: true, efforts: [], metadataKind: 'manual' }],
+  });
+  assert.deepEqual(check.problems, []);
+  const payload = api.onboardConnectionPayload(check.values, null);
+  assert.equal(payload.apiKey, 'local');
+
+  // Switching to custom opens advanced fields
+  dom.onboardPreset.value = '';
+  api.applyOnboardPreset('');
+  assert.equal(dom.onboardAdvancedFields.open, true);
+});
+
+test('v1.1.18 conn-picker supports inline custom model addition and saves it cleanly', async () => {
+  const state = {
+    key: 'panel-key',
+    stateReadEpoch: 1,
+    data: {
+      revision: 'rev-1',
+      models: [],
+      connections: { saved: [{ id: 'custom-conn', name: '自建路由', baseURL: 'https://my.proxy/v1', protocols: ['chat'], apiKeySet: true }] },
+    },
+    conns: { draft: [{ id: 'custom-conn', name: '自建路由', baseURL: 'https://my.proxy/v1', protocols: ['chat'], apiKeySet: true }] },
+    connPicker: {
+      connectionId: 'custom-conn', loading: false, saving: false, query: '', models: [],
+      selectedIds: [], baseSavedIds: [], error: '', sourceNote: '', seq: 1, detectedProtocol: 'chat', detectedUpstreamProtocol: '',
+    },
+    connUpstreamProtocols: {},
+    providers: { presets: [], modelCatalogHints: [{ patterns: ['claude-4-*'], contextWindow: 200000, reasoning: true, inputModalities: ['text', 'image'] }] },
+  };
+  const customInput = { value: 'claude-4-custom' };
+  const dom = {
+    connsList: {
+      querySelector: (sel) => (sel === '[data-conn-picker="custom-conn"]'
+        ? { querySelector: (s) => (s === '[data-conn-picker-custom-input]' ? customInput : null) }
+        : null),
+    },
+  };
+  const toasts = [];
+  const sourceHelpers = (() => {
+    const start = source.indexOf('const SOURCE_STAMP_PATTERN');
+    const end = source.indexOf('/* 预设目录在 providers.json', start);
+    return source.slice(start, end);
+  })();
+  const code = [
+    sourceHelpers,
+    ...['providerPresets', 'providerPreset', 'isAnthropicPreset', 'presetOnboardModels', 'matchCatalogHint',
+      'inferModelDefaults', 'mergeOnboardPresetMetadata', 'onboardRowSource', 'onboardRowFrom',
+      'enrichProbeCatalogRow', 'protocolList', 'connectionProtocol', 'draftConnection', 'connectionRowsOf',
+      'connectionDefaultUpstreamProtocol', 'findConnectionRow', 'addConnectionPickerCustomModel'].map(sourceFunction),
+    'const syncConnectionPickerDom = () => {};',
+    'return { addConnectionPickerCustomModel };',
+  ].join('\n');
+  const api = new Function('state', 'dom', 'showToast', code)(state, dom, (msg, tone) => toasts.push([msg, tone]));
+  const added = api.addConnectionPickerCustomModel('custom-conn', 'claude-4-custom');
+  assert.equal(added.upstreamModelId, 'claude-4-custom');
+  assert.equal(added.manualAdded, true);
+  assert.equal(added.contextWindow, 200000);
+  assert.equal(added.vision, true);
+  assert.equal(state.connPicker.selectedIds.includes('claude-4-custom'), true);
+  assert.equal(customInput.value, '');
+  assert.match(toasts.at(-1)[0], /已手动添加并勾选模型/);
+
+  // Verify buildConnectionPickerPanel emits required custom input/add attributes
+  const connText = readFileSync(new URL('./app-connections.js', import.meta.url), 'utf8');
+  assert.match(connText, /connPickerCustomInput/);
+  assert.match(connText, /connPickerCustomAdd/);
+});
+
+test('v1.1.18 compatibility contract, degraded dual actions, recover-integration stages and hotpatch panel work end-to-end', async () => {
+  // 1. HTML contracts
+  assert.match(htmlSource, /id="hotpatch-panel"/);
+  for (const id of ['hp-current', 'hp-scopes', 'hp-status', 'hp-notes', 'hp-error', 'hp-check', 'hp-apply', 'hp-rollback',
+    'compat-check-updates', 'compat-copy-fingerprint', 'overview-recover-btn', 'overview-issue-secondary',
+    'ob-preset-q', 'ob-preset-chips', 'ob-gateway-hint', 'ob-custom-model-id', 'ob-custom-model-add', 'ob-select-featured']) {
+    assert.match(htmlSource, new RegExp('id="' + id + '"'), 'index.html must include #' + id);
+  }
+  assert.match(htmlSource, /id="overview-recover-btn"[^>]*data-action="recover-integration"/);
+  assert.match(htmlSource, /默认开启[\s\S]*自动补导丢失/);
+
+  // 2. ACTION_LABEL and recover-integration stage labels
+  const coreText = readFileSync(new URL('./app-core.js', import.meta.url), 'utf8');
+  const actionLabelBlock = coreText.slice(coreText.indexOf('const ACTION_LABEL = {'), coreText.indexOf('\n};', coreText.indexOf('const ACTION_LABEL = {')) + 3);
+  const stageBlock = coreText.slice(coreText.indexOf('const ACTION_STAGE_LABEL = {'), coreText.indexOf('\n};', coreText.indexOf('const ACTION_STAGE_LABEL = {')) + 3);
+  const actionStateBlock = coreText.slice(coreText.indexOf('const ACTION_STATE = {'), coreText.indexOf('\n};', coreText.indexOf('const ACTION_STATE = {')) + 3);
+  const { ACTION_LABEL, ACTION_STAGE_LABEL, ACTION_STATE } = new Function(`${actionLabelBlock}\n${stageBlock}\n${actionStateBlock}\nreturn { ACTION_LABEL, ACTION_STAGE_LABEL, ACTION_STATE };`)();
+  assert.equal(ACTION_LABEL['recover-integration'], '一键恢复接入');
+  assert.equal(ACTION_STAGE_LABEL['redetect-install'], '重新定位官方 Kimi');
+  assert.equal(ACTION_STAGE_LABEL['check-compatibility'], '执行兼容自检');
+  assert.equal(ACTION_STAGE_LABEL['prepare-byok'], '准备本机接入环境');
+  assert.equal(ACTION_STAGE_LABEL['takeover-kimi'], '接管官方 Kimi 进程');
+  assert.equal(ACTION_STAGE_LABEL['import-models'], '导入并校验第三方模型');
+  assert.equal(ACTION_STATE['import-models'], '导入并校验第三方模型');
+
+  // 3. Capability-based compatibility + degraded dual actions + fingerprint copy + checkCompatUpdates
+  const nodes = {};
+  for (const id of [
+    'overview-compat-bar', 'compat-dot', 'compat-summary', 'compat-version', 'compat-note',
+    'compat-check-updates', 'compat-copy-fingerprint', 'diag-compat-check-updates', 'diag-compat-copy-fingerprint',
+    'diag-compat-dot', 'diag-compat-version', 'diag-compat-kernel',
+    'diag-compat-catalog', 'diag-compat-catalog-sub', 'diag-compat-apis', 'diag-compat-apis-sub',
+    'diag-compat-store', 'diag-compat-guards',
+    'hp-current', 'hp-dot', 'hp-status', 'hp-notes', 'hp-error', 'hp-check', 'hp-apply', 'hp-rollback',
+    'hotpatch-banner', 'hotpatch-banner-text', 'hotpatch-banner-apply', 'nav-update-dot',
+  ]) {
+    nodes[id] = { id, textContent: '', hidden: false, disabled: false, dataset: {}, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } };
+  }
+  const scopeTags = ['providers', 'frontend', 'translation', 'compat'].map((s) => ({ dataset: { hpScope: s, active: 'false' } }));
+  nodes['hp-scopes'] = { querySelectorAll: () => scopeTags };
+  const $ = (id) => nodes[id] || null;
+  const setDot = (el, tone) => { if (el) el.dataset.tone = tone; };
+  const setHidden = (el, flag) => { if (el) el.hidden = Boolean(flag); };
+  const setText = (el, text) => { if (el) el.textContent = String(text ?? ''); };
+
+  const copied = [];
+  const toasts = [];
+  const navCalls = [];
+  const posts = [];
+  let reloaded = false;
+  let providersReloaded = 0;
+  let stateReloaded = 0;
+  const state = {
+    view: 'overview',
+    hotpatchBusy: false,
+    data: {
+      gateway: { state: 'running' },
+      updates: { currentVersion: '1.1.18', buildId: '1.1.18-abc' },
+      compatibility: {
+        status: 'degraded',
+        summary: '模型同步不可用',
+        officialVersion: '3.4.0',
+        diagnosticFingerprint: 'kwp:fp:v1:3.4.0:store-unknown',
+        checks: { catalog: { status: 'fail', reason: 'schema_changed' }, accountApi: { status: 'pass' }, storeFormat: { status: 'fail', format: 'unknown' } },
+        guards: { modelSyncWriteBlocked: true, accountSwitchWriteBlocked: false },
+      },
+      hotpatch: { state: 'idle' },
+    },
+  };
+  const compatAndHp = new Function(
+    '$', 'state', 'API', 'request', 'setDot', 'setHidden', 'setText', 'fmtCount', 'fmtTime', 'reasonText',
+    'showToast', 'setView', 'revealWorkspaceSection', 'loadProviders', 'loadState', 'navigator', 'window', 'location',
+    [
+      sourceFunction('fmtBytes'),
+      sourceFunction('compatToneOf'),
+      sourceFunction('compatStoreLabel'),
+      sourceFunction('renderCompatibility'),
+      sourceFunction('buildCompatDiagnosticFingerprint'),
+      sourceFunction('copyCompatFingerprint'),
+      sourceFunction('normalizeHotpatchScopes'),
+      sourceFunction('renderHotpatch'),
+      sourceFunction('hotpatchAction'),
+      'const renderUpdates = () => {};',
+      sourceFunction('checkCompatUpdates'),
+      'return { renderCompatibility, buildCompatDiagnosticFingerprint, copyCompatFingerprint, checkCompatUpdates, renderHotpatch, hotpatchAction };',
+    ].join('\n'),
+  )(
+    $, state,
+    { hotpatchCheck: '/api/updates/hotpatch/check', hotpatchApply: '/api/updates/hotpatch/apply', hotpatchRollback: '/api/updates/hotpatch/rollback', updatesCheck: '/api/updates/check' },
+    async (path) => {
+      posts.push(path);
+      if (path === '/api/updates/hotpatch/check') {
+        return { hotpatch: { state: 'available', available: { version: 'hp-20261129', notes: '新增 OpenCode 预设与兼容规则', scopes: ['providers', 'compat'], size: 42000 } } };
+      }
+      if (path === '/api/updates/hotpatch/apply') {
+        return { reloadUI: false, hotpatch: { state: 'applied', activeVersion: 'hp-20261129', scopes: ['providers', 'compat'], canRollback: true } };
+      }
+      if (path === '/api/updates/hotpatch/rollback') {
+        return { reloadUI: true, hotpatch: { state: 'rolled_back', activeVersion: '', canRollback: false } };
+      }
+      return { updates: { state: 'up_to_date' } };
+    },
+    setDot, setHidden, setText, String, () => '12:00:00', c => c,
+    (msg, tone) => toasts.push([msg, tone]),
+    (v) => navCalls.push(['view', v]),
+    (s) => navCalls.push(['section', s]),
+    async () => { providersReloaded += 1; },
+    async () => { stateReloaded += 1; },
+    { clipboard: { writeText: async (text) => { copied.push(text); } } },
+    { setTimeout: (fn) => { fn(); } },
+    { reload: () => { reloaded = true; } },
+  );
+
+  // Pure capability verified without verifiedVersion whitelist
+  compatAndHp.renderCompatibility({
+    compatibility: {
+      status: 'verified',
+      officialVersion: '3.2.35',
+      checks: { catalog: { status: 'pass', modelCount: 4, acceptedCount: 4 }, accountApi: { status: 'pass', getUserProfile: true, byokSourcesList: true }, storeFormat: { status: 'pass', format: 'accounts' } },
+      guards: { modelSyncWriteBlocked: false, accountSwitchWriteBlocked: false },
+    },
+  });
+  assert.equal(nodes['overview-compat-bar'].dataset.tone, 'ok');
+  assert.equal(nodes['compat-summary'].textContent, '兼容');
+  assert.match(nodes['compat-note'].textContent, /底层目录、接口与存储能力自检/);
+  assert.equal(nodes['diag-compat-version'].textContent, '3.2.35（能力自检兼容）');
+  assert.equal(nodes['compat-check-updates'].hidden, true);
+  assert.equal(nodes['compat-copy-fingerprint'].hidden, true);
+
+  // Degraded reveals dual actions, copies fingerprint, and checkCompatUpdates probes hotpatch then app updates
+  compatAndHp.renderCompatibility(state.data);
+  assert.equal(nodes['compat-check-updates'].hidden, false);
+  assert.equal(nodes['compat-copy-fingerprint'].hidden, false);
+  assert.equal(await compatAndHp.copyCompatFingerprint(state.data), true);
+  assert.equal(copied[0], 'kwp:fp:v1:3.4.0:store-unknown');
+  assert.deepEqual(toasts.at(-1), ['已复制脱敏兼容指纹', 'ok']);
+
+  const synthesized = compatAndHp.buildCompatDiagnosticFingerprint({
+    updates: { currentVersion: '1.1.18' },
+    compatibility: { status: 'degraded', officialVersion: '3.4.0', checks: { storeFormat: { status: 'fail', format: 'unknown' } }, guards: { modelSyncWriteBlocked: true } },
+  });
+  assert.match(synthesized, /"officialVersion":"3\.4\.0"/);
+  assert.doesNotMatch(synthesized, /sk-|apiKey|token/i);
+
+  await compatAndHp.checkCompatUpdates();
+  assert.deepEqual(posts.slice(0, 2), ['/api/updates/hotpatch/check', '/api/updates/check']);
+  assert.deepEqual(navCalls, [['view', 'maintenance'], ['section', 'hotpatch-panel']]);
+  assert.equal(nodes['hp-apply'].hidden, false);
+  assert.equal(scopeTags.find(t => t.dataset.hpScope === 'providers').dataset.active, 'true');
+  assert.equal(scopeTags.find(t => t.dataset.hpScope === 'compat').dataset.active, 'true');
+
+  // Hotpatch apply (no reloadUI) refreshes providers + state; rollback (reloadUI: true) triggers reload
+  await compatAndHp.hotpatchAction('apply');
+  assert.equal(providersReloaded, 1);
+  assert.equal(stateReloaded, 1);
+  assert.equal(reloaded, false);
+  assert.equal(nodes['hp-current'].textContent, 'hp-20261129');
+  assert.equal(nodes['hp-rollback'].hidden, false);
+
+  await compatAndHp.hotpatchAction('rollback');
+  assert.equal(reloaded, true);
+
+  // 4. Overview issue & Work card expose recover-integration
+  const computeIssue = new Function(`
+    const displayModelId = id => id;
+    const applyState = () => ({ tone: 'ok', word: '已应用', note: '' });
+    const budgetNotice = () => '';
+    const syncState = data => data._sync || { code: 'synced', tone: 'ok', word: '已同步', note: '' };
+    const requestErrorText = () => '';
+    ${INTEGRATION_HELPERS.join('\n')}
+    ${sourceFunction('computeOverviewIssue')}
+    return computeOverviewIssue;
+  `)();
+  const degradedIssue = computeIssue(state.data);
+  assert.equal(degradedIssue.action.type, 'compat-check-updates');
+  assert.equal(degradedIssue.secondaryAction.type, 'copy-compat-fingerprint');
+  const recoverableIssue = computeIssue({ gateway: { state: 'running' }, _sync: { code: 'failed', tone: 'bad', word: '同步失败', note: '待恢复' } });
+  assert.equal(recoverableIssue.actionLabel, '一键恢复接入');
+  assert.equal(recoverableIssue.action.action, 'recover-integration');
+
+  const workFoot = { hidden: true };
+  const recoverBtn = { disabled: false, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } };
+  const overviewEnv = makeOverviewStatusEnv();
+  overviewEnv.state.data = {
+    integrationMode: 'gateway',
+    models: [{ id: 'conn/chat/m1' }],
+    kimiProcess: { running: true },
+    integration: { imported: false, desktop: { managed: false }, autoSync: { state: 'waiting_unmanaged', pending: true } },
+  };
+  const renderStatus = new Function('dom', 'state', `
+    const ACTION_LABEL = { 'launch-kimi': '启动 Kimi Work', 'open-work': '打开 Kimi Work', 'restart-kimi': '重启 Kimi', 'recover-integration': '一键恢复接入' };
+    const setDot = () => {};
+    const setText = () => {};
+    const setHidden = (el, h) => { if (el) el.hidden = Boolean(h); };
+    const isInFlight = op => op?.state === 'running';
+    const OVERVIEW_NAV_ACTIONS = new Set(['restart-kimi', 'open-models', 'open-connection', 'connect-kimi', 'recover-integration']);
+    const OVERVIEW_LAUNCH_LABELS = { 'launch-kimi': '启动 Kimi Work', 'open-work': '打开 Kimi Work' };
+    ${INTEGRATION_HELPERS.join('\n')}
+    ${sourceFunction('autoSyncOf')}
+    ${sourceFunction('syncNeedsImport')}
+    ${sourceFunction('overviewState')}
+    ${sourceFunction('overviewLaunchAction')}
+    ${sourceFunction('overviewLaunchLabel')}
+    ${sourceFunction('renderOverviewStatus')}
+    return renderOverviewStatus;
+  `)({ overviewWorkFoot: workFoot, overviewRecoverBtn: recoverBtn, onboardLaunch: { dataset: {}, setAttribute() {} }, onboardRetryApply: {} }, overviewEnv.state);
+  renderStatus(overviewEnv.state.data);
+  assert.equal(workFoot.hidden, false, 'recoverable unmanaged state reveals recover-integration button on Work card');
+  renderStatus({
+    integrationMode: 'gateway',
+    models: [{ id: 'conn/chat/m1' }],
+    kimiProcess: { running: true },
+    integration: { imported: true, applied: true, adopted: true, desktop: { managed: true }, autoSync: { state: 'synced' } },
+  });
+  assert.equal(workFoot.hidden, true, 'ready state hides recover-integration button on Work card');
+});
