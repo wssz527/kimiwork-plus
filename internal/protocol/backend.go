@@ -3,6 +3,8 @@ package protocol
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -37,10 +39,13 @@ type UpstreamResponse struct {
 // Endpoint is one upstream base URL with one credential. An empty ID is the
 // legacy `upstream` block, which existing callers keep addressing as nil.
 type Endpoint struct {
-	ID        string
-	BaseURL   string
-	APIKey    string
-	Protocols []string
+	ID             string
+	BaseURL        string
+	APIKey         string
+	Protocols      []string
+	SessionHeader  string
+	UserAgent      string
+	OptionalAPIKey bool
 }
 
 // declaredProtocol is the one wire this connection's supplier speaks. An empty
@@ -70,22 +75,55 @@ func ValidateBaseURL(value string) (string, error) {
 	if parsed.Hostname() == "" {
 		return "", ErrInvalidBaseURL
 	}
-	if parsed.Scheme == "http" {
-		switch parsed.Hostname() {
-		case "127.0.0.1", "::1", "localhost":
-		default:
-			return "", ErrInvalidBaseURL
-		}
+	if parsed.Scheme == "http" && !loopbackHost(parsed.Hostname()) {
+		return "", ErrInvalidBaseURL
 	}
 	return strings.TrimRight(parsed.String(), "/"), nil
+}
+
+func loopbackHost(host string) bool {
+	switch strings.ToLower(host) {
+	case "127.0.0.1", "::1", "localhost":
+		return true
+	default:
+		return false
+	}
+}
+
+func IsLoopbackBaseURL(base string) bool {
+	u, err := url.Parse(base)
+	return err == nil && loopbackHost(u.Hostname())
+}
+
+func SameUpstreamOrigin(base, other string) bool {
+	a, err := url.Parse(base)
+	if err != nil || a.Hostname() == "" {
+		return false
+	}
+	b, err := url.Parse(other)
+	if err != nil || a.Scheme != b.Scheme || !strings.EqualFold(a.Hostname(), b.Hostname()) {
+		return false
+	}
+	return upstreamPort(a) == upstreamPort(b)
+}
+
+func upstreamPort(u *url.URL) string {
+	if port := u.Port(); port != "" {
+		return port
+	}
+	if u.Scheme == "https" {
+		return "443"
+	}
+	return "80"
 }
 
 // HTTPBackend holds every configured connection at once and dispatches each
 // request by connection id.
 type HTTPBackend struct {
-	endpoints map[string]*Endpoint
-	models    []Model
-	client    *http.Client
+	endpoints      map[string]*Endpoint
+	sessionHeaders map[string]struct{}
+	models         []Model
+	client         *http.Client
 	// now is injectable so a test can pin `created_at`.
 	now func() int64
 }
@@ -94,14 +132,12 @@ type HTTPBackend struct {
 // `key` is the map key for the legacy block: the empty string.
 func NewBackend(endpoints []Endpoint, models []Model) (*HTTPBackend, error) {
 	table := make(map[string]*Endpoint, len(endpoints))
+	sessionHeaders := make(map[string]struct{})
 	for _, endpoint := range endpoints {
 		if endpoint.ID != "" {
 			if !connectionIDPattern(endpoint.ID) {
 				return nil, ErrInvalidConnection
 			}
-		}
-		if endpoint.APIKey == "" {
-			return nil, ErrInvalidAPIKey
 		}
 		base, err := ValidateBaseURL(endpoint.BaseURL)
 		if err != nil {
@@ -109,6 +145,17 @@ func NewBackend(endpoints []Endpoint, models []Model) (*HTTPBackend, error) {
 		}
 		copied := endpoint
 		copied.BaseURL = base
+		copied.OptionalAPIKey = copied.OptionalAPIKey && IsLoopbackBaseURL(base)
+		if copied.OptionalAPIKey && copied.APIKey == "local" {
+			copied.APIKey = ""
+		}
+		if copied.APIKey == "" && !copied.OptionalAPIKey {
+			return nil, ErrInvalidAPIKey
+		}
+		copied.SessionHeader = strings.ToLower(copied.SessionHeader)
+		if copied.SessionHeader != "" {
+			sessionHeaders[copied.SessionHeader] = struct{}{}
+		}
 		if copied.ID != "" {
 			if _, dup := table[copied.ID]; dup {
 				return nil, ErrInvalidConnection
@@ -118,7 +165,7 @@ func NewBackend(endpoints []Endpoint, models []Model) (*HTTPBackend, error) {
 		}
 		table[copied.ID] = &copied
 	}
-	return &HTTPBackend{endpoints: table, models: models,
+	return &HTTPBackend{endpoints: table, models: models, sessionHeaders: sessionHeaders,
 		client: &http.Client{
 			// A redirect would replay the Authorization header at a host that
 			// answered 302, so it is refused instead of followed.
@@ -202,21 +249,92 @@ func (b *HTTPBackend) Request(ctx context.Context, route string, payload []byte,
 	if route == ProtocolResponses {
 		path = "/responses"
 	}
-	payload = cleanOpenAIHistory(payload, route)
-	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.BaseURL+path, bytes.NewReader(payload))
+	cleaned := cleanOpenAIHistory(payload, route)
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.BaseURL+path, bytes.NewReader(cleaned))
 	if err != nil {
 		return nil, err
 	}
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Authorization", "Bearer "+endpoint.APIKey)
-	for name, value := range options.Headers {
-		request.Header.Set(name, value)
-	}
+	b.requestHeaders(request, endpoint, options, payload, false)
 	reply, err := b.do(request)
 	if err != nil {
 		return nil, err
 	}
 	return &UpstreamResponse{Status: reply.StatusCode, Header: reply.Header, Body: reply.Body}, nil
+}
+
+func setUpstreamAuth(header http.Header, key string, anthropic bool) {
+	if anthropic {
+		header.Set("anthropic-version", AnthropicVersion)
+		if key != "" {
+			header.Set("x-api-key", key)
+		}
+	} else if key != "" {
+		header.Set("Authorization", "Bearer "+key)
+	}
+}
+
+func (b *HTTPBackend) requestHeaders(request *http.Request, endpoint *Endpoint, options RequestOptions, payload []byte, anthropic bool) {
+	request.Header.Set("Content-Type", "application/json")
+	setUpstreamAuth(request.Header, endpoint.APIKey, anthropic)
+	for name, value := range options.Headers {
+		lower := strings.ToLower(name)
+		_, providerOnly := b.sessionHeaders[lower]
+		if !providerOnly || lower == endpoint.SessionHeader || lower == "x-session-id" || lower == "session_id" {
+			request.Header.Set(name, value)
+		}
+	}
+	if endpoint.UserAgent != "" {
+		request.Header.Set("User-Agent", endpoint.UserAgent)
+	}
+	if endpoint.SessionHeader != "" {
+		request.Header.Set(endpoint.SessionHeader, upstreamSessionID(endpoint, request.Header, payload))
+	}
+}
+
+func upstreamSessionID(endpoint *Endpoint, headers http.Header, payload []byte) string {
+	for _, name := range []string{endpoint.SessionHeader, "x-session-id", "session_id"} {
+		if value := strings.TrimSpace(headers.Get(name)); value != "" {
+			return value
+		}
+	}
+	var decoded map[string]any
+	_ = json.Unmarshal(payload, &decoded)
+	cacheKey, _ := decoded["prompt_cache_key"].(string)
+	if key := strings.TrimSpace(cacheKey); key != "" && strings.IndexFunc(key, func(r rune) bool { return r < 32 || r == 127 }) < 0 {
+		return key
+	}
+	opening := strings.Join(strings.Fields(sessionOpening(decoded)), " ")
+	sum := sha256.Sum256([]byte(endpoint.ID + "\x00" + opening))
+	return "ses_kwp_" + hex.EncodeToString(sum[:8])
+}
+
+func sessionOpening(payload map[string]any) string {
+	rows, _ := payload["messages"].([]any)
+	if rows == nil {
+		if text, ok := payload["input"].(string); ok {
+			return text
+		}
+		rows, _ = payload["input"].([]any)
+	}
+	var system string
+	for _, row := range rows {
+		message, _ := row.(map[string]any)
+		role, _ := message["role"].(string)
+		if role == "user" {
+			if text := strings.Join(responsesTextParts(message["content"]), " "); strings.TrimSpace(text) != "" {
+				return text
+			}
+			break
+		}
+		if role == "system" && system == "" && !isManagedMessage(message) {
+			system = strings.TrimSpace(strings.Join(responsesTextParts(message["content"]), " "))
+		}
+	}
+	if system != "" {
+		return system
+	}
+	instructions, _ := payload["instructions"].(string)
+	return instructions
 }
 
 // responsesUpstream decides whether one attempt has to be sent to the OpenAI
@@ -306,15 +424,7 @@ func (b *HTTPBackend) anthropic(ctx context.Context, route string, payload []byt
 	if err != nil {
 		return nil, err
 	}
-	// Anthropic authenticates with x-api-key and ignores a Bearer header, so
-	// sending only the OpenAI shape would come back as a 401 that reads like a
-	// bad key.
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("x-api-key", endpoint.APIKey)
-	request.Header.Set("anthropic-version", AnthropicVersion)
-	for name, value := range options.Headers {
-		request.Header.Set(name, value)
-	}
+	b.requestHeaders(request, endpoint, options, payload, true)
 	reply, err := b.do(request)
 	if err != nil {
 		return nil, err
@@ -390,11 +500,7 @@ func (b *HTTPBackend) responsesFromChat(ctx context.Context, payload []byte, opt
 	if err != nil {
 		return nil, err
 	}
-	request.Header.Set("Content-Type", "application/json")
-	request.Header.Set("Authorization", "Bearer "+endpoint.APIKey)
-	for name, value := range options.Headers {
-		request.Header.Set(name, value)
-	}
+	b.requestHeaders(request, endpoint, options, payload, false)
 	reply, err := b.do(request)
 	if err != nil {
 		return nil, err

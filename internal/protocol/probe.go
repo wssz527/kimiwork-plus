@@ -8,21 +8,41 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 type ProbeRequest struct {
-	BaseURL  string
-	APIKey   string
-	PresetID string
-	Model    string
-	Protocol string
+	BaseURL                 string
+	APIKey                  string
+	PresetID                string
+	Model                   string
+	Protocol                string
+	ModelsURL               string
+	SessionHeader           string
+	UserAgent               string
+	OptionalAPIKey          bool
+	PublicModels            bool
+	CatalogProtocols        []string
+	TranslatesAllTextModels bool
 }
 
 type ProbeModel struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID               string   `json:"id"`
+	Name             string   `json:"name"`
+	Protocols        []string `json:"protocols"`
+	ContextWindow    int      `json:"contextWindow,omitempty"`
+	MaxOutputTokens  int      `json:"maxOutputTokens,omitempty"`
+	Tools            *bool    `json:"tools,omitempty"`
+	Reasoning        *bool    `json:"reasoning,omitempty"`
+	InputModalities  []string `json:"inputModalities,omitempty"`
+	ReasoningEfforts []string `json:"reasoningEfforts,omitempty"`
+	Aliases          []string `json:"aliases,omitempty"`
+	Description      string   `json:"description,omitempty"`
+	Featured         bool     `json:"featured,omitempty"`
 }
 
 type ProbeCatalog struct {
@@ -60,7 +80,7 @@ func probeProtocols(in ProbeRequest) []string {
 		return []string{ProtocolAnthropic, ProtocolChat, ProtocolResponses}
 	}
 	preferResponses := in.PresetID == "openai" || strings.HasSuffix(in.PresetID, "-responses")
-	if (model == "" && preferResponses) || strings.HasPrefix(model, "gpt-5") || strings.HasPrefix(model, "o3") || strings.HasPrefix(model, "o4") || strings.Contains(model, "-codex") {
+	if (model == "" && preferResponses) || (strings.HasPrefix(model, "gpt-5") || strings.HasPrefix(model, "gpt-6")) || strings.HasPrefix(model, "o3") || strings.HasPrefix(model, "o4") || strings.Contains(model, "-codex") {
 		return []string{ProtocolResponses, ProtocolChat, ProtocolAnthropic}
 	}
 	return []string{ProtocolChat, ProtocolResponses, ProtocolAnthropic}
@@ -72,49 +92,50 @@ func Probe(ctx context.Context, in ProbeRequest) (result ProbeResult) {
 	result.State = "failed"
 	result.TriedProtocols = []string{}
 	result.Catalog.Models = []ProbeModel{}
-	if in.APIKey == "" {
+	base, err := ValidateBaseURL(in.BaseURL)
+	if err != nil {
+		result.Reason = err.Error()
+		return result
+	}
+	in.BaseURL = base
+	modelsURL := base + "/models"
+	publicCatalog := false
+	if override, err := ValidateBaseURL(in.ModelsURL); err == nil && SameUpstreamOrigin(base, override) {
+		modelsURL, publicCatalog = override, in.PublicModels
+	}
+	optionalKey := in.OptionalAPIKey && IsLoopbackBaseURL(base)
+	if optionalKey && in.APIKey == "local" {
+		in.APIKey = ""
+	}
+	missingInferenceKey := in.APIKey == "" && !optionalKey
+	if missingInferenceKey && !publicCatalog {
 		result.Reason = "probe_missing_key"
 		return result
 	}
 	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	protocols := probeProtocols(in)
 	catalogCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
-	resp, err := probeHTTP(catalogCtx, client, in, protocols[0], "/models", nil)
+	resp, err := probeHTTP(catalogCtx, client, in, protocols[0], modelsURL, nil)
 	model := in.Model
 	if err == nil {
 		result.HTTPStatus = resp.StatusCode
 		if result.HTTPStatus == http.StatusOK {
-			var catalog struct {
-				Data []struct {
-					ID          string `json:"id"`
-					Name        string `json:"name"`
-					DisplayName string `json:"display_name"`
-				} `json:"data"`
-			}
-			if json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&catalog) == nil && catalog.Data != nil {
+			const catalogLimit = 4 << 20
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, catalogLimit+1))
+			if rows, ok := DecodeCatalog(body); readErr == nil && len(body) <= catalogLimit && ok {
 				result.Catalog.Supported = true
-				seen := map[string]bool{}
-				for _, row := range catalog.Data {
-					if row.ID == "" || seen[row.ID] {
-						continue
+				parsed := ParseCatalogModels(rows, in.CatalogProtocols, in.TranslatesAllTextModels)
+				result.Catalog.ModelCount = len(parsed)
+				for i, row := range parsed {
+					id := catalogString(row["id"])
+					if model == "" && !missingInferenceKey {
+						model = id
 					}
-					seen[row.ID] = true
-					if model == "" {
-						model = row.ID
-					}
-					result.Catalog.ModelCount++
-					if len(result.Catalog.Models) < 50 {
-						name := row.Name
-						if name == "" {
-							name = row.DisplayName
-						}
-						if name == "" {
-							name = row.ID
-						}
-						result.Catalog.Models = append(result.Catalog.Models, ProbeModel{probeRedact(row.ID, in.APIKey), probeRedact(name, in.APIKey)})
+					result.Catalog.ModelFound = result.Catalog.ModelFound || id == model
+					if i < 50 {
+						result.Catalog.Models = append(result.Catalog.Models, makeProbeModel(row, in.APIKey))
 					}
 				}
-				result.Catalog.ModelFound = seen[model]
 			}
 		} else {
 			result.Detail, _ = probeDetail(resp.Body, in.APIKey)
@@ -124,6 +145,10 @@ func Probe(ctx context.Context, in ProbeRequest) (result ProbeResult) {
 	cancel()
 	if probeUnauthorized(result.HTTPStatus) {
 		result.Reason = "probe_unauthorized"
+		return result
+	}
+	if missingInferenceKey {
+		result.Reason = "probe_missing_key"
 		return result
 	}
 	if model == "" {
@@ -180,26 +205,27 @@ func probeUnauthorized(status int) bool {
 	return status == http.StatusUnauthorized || status == http.StatusForbidden
 }
 
-func probeHTTP(ctx context.Context, client *http.Client, in ProbeRequest, wire, path string, payload []byte) (*http.Response, error) {
+func probeHTTP(ctx context.Context, client *http.Client, in ProbeRequest, wire, endpoint string, payload []byte) (*http.Response, error) {
 	method := http.MethodGet
 	if payload != nil {
 		method = http.MethodPost
 	}
-	req, err := http.NewRequestWithContext(ctx, method, in.BaseURL+path, bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return nil, err
 	}
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
+		if in.SessionHeader != "" {
+			req.Header.Set(in.SessionHeader, "ses_kwp_probe")
+		}
 	} else {
 		req.Header.Set("Accept", "application/json")
 	}
-	if wire == ProtocolAnthropic {
-		req.Header.Set("x-api-key", in.APIKey)
-		req.Header.Set("anthropic-version", AnthropicVersion)
-	} else {
-		req.Header.Set("Authorization", "Bearer "+in.APIKey)
+	if in.UserAgent != "" {
+		req.Header.Set("User-Agent", in.UserAgent)
 	}
+	setUpstreamAuth(req.Header, in.APIKey, wire == ProtocolAnthropic)
 	return client.Do(req)
 }
 
@@ -226,7 +252,7 @@ func probeInference(ctx context.Context, client *http.Client, in ProbeRequest, w
 
 func probeAttempt(ctx context.Context, client *http.Client, in ProbeRequest, wire, path string, payload map[string]any, stream bool) (int, string, bool, bool) {
 	body, _ := json.Marshal(payload)
-	resp, err := probeHTTP(ctx, client, in, wire, path, body)
+	resp, err := probeHTTP(ctx, client, in, wire, in.BaseURL+path, body)
 	if err != nil {
 		return 0, "", false, false
 	}
@@ -297,9 +323,309 @@ func probeDetail(body io.Reader, key string) (string, bool) {
 }
 
 func probeRedact(value, key string) string {
+	if key == "" {
+		return value
+	}
 	encoded, _ := json.Marshal(key)
 	for _, secret := range []string{key, url.QueryEscape(key), url.PathEscape(key), string(encoded[1 : len(encoded)-1])} {
 		value = strings.ReplaceAll(value, secret, "[redacted]")
 	}
 	return value
+}
+
+func makeProbeModel(row map[string]any, key string) ProbeModel {
+	id := catalogString(row["id"])
+	name := catalogString(row["name"])
+	if name == "" {
+		name = id
+	}
+	context, _ := row["contextWindow"].(float64)
+	output, _ := row["maxOutputTokens"].(float64)
+	model := ProbeModel{
+		ID: probeRedact(id, key), Name: probeRedact(name, key),
+		ContextWindow: int(context), MaxOutputTokens: int(output),
+		Protocols:        probeCatalogStrings(row["protocols"], key),
+		InputModalities:  probeCatalogStrings(row["inputModalities"], key),
+		ReasoningEfforts: probeCatalogStrings(row["reasoningEfforts"], key),
+		Aliases:          probeCatalogStrings(row["aliases"], key),
+		Description:      probeRedact(catalogString(row["description"]), key), Featured: row["featured"] == true,
+	}
+	if tools, ok := row["tools"].(bool); ok {
+		model.Tools = &tools
+	}
+	if reasoning, ok := row["reasoning"].(bool); ok {
+		model.Reasoning = &reasoning
+	}
+	return model
+}
+
+func probeCatalogStrings(value any, key string) []string {
+	rows := catalogRows(value)
+	if rows == nil {
+		return nil
+	}
+	out := make([]string, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, probeRedact(catalogString(row), key))
+	}
+	return out
+}
+
+func DecodeCatalog(body []byte) ([]any, bool) {
+	var catalog any
+	if json.Unmarshal(body, &catalog) != nil {
+		return nil, false
+	}
+	rows, ok := catalog.([]any)
+	if !ok {
+		obj := catalogObject(catalog)
+		rows, ok = obj["data"].([]any)
+		if !ok {
+			rows, ok = obj["models"].([]any)
+		}
+	}
+	return rows, ok
+}
+
+func ParseCatalogModels(rows []any, allowed []string, translates bool) []map[string]any {
+	out := []map[string]any{}
+	seen := map[string]bool{}
+	for _, value := range rows[:min(len(rows), 2000)] {
+		row := catalogObject(value)
+		if kind := strings.TrimSpace(catalogString(row["type"])); kind != "" && !strings.EqualFold(kind, "chat") {
+			continue
+		}
+		id := catalogText(row["id"], 200)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		model := map[string]any{"id": id, "protocols": CatalogProtocols(row, allowed, translates)}
+		name := catalogText(row["name"], 200)
+		if name == "" {
+			name = catalogText(row["display_name"], 200)
+		}
+		if name != "" && name != id {
+			model["name"] = name
+		}
+		limit := catalogObject(row["limit"])
+		context := catalogLimit(100000000, row["context_window"], row["contextWindow"], row["context_length"], limit["context"])
+		output := catalogLimit(10000000, row["max_output_tokens"], row["maxOutputTokens"], limit["output"])
+		if context > 0 {
+			model["contextWindow"] = context
+		}
+		if output > 0 && (context == 0 || output <= context) {
+			model["maxOutputTokens"] = output
+		}
+		caps := catalogObject(row["capabilities"])
+		if tools, ok := catalogSupport(row["tools"], row["supports_tools"], row["supports_tool_call"], row["tool_call"], caps["tools"], caps["toolcall"]); ok {
+			model["tools"] = tools
+		}
+		if reasoning, ok := catalogSupport(row["reasoning"], row["supports_reasoning"], caps["reasoning"]); ok {
+			model["reasoning"] = reasoning
+		}
+		modalities := catalogRows(row["input_modalities"], row["inputModalities"], catalogObject(row["modalities"])["input"])
+		if mods := catalogInputModalities(modalities); len(mods) != 0 {
+			model["inputModalities"] = mods
+		}
+		efforts := catalogRows(catalogObject(row["effort"])["supported_levels"], row["reasoning_efforts"], row["reasoningEfforts"], row["reasoning_levels"], catalogObject(caps["reasoning"])["effort"])
+		if efforts == nil {
+			levels := catalogRows(row["supported_reasoning_levels"])
+			for _, level := range levels[:min(len(levels), 32)] {
+				efforts = append(efforts, catalogObject(level)["effort"])
+			}
+		}
+		if es := catalogUniqueStrings(efforts, 32, 16, catalogEffortPattern.MatchString); len(es) != 0 && model["reasoning"] != false {
+			model["reasoningEfforts"] = es
+		}
+		aliases := catalogUniqueStrings(catalogRows(row["aliases"]), 16, 8, func(s string) bool { return s != "" && s != id && catalogText(s, 200) == s })
+		if len(aliases) > 0 {
+			model["aliases"] = aliases
+		}
+		if desc := catalogText(row["description"], 1000); desc != "" {
+			model["description"] = desc
+		}
+		if row["featured"] == true || catalogObject(row["go"])["featured"] == true {
+			model["featured"] = true
+		}
+		out = append(out, model)
+		if len(out) >= 500 {
+			break
+		}
+	}
+	return out
+}
+
+var catalogEffortPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
+
+func catalogObject(v any) map[string]any {
+	obj, _ := v.(map[string]any)
+	return obj
+}
+
+func catalogString(v any) string {
+	str, _ := v.(string)
+	return str
+}
+
+func catalogRows(values ...any) []any {
+	for _, value := range values {
+		if rows, ok := value.([]any); ok {
+			return rows
+		}
+	}
+	return nil
+}
+
+func catalogWire(name string) string {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "chat", "chat-completions", "chat_completions", "completions":
+		return ProtocolChat
+	case "responses":
+		return ProtocolResponses
+	default:
+		return ""
+	}
+}
+
+func catalogLimit(maximum float64, values ...any) float64 {
+	for _, value := range values {
+		if n, ok := value.(float64); ok && n > 0 && n <= maximum && n == float64(int64(n)) {
+			return n
+		}
+	}
+	return 0
+}
+
+func catalogSupport(values ...any) (bool, bool) {
+	for _, value := range values {
+		if obj := catalogObject(value); obj != nil {
+			value = obj["supported"]
+		}
+		if supported, ok := value.(bool); ok {
+			return supported, true
+		}
+	}
+	return false, false
+}
+
+func catalogInputModalities(values []any) []any {
+	var text, image bool
+	for _, value := range values[:min(len(values), 32)] {
+		modality := strings.ToLower(strings.TrimSpace(catalogString(value)))
+		text = text || modality == "text"
+		image = image || modality == "image" || strings.HasPrefix(modality, "image/")
+	}
+	if image {
+		return []any{"text", "image"}
+	}
+	if text {
+		return []any{"text"}
+	}
+	return nil
+}
+
+func CatalogProtocols(row map[string]any, allowed []string, translates bool) []any {
+	if translates {
+		out := make([]any, 0, len(allowed))
+		for _, wire := range allowed {
+			out = append(out, wire)
+		}
+		return out
+	}
+	status := map[string]string{"chat": "absent", "responses": "absent"}
+	stated := false
+	declared := 0
+	if ps, ok := row["protocols"].([]any); ok {
+		stated = true
+		for _, v := range ps[:min(len(ps), 8)] {
+			p := catalogString(v)
+			if p == "chat" || p == "responses" {
+				declared++
+				status[p] = "yes"
+			}
+		}
+	}
+	if api := catalogString(row["recommended_api"]); api != "" {
+		stated = true
+		if wire := catalogWire(api); wire != "" {
+			declared++
+			status[wire] = "yes"
+		}
+	}
+	for _, declarations := range []map[string]any{catalogObject(row["api_capabilities"]), catalogObject(row["api"])} {
+		if declarations == nil {
+			continue
+		}
+		stated = true
+		for name, v := range declarations {
+			p := catalogWire(name)
+			if p == "" {
+				continue
+			}
+			declared++
+			verdict := "unreadable"
+			if v == nil || v == false {
+				verdict = "no"
+			} else if v == true {
+				verdict = "yes"
+			} else if obj := catalogObject(v); obj != nil {
+				if supported, ok := obj["supported"]; !ok || supported == true {
+					verdict = "yes"
+				} else if supported == nil || supported == false {
+					verdict = "no"
+				}
+			}
+			if verdict == "no" {
+				status[p] = "no"
+			} else if verdict == "yes" && status[p] != "no" {
+				status[p] = "yes"
+			} else if status[p] == "absent" {
+				status[p] = verdict
+			}
+		}
+	}
+	out := []any{}
+	if stated && declared == 0 {
+		return out
+	}
+	affirmative := status["chat"] == "yes" || status["responses"] == "yes"
+	for _, p := range []string{"chat", "responses"} {
+		inPreset := slices.Contains(allowed, p)
+		if affirmative {
+			if status[p] == "yes" && (len(allowed) == 0 || inPreset) {
+				out = append(out, p)
+			}
+		} else if inPreset && status[p] == "absent" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+func catalogText(v any, max int) string {
+	s := strings.TrimSpace(catalogString(v))
+	if len(utf16.Encode([]rune(s))) > max {
+		return ""
+	}
+	for _, r := range s {
+		if r < 32 || r == 127 {
+			return ""
+		}
+	}
+	return s
+}
+func catalogUniqueStrings(values []any, scan, limit int, valid func(string) bool) []any {
+	out := []any{}
+	seen := map[string]bool{}
+	for _, v := range values[:min(len(values), scan)] {
+		s, ok := v.(string)
+		if ok && !seen[s] && valid(s) {
+			seen[s] = true
+			out = append(out, s)
+			if len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out
 }

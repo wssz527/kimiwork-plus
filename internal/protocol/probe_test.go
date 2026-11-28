@@ -116,3 +116,70 @@ func TestProbeEmptyDirectoryAndDeadline(t *testing.T) {
 		t.Fatalf("timeout result = %+v", result)
 	}
 }
+
+func TestProbeUsesPresetDirectoryAndProviderHeaders(t *testing.T) {
+	var gets, posts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.UserAgent() != "KimiWorkPlus/test" {
+			t.Errorf("User-Agent = %q", r.UserAgent())
+		}
+		switch r.URL.Path {
+		case "/directory/models":
+			gets.Add(1)
+			if r.Header.Get("x-opencode-session") != "" {
+				t.Error("catalog received an inference session")
+			}
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"vector","type":"embedding"},{"id":"nested","type":"chat","go":{"featured":true},"limit":{"context":1000000,"output":65536},"capabilities":{"tools":{"supported":true},"reasoning":{"supported":true,"effort":["low","max"]}},"api":{"interactions":{}},"modalities":{"input":["text","image/jpeg","image/webp"]}}]}`)
+		case "/wire/chat/completions":
+			posts.Add(1)
+			if r.Header.Get("Authorization") != "Bearer fixture" || r.Header.Get("x-opencode-session") != "ses_kwp_probe" {
+				t.Errorf("inference headers = %v", r.Header)
+			}
+			_, _ = fmt.Fprint(w, `{}`)
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	request := ProbeRequest{BaseURL: server.URL + "/wire/", ModelsURL: server.URL + "/directory/models", PresetID: "opencode-go", Protocol: "chat",
+		SessionHeader: "x-opencode-session", UserAgent: "KimiWorkPlus/test", PublicModels: true, CatalogProtocols: []string{"chat", "responses"}, TranslatesAllTextModels: true}
+	public := Probe(t.Context(), request)
+	if public.OK || public.Reason != "probe_missing_key" || !public.Catalog.Supported || posts.Load() != 0 || gets.Load() != 1 {
+		t.Fatalf("anonymous catalog probe = %+v, GETs %d, POSTs %d", public, gets.Load(), posts.Load())
+	}
+	request.APIKey = "fixture"
+	result := Probe(t.Context(), request)
+	if !result.OK || !result.Catalog.ModelFound || result.TestedModel != "nested" || len(result.Catalog.Models) != 1 || posts.Load() != 1 || gets.Load() != 2 {
+		t.Fatalf("keyed probe = %+v, GETs %d, POSTs %d", result, gets.Load(), posts.Load())
+	}
+	model := result.Catalog.Models[0]
+	if model.ID != "nested" || !model.Featured || model.ContextWindow != 1000000 || model.MaxOutputTokens != 65536 || model.Tools == nil || !*model.Tools || model.Reasoning == nil || !*model.Reasoning || !slices.Equal(model.Protocols, []string{"chat", "responses"}) || !slices.Equal(model.InputModalities, []string{"text", "image"}) || !slices.Equal(model.ReasoningEfforts, []string{"low", "max"}) {
+		t.Fatalf("probe catalog capability row = %+v", model)
+	}
+}
+
+func TestProbeRejectsCrossOriginCatalogOverride(t *testing.T) {
+	foreign := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		t.Error("foreign directory was contacted")
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer foreign.Close()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/wire/models" || r.Header.Get("Authorization") != "Bearer fixture" {
+			t.Errorf("fallback directory request: %s %v", r.URL.Path, r.Header)
+		}
+		_, _ = fmt.Fprint(w, `{"data":[]}`)
+	}))
+	defer server.Close()
+	request := ProbeRequest{BaseURL: server.URL + "/wire", ModelsURL: foreign.URL + "/directory/models", PublicModels: true, APIKey: "fixture"}
+	if result := Probe(t.Context(), request); !result.OK || !result.Catalog.Supported {
+		t.Fatalf("fallback directory = %+v", result)
+	}
+	request.APIKey = ""
+	request.OptionalAPIKey = true
+	request.BaseURL = "https://nonloopback.invalid/v1"
+	if result := Probe(t.Context(), request); result.Reason != "probe_missing_key" {
+		t.Fatalf("remote key exemption = %+v", result)
+	}
+}

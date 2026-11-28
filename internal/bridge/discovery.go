@@ -3,8 +3,8 @@ package bridge
 import (
 	"context"
 	"errors"
+
 	"github.com/wssz527/kimiwork-plus/internal/core"
-	"strings"
 )
 
 func discoveryKey(c map[string]any) string {
@@ -51,12 +51,7 @@ func (s *Service) discover(ctx context.Context, in core.Document) (any, error) {
 					return nil, errors.New("credentials_unavailable")
 				}
 			}
-		} else if key == "" {
-			return nil, errors.New("invalid_api_key")
 		}
-	}
-	if key == "" || strings.ContainsAny(key, "\r\n\x00") {
-		return nil, errors.New("invalid_api_key")
 	}
 	result, e := core.Discover(ctx, base, key, preset)
 	if e != nil {

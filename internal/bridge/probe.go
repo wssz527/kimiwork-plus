@@ -85,8 +85,14 @@ func (s *Service) probeConnection(ctx context.Context, in core.Document) (protoc
 	}
 	deadline, cancel := context.WithTimeout(ctx, time.Duration(min(timeout, 30000))*time.Millisecond)
 	defer cancel()
+	preset := core.Preset(request.PresetID)
+	modelsURL, publicModels := core.PresetModelsURL(base, preset)
+	sessionHeader, userAgent := presetRequestHeaders(base, preset)
 	result := protocol.Probe(deadline, protocol.ProbeRequest{
 		BaseURL: base, APIKey: strings.TrimSpace(request.APIKey), Model: request.Model, PresetID: request.PresetID, Protocol: request.Protocol,
+		ModelsURL: modelsURL, SessionHeader: sessionHeader, UserAgent: userAgent, PublicModels: publicModels,
+		OptionalAPIKey: core.PresetOptionalAPIKey(base, preset), CatalogProtocols: core.PresetProtocols(preset),
+		TranslatesAllTextModels: preset["translatesAllTextModels"] == true,
 	})
 	if result.OK {
 		label := map[string]string{"chat": "Chat Completions", "responses": "Responses", "anthropic": "Anthropic Messages"}
