@@ -104,6 +104,71 @@ func TestNativeCompatibilityWriteGuards(t *testing.T) {
 	})
 }
 
+func TestCompatibilityUpgradeClearsAttemptAndCatchesUpManagedModels(t *testing.T) {
+	install := kimi.Installation{Archive: recoveryArchive(t, "kimiAgentAPI", "clawBridgeAPI"), Version: "4.1.0"}
+	n := newRecoveryNative(t, install, true)
+	n.autoTakeover.attemptedSig = "old-version"
+	n.autoTakeover.lastAttemptAt = time.Now()
+	if err := kimi.SaveOfficialObservation(n.service.StateDir, kimi.CompatibilityReport{
+		OfficialVersion: "3.2.29", Status: kimi.CompatStatusVerified,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	n.autoSync.suspend()
+	defer n.autoSync.resume()
+	n.autoSyncReconcile = func(context.Context) kimi.IntegrationResult {
+		return kimi.IntegrationResult{State: kimi.IntegrationNeedsImport, Reason: "profile_store_missing"}
+	}
+	report := n.runCompatibilityCheck(context.Background(), nil, true)
+	if report.Status != kimi.CompatStatusVerified || !report.VersionChanged || report.PreviousVersion != "3.2.29" {
+		t.Fatalf("unexpected upgrade report: %+v", report)
+	}
+	if n.autoTakeover.attemptedSig != "" || !n.autoTakeover.lastAttemptAt.IsZero() || n.autoSync.status()["pending"] != true {
+		t.Fatalf("takeover attempt or missing models were not reset: %+v", n.autoSync.status())
+	}
+}
+
+func TestDegradedCompatibilityAppliesRulesInBackgroundAndRechecks(t *testing.T) {
+	defer kimi.SetCompatRulesOverride(nil)
+	install := kimi.Installation{Archive: recoveryArchive(t, "futureAgentAPI", "futureClawAPI"), Version: "4.1.0"}
+	n := newRecoveryNative(t, install, false)
+	started, applied := make(chan struct{}), make(chan struct{})
+	n.SetRecoveryCheckHook(func(ctx context.Context) bool {
+		close(started)
+		select {
+		case <-applied:
+		case <-ctx.Done():
+			return false
+		}
+		kimi.SetCompatRulesOverride(&kimi.CompatRulesOverride{
+			ExtraAgentAPISymbols: []string{"futureAgentAPI"}, ExtraClawAPISymbols: []string{"futureClawAPI"},
+		})
+		return true
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	report := n.runCompatibilityCheck(ctx, nil, true)
+	cancel()
+	if report.Status != kimi.CompatStatusDegraded || !report.Guards.ModelSyncWriteBlocked {
+		t.Fatalf("expected first check to report the compatibility guard: %+v", report)
+	}
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("rules check was not scheduled in the background")
+	}
+	close(applied)
+	deadline := time.Now().Add(time.Second)
+	for n.modelSyncWriteBlocked() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	n.mu.Lock()
+	report = n.compatibility
+	n.mu.Unlock()
+	if report.Status != kimi.CompatStatusVerified || report.Guards.ModelSyncWriteBlocked {
+		t.Fatalf("background rules were not rechecked: %+v", report)
+	}
+}
+
 func TestCompatibilityRedetectsMissingInstallationAtInterval(t *testing.T) {
 	stateDir := t.TempDir()
 	ctrl, err := kimi.NewController(kimi.ControllerSettings{StateDir: stateDir, UserDataDir: stateDir})

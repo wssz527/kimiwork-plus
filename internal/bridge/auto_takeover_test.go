@@ -34,13 +34,13 @@ func newTakeoverFixture(t *testing.T, enabled bool) *takeoverFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if enabled {
+	if !enabled {
 		_, revision, err := store.Read()
 		if err != nil {
 			t.Fatal(err)
 		}
 		if _, _, err := store.Update(revision, func(d core.Document) error {
-			d[core.AutoTakeoverKey] = true
+			d[core.AutoTakeoverKey] = false
 			return nil
 		}); err != nil {
 			t.Fatal(err)
@@ -92,12 +92,68 @@ func (f *takeoverFixture) expect(t *testing.T, enabled bool, state, reason strin
 	return snapshot
 }
 
-func TestAutoTakeoverDisabledByDefault(t *testing.T) {
+func TestAutoTakeoverEnabledByDefault(t *testing.T) {
+	f := newTakeoverFixture(t, true)
+	f.observe(70)
+	f.expect(t, true, "waiting_idle", "settling", 0)
+}
+
+func TestAutoTakeoverRespectsExplicitDisable(t *testing.T) {
 	f := newTakeoverFixture(t, false)
 	f.observe(70)
 	f.now = f.now.Add(time.Minute)
 	f.observe(70)
 	f.expect(t, false, "disabled", "", 0)
+}
+
+func TestAutoTakeoverRepairsMissingModelsAfterRestart(t *testing.T) {
+	f := newTakeoverFixture(t, true)
+	d := autoSyncGatewayDoc()
+	_, revision, err := f.n.service.Store.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.n.service.Store.Update(revision, func(saved core.Document) error {
+		saved["connections"], saved["models"] = d["connections"], d["models"]
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var managed, imported atomic.Bool
+	var readbacks, imports atomic.Int32
+	f.n.managedProbe = managed.Load
+	f.n.autoSyncReconcile = func(context.Context) kimi.IntegrationResult {
+		if !managed.Load() {
+			t.Error("readback ran before the restart")
+		}
+		readbacks.Add(1)
+		if imported.Load() {
+			return kimi.IntegrationResult{State: kimi.IntegrationReady, Applied: true, Adopted: true}
+		}
+		return kimi.IntegrationResult{State: kimi.IntegrationNeedsImport, Reason: "profile_store_missing"}
+	}
+	f.n.importModels = func(context.Context) (kimi.ImportResult, error) {
+		imports.Add(1)
+		imported.Store(true)
+		return kimi.ImportResult{OK: true, State: kimi.ImportStateApplied, Applied: true, Adopted: true}, nil
+	}
+	f.c.restartFn = func(context.Context) error {
+		f.calls.Add(1)
+		managed.Store(true)
+		return nil
+	}
+	f.observe(70)
+	f.now = f.now.Add(f.c.graceWindow)
+	f.observe(70)
+	f.c.wg.Wait()
+	f.expect(t, true, "recovered", "", 1)
+	deadline := time.Now().Add(3 * time.Second)
+	for f.n.autoSync.status()["state"] != autoSyncSynced && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if f.n.autoSync.status()["state"] != autoSyncSynced || readbacks.Load() < 2 || imports.Load() != 1 {
+		t.Fatalf("sync = %+v, readbacks = %d, imports = %d", f.n.autoSync.status(), readbacks.Load(), imports.Load())
+	}
 }
 
 func TestAutoTakeoverWaitsForIdleAndRestartsOnce(t *testing.T) {

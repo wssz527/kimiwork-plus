@@ -3,9 +3,14 @@ package kimi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -36,9 +41,29 @@ const (
 	maxPreloadInspectBytes = 2 << 20
 )
 
-// VerifiedOfficialVersions lists the official Kimi desktop versions that have
-// been verified end-to-end with KimiWork +.
-var VerifiedOfficialVersions = []string{"3.2.27", "3.2.28", "3.2.29"}
+// Deprecated: compatibility is determined by the probes in CheckCompatibility.
+var VerifiedOfficialVersions = []string{}
+
+type CompatRulesOverride struct {
+	ExtraAgentAPISymbols []string          `json:"extraAgentApiSymbols,omitempty"`
+	ExtraClawAPISymbols  []string          `json:"extraClawApiSymbols,omitempty"`
+	KnownIssues          map[string]string `json:"knownIssues,omitempty"`
+	RulesVersion         string            `json:"rulesVersion,omitempty"`
+}
+
+var compatRulesOverride atomic.Pointer[CompatRulesOverride]
+
+func SetCompatRulesOverride(rules *CompatRulesOverride) {
+	if rules == nil {
+		compatRulesOverride.Store(nil)
+		return
+	}
+	copy := *rules
+	copy.ExtraAgentAPISymbols = slices.Clone(rules.ExtraAgentAPISymbols)
+	copy.ExtraClawAPISymbols = slices.Clone(rules.ExtraClawAPISymbols)
+	copy.KnownIssues = maps.Clone(rules.KnownIssues)
+	compatRulesOverride.Store(&copy)
+}
 
 func IsVerifiedOfficialVersion(version string) bool {
 	trimmed := strings.TrimSpace(version)
@@ -54,21 +79,22 @@ func IsVerifiedOfficialVersion(version string) bool {
 }
 
 type CompatibilityReport struct {
-	Status               string              `json:"status"`
-	Summary              string              `json:"summary"`
-	OfficialVersion      string              `json:"officialVersion,omitempty"`
-	VerifiedVersion      bool                `json:"verifiedVersion"`
-	VerifiedVersions     []string            `json:"verifiedVersions"`
-	KernelVersion        string              `json:"kernelVersion,omitempty"`
-	KernelCommit         string              `json:"kernelCommit,omitempty"`
-	ArchiveSHA256        string              `json:"archiveSha256,omitempty"`
-	VersionChanged       bool                `json:"versionChanged,omitempty"`
-	PreviousVersion      string              `json:"previousVersion,omitempty"`
-	PreviousKernelCommit string              `json:"previousKernelCommit,omitempty"`
-	CheckedAt            int64               `json:"checkedAt"`
-	Checks               CompatibilityChecks `json:"checks"`
-	AffectedFeatures     []AffectedFeature   `json:"affectedFeatures"`
-	Guards               CompatibilityGuards `json:"guards"`
+	Status                string              `json:"status"`
+	Summary               string              `json:"summary"`
+	OfficialVersion       string              `json:"officialVersion,omitempty"`
+	VerifiedVersion       bool                `json:"verifiedVersion"`
+	VerifiedVersions      []string            `json:"verifiedVersions,omitempty"`
+	DiagnosticFingerprint string              `json:"diagnosticFingerprint,omitempty"`
+	KernelVersion         string              `json:"kernelVersion,omitempty"`
+	KernelCommit          string              `json:"kernelCommit,omitempty"`
+	ArchiveSHA256         string              `json:"archiveSha256,omitempty"`
+	VersionChanged        bool                `json:"versionChanged,omitempty"`
+	PreviousVersion       string              `json:"previousVersion,omitempty"`
+	PreviousKernelCommit  string              `json:"previousKernelCommit,omitempty"`
+	CheckedAt             int64               `json:"checkedAt"`
+	Checks                CompatibilityChecks `json:"checks"`
+	AffectedFeatures      []AffectedFeature   `json:"affectedFeatures"`
+	Guards                CompatibilityGuards `json:"guards"`
 }
 
 type CompatibilityChecks struct {
@@ -252,13 +278,16 @@ func CheckCompatibility(ctx context.Context, opts CompatibilityOptions) (Compati
 	}
 	storeCheck := InspectStoreFormat(opts.WorkHome)
 
+	archiveHash := contract.SHA256
+	if archiveHash == "" && archive != "" && catalogCheck.Status != CheckStatusUnavailable {
+		archiveHash, _ = HashFile(archive)
+	}
 	report := CompatibilityReport{
 		OfficialVersion:  version,
-		VerifiedVersion:  IsVerifiedOfficialVersion(version),
-		VerifiedVersions: append([]string(nil), VerifiedOfficialVersions...),
+		VerifiedVersions: slices.Clone(VerifiedOfficialVersions),
 		KernelVersion:    kernelVersion,
 		KernelCommit:     kernelCommit,
-		ArchiveSHA256:    contract.SHA256,
+		ArchiveSHA256:    archiveHash,
 		CheckedAt:        time.Now().UnixMilli(),
 		Checks: CompatibilityChecks{
 			Catalog:     catalogCheck,
@@ -271,9 +300,8 @@ func CheckCompatibility(ctx context.Context, opts CompatibilityOptions) (Compati
 	if opts.Previous != nil {
 		prevVer := strings.TrimSpace(opts.Previous.OfficialVersion)
 		prevCommit := strings.TrimSpace(opts.Previous.KernelCommit)
-		verChanged := prevVer != "" && version != "" && prevVer != version
-		commitChanged := prevCommit != "" && kernelCommit != "" && prevCommit != kernelCommit
-		if verChanged || commitChanged {
+		if metadataChanged(prevVer, version) || metadataChanged(opts.Previous.KernelVersion, kernelVersion) ||
+			metadataChanged(prevCommit, kernelCommit) || metadataChanged(opts.Previous.ArchiveSHA256, archiveHash) {
 			report.VersionChanged = true
 			report.PreviousVersion = prevVer
 			report.PreviousKernelCommit = prevCommit
@@ -287,6 +315,7 @@ func CheckCompatibility(ctx context.Context, opts CompatibilityOptions) (Compati
 			ModelSyncWriteBlocked:     true,
 			AccountSwitchWriteBlocked: true,
 		}
+		report.DiagnosticFingerprint = CompatibilityFingerprintSummary(report)
 		return report, contract
 	}
 
@@ -294,10 +323,10 @@ func CheckCompatibility(ctx context.Context, opts CompatibilityOptions) (Compati
 	if catalogCheck.Status != CheckStatusPass {
 		modelSyncReasons = append(modelSyncReasons, firstNonEmpty(catalogCheck.Reason, "catalog_probe_failed"))
 	}
-	if apiCheck.Status != CheckStatusUnavailable && !apiCheck.GetByokProfile && !apiCheck.ByokSourcesList {
+	if !apiCheck.GetByokProfile && !apiCheck.ByokSourcesList {
 		modelSyncReasons = append(modelSyncReasons, "model_readback_api_missing")
 	}
-	if apiCheck.Status != CheckStatusUnavailable && !apiCheck.ModelImportAPI {
+	if !apiCheck.ModelImportAPI {
 		modelSyncReasons = append(modelSyncReasons, "model_import_api_missing")
 	}
 	if storeCheck.Status == CheckStatusFail {
@@ -305,7 +334,7 @@ func CheckCompatibility(ctx context.Context, opts CompatibilityOptions) (Compati
 	}
 
 	accountSwitchReasons := []string{}
-	if apiCheck.Status != CheckStatusUnavailable && !apiCheck.GetUserProfile {
+	if !apiCheck.GetUserProfile {
 		accountSwitchReasons = append(accountSwitchReasons, "account_profile_api_missing")
 	}
 
@@ -335,17 +364,96 @@ func CheckCompatibility(ctx context.Context, opts CompatibilityOptions) (Compati
 			labels = append(labels, item.Label)
 		}
 		report.Summary = strings.Join(labels, "、")
-		return report, contract
-	}
-
-	if report.VerifiedVersion {
+	} else {
 		report.Status = CompatStatusVerified
 		report.Summary = "兼容"
-	} else {
-		report.Status = CompatStatusNewVersionPass
-		report.Summary = "新版本，自检兼容"
+		report.VerifiedVersion = true
 	}
+	report.DiagnosticFingerprint = CompatibilityFingerprintSummary(report)
 	return report, contract
+}
+
+func metadataChanged(previous, current string) bool {
+	previous, current = strings.TrimSpace(previous), strings.TrimSpace(current)
+	return previous != "" && current != "" && previous != current
+}
+
+var (
+	compatVersionPattern = regexp.MustCompile(`^[0-9]{1,6}(\.[0-9]{1,6}){1,3}(-(alpha|beta|rc|preview|dev)([.-]?[0-9]{1,6})?)?$`)
+	compatCommitPattern  = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
+	compatSHA256Pattern  = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+)
+
+func CompatibilityFingerprintSummary(report CompatibilityReport) string {
+	version := func(value string) string {
+		if compatVersionPattern.MatchString(value) {
+			return value
+		}
+		return ""
+	}
+	commit, archive := "", ""
+	if compatCommitPattern.MatchString(report.KernelCommit) {
+		commit = report.KernelCommit
+	}
+	if compatSHA256Pattern.MatchString(report.ArchiveSHA256) {
+		archive = report.ArchiveSHA256[:16]
+	}
+	status := ""
+	switch report.Status {
+	case CompatStatusVerified, CompatStatusNewVersionPass, CompatStatusDegraded, CompatStatusUnavailable, CompatStatusChecking:
+		status = report.Status
+	}
+	var out strings.Builder
+	fmt.Fprintf(&out, "officialVersion=%s\nkernelVersion=%s\nkernelCommit=%s\narchiveSha256=%s\nstatus=%s\n",
+		version(report.OfficialVersion), version(report.KernelVersion), commit, archive, status)
+	catalog, api, store := report.Checks.Catalog, report.Checks.AccountAPI, report.Checks.StoreFormat
+	fmt.Fprintf(&out, "checks.catalog=%s\nchecks.accountApi=%s\nchecks.storeFormat=%s\n",
+		compatFingerprintCheck(catalog.Status, catalog.Reason), compatFingerprintCheck(api.Status, api.Reason), compatFingerprintCheck(store.Status, store.Reason))
+	var features []string
+	for _, feature := range report.AffectedFeatures {
+		if feature.Feature == FeatureModelSync || feature.Feature == FeatureAccountSwitch {
+			features = append(features, feature.Feature)
+		}
+	}
+	fmt.Fprintf(&out, "affectedFeatures=%s", strings.Join(features, ","))
+	return out.String()
+}
+
+func compatFingerprintCheck(status, reason string) string {
+	switch status {
+	case CheckStatusPass, CheckStatusFail, CheckStatusUnavailable, CheckStatusAbsent:
+	default:
+		status = ""
+	}
+	if reason == "" {
+		return status
+	}
+	code, details, _ := strings.Cut(reason, ":")
+	switch code {
+	case "missing":
+		var missing []string
+		for _, symbol := range strings.Split(details, ",") {
+			switch symbol {
+			case "getUserProfile", "getByokProfile_or_byokSources.list", "modelImportAPI":
+				missing = append(missing, symbol)
+			}
+		}
+		if len(missing) > 0 {
+			code += ":" + strings.Join(missing, ",")
+		}
+	case "models_accepted", "models_invalid", "models_empty", "models_skipped", "model_list_mismatch",
+		"unsupported_platform", "archive_missing", "archive_unreadable", "catalog_probe_failed",
+		"parser_result_unrecognized", "parser_marker_missing", "parser_not_found", "table_not_found",
+		"decoder_not_found", "decoder_not_callable", "bootstrap_unreadable", "bootstrap_not_found", "bootstrap_failed",
+		"closure_failed", "closure_unstable", "contract_probe_timeout", "contract_probe_resource_exceeded",
+		"contract_probe_cancelled", "contract_probe_failed", "contract_worker_output_invalid", "contract_budget_exceeded",
+		"contract_job_unreadable", "contract_job_invalid", "contract_kind_unknown", "contract_source_empty",
+		"contract_sandbox_failed", "contract_catalog_invalid", "preload_entries_missing", "preload_scripts_not_found",
+		"claw_page_not_open", "work_home_unresolved", "store_not_created", "store_unsafe", "store_corrupt", "store_format_unknown":
+	default:
+		code = "unknown"
+	}
+	return status + " (" + code + ")"
 }
 
 func buildCatalogCheck(contract ContractResult) CatalogCompatCheck {
@@ -361,6 +469,9 @@ func buildCatalogCheck(contract ContractResult) CatalogCompatCheck {
 		check.Status = CheckStatusPass
 	case StateUnavailable:
 		check.Status = CheckStatusUnavailable
+		if contract.Reason == "archive_unreadable" {
+			check.Status = CheckStatusFail
+		}
 	default:
 		check.Status = CheckStatusFail
 	}
@@ -413,8 +524,12 @@ func InspectPreloadAPIs(archive string) AccountAPICompatCheck {
 		return AccountAPICompatCheck{Status: CheckStatusFail, Source: "preload", Reason: "preload_scripts_not_found"}
 	}
 
-	hasAgentAPI := strings.Contains(agent, "kimiAgentAPI")
-	hasClawAPI := strings.Contains(claw, "clawBridgeAPI")
+	hasAgentAPI := hasPreloadAPIAlias(agent, []string{"kimiAgentAPI"})
+	hasClawAPI := hasPreloadAPIAlias(claw, []string{"clawBridgeAPI"})
+	if rules := compatRulesOverride.Load(); rules != nil {
+		hasAgentAPI = hasAgentAPI || hasPreloadAPIAlias(agent, rules.ExtraAgentAPISymbols)
+		hasClawAPI = hasClawAPI || hasPreloadAPIAlias(claw, rules.ExtraClawAPISymbols)
+	}
 	getUserProfile := hasAgentAPI && strings.Contains(agent, "getUserProfile")
 	getByokProfile := hasAgentAPI && strings.Contains(agent, "getByokProfile")
 
@@ -451,6 +566,21 @@ func InspectPreloadAPIs(archive string) AccountAPICompatCheck {
 		out.Reason = "missing:" + strings.Join(missing, ",")
 	}
 	return out
+}
+
+func hasPreloadAPIAlias(source string, aliases []string) bool {
+	identifier := func(r rune) bool {
+		return r == '_' || r == '$' || r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9'
+	}
+	if len(aliases) == 0 {
+		return false
+	}
+	for token := range strings.FieldsFuncSeq(source, func(r rune) bool { return !identifier(r) }) {
+		if slices.Contains(aliases, token) {
+			return true
+		}
+	}
+	return false
 }
 
 func mergeLiveAPICheck(staticCheck, liveCheck AccountAPICompatCheck) AccountAPICompatCheck {

@@ -104,6 +104,37 @@ func TestDiagnosticsExportDropsSensitiveFields(t *testing.T) {
 	}
 }
 
+func TestDiagnosticsCompatibilityRebuildsTheFingerprint(t *testing.T) {
+	report := kimi.CompatibilityReport{
+		Status:                kimi.CompatStatusDegraded,
+		OfficialVersion:       "4.1.0",
+		KernelVersion:         "/Users/private/work",
+		ArchiveSHA256:         strings.Repeat("0123456789abcdef", 4),
+		DiagnosticFingerprint: "untrusted-fingerprint-secret",
+		Checks: kimi.CompatibilityChecks{Catalog: kimi.CatalogCompatCheck{
+			Status: kimi.CheckStatusFail, Reason: "closure_failed: /tmp/private sk-sensitive",
+		}},
+	}
+	result := nativeRecoveryResult{Compatibility: report, ImportResult: &kimi.ImportResult{
+		OK: true, Applied: true, SourceID: "private-source",
+	}}
+	operation := diagnosticsOperation(core.Document{"action": recoverIntegrationAction, "result": result})
+	fingerprint := core.String(core.Object(operation["compatibility"])["diagnosticFingerprint"])
+	if operation["action"] != recoverIntegrationAction || !strings.Contains(fingerprint, "checks.catalog=fail (closure_failed)") ||
+		!strings.Contains(fingerprint, "archiveSha256=0123456789abcdef\n") || core.Object(operation["import"])["applied"] != true {
+		t.Fatalf("recovery diagnostic = %+v", operation)
+	}
+	body, err := json.Marshal(operation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, private := range []string{"/Users/private", "/tmp/private", "sk-sensitive", "untrusted-fingerprint-secret", "private-source"} {
+		if strings.Contains(string(body), private) {
+			t.Fatalf("recovery diagnostic exposed %q: %s", private, body)
+		}
+	}
+}
+
 func TestDiagnosticsExportSanitizesDirtyHistory(t *testing.T) {
 	root := t.TempDir()
 	writeRawHistory(t, root+"/diagnostics", dirtyHistory())
