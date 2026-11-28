@@ -972,7 +972,7 @@ func (n *Native) recoverIntegration(ctx context.Context, id string) (nativeRecov
 	result := nativeRecoveryResult{Compatibility: n.runCompatibilityCheck(ctx, nil, true)}
 	if n.modelSyncWriteBlocked() {
 		if n.service.Updates != nil {
-			go n.checkRecoveryAppUpdate()
+			go n.checkRecoveryAppUpdate(context.WithoutCancel(ctx))
 		}
 		return result, "", errors.New(kimi.CompatErrModelSyncBlocked)
 	}
@@ -1008,6 +1008,9 @@ func (n *Native) recoverIntegration(ctx context.Context, id string) (nativeRecov
 	if err != nil {
 		return result, "", err
 	}
+	if n.autoTakeover != nil {
+		n.autoTakeover.recoverySucceeded(core.AutoTakeover(d))
+	}
 	state := "prepared"
 	if len(core.Rows(d["models"])) > 0 {
 		imported, err := n.importConfiguredModels(ctx, id, diagnosticStageImportModels)
@@ -1028,9 +1031,6 @@ func (n *Native) recoverIntegration(ctx context.Context, id string) (nativeRecov
 				_ = n.policies.Configure(current)
 			}
 		}
-	}
-	if n.autoTakeover != nil {
-		n.autoTakeover.recoverySucceeded(core.AutoTakeover(d))
 	}
 	return result, state, nil
 }

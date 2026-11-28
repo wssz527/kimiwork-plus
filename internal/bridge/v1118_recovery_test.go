@@ -147,17 +147,19 @@ func TestRecoverIntegrationDirectMode(t *testing.T) {
 
 func TestRecoverIntegration(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		models     bool
-		unmanaged  bool
-		offline    bool
-		aliased    bool
-		applyRules bool
-		staleDNS   bool
-		wantStages []string
+		name        string
+		models      bool
+		unmanaged   bool
+		offline     bool
+		aliased     bool
+		applyRules  bool
+		staleDNS    bool
+		importFails bool
+		wantStages  []string
 	}{
 		{name: "managed gateway", models: true, wantStages: []string{"redetect-install", "check-compatibility", "prepare-byok", "import-models"}},
 		{name: "unmanaged takeover", models: true, unmanaged: true, wantStages: []string{"redetect-install", "check-compatibility", "prepare-byok", "takeover-kimi", "import-models"}},
+		{name: "unmanaged takeover then failed import", models: true, unmanaged: true, importFails: true, wantStages: []string{"redetect-install", "check-compatibility", "prepare-byok", "takeover-kimi", "import-models"}},
 		{name: "no models starts official", offline: true, wantStages: []string{"redetect-install", "check-compatibility", "prepare-byok", "takeover-kimi"}},
 		{name: "applies rules before probing", models: true, aliased: true, applyRules: true, wantStages: []string{"redetect-install", "check-compatibility", "prepare-byok", "import-models"}},
 		{name: "still blocked after checking rules", models: true, aliased: true, wantStages: []string{"redetect-install", "check-compatibility"}},
@@ -194,9 +196,14 @@ func TestRecoverIntegration(t *testing.T) {
 				return tc.applyRules
 			}
 			n.byokPrepare = func(context.Context) error { mark(); return nil }
-			n.managedProbe = func() bool { return !tc.unmanaged && !tc.offline }
+			managed := !tc.unmanaged && !tc.offline
+			n.managedProbe = func() bool { return managed }
 			n.runningProbe = func() bool { return tc.unmanaged }
-			n.restartOfficial = func(context.Context) error { mark(); return nil }
+			n.restartOfficial = func(context.Context) error {
+				mark()
+				managed = true
+				return nil
+			}
 			if tc.offline {
 				n.autoLaunch = func(context.Context) error { mark(); return nil }
 			}
@@ -209,6 +216,9 @@ func TestRecoverIntegration(t *testing.T) {
 				imports++
 				if tc.staleDNS && imports == 1 {
 					return kimi.ImportResult{State: kimi.ImportStateFailed, Reason: "native_import_feature-disabled"}, nil
+				}
+				if tc.importFails {
+					return kimi.ImportResult{State: kimi.ImportStateFailed, Reason: "native_import_failed"}, nil
 				}
 				return kimi.ImportResult{OK: true, State: kimi.ImportStateApplied, Applied: true, Adopted: true, Models: 1}, nil
 			}
@@ -239,6 +249,15 @@ func TestRecoverIntegration(t *testing.T) {
 					if err != nil || !bytes.Equal(after, before[i]) {
 						t.Fatalf("blocked recovery changed %v: %v", path, err)
 					}
+				}
+				return
+			}
+			if tc.importFails {
+				if !managed || op["state"] != "failed" || op["reason"] != "native_import_failed" || result.ImportResult == nil {
+					t.Fatalf("expected failed import after successful takeover: %+v", op)
+				}
+				if snap := n.autoTakeover.status(true); snap.State != "recovered" || snap.Reason != "" || snap.LastSuccessAt == 0 {
+					t.Fatalf("successful takeover kept the previous failure: %+v", snap)
 				}
 				return
 			}

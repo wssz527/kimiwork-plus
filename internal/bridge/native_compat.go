@@ -163,8 +163,12 @@ func (n *Native) handleCompatibilityResult(ctx context.Context, report kimi.Comp
 			}
 			checkCtx, cancel := context.WithTimeout(parent, 30*time.Second)
 			defer cancel()
+			status := report.Status
 			if n.tryRecoveryRules(checkCtx) && checkCtx.Err() == nil {
-				n.runCompatibilityCheck(checkCtx, nil, true)
+				status = n.runCompatibilityCheck(checkCtx, nil, true).Status
+			}
+			if status == kimi.CompatStatusDegraded && checkCtx.Err() == nil {
+				n.checkRecoveryAppUpdate(checkCtx)
 			}
 		}()
 	}
@@ -211,11 +215,11 @@ func (n *Native) tryRecoveryRules(ctx context.Context) bool {
 	}
 }
 
-func (n *Native) checkRecoveryAppUpdate() {
+func (n *Native) checkRecoveryAppUpdate(parent context.Context) {
 	if n.service == nil || n.service.Updates == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
 	defer cancel()
 	_, _ = n.service.Updates.CheckNow(ctx)
 }
