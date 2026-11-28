@@ -20,6 +20,39 @@ function normalizeBaseURL(value) {
   return { value: url.href.replace(/\/$/, '') };
 }
 
+function isLoopbackBaseURL(value) {
+  const text = String(value || '').trim();
+  if (!text) return false;
+  try {
+    return LOOPBACK.has(new URL(text).hostname);
+  } catch {
+    return false;
+  }
+}
+
+function presetSupportsOptionalApiKey(presetOrId) {
+  const preset = typeof presetOrId === 'string'
+    ? (typeof providerPreset === 'function' ? providerPreset(presetOrId) : null)
+    : presetOrId;
+  return Boolean(preset && typeof preset === 'object'
+    && (preset.optionalApiKey === true || preset.region === 'local' || preset.kind === 'local'));
+}
+
+function allowsOptionalApiKey(presetOrId, baseURL) {
+  return presetSupportsOptionalApiKey(presetOrId) && isLoopbackBaseURL(baseURL);
+}
+
+function isProbeAuthError(res) {
+  if (!res || typeof res !== 'object') return false;
+  const reason = String(res.reason || res.code || '').trim().toLowerCase();
+  if (['probe_missing_key', 'missing_key', 'unauthorized', 'upstream_unauthorized', 'forbidden', 'upstream_forbidden', 'invalid_api_key', 'auth_failed'].includes(reason)) {
+    return true;
+  }
+  if (/missing[_-]?key|unauth|forbid|invalid[_-]?key|auth/i.test(reason)) return true;
+  const status = Number(res.status || res.statusCode || res.httpStatus || res.catalog?.status || 0);
+  return status === 401 || status === 403;
+}
+
 function connectionSource(data) {
   const connection = (data && data.connection) || {};
   return connection.saved || connection.active || null;
@@ -301,7 +334,9 @@ function validateConnectionDraft(draft, rows, { originalId = null } = {}) {
   }
 
   const apiKey = String(draft.apiKey || '');
-  if (!apiKey.trim() && !draft.secretSet && !(originalId && (rows || []).some((row) => row.id === originalId && row.apiKeySet))) {
+  const optionalKey = typeof allowsOptionalApiKey === 'function'
+    && allowsOptionalApiKey(draft.providerPresetId, base.value || draft.baseURL);
+  if (!apiKey.trim() && !draft.secretSet && !optionalKey && !(originalId && (rows || []).some((row) => row.id === originalId && row.apiKeySet))) {
     errors.push('请填写 API Key。留空只用于保持已保存的 Key。');
   }
   if (apiKey && /[\u0000-\u001f]/.test(apiKey)) errors.push('API Key 不能包含换行或控制字符。');
@@ -562,16 +597,45 @@ function presetOnboardModels(presetId) {
   const rows = preset && Array.isArray(preset.models) && preset.models.length
     ? preset.models
     : (detail && Array.isArray(detail.models) ? detail.models : []);
+  const normalizeModalities = (input) => {
+    const out = [];
+    for (const entry of Array.isArray(input) ? input : []) {
+      const token = String(entry || '').trim().toLowerCase();
+      if (!token) continue;
+      if (token === 'image' || token === 'vision' || token.startsWith('image/')) {
+        if (!out.includes('image')) out.push('image');
+      } else if (token === 'text' || token.startsWith('text/')) {
+        if (!out.includes('text')) out.push('text');
+      } else if (!out.includes(token)) {
+        out.push(token);
+      }
+    }
+    return out;
+  };
   return rows.map((row) => {
     if (!row || typeof row !== 'object') return null;
     const upstreamModelId = typeof row.upstreamModelId === 'string' && row.upstreamModelId
       ? row.upstreamModelId
       : typeof row.id === 'string' && row.id ? row.id : '';
     if (!upstreamModelId) return null;
+    const contextWindow = Number(row.contextWindow) > 0
+      ? Number(row.contextWindow)
+      : (Number(row.limit?.context) > 0 ? Number(row.limit.context) : undefined);
+    const maxOutputTokens = Number(row.maxOutputTokens) > 0
+      ? Number(row.maxOutputTokens)
+      : (Number(row.limit?.output) > 0 ? Number(row.limit.output) : undefined);
+    const rawMod = Array.isArray(row.inputModalities)
+      ? row.inputModalities
+      : (Array.isArray(row.modalities?.input) ? row.modalities.input : (Array.isArray(row.modalities) ? row.modalities : null));
+    const inputModalities = rawMod ? normalizeModalities(rawMod) : undefined;
     return {
       ...row,
       id: typeof row.id === 'string' && row.id ? row.id : upstreamModelId,
       upstreamModelId,
+      ...(contextWindow ? { contextWindow } : {}),
+      ...(maxOutputTokens ? { maxOutputTokens } : {}),
+      ...(inputModalities && inputModalities.length ? { inputModalities } : {}),
+      ...(row.featured === true ? { featured: true } : {}),
       source: row.source || preset?.source || detail?.source,
       name: typeof row.name === 'string' && row.name
         ? row.name
@@ -687,6 +751,8 @@ function onboardConnectionValues() {
     baseURL,
     apiKey: String(dom.onboardKey ? dom.onboardKey.value : ''),
     providerPresetId,
+    optionalApiKey: typeof allowsOptionalApiKey === 'function' && allowsOptionalApiKey(preset, baseURL),
+    requiresGateway: Boolean(preset && preset.requiresGateway === true),
     protocol: onboardProtocol(),
     protocolMode: state.onboard?.protocolMode || onboardProtocol() || 'auto',
     upstreamProtocol: state.onboard?.upstreamProtocol === 'anthropic' || isAnthropicPreset(preset) ? 'anthropic' : '',
@@ -912,7 +978,92 @@ function onboardRowSource(candidate) {
   };
 }
 
+function selectFeaturedOnboardModels() {
+  const rows = onboardModelRows();
+  if (!rows.length) return;
+  const featured = rows.filter((row) => row && row.featured === true);
+  if (!featured.length) return;
+  rows.forEach((row) => {
+    if (!row) return;
+    row.selected = row.featured === true;
+  });
+  markOnboardEdited();
+  renderOnboard();
+}
+
+function addOnboardCustomModel(rawId) {
+  const upstreamId = String(rawId || '').trim();
+  if (!upstreamId) {
+    showToast('请输入自定义模型 ID，再点击添加。', 'error');
+    return null;
+  }
+  if (/[\r\n\x00]/.test(upstreamId) || upstreamId.length > 256) {
+    showToast('模型 ID 格式无效或过长。', 'error');
+    return null;
+  }
+  clearOnboardSaveErrors();
+  const values = onboardConnectionValues();
+  const preset = values.providerPresetId ? providerPreset(values.providerPresetId) : null;
+  if (!state.onboard.protocol) {
+    const presetProtocols = protocolList(preset && preset.protocols);
+    const chosen = isAnthropicPreset(preset) ? (presetProtocols[0] || 'chat') : (presetProtocols[0] || 'chat');
+    state.onboard.protocol = chosen;
+    state.onboard.protocolMode = isAnthropicPreset(preset) ? 'anthropic' : chosen;
+    state.onboard.protocolTouched = true;
+    syncOnboardProtocolToDraft(chosen);
+  }
+  const key = onboardEndpointKey();
+  if (!state.onboard.discovery || state.onboard.discoveryFor !== key) {
+    state.onboard.discoveryFor = key;
+    state.onboard.discovery = { checkedAt: null, modelCount: 0, models: [] };
+  }
+  const existing = state.onboard.discovery.models.find((row) => row && (row.upstreamModelId === upstreamId || row.id === upstreamId));
+  if (existing) {
+    existing.selected = true;
+    if (dom.onboardCustomModelId) dom.onboardCustomModelId.value = '';
+    markOnboardEdited();
+    renderOnboard();
+    showToast('模型「' + upstreamId + '」已在列表中，已为你勾选。', 'ok');
+    return existing;
+  }
+  const presetModels = new Map(presetOnboardModels(values.providerPresetId)
+    .map((entry) => [entry.upstreamModelId, entry]));
+  const saved = savedOnboardRow(values.id);
+  const row = enrichProbeCatalogRow(
+    { id: upstreamId, upstreamModelId: upstreamId, manualAdded: true },
+    presetModels,
+    values.providerPresetId,
+    saved,
+    values.upstreamProtocol,
+  );
+  row.selected = true;
+  row.manualAdded = true;
+  if (row.metadataKind !== 'preset') row.metadataKind = 'manual';
+  state.onboard.discovery.models.unshift(row);
+  state.onboard.discovery.modelCount = state.onboard.discovery.models.length;
+  if (dom.onboardCustomModelId) dom.onboardCustomModelId.value = '';
+  markOnboardEdited();
+  renderOnboard();
+  showToast('已手动添加并勾选模型「' + upstreamId + '」。', 'ok');
+  return row;
+}
+
 function onboardRowFrom(candidate, { connection = null } = {}) {
+  const rawContext = Number(candidate.contextWindow) > 0
+    ? Number(candidate.contextWindow)
+    : (Number(candidate.limit?.context) > 0 ? Number(candidate.limit.context) : candidate.contextWindow);
+  const rawOutput = Number(candidate.maxOutputTokens) > 0
+    ? Number(candidate.maxOutputTokens)
+    : (Number(candidate.limit?.output) > 0 ? Number(candidate.limit.output) : candidate.maxOutputTokens);
+  const rawModalities = Array.isArray(candidate.inputModalities)
+    ? candidate.inputModalities
+    : (Array.isArray(candidate.modalities?.input) ? candidate.modalities.input : (Array.isArray(candidate.modalities) ? candidate.modalities : null));
+  const hasImageModality = Array.isArray(rawModalities)
+    ? rawModalities.some((item) => {
+      const token = String(item || '').trim().toLowerCase();
+      return token === 'image' || token === 'vision' || token.startsWith('image/');
+    })
+    : undefined;
   /* 协议由连接决定；这一行只保留候选自己的名称、预算与能力。上游声明的
      protocol 不再变成逐行选择，也不再决定新导入模型的协议。 */
   return {
@@ -923,12 +1074,14 @@ function onboardRowFrom(candidate, { connection = null } = {}) {
     upstreamModelId: candidate.id,
     protocol: null,
     connectionProtocol: connectionProtocol(connection),
-    contextWindow: candidate.contextWindow,
-    maxOutputTokens: candidate.maxOutputTokens,
+    contextWindow: rawContext,
+    maxOutputTokens: rawOutput,
     tools: typeof candidate.tools === 'boolean' ? candidate.tools : undefined,
     reasoning: typeof candidate.reasoning === 'boolean' ? candidate.reasoning : undefined,
-    vision: Array.isArray(candidate.inputModalities) ? candidate.inputModalities.includes('image') : undefined,
+    vision: hasImageModality,
     efforts: Array.isArray(candidate.reasoningEfforts) ? candidate.reasoningEfforts : [],
+    ...(candidate.featured === true ? { featured: true } : {}),
+    ...(candidate.manualAdded === true ? { manualAdded: true } : {}),
     /* 有 metadataSource 时来源只认它：否则预设补全的字段会被写成上游
        /models 的地址，看起来像上游亲自声明了这些值。 */
     ...onboardRowSource(candidate),
@@ -1051,19 +1204,20 @@ function onboardExistingModels(connectionId) {
 function onboardProblems({ models = [] } = {}) {
   const problems = [];
   const values = onboardConnectionValues();
+  const normalizedBase = values.baseURL ? normalizeBaseURL(values.baseURL) : { value: '' };
   if (!values.baseURL) problems.push('请填写 API 基础地址。');
-  else {
-    const base = normalizeBaseURL(values.baseURL);
-    if (base.error) problems.push(base.error);
-  }
+  else if (normalizedBase.error) problems.push(normalizedBase.error);
   if (!values.id) problems.push('请填写连接标识。');
   else if (!CONNECTION_ID_PATTERN.test(values.id)) problems.push(CONNECTION_ID_HINT);
   if (!values.name) problems.push('请填写显示名称。');
   /* 保存时才需要 Key：只有同一个已保存连接、同一个地址可以留空以保留原值。
      读目录是另一件事，它在保存前就允许只带本次填写的 Key。 */
   const saved = savedOnboardRow(values.id);
-  const keepKey = Boolean(saved && saved.apiKeySet && normalizeBaseURL(values.baseURL).value === saved.baseURL);
-  if (!values.apiKey.trim() && !keepKey) problems.push('请填写 API Key。');
+  const keepKey = Boolean(saved && saved.apiKeySet && normalizedBase.value === saved.baseURL);
+  const preset = typeof providerPreset === 'function' ? providerPreset(values.providerPresetId) : null;
+  const optionalKey = typeof allowsOptionalApiKey === 'function'
+    && allowsOptionalApiKey(preset || (values.optionalApiKey ? { optionalApiKey: true } : null), normalizedBase.value || values.baseURL);
+  if (!values.apiKey.trim() && !keepKey && !optionalKey) problems.push('请填写 API Key。');
   const protocol = values.protocol;
   if (protocol !== 'chat' && protocol !== 'responses') {
     problems.push('请选择这条连接的接口协议：Chat Completions 或 Responses。');
@@ -1217,12 +1371,47 @@ function renderOnboardModels(rows) {
       name.textContent = row.name;
       head.append(name);
     }
+    if (row.featured === true) {
+      const featuredBadge = document.createElement('span');
+      featuredBadge.className = 'tag tag--featured';
+      featuredBadge.textContent = '推荐';
+      head.append(featuredBadge);
+    }
+    if (row.manualAdded === true) {
+      const manualBadge = document.createElement('span');
+      manualBadge.className = 'tag tag--manual';
+      manualBadge.textContent = '手动添加';
+      head.append(manualBadge);
+    }
     const attached = attachedIds.has(row.upstreamModelId || row.id);
     if (attached) {
       const badge = document.createElement('span');
-      badge.className = 'onboard__model-name';
+      badge.className = 'tag tag--saved';
       badge.textContent = '已接入';
       head.append(badge);
+    }
+    const tags = document.createElement('span');
+    tags.className = 'onboard__model-tags';
+    const ctxVal = Number(row.contextWindow);
+    if (ctxVal > 0) {
+      const ctxBadge = document.createElement('span');
+      ctxBadge.className = 'tag tag--cap mono';
+      ctxBadge.textContent = ctxVal >= 1000000
+        ? (Math.round((ctxVal / 1000000) * 10) / 10) + 'M'
+        : (ctxVal >= 1024 && ctxVal % 1024 === 0 && ctxVal <= 524288 ? (ctxVal / 1024) + 'K' : fmtK(ctxVal));
+      tags.append(ctxBadge);
+    }
+    if (row.reasoning === true) {
+      const reasoningBadge = document.createElement('span');
+      reasoningBadge.className = 'tag tag--cap';
+      reasoningBadge.textContent = '思考';
+      tags.append(reasoningBadge);
+    }
+    if (row.vision === true) {
+      const visionBadge = document.createElement('span');
+      visionBadge.className = 'tag tag--cap';
+      visionBadge.textContent = '视觉';
+      tags.append(visionBadge);
     }
     const facts = document.createElement('span');
     facts.className = 'onboard__model-facts';
@@ -1230,7 +1419,9 @@ function renderOnboardModels(rows) {
     if (Number(row.contextWindow) > 0) parts.push('上下文 ' + fmtK(row.contextWindow));
     if (Number(row.maxOutputTokens) > 0) parts.push('输出 ' + fmtK(row.maxOutputTokens));
     facts.textContent = parts.join(' · ');
-    body.append(head, facts);
+    body.append(head);
+    if (tags.children && tags.children.length) body.append(tags);
+    if (facts.textContent) body.append(facts);
     if (row.description) {
       const description = document.createElement('span');
       description.className = 'onboard__model-facts';
@@ -1429,10 +1620,10 @@ function refreshOnboardSaveState({ selected = null } = {}) {
     }));
   }
   dom.onboardSave.disabled = !ready || busy || !rows.length || !chosen.length || blocking.length > 0;
-  setText(dom.onboardSave, draft.saving ? '正在保存…' : '保存');
+  setText(dom.onboardSave, draft.saving ? '正在保存…' : '保存并导入 Kimi Work');
   setText(dom.onboardDraft, rows.length
-    ? (chosen.length ? '将保存 ' + fmtCount(chosen.length) + ' 个模型' : '尚未勾选模型')
-    : '先读取模型，再勾选要接入的模型');
+    ? (chosen.length ? '将保存并导入 ' + fmtCount(chosen.length) + ' 个模型' : '尚未勾选模型')
+    : '可点击「连接并加载模型」，或在下方直接输入自定义模型 ID');
 }
 
 function renderOnboard() {
@@ -1442,24 +1633,61 @@ function renderOnboard() {
   /* 端点在输入过程中可能被改过：目录只对读它时的那个地址与预设成立。这里在
      每次渲染前对齐一次，旧目录不会随新地址继续显示。 */
   syncOnboardEndpoint();
+  const values = onboardConnectionValues();
+  const selectedPreset = values.providerPresetId ? providerPreset(values.providerPresetId) : null;
   const rows = onboardModelRows();
   const visibleRows = filteredOnboardModels();
   const selected = selectedOnboardModels();
   const ready = configReady(data);
   const busy = draft.busy || draft.saving;
-  setHidden(dom.onboardCatalogue, rows.length === 0);
+  const showCatalogue = rows.length > 0 || Boolean(values.providerPresetId) || Boolean(values.baseURL);
+  setHidden(dom.onboardCatalogue, !showCatalogue);
+  const catalogueTools = $('ob-catalogue-tools');
+  const batchBar = $('ob-batch');
+  if (catalogueTools) setHidden(catalogueTools, rows.length === 0);
+  if (batchBar) setHidden(batchBar, rows.length === 0);
   if (rows.length) {
     setText(dom.onboardCatalogueCount, '已勾选 ' + fmtCount(selected.length) + ' / ' + fmtCount(rows.length)
       + (draft.query ? '；当前显示 ' + fmtCount(visibleRows.length) : ''));
+  } else if (showCatalogue) {
+    setText(dom.onboardCatalogueCount, '尚未加载目录 · 可直接手动添加自定义模型 ID');
   }
   renderOnboardModels(visibleRows);
   setHidden(dom.onboardModelsEmpty, !rows.length || visibleRows.length > 0);
+  if (dom.onboardSelectFeatured) {
+    const featuredCount = rows.filter((row) => row && row.featured === true).length;
+    setHidden(dom.onboardSelectFeatured, featuredCount === 0);
+    dom.onboardSelectFeatured.disabled = busy;
+  }
   if (dom.onboardSelectAll) {
     const allVisible = visibleRows.length > 0 && visibleRows.every((row) => row.selected === true);
     dom.onboardSelectAll.disabled = busy || !visibleRows.length;
     dom.onboardSelectAll.setAttribute('aria-pressed', allVisible ? 'true' : 'false');
     setText(dom.onboardSelectAll, allVisible ? '取消全选当前结果' : '全选当前结果');
   }
+  if (dom.onboardCustomModelId) dom.onboardCustomModelId.disabled = busy;
+  if (dom.onboardCustomModelAdd) dom.onboardCustomModelAdd.disabled = busy;
+  if (dom.onboardGatewayHint) {
+    const needsGw = Boolean(selectedPreset && selectedPreset.requiresGateway === true);
+    setHidden(dom.onboardGatewayHint, !needsGw);
+    if (needsGw) setText(dom.onboardGatewayHint, '该服务商依赖网关注入会话标识，请保持在「本机网关」模式使用。');
+  }
+  const localPreset = typeof presetSupportsOptionalApiKey === 'function' && presetSupportsOptionalApiKey(selectedPreset);
+  const optionalKey = typeof allowsOptionalApiKey === 'function' && allowsOptionalApiKey(selectedPreset, values.baseURL);
+  if (dom.onboardKeyLabel) {
+    setText(dom.onboardKeyLabel, optionalKey ? 'API Key（本机服务可留空）' : '第二步：填写 API Key');
+  }
+  if (dom.onboardKey) {
+    dom.onboardKey.placeholder = optionalKey ? '可留空（本机免密服务）' : '';
+  }
+  if (dom.onboardKeyHint) {
+    if (optionalKey) {
+      setText(dom.onboardKeyHint, '本机服务可留空 API Key，直接点击「连接并加载模型」即可。');
+    } else if (localPreset) {
+      setText(dom.onboardKeyHint, '当前地址不是本机回环地址，必须填写 API Key；只写入本机系统凭据存储。');
+    }
+  }
+  if (typeof renderOnboardPresetChips === 'function') renderOnboardPresetChips();
   const protocol = onboardProtocol();
   const activeMode = draft.upstreamProtocol === 'anthropic' ? 'anthropic' : (draft.protocolMode || protocol || 'auto');
   const protocolButtons = dom.onboardProtocolGroup?.querySelectorAll
@@ -1472,18 +1700,18 @@ function renderOnboard() {
   if (dom.onboardProtocolHint) {
     const target = savedOnboardTarget();
     const savedProtocols = protocolList(target && target.protocols);
-    const presetProtocols = protocolList(providerPreset(dom.onboardPreset?.value || '')?.protocols);
+    const presetProtocols = protocolList(selectedPreset?.protocols);
     setText(dom.onboardProtocolHint, draft.upstreamProtocol === 'anthropic'
       ? '本次导入使用 Anthropic Messages 上游格式（连接协议：' + protocolLabel(protocol || 'chat') + '）。'
       : protocol
         ? '本次导入使用 ' + protocolLabel(protocol) + '。'
         : activeMode === 'auto'
-          ? '已选自动识别；点「测试连接并拉取模型」会自动检测真实接口协议。'
+          ? '已选自动识别；点「连接并加载模型」会自动检测真实接口协议。'
           : savedProtocols.length > 1
             ? '已保存的连接同时允许 ' + savedProtocols.map(protocolLabel).join(' 与 ') + '；请选择一种后保存。'
             : presetProtocols.length > 1
-              ? '该预设同时提供 ' + presetProtocols.map(protocolLabel).join(' 与 ') + '；请选择一种或点测活自动识别。'
-              : '请选择接口协议，或选「自动识别」后点击测试连接。');
+              ? '该预设同时提供 ' + presetProtocols.map(protocolLabel).join(' 与 ') + '；请选择一种或点「连接并加载模型」自动识别。'
+              : '请选择接口协议，或选「自动识别」后点击「连接并加载模型」。');
   }
   renderProbeNote(dom.onboardProbeResult, draft.probeResult || null);
   if (dom.onboardBatchContext) dom.onboardBatchContext.disabled = busy || !selected.length;
@@ -1500,7 +1728,7 @@ function renderOnboard() {
   }
   if (dom.onboardDiscover) {
     dom.onboardDiscover.disabled = !ready || busy;
-    setText(dom.onboardDiscover, draft.busy ? '正在测试连接…' : '测试连接并拉取模型');
+    setText(dom.onboardDiscover, draft.busy ? '正在连接并加载…' : '连接并加载模型');
   }
   if (dom.onboardRecommended) {
     const presetId = dom.onboardPreset?.value || '';
@@ -1528,8 +1756,8 @@ function renderOnboardOverview(data = state.data) {
 }
 
 
-/* 四步进度只表达“已经真的发生了什么”，不根据按钮是否被点过来推进：
-   连接已保存、目录已读回、应用已排队、原生目录已核对。 */
+/* 进度条只表达“已经真的发生了什么”，不根据按钮是否被点过来推进：
+   服务商已保存、目录已读回、应用已排队（保留兼容字段）、原生目录已核对。 */
 function renderOnboardSteps(data, { selected, rows }) {
   const saved = savedOnboardTarget();
   const applied = !connectionsChanged(data);
@@ -1569,6 +1797,7 @@ function openOnboardWizard() {
     state.onboard.discovery = null;
     state.onboard.discoveryFor = null;
     state.onboard.query = '';
+    state.onboard.presetQuery = '';
     state.onboard.saveErrors = [];
     state.onboard.probeResult = null;
     state.onboard.protocol = null;
@@ -1580,7 +1809,14 @@ function openOnboardWizard() {
     dom.onboardPreset.value = '';
     if (dom.onboardPreset.dataset) dom.onboardPreset.dataset.presetId = '';
   }
-  if (dom.onboardKey) dom.onboardKey.value = '';
+  if (dom.onboardPresetQuery) dom.onboardPresetQuery.value = '';
+  if (dom.onboardCustomModelId) dom.onboardCustomModelId.value = '';
+  if (dom.onboardGatewayHint) dom.onboardGatewayHint.hidden = true;
+  if (dom.onboardKey) {
+    dom.onboardKey.value = '';
+    dom.onboardKey.placeholder = '';
+  }
+  if (dom.onboardKeyLabel && typeof setText === 'function') setText(dom.onboardKeyLabel, '第二步：填写 API Key');
   if (dom.onboardBase) dom.onboardBase.value = '';
   if (dom.onboardName) dom.onboardName.value = '';
   if (dom.onboardId) dom.onboardId.value = '';
@@ -1590,7 +1826,7 @@ function openOnboardWizard() {
     setText(dom.onboardKeyHint, '只写入本机系统凭据存储；填写新服务商的 API Key。');
   }
   if (dom.onboardDiscoverState && typeof setText === 'function') {
-    setText(dom.onboardDiscoverState, '点击测试连接即可验证 Key、自动识别接口协议并拉取可用模型列表。');
+    setText(dom.onboardDiscoverState, '选好服务商后点击「连接并加载模型」，也可直接在下方手动添加自定义模型 ID。');
   }
   if (dom.onboardErrors && typeof setHidden === 'function') setHidden(dom.onboardErrors, true);
   if (dom.onboardSaveErrors && typeof renderErrorList === 'function') renderErrorList(dom.onboardSaveErrors, []);
@@ -1610,7 +1846,10 @@ function probeBody(values, saved, { protocolMode = 'auto', model = '' } = {}) {
 
   const sameEndpoint = Boolean(saved && saved.baseURL === base.value);
   const typedKey = String(values.apiKey || '').trim();
-  if (!typedKey && !sameEndpoint) {
+  const preset = typeof providerPreset === 'function' ? providerPreset(values.providerPresetId) : null;
+  const optionalKey = typeof allowsOptionalApiKey === 'function'
+    && allowsOptionalApiKey(preset || (values.optionalApiKey ? { optionalApiKey: true } : null), base.value);
+  if (!typedKey && !sameEndpoint && !optionalKey) {
     return { error: '请先填写 API Key；测试连接只使用本次填写的密钥，不会复用其它连接的凭据。' };
   }
   const chosenProtocol = ['chat', 'responses', 'anthropic'].includes(protocolMode) ? protocolMode : 'auto';
@@ -1629,7 +1868,32 @@ function probeBody(values, saved, { protocolMode = 'auto', model = '' } = {}) {
 function enrichProbeCatalogRow(row, presetModels, presetId, connection, upstreamProtocol) {
   const upstreamId = row && (row.id || row.upstreamModelId);
   const presetMatch = presetModels.get(upstreamId);
-  const merged = mergeOnboardPresetMetadata(row, presetMatch);
+  const normalized = { ...(row && typeof row === 'object' ? row : {}) };
+  if (!(Number(normalized.contextWindow) > 0) && Number(normalized.limit?.context) > 0) {
+    normalized.contextWindow = Number(normalized.limit.context);
+  }
+  if (!(Number(normalized.maxOutputTokens) > 0) && Number(normalized.limit?.output) > 0) {
+    normalized.maxOutputTokens = Number(normalized.limit.output);
+  }
+  const rawModalities = Array.isArray(normalized.inputModalities)
+    ? normalized.inputModalities
+    : (Array.isArray(normalized.modalities?.input) ? normalized.modalities.input : (Array.isArray(normalized.modalities) ? normalized.modalities : null));
+  if (rawModalities) {
+    const cleanModalities = [];
+    for (const entry of rawModalities) {
+      const token = String(entry || '').trim().toLowerCase();
+      if (!token) continue;
+      if (token === 'image' || token === 'vision' || token.startsWith('image/')) {
+        if (!cleanModalities.includes('image')) cleanModalities.push('image');
+      } else if (token === 'text' || token.startsWith('text/')) {
+        if (!cleanModalities.includes('text')) cleanModalities.push('text');
+      } else if (!cleanModalities.includes(token)) {
+        cleanModalities.push(token);
+      }
+    }
+    if (cleanModalities.length) normalized.inputModalities = cleanModalities;
+  }
+  const merged = mergeOnboardPresetMetadata(normalized, presetMatch);
   const inferred = inferModelDefaults(upstreamId, presetId);
   if (!(Number(merged.contextWindow) > 0)) merged.contextWindow = inferred.contextWindow;
   if (!(Number(merged.maxOutputTokens) > 0) && inferred.maxOutputTokens) merged.maxOutputTokens = inferred.maxOutputTokens;
@@ -1640,7 +1904,11 @@ function enrichProbeCatalogRow(row, presetModels, presetId, connection, upstream
     merged.reasoningEfforts = inferred.reasoningEfforts;
   }
   if (!merged.name && inferred.name) merged.name = inferred.name;
+  if (normalized.featured === true || presetMatch?.featured === true) merged.featured = true;
+  if (normalized.manualAdded === true) merged.manualAdded = true;
   const built = onboardRowFrom(merged, { connection });
+  if (merged.featured === true) built.featured = true;
+  if (merged.manualAdded === true) built.manualAdded = true;
   if (upstreamProtocol === 'anthropic') built.upstreamProtocol = 'anthropic';
   return built;
 }
@@ -1750,9 +2018,36 @@ async function discoverOnboardModels() {
     }
     const catalogModels = Array.isArray(res?.catalog?.models) ? res.catalog.models : [];
     const effectiveUpstream = isAnthropic ? 'anthropic' : '';
+    const presetList = presetOnboardModels(values.providerPresetId);
+    const presetModels = new Map(presetList.map((row) => [row.upstreamModelId, row]));
+    const applyFallbackPresetModels = () => {
+      if (!presetList.length) return false;
+      const preset = providerPreset(values.providerPresetId);
+      if (!state.onboard.protocol) {
+        const presetProtos = protocolList(preset && preset.protocols);
+        const chosen = isAnthropic ? (presetProtos[0] || 'chat') : (presetProtos[0] || 'chat');
+        state.onboard.protocol = chosen;
+        state.onboard.protocolMode = isAnthropic ? 'anthropic' : chosen;
+        state.onboard.protocolTouched = true;
+        syncOnboardProtocolToDraft(chosen);
+      }
+      state.onboard.discoveryFor = key;
+      state.onboard.discovery = {
+        checkedAt: null,
+        fallback: true,
+        modelCount: presetList.length,
+        models: preserveOnboardModelNames(
+          presetList.map((row) => enrichProbeCatalogRow({
+            ...row,
+            metadataSource: presetMetadataSource(row),
+          }, presetModels, values.providerPresetId, sameEndpoint ? saved : null, effectiveUpstream)),
+          sameEndpoint ? state.data?.models : [],
+          values.id,
+        ),
+      };
+      return true;
+    };
     if (catalogModels.length) {
-      const presetModels = new Map(presetOnboardModels(values.providerPresetId)
-        .map((row) => [row.upstreamModelId, row]));
       state.onboard.discoveryFor = key;
       state.onboard.discovery = {
         checkedAt: new Date().toISOString(),
@@ -1765,6 +2060,13 @@ async function discoverOnboardModels() {
       };
     }
     if (!res || !res.ok) {
+      const authBlocked = typeof isProbeAuthError === 'function' && isProbeAuthError(res);
+      if (!authBlocked && applyFallbackPresetModels()) {
+        const fallbackMsg = '未能读取上游目录，已载入该服务商常用模型，也可直接手动输入自定义模型 ID。';
+        if (dom.onboardDiscoverState) setText(dom.onboardDiscoverState, fallbackMsg);
+        showToast(fallbackMsg, 'warn');
+        return res;
+      }
       const msg = (res && (res.message || upstreamReasonText(res.reason))) || '连接测试未通过，请检查地址与 API Key。';
       if (dom.onboardDiscoverState) setText(dom.onboardDiscoverState, msg);
       showToast(msg, 'error');
@@ -1772,12 +2074,16 @@ async function discoverOnboardModels() {
     }
     if (catalogModels.length) {
       if (dom.onboardDiscoverState) {
-        setText(dom.onboardDiscoverState, '已拉取 ' + fmtCount(catalogModels.length) + ' 个模型；勾选要启用的模型后点「保存」即可。');
+        setText(dom.onboardDiscoverState, '已拉取 ' + fmtCount(catalogModels.length) + ' 个模型；勾选要启用的模型后点「保存并导入 Kimi Work」即可。');
       }
       showToast((res.message || '连接测试通过') + '，拉取到 ' + fmtCount(catalogModels.length) + ' 个模型。', 'ok');
+    } else if (applyFallbackPresetModels()) {
+      const fallbackMsg = '未能读取上游目录，已载入该服务商常用模型，也可直接手动输入自定义模型 ID。';
+      if (dom.onboardDiscoverState) setText(dom.onboardDiscoverState, fallbackMsg);
+      showToast(fallbackMsg, 'ok');
     } else {
       if (dom.onboardDiscoverState) {
-        setText(dom.onboardDiscoverState, '连接测试通过，但该服务商未返回模型列表；可使用「内置推荐模型」或保存后手动添加模型。');
+        setText(dom.onboardDiscoverState, '连接测试通过，但该服务商未返回模型列表；可直接在下方手动输入自定义模型 ID。');
       }
       showToast(res.message || '连接测试通过。', 'ok');
     }
@@ -1786,6 +2092,39 @@ async function discoverOnboardModels() {
     if (state.onboard.seq !== token) return null;
     const msg = upstreamReasonText(error.code) || error.message || '连接测试失败。';
     state.onboard.probeResult = { ok: false, message: msg, detail: error.detail || '' };
+    const presetList = presetOnboardModels(values.providerPresetId);
+    if (presetList.length) {
+      const preset = providerPreset(values.providerPresetId);
+      const isAnthropic = values.protocolMode === 'anthropic' || isAnthropicPreset(preset);
+      const effectiveUpstream = isAnthropic ? 'anthropic' : '';
+      if (!state.onboard.protocol) {
+        const presetProtos = protocolList(preset && preset.protocols);
+        const chosen = presetProtos[0] || 'chat';
+        state.onboard.protocol = chosen;
+        state.onboard.protocolMode = isAnthropic ? 'anthropic' : chosen;
+        state.onboard.protocolTouched = true;
+        syncOnboardProtocolToDraft(chosen);
+      }
+      const presetModels = new Map(presetList.map((row) => [row.upstreamModelId, row]));
+      state.onboard.discoveryFor = key;
+      state.onboard.discovery = {
+        checkedAt: null,
+        fallback: true,
+        modelCount: presetList.length,
+        models: preserveOnboardModelNames(
+          presetList.map((row) => enrichProbeCatalogRow({
+            ...row,
+            metadataSource: presetMetadataSource(row),
+          }, presetModels, values.providerPresetId, sameEndpoint ? saved : null, effectiveUpstream)),
+          sameEndpoint ? state.data?.models : [],
+          values.id,
+        ),
+      };
+      const fallbackMsg = '未能读取上游目录，已载入该服务商常用模型，也可直接手动输入自定义模型 ID。';
+      if (dom.onboardDiscoverState) setText(dom.onboardDiscoverState, fallbackMsg);
+      showToast(fallbackMsg, 'warn');
+      return null;
+    }
     if (dom.onboardDiscoverState) setText(dom.onboardDiscoverState, msg);
     showToast(msg, 'error');
     return null;
@@ -1825,6 +2164,13 @@ function useRecommendedOnboardModels() {
    协议只发送向导里明确选中的唯一值；没有选择时由校验拦下，不发默认值。 */
 function onboardConnectionPayload(values, saved) {
   const protocol = values.protocol;
+  let apiKey = String(values.apiKey || '').trim();
+  const preset = typeof providerPreset === 'function' ? providerPreset(values.providerPresetId) : null;
+  if (!apiKey && !(saved && saved.apiKeySet)
+    && typeof allowsOptionalApiKey === 'function'
+    && allowsOptionalApiKey(preset || (values.optionalApiKey ? { optionalApiKey: true } : null), values.baseURL)) {
+    apiKey = 'local';
+  }
   return {
     id: values.id,
     name: values.name,
@@ -1832,7 +2178,7 @@ function onboardConnectionPayload(values, saved) {
     baseURL: values.baseURL,
     ...(saved && saved.apiKeyEnv ? { apiKeyEnv: saved.apiKeyEnv } : {}),
     ...(protocol === 'chat' || protocol === 'responses' ? { protocols: [protocol] } : {}),
-    ...(values.apiKey.trim() ? { apiKey: values.apiKey.trim() } : {}),
+    ...(apiKey ? { apiKey } : {}),
   };
 }
 
@@ -1955,6 +2301,10 @@ function applyOnboardPreset(presetId) {
     state.onboard.upstreamProtocol = '';
     if (!state.onboard.protocol) state.onboard.protocolMode = 'auto';
     if (dom.onboardAdvancedFields) dom.onboardAdvancedFields.open = true;
+    if (dom.onboardGatewayHint) dom.onboardGatewayHint.hidden = true;
+    if (dom.onboardKeyLabel) setText(dom.onboardKeyLabel, '第二步：填写 API Key');
+    if (dom.onboardKey) dom.onboardKey.placeholder = '';
+    if (dom.onboardKeyHint) setText(dom.onboardKeyHint, '只写入本机系统凭据存储；未改地址的已保存连接可留空。');
     if (dom.onboardPresetHint) setText(dom.onboardPresetHint, '已选自定义兼容接口；请在下方展开区填写 API 基础地址与名称。');
     renderOnboard();
     return;
@@ -1988,17 +2338,37 @@ function applyOnboardPreset(presetId) {
     dom.onboardName.value = nextName;
   }
   if (dom.onboardAdvancedFields) dom.onboardAdvancedFields.open = false;
+  if (dom.onboardGatewayHint) {
+    const needsGw = preset.requiresGateway === true;
+    dom.onboardGatewayHint.hidden = !needsGw;
+    if (needsGw) setText(dom.onboardGatewayHint, '该服务商依赖网关注入会话标识，请保持在「本机网关」模式使用。');
+  }
+  const optionalKey = typeof allowsOptionalApiKey === 'function'
+    && allowsOptionalApiKey(preset, dom.onboardBase.value || preset.baseURL);
+  if (dom.onboardKeyLabel) {
+    setText(dom.onboardKeyLabel, optionalKey ? 'API Key（本机服务可留空）' : '第二步：填写 API Key');
+  }
+  if (dom.onboardKey) {
+    dom.onboardKey.placeholder = optionalKey ? '可留空（本机免密服务）' : '';
+  }
+  if (dom.onboardKeyHint) {
+    setText(dom.onboardKeyHint, optionalKey
+      ? '本机服务可留空 API Key，直接点击「连接并加载模型」即可。'
+      : '只写入本机系统凭据存储；未改地址的已保存连接可留空。');
+  }
   if (dom.onboardPresetHint) setText(dom.onboardPresetHint, preset.name
-    ? '已自动填入「' + preset.name + '」的接口地址与连接标识；填写 API Key 后点击测试连接即可。'
-    : '已自动填入服务商地址；填写 API Key 后点击测试连接即可。');
+    ? (optionalKey
+      ? '已自动填入「' + preset.name + '」本机地址；可直接点击「连接并加载模型」。'
+      : '已自动填入「' + preset.name + '」的接口地址与连接标识；填写 API Key 后点击「连接并加载模型」即可。')
+    : '已自动填入服务商地址；填写 API Key 后点击「连接并加载模型」即可。');
   syncOnboardProtocolToDraft(state.onboard.protocol);
   renderOnboard();
 }
 
 const PRESET_GROUP_ORDER = ['国内常用', '海外主流', '聚合与本地'];
-const AGGREGATOR_OR_LOCAL_PATTERN = /openrouter|ollama|lmstudio|vllm|local|oneapi|newapi|gateway|proxy|litellm|magpie|siliconflow/i;
-const DOMESTIC_PATTERN = /deepseek|dashscope|qwen|zhipu|glm|minimax|moonshot|kimi|volcengine|doubao|ark|baichuan|stepfun|hunyuan|yi/i;
-const GLOBAL_PATTERN = /openai|anthropic|claude|gemini|google|xai|grok|mistral|cohere|groq|together|fireworks|perplexity/i;
+const AGGREGATOR_OR_LOCAL_PATTERN = /openrouter|opencode-|opendesign|ollama|lmstudio|vllm|local|oneapi|newapi|gateway|proxy|litellm|magpie|siliconflow/i;
+const DOMESTIC_PATTERN = /deepseek|dashscope|qwen|zhipu|glm|minimax-cn|minimax|moonshot|kimi|volcengine|doubao|ark|baichuan|stepfun|hunyuan|tencent|baidu|xiaomi-mimo|modelscope|yi/i;
+const GLOBAL_PATTERN = /openai|anthropic|claude|gemini|google|xai|grok|mistral|cohere|groq|together|fireworks|deepinfra|perplexity|minimax-global/i;
 
 function providerPresetGroup(preset) {
   if (!preset || typeof preset !== 'object') return '聚合与本地';
@@ -2006,10 +2376,13 @@ function providerPresetGroup(preset) {
   if (rawGroup === 'cn' || rawGroup === 'domestic' || rawGroup === '国内常用') return '国内常用';
   if (rawGroup === 'global' || rawGroup === 'international' || rawGroup === '海外主流') return '海外主流';
   if (rawGroup === 'aggregator' || rawGroup === 'local' || rawGroup === '聚合与本地') return '聚合与本地';
+  if (preset.region === 'local' || preset.kind === 'local') return '聚合与本地';
   const id = String(preset.id || '');
-  if (/openrouter|ollama|lmstudio|vllm|local|oneapi|newapi|gateway|proxy|litellm|magpie/i.test(id)) return '聚合与本地';
+  if (/openrouter|opencode-|opendesign|ollama|lmstudio|vllm|local|oneapi|newapi|gateway|proxy|litellm|magpie/i.test(id)) return '聚合与本地';
   if (preset.region === 'cn') return '国内常用';
   if (preset.region === 'global') return '海外主流';
+  if (/minimax-global|groq|mistral|together|fireworks|deepinfra/i.test(id)) return '海外主流';
+  if (/minimax-cn|stepfun-|xiaomi-mimo|tencent-|baidu-|modelscope/i.test(id)) return '国内常用';
   if (DOMESTIC_PATTERN.test(id)) return '国内常用';
   if (GLOBAL_PATTERN.test(id)) return '海外主流';
   if (AGGREGATOR_OR_LOCAL_PATTERN.test(id)) return '聚合与本地';
@@ -2017,16 +2390,68 @@ function providerPresetGroup(preset) {
 }
 
 function providerPresetLabel(preset) {
-  const region = preset.region === 'cn' ? '国内' : preset.region === 'global' ? '海外' : '';
+  const region = preset.region === 'cn' ? '国内' : preset.region === 'global' ? '海外' : (preset.region === 'local' || preset.kind === 'local' ? '本机' : '');
   const plan = preset.kind === 'coding' ? 'Coding Plan' : '';
   return [preset.name || preset.familyName || preset.id, region, plan]
     .filter((value, index, list) => value && list.indexOf(value) === index).join(' · ');
 }
 
-function providerPresetGroups() {
+const PRESET_SEARCH_ALIASES = [
+  ['阶跃', ['stepfun']],
+  ['混元', ['tencent', 'hunyuan', 'tokenhub']],
+  ['腾讯', ['tencent', 'hunyuan', 'tokenhub']],
+  ['千问', ['dashscope', 'qwen', 'bailian', 'aliyun']],
+  ['通义', ['dashscope', 'qwen', 'bailian', 'aliyun']],
+  ['阿里', ['dashscope', 'qwen', 'bailian', 'aliyun']],
+  ['智谱', ['zhipu', 'glm', 'bigmodel']],
+  ['豆包', ['volcengine', 'doubao', 'ark']],
+  ['火山', ['volcengine', 'doubao', 'ark']],
+  ['百度', ['baidu', 'qianfan', 'ernie']],
+  ['文心', ['baidu', 'qianfan', 'ernie']],
+  ['小米', ['xiaomi', 'mimo']],
+  ['魔搭', ['modelscope']],
+  ['硅基', ['siliconflow']],
+  ['月之暗面', ['moonshot', 'kimi']],
+  ['本机', ['ollama', 'lmstudio', 'local']],
+  ['本地', ['ollama', 'lmstudio', 'local']],
+];
+
+function presetMatchesFilter(preset, query) {
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return true;
+  const haystack = [
+    preset.id, preset.name, preset.familyName, preset.notes, preset.baseURL, preset.region, preset.kind,
+  ].filter(Boolean).join(' ').toLowerCase();
+  if (haystack.includes(q)) return true;
+  for (const [alias, targets] of PRESET_SEARCH_ALIASES) {
+    if (q.includes(alias) || alias.includes(q)) {
+      if (targets.some((token) => haystack.includes(token))) return true;
+    }
+  }
+  return false;
+}
+
+const ONBOARD_QUICK_CHIPS = [
+  { label: 'OpenCode Go', ids: ['opencode-go'] },
+  { label: 'OpenCode Zen', ids: ['opencode-zen'] },
+  { label: 'OpenDesign Cloud', ids: ['opendesign'] },
+  { label: 'DeepSeek', ids: ['deepseek'] },
+  { label: 'Kimi Code', ids: ['kimi-code-cn', 'kimi-code-global', 'moonshot-cn'] },
+  { label: '智谱 GLM', ids: ['zhipu-coding-cn-chat', 'zhipu-api-cn'] },
+  { label: '千问', ids: ['qwen-coding', 'qwen-api'] },
+  { label: 'MiniMax', ids: ['minimax-cn'] },
+  { label: 'OpenAI', ids: ['openai'] },
+  { label: 'Anthropic', ids: ['anthropic'] },
+  { label: 'OpenRouter', ids: ['openrouter'] },
+  { label: 'Ollama 本机', ids: ['ollama'] },
+];
+
+function providerPresetGroups(filter = '') {
   const buckets = new Map(PRESET_GROUP_ORDER.map((label) => [label, []]));
+  const query = String(filter || '').trim();
   for (const preset of providerPresets()) {
     if (!preset || !preset.id) continue;
+    if (query && typeof presetMatchesFilter === 'function' && !presetMatchesFilter(preset, query)) continue;
     const group = providerPresetGroup(preset);
     if (!buckets.has(group)) buckets.set(group, []);
     buckets.get(group).push({ value: preset.id, label: providerPresetLabel(preset) });
@@ -2039,9 +2464,9 @@ function providerPresetGroups() {
   return groups;
 }
 
-function syncGroupedPresetOptions(select, current) {
+function syncGroupedPresetOptions(select, current, { filter = '' } = {}) {
   if (!select) return;
-  const groups = providerPresetGroups();
+  const groups = providerPresetGroups(filter);
   const normalizedCurrent = current === 'custom' ? '' : (current || '');
   const signature = JSON.stringify(groups) + '#' + normalizedCurrent;
   if (select.dataset.signature === signature) {
@@ -2067,11 +2492,65 @@ function syncGroupedPresetOptions(select, current) {
   select.value = normalizedCurrent;
 }
 
+function renderOnboardPresetChips() {
+  if (!dom.onboardPresetChips || typeof document.createElement !== 'function') return;
+  const presets = providerPresets();
+  const byId = new Map(presets.filter((p) => p && p.id).map((p) => [p.id, p]));
+  const activeId = (dom.onboardPreset && dom.onboardPreset.value && dom.onboardPreset.value !== 'custom')
+    ? dom.onboardPreset.value : '';
+  const query = String(state.onboard?.presetQuery || '').trim();
+  const chips = [];
+  if (query) {
+    const matched = presets.filter((p) => p && p.id && presetMatchesFilter(p, query));
+    for (const preset of matched.slice(0, 12)) {
+      chips.push({ id: preset.id, label: preset.name || preset.id });
+    }
+    if (dom.onboardPresetFilterHint) {
+      setHidden(dom.onboardPresetFilterHint, false);
+      setText(dom.onboardPresetFilterHint, matched.length
+        ? '匹配到 ' + fmtCount(matched.length) + ' 个服务商，点击芯片或下方列表即可选用。'
+        : '未找到匹配的预设服务商，可点击「自定义服务商」手动填写接口地址。');
+    }
+  } else {
+    if (dom.onboardPresetFilterHint) setHidden(dom.onboardPresetFilterHint, true);
+    const seen = new Set();
+    for (const item of ONBOARD_QUICK_CHIPS) {
+      const found = item.ids.map((id) => byId.get(id)).find(Boolean);
+      if (found && !seen.has(found.id)) {
+        seen.add(found.id);
+        chips.push({ id: found.id, label: item.label });
+      }
+    }
+  }
+  chips.push({ id: '', label: '自定义服务商', custom: true });
+  const signature = JSON.stringify([chips, activeId]);
+  if (dom.onboardPresetChips.dataset && dom.onboardPresetChips.dataset.signature === signature) return;
+  if (dom.onboardPresetChips.dataset) dom.onboardPresetChips.dataset.signature = signature;
+  dom.onboardPresetChips.replaceChildren(...chips.map((item) => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    const active = item.id === activeId;
+    button.className = 'provider-chip' + (item.custom ? ' provider-chip--custom' : '') + (active ? ' is-active' : '');
+    button.dataset.onboardPresetChip = item.id;
+    button.setAttribute('aria-pressed', active ? 'true' : 'false');
+    button.textContent = item.label;
+    return button;
+  }));
+}
+
+function setOnboardPresetQuery(query) {
+  if (!state.onboard) return;
+  state.onboard.presetQuery = String(query || '');
+  fillOnboardPresets();
+}
+
 function fillOnboardPresets() {
   if (!dom.onboardPreset) return;
   const presets = providerPresets();
   const current = dom.onboardPreset.value || '';
-  syncGroupedPresetOptions(dom.onboardPreset, current);
+  const filter = String(state.onboard?.presetQuery || '').trim();
+  syncGroupedPresetOptions(dom.onboardPreset, current, { filter });
+  if (typeof renderOnboardPresetChips === 'function') renderOnboardPresetChips();
   if (dom.onboardPresetHint) {
     setText(dom.onboardPresetHint, presets.length
       ? '共 ' + fmtCount(presets.length) + ' 个常用服务商；选好后自动填地址与标识，也可选择自定义兼容接口。'
@@ -2645,19 +3124,27 @@ function renderConnectionEditor({ force = false } = {}) {
   }
   if (dom.cePresetHint) {
     const preset = providerPreset(draft.providerPresetId);
+    const gwHint = preset?.requiresGateway === true ? ' · 该服务商依赖网关注入会话标识，请保持在「本机网关」模式使用' : '';
     setText(dom.cePresetHint, preset
       ? '已自动匹配「' + (preset.name || preset.id) + '」地址'
-        + (preset.notes ? ' · ' + preset.notes : '')
+        + (preset.notes ? ' · ' + preset.notes : '') + gwHint
       : '选择服务商会自动填充接口地址与默认标识；自定义地址请展开下方高级选项。');
   }
+  const cePresetObj = providerPreset(draft.providerPresetId);
+  const ceLocalPreset = typeof presetSupportsOptionalApiKey === 'function' && presetSupportsOptionalApiKey(cePresetObj);
+  const ceOptionalKey = typeof allowsOptionalApiKey === 'function' && allowsOptionalApiKey(cePresetObj, draft.baseURL);
   if (dom.ceKeyHint) {
     setText(dom.ceKeyHint, editing.originalId
       ? '已保存的 Key 不会显示。未改地址时留空表示保持现有值。'
-      : '新连接必须填写 API Key；只写入本机私有凭据文件，不回显。');
+      : ceOptionalKey
+        ? '本机服务可留空 API Key；若本机开启了鉴权也可填写。'
+        : ceLocalPreset
+          ? '当前地址不是本机回环地址，必须填写 API Key；只写入本机私有凭据文件，不回显。'
+          : '新连接必须填写 API Key；只写入本机私有凭据文件，不回显。');
   }
   if (dom.ceKey) {
     if (force || (!editing.keyEdited && !isInputActive(dom.ceKey))) dom.ceKey.value = '';
-    dom.ceKey.placeholder = editing.originalId ? '留空保持现有 Key' : 'sk-…';
+    dom.ceKey.placeholder = editing.originalId ? '留空保持现有 Key' : (ceOptionalKey ? '可留空（本机免密服务）' : 'sk-…');
   }
   renderProbeNote(dom.ceProbeResult, editing.probeResult || null);
   if (dom.connEditorTest) {
@@ -2693,7 +3180,16 @@ async function saveConnections() {
   const missingKey = payload.filter((row) => !row.apiKey);
   if (missingKey.length) {
     const savedIds = new Set((connectionDraftFrom(data) || []).filter((row) => row.secretSet || row.apiKeySet).map((row) => row.id));
-    const needsKey = missingKey.filter((row) => !savedIds.has(row.id));
+    const needsKey = [];
+    for (const row of missingKey) {
+      if (savedIds.has(row.id)) continue;
+      const preset = providerPreset(row.providerPresetId);
+      if (allowsOptionalApiKey(preset, row.baseURL)) {
+        row.apiKey = 'local';
+        continue;
+      }
+      needsKey.push(row);
+    }
     if (needsKey.length) {
       setConnErrors(['连接「' + needsKey.map((row) => row.name || row.id).join('、')
         + '」还没有 API Key。新连接必须填写，已保存的连接可以留空保留原值。']);
@@ -2907,6 +3403,18 @@ function buildConnectionPickerListItems(cp, savedUpstreamSet) {
     idSpan.className = 'mono conn-picker__item-id';
     idSpan.textContent = uid;
     head.append(idSpan);
+    if (row.featured === true) {
+      const fTag = document.createElement('span');
+      fTag.className = 'tag tag--featured';
+      fTag.textContent = '推荐';
+      head.append(fTag);
+    }
+    if (row.manualAdded === true) {
+      const mTag = document.createElement('span');
+      mTag.className = 'tag tag--manual';
+      mTag.textContent = '手动添加';
+      head.append(mTag);
+    }
     if (savedUpstreamSet.has(uid)) {
       const tag = document.createElement('span');
       tag.className = 'tag tag--saved';
@@ -2960,7 +3468,7 @@ function syncConnectionPickerDom({ selectionOnly = false } = {}) {
       cp.saving === true,
       visible.map((row) => {
         const uid = row.upstreamModelId || row.id;
-        return [uid, savedSet.has(uid), connPickerRowMeta(row)];
+        return [uid, savedSet.has(uid), Boolean(row.featured), Boolean(row.manualAdded), connPickerRowMeta(row)];
       }),
     ]);
     if (listEl && listEl.dataset && listEl.dataset.listSignature === listSignature) {
@@ -3049,6 +3557,26 @@ function buildConnectionPickerPanel(row) {
     panel.append(err);
   }
 
+  const customBar = document.createElement('div');
+  customBar.className = 'conn-picker__custom';
+  const customInput = document.createElement('input');
+  customInput.type = 'text';
+  customInput.className = 'mono conn-picker__custom-input';
+  customInput.placeholder = '输入任意模型 ID，如 gpt-6.2-sol 或自定义路由名，回车添加';
+  customInput.autocomplete = 'off';
+  customInput.spellcheck = false;
+  customInput.disabled = cp.saving === true;
+  customInput.dataset.connPickerCustomInput = row.id;
+  customInput.setAttribute('aria-label', '手动添加自定义模型 ID');
+  const customAdd = document.createElement('button');
+  customAdd.type = 'button';
+  customAdd.className = 'btn btn--outline btn--sm';
+  customAdd.disabled = cp.saving === true;
+  customAdd.dataset.connPickerCustomAdd = row.id;
+  customAdd.textContent = '添加';
+  customBar.append(customInput, customAdd);
+  panel.append(customBar);
+
   const tools = document.createElement('div');
   tools.className = 'conn-picker__tools';
   const search = document.createElement('input');
@@ -3077,7 +3605,7 @@ function buildConnectionPickerPanel(row) {
     cp.saving === true,
     visible.map((entry) => {
       const uid = entry.upstreamModelId || entry.id;
-      return [uid, savedSet.has(uid), connPickerRowMeta(entry)];
+      return [uid, savedSet.has(uid), Boolean(entry.featured), Boolean(entry.manualAdded), connPickerRowMeta(entry)];
     }),
   ]);
   list.append(...nodes);
@@ -3332,6 +3860,53 @@ function toggleConnectionPickerSelectAll() {
   syncConnectionPickerDom({ selectionOnly: true });
 }
 
+function addConnectionPickerCustomModel(connectionId, rawId) {
+  const cp = state.connPicker;
+  if (!cp || cp.connectionId !== connectionId || cp.saving) return null;
+  const uid = String(rawId || '').trim();
+  if (!uid) {
+    showToast('请输入自定义模型 ID，再点击添加。', 'error');
+    return null;
+  }
+  if (/[\r\n\x00]/.test(uid) || uid.length > 256) {
+    showToast('模型 ID 格式无效或过长。', 'error');
+    return null;
+  }
+  const connRow = findConnectionRow(connectionId);
+  const existing = (cp.models || []).find((row) => row && (row.upstreamModelId === uid || row.id === uid));
+  const selectedSet = new Set(cp.selectedIds || []);
+  selectedSet.add(uid);
+  cp.selectedIds = Array.from(selectedSet);
+  let targetRow = existing || null;
+  if (!existing) {
+    const presetId = connRow?.providerPresetId || '';
+    const presetModels = new Map(presetOnboardModels(presetId).map((entry) => [entry.upstreamModelId, entry]));
+    const isAnthropic = cp.detectedUpstreamProtocol === 'anthropic'
+      || connRow?.upstreamProtocol === 'anthropic'
+      || connectionDefaultUpstreamProtocol(connectionId) === 'anthropic'
+      || isAnthropicPreset(providerPreset(presetId));
+    targetRow = enrichProbeCatalogRow(
+      { id: uid, upstreamModelId: uid, manualAdded: true },
+      presetModels,
+      presetId,
+      connRow,
+      isAnthropic ? 'anthropic' : '',
+    );
+    targetRow.manualAdded = true;
+    if (targetRow.metadataKind !== 'preset') targetRow.metadataKind = 'manual';
+    cp.models = [targetRow, ...(cp.models || [])];
+  }
+  cp.error = '';
+  syncConnectionPickerDom();
+  const host = dom.connsList?.querySelector?.(`[data-conn-picker="${connectionId}"]`);
+  const input = host?.querySelector?.('[data-conn-picker-custom-input]');
+  if (input) input.value = '';
+  showToast(existing
+    ? '模型「' + uid + '」已在列表中，已为你勾选。'
+    : '已手动添加并勾选模型「' + uid + '」，点击「保存所选模型」生效。', 'ok');
+  return targetRow;
+}
+
 async function saveConnectionModelPicker() {
   const data = state.data;
   const cp = state.connPicker;
@@ -3432,6 +4007,8 @@ async function saveConnectionModelPicker() {
 /* ---------- exports ---------- */
 
 export {
+  addConnectionPickerCustomModel,
+  addOnboardCustomModel,
   applyConnectionEditor,
   applyConnections,
   applyOnboardBatchContext,
@@ -3466,6 +4043,8 @@ export {
   openOnboardWizard,
   protocolLabel,
   providerPreset,
+  providerPresetGroup,
+  providerPresetGroups,
   readConnectionEditor,
   reloadConnectionModelPicker,
   renderConnection,
@@ -3473,6 +4052,7 @@ export {
   renderConnections,
   renderOnboard,
   renderOnboardOverview,
+  renderOnboardPresetChips,
   requestConnectionDelete,
   resetConnPickerState,
   saveConnectionModelPicker,
@@ -3480,7 +4060,9 @@ export {
   saveOnboard,
   savedConnectionsSignature,
   savedOnboardTarget,
+  selectFeaturedOnboardModels,
   setConnectionPickerQuery,
+  setOnboardPresetQuery,
   setOnboardProtocol,
   syncGroupedPresetOptions,
   toggleConnectionModelPicker,

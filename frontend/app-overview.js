@@ -1,7 +1,7 @@
 import { applyState, configInfo, configReady, credentialAuthPending, onboardBusy, renderOnboard } from './app-connections.js';
-import { $, ACTION_LABEL, ACTION_STATE, API, DIRECT_BYPASS_WORD, DIRECT_SKIP_REASON, GUIDE_DISMISSED_STORE, INTEGRATION_MODES, POLICY_MODE_WORD, catalogModelLabel, directReasonText, displayModelId, dom, fmtCount, fmtDuration, fmtK, fmtMs, fmtTime, fmtTokens, reasonText, request, revealWorkspaceSection, setDot, setHidden, setText, showToast, state } from './app-core.js';
+import { $, ACTION_LABEL, ACTION_STAGE_LABEL, ACTION_STATE, API, DIRECT_BYPASS_WORD, DIRECT_SKIP_REASON, GUIDE_DISMISSED_STORE, INTEGRATION_MODES, POLICY_MODE_WORD, catalogModelLabel, directReasonText, displayModelId, dom, fmtCount, fmtDuration, fmtK, fmtMs, fmtTime, fmtTokens, reasonText, request, revealWorkspaceSection, setDot, setHidden, setText, showToast, state } from './app-core.js';
 import { connectionRowsOf } from './app-models.js';
-import { clearDisconnectConfirm, handleSaveFailure, loadState, runAction, setView } from './app.js';
+import { clearDisconnectConfirm, handleSaveFailure, loadProviders, loadState, runAction, setView } from './app.js';
 
 /* ---------- render: shell ---------- */
 
@@ -450,7 +450,7 @@ function overviewState(data) {
 
 /* 主动作只表达「此刻点一下能得到什么」：能打开已在运行的 Kimi 就不重启，
    没有模型就先去模型页，不能靠重启解决的事不摆重启按钮。 */
-const OVERVIEW_NAV_ACTIONS = new Set(['restart-kimi', 'open-models', 'open-connection', 'connect-kimi']);
+const OVERVIEW_NAV_ACTIONS = new Set(['restart-kimi', 'open-models', 'open-connection', 'connect-kimi', 'recover-integration']);
 
 function overviewLaunchAction(data, info) {
   if (OVERVIEW_NAV_ACTIONS.has(info.launch)) return info.launch;
@@ -469,12 +469,24 @@ function renderOverviewStatus(data) {
   setDot(dom.onboardVerdictDot, info.tone);
   setText(dom.onboardVerdictWord, info.word);
   setText(dom.onboardVerdictNote, info.note);
+  const busy = isInFlight(data?.operation);
   if (dom.handoff) {
     const operation = data?.operation;
-    const activeAction = operation && ['launch-kimi', 'open-work', 'restart-kimi', 'apply-connections', 'connect-kimi', 'prepare-native'].includes(operation.action);
+    const activeAction = operation && ['launch-kimi', 'open-work', 'restart-kimi', 'apply-connections', 'connect-kimi', 'prepare-native', 'recover-integration'].includes(operation.action);
     dom.handoff.dataset.state = (activeAction && isInFlight(operation)) || ['authorizing', 'busy', 'importing', 'syncing'].includes(info.code)
       ? 'running' : 'idle';
     dom.handoff.dataset.tone = info.tone;
+  }
+  const hasModels = Array.isArray(data?.models) && data.models.length > 0;
+  const blocked = data?.compatibility?.guards?.modelSyncWriteBlocked === true;
+  const recoverable = hasModels && !blocked && (
+    ['takeover', 'failed', 'prepare', 'repair', 'account-sync', 'restored'].includes(info.code)
+    || (info.code === 'pending' && syncNeedsImport(data))
+  );
+  if (dom.overviewWorkFoot) setHidden(dom.overviewWorkFoot, !recoverable);
+  if (dom.overviewRecoverBtn) {
+    dom.overviewRecoverBtn.disabled = busy || Boolean(state.pendingAction);
+    dom.overviewRecoverBtn.setAttribute('aria-busy', busy && data?.operation?.action === 'recover-integration' ? 'true' : 'false');
   }
   /* 旧凭据迁移只在 credentialAuthPending 时说：老引导的「重试应用连接」
      不属于新总览，永远不在主卡露出。 */
@@ -946,6 +958,7 @@ function renderOverview(data, { view } = {}) {
     renderOverviewSubagents(data);
     renderOverviewIssue(data);
     renderOverviewStatus(data);
+    if (typeof renderHotpatch === 'function') renderHotpatch(data);
     renderOverviewToday();
     renderQuickstartGuide(data);
     void refreshOverviewToday();
@@ -1100,14 +1113,23 @@ function renderCompatibility(data) {
     setDot(dot, 'neutral');
     setText(summary, '尚未检查');
     if (version) setHidden(version, true);
-    setText(note, '启动与官方版本变化时自动执行只读自检（模型目录、账号接口、存储格式）。');
+    setText(note, '启动与官方版本变化时自动执行底层目录、接口与存储能力只读自检。');
+    setHidden($('compat-check-updates'), true);
+    setHidden($('compat-copy-fingerprint'), true);
+    setHidden($('diag-compat-check-updates'), true);
+    setHidden($('diag-compat-copy-fingerprint'), true);
     return;
   }
 
   const tone = compatToneOf(compat);
   const st = compat.status || 'checking';
+  const isDegraded = st === 'degraded';
   if (bar) bar.dataset.tone = tone;
   setDot(dot, tone);
+  setHidden($('compat-check-updates'), !isDegraded);
+  setHidden($('compat-copy-fingerprint'), !isDegraded);
+  setHidden($('diag-compat-check-updates'), !isDegraded);
+  setHidden($('diag-compat-copy-fingerprint'), !isDegraded);
 
   let headline = compat.summary || '';
   if (!headline) {
@@ -1139,8 +1161,8 @@ function renderCompatibility(data) {
     const format = compat.checks?.storeFormat?.format;
     const formatHint = format === 'accounts' ? 'accounts 格式' : format === 'profiles' ? 'profiles 格式' : '待首次同步';
     noteText = compat.versionChanged && compat.previousVersion
-      ? `检测到官方 Kimi 已从 ${compat.previousVersion} 更新至 ${compat.officialVersion}，全部只读检查通过（存储：${formatHint}）。`
-      : `已验证兼容版本；模型目录、账号接口与存储格式（${formatHint}）只读检查通过。`;
+      ? `检测到官方 Kimi 已从 ${compat.previousVersion} 更新至 ${compat.officialVersion}，已通过底层目录、接口与存储能力自检（存储：${formatHint}），可正常接管。`
+      : `已通过底层目录、接口与存储能力自检（存储：${formatHint}），可正常接管。`;
   } else if (st === 'unavailable') {
     noteText = '未在本机检测到官方 Kimi 桌面版安装；本机网关可继续独立运行。';
   } else {
@@ -1150,11 +1172,17 @@ function renderCompatibility(data) {
 
   const diagDot = $('diag-compat-dot');
   setDot(diagDot, tone);
-  const verState = compat.verifiedVersion
+  const verState = compat.verifiedVersion === true
     ? '已验证兼容'
-    : st === 'new_version_ok'
-      ? '新版本 · 自检兼容'
-      : '新版本';
+    : st === 'verified'
+      ? '能力自检兼容'
+      : st === 'new_version_ok'
+        ? '新版本 · 自检兼容'
+        : compat.verifiedVersion === false
+          ? '新版本'
+          : st === 'degraded'
+            ? '兼容异常'
+            : '待检查';
   const verLabel = compat.officialVersion
     ? `${compat.officialVersion}（${verState}）`
     : '未检测到安装';
@@ -1193,6 +1221,127 @@ function renderCompatibility(data) {
   if (guards.modelSyncWriteBlocked) blocked.push('已停止模型同步写入');
   if (guards.accountSwitchWriteBlocked) blocked.push('已停止账号切换写入');
   setText($('diag-compat-guards'), blocked.length ? blocked.join('；') + '，其余功能照常运行。' : '所有功能正常，无需停止写入。');
+}
+
+function buildCompatDiagnosticFingerprint(data) {
+  const compat = data?.compatibility || {};
+  if (typeof compat.diagnosticFingerprint === 'string' && compat.diagnosticFingerprint.trim()) {
+    return compat.diagnosticFingerprint.trim();
+  }
+  const checks = compat.checks || {};
+  const guards = compat.guards || {};
+  const affected = Array.isArray(compat.affectedFeatures)
+    ? compat.affectedFeatures.map((item) => item && (item.feature || item.code || item.label)).filter(Boolean)
+    : [];
+  const payload = {
+    appVersion: data?.updates?.currentVersion || 'unknown',
+    buildId: data?.updates?.buildId || data?.service?.buildId || 'unknown',
+    platform: typeof document !== 'undefined' ? (document.documentElement?.dataset?.platform || 'unknown') : 'unknown',
+    officialVersion: compat.officialVersion || 'unknown',
+    kernelVersion: compat.kernelVersion || '',
+    kernelCommit: compat.kernelCommit || '',
+    status: compat.status || 'unknown',
+    catalog: {
+      status: checks.catalog?.status || 'unknown',
+      reason: checks.catalog?.reason || '',
+    },
+    accountApi: {
+      status: checks.accountApi?.status || 'unknown',
+      source: checks.accountApi?.source || '',
+      getUserProfile: Boolean(checks.accountApi?.getUserProfile),
+      byokSourcesList: Boolean(checks.accountApi?.byokSourcesList),
+      getByokProfile: Boolean(checks.accountApi?.getByokProfile),
+    },
+    storeFormat: {
+      status: checks.storeFormat?.status || 'unknown',
+      format: checks.storeFormat?.format || 'unknown',
+    },
+    guards: {
+      modelSyncWriteBlocked: Boolean(guards.modelSyncWriteBlocked),
+      accountSwitchWriteBlocked: Boolean(guards.accountSwitchWriteBlocked),
+    },
+    affectedFeatures: affected,
+  };
+  return JSON.stringify(payload);
+}
+
+async function copyCompatFingerprint(data = state.data) {
+  const text = buildCompatDiagnosticFingerprint(data);
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      showToast('已复制脱敏兼容指纹', 'ok');
+      return true;
+    }
+    if (typeof document !== 'undefined' && typeof document.createElement === 'function' && document.body) {
+      const area = document.createElement('textarea');
+      area.value = text;
+      area.setAttribute('readonly', 'true');
+      area.style.position = 'fixed';
+      area.style.opacity = '0';
+      document.body.append(area);
+      area.select();
+      const copied = typeof document.execCommand === 'function' && document.execCommand('copy');
+      area.remove();
+      if (copied) {
+        showToast('已复制脱敏兼容指纹', 'ok');
+        return true;
+      }
+    }
+  } catch {
+    /* 剪贴板写入被拒绝时转下方提示 */
+  }
+  showToast('无法写入系统剪贴板，请前往「设置 → 诊断排障」导出脱敏诊断日志。', 'error');
+  return false;
+}
+
+async function checkCompatUpdates() {
+  let hp = null;
+  let upd = null;
+  let hpFailed = false;
+  let updFailed = false;
+  try {
+    const res = await request(API.hotpatchCheck, { method: 'POST', body: {} });
+    hp = res?.hotpatch || res || null;
+    if (hp && state.data) {
+      state.data.hotpatch = hp;
+      renderHotpatch(state.data);
+      renderUpdates(state.data);
+    }
+  } catch {
+    hpFailed = true;
+  }
+  try {
+    const res = await request(API.updatesCheck, { method: 'POST', body: {} });
+    upd = res?.updates || null;
+    if (upd && state.data) {
+      state.data.updates = upd;
+      renderUpdates(state.data);
+    }
+  } catch {
+    updFailed = true;
+  }
+  const hpAvailVer = hotpatchAvailableVersion(hp);
+  const hpAvail = hotpatchHasAvailable(hp);
+  const updAvail = Boolean(upd?.available?.version) && upd?.state === 'available';
+  if (hpAvail) {
+    setView('maintenance');
+    revealWorkspaceSection('hotpatch-panel');
+    showToast('发现兼容热更包 ' + hpAvailVer + '，可点击「立即应用（免重装）」。', 'ok');
+    return { hotpatch: hp, updates: upd };
+  }
+  if (updAvail) {
+    setView('maintenance');
+    revealWorkspaceSection('update-panel');
+    showToast('发现新版本 ' + upd.available.version + '，请点击「下载并更新」。', 'ok');
+    return { hotpatch: hp, updates: upd };
+  }
+  if (hpFailed && updFailed) {
+    showToast('检查兼容更新失败，请检查网络或复制脱敏兼容指纹用于排查。', 'error');
+  } else {
+    showToast('当前热更包与主程序已是最新；可复制脱敏兼容指纹用于排查适配。', 'ok');
+  }
+  return { hotpatch: hp, updates: upd };
 }
 
 /* operationLog 是可选诊断：缺失或不可用时，导出仍然可用，只说明没有数量。 */
@@ -1319,9 +1468,11 @@ function computeOverviewIssue(data) {
     return {
       tone: 'bad',
       title: compat.summary || '官方 Kimi 兼容异常',
-      note: '已停止受影响功能的写入，本机网关和其他功能照常运行。请在设置页查看版本自检详情。',
-      actionLabel: '查看版本自检',
-      action: { type: 'section', view: 'maintenance', section: 'compat-diagnostics-panel' },
+      note: '已停止受影响功能的写入，本机网关和其他功能照常运行。可先检查兼容更新，或复制脱敏兼容指纹反馈排查。',
+      actionLabel: '检查兼容更新',
+      action: { type: 'compat-check-updates' },
+      secondaryActionLabel: '复制诊断指纹',
+      secondaryAction: { type: 'copy-compat-fingerprint' },
     };
   }
   const apply = applyState(data);
@@ -1387,12 +1538,21 @@ function computeOverviewIssue(data) {
   /* 直连成功用的是 ready，网关成功用的是 synced：两者都是「没有待处理
      接入问题」，不能因为码名不同就把正常的直连当成问题。 */
   if (verdict.code !== 'synced' && verdict.code !== 'ready') {
+    if (verdict.code === 'unsupported' || verdict.code === 'blocked') {
+      return {
+        tone: verdict.tone || 'warn',
+        title: verdict.word,
+        note: verdict.note,
+        actionLabel: '切换模式（网关 / 直连）',
+        action: { type: 'section', view: 'maintenance', section: 'native-panel' },
+      };
+    }
     return {
       tone: verdict.tone || 'warn',
       title: verdict.word,
       note: verdict.note,
-      actionLabel: '切换模式（网关 / 直连）',
-      action: { type: 'section', view: 'maintenance', section: 'native-panel' },
+      actionLabel: '一键恢复接入',
+      action: { type: 'action', action: 'recover-integration' },
     };
   }
   const recent = Array.isArray(data?.metrics?.recent) ? data.metrics.recent : [];
@@ -1420,19 +1580,38 @@ function computeOverviewIssue(data) {
 
 function renderOverviewIssue(data) {
   const issue = computeOverviewIssue(data);
-  state.overviewIssueAction = issue.action;
+  state.overviewIssueAction = issue.action || null;
+  state.overviewIssueSecondaryAction = issue.secondaryAction || null;
   setDot(dom.overviewIssueDot, issue.tone);
   setText(dom.overviewIssueTitle, issue.title);
   setText(dom.overviewIssueNote, issue.note);
   if (dom.overviewIssueAction) {
     setHidden(dom.overviewIssueAction, !issue.action);
     if (issue.actionLabel) setText(dom.overviewIssueAction, issue.actionLabel);
+    if (dom.overviewIssueAction.dataset) {
+      if (issue.action?.type === 'action' && issue.action.action) {
+        dom.overviewIssueAction.dataset.issueAction = issue.action.action;
+      } else {
+        delete dom.overviewIssueAction.dataset.issueAction;
+      }
+    }
+  }
+  if (dom.overviewIssueSecondary) {
+    setHidden(dom.overviewIssueSecondary, !issue.secondaryAction);
+    if (issue.secondaryActionLabel) setText(dom.overviewIssueSecondary, issue.secondaryActionLabel);
   }
 }
 
-function runOverviewIssueAction() {
-  const target = state.overviewIssueAction;
+function runOverviewIssueAction(target = state.overviewIssueAction) {
   if (!target) return;
+  if (target.type === 'compat-check-updates') {
+    void checkCompatUpdates();
+    return;
+  }
+  if (target.type === 'copy-compat-fingerprint') {
+    void copyCompatFingerprint(state.data);
+    return;
+  }
   if (target.type === 'budget') {
     setView('usage');
     const tab = $('usage-tab-budget');
@@ -1661,14 +1840,19 @@ function renderOperation(data) {
     dom.opbar.dataset.running = syncing ? 'true' : 'false';
     return;
   }
+  const stageCode = op.stage || op.currentStage || op.step || '';
+  const stageWord = stageCode
+    ? ((typeof ACTION_STAGE_LABEL === 'object' && ACTION_STAGE_LABEL && ACTION_STAGE_LABEL[stageCode]) || ACTION_STATE[stageCode] || '')
+    : '';
   const bad = op.state === 'failed' || op.state === 'interrupted' || op.state === 'unavailable' || op.state === 'incompatible';
   const warn = running || op.state === 'waiting-kimi-exit' || op.state === 'waiting-login'
     || op.state === 'waiting-work' || op.state === 'waiting-settings' || op.state === 'requires-restart'
     || op.state === 'waiting-idle' || op.state === 'waiting-quit';
   setHidden(dom.opbar, false);
   setDot(dom.opbarDot, warn ? 'warn' : bad ? 'bad' : 'ok');
-  setText(dom.opbarName, label + ' · ' + word);
-  setText(dom.opbarNote, operationNote(op) || '');
+  setText(dom.opbarName, label + ' · ' + (running && stageWord ? stageWord : word));
+  const detailNote = operationNote(op) || (stageWord && !running ? '阶段：' + stageWord : (running && stageWord ? '当前阶段：' + stageWord : ''));
+  setText(dom.opbarNote, detailNote);
   dom.opbar.dataset.running = running ? 'true' : 'false';
 }
 
@@ -1694,12 +1878,12 @@ function renderActions(data) {
     const action = button.dataset.action;
     if (reuseLogin) setHidden(button, data?.profile?.canReuseLogin !== true);
     const needsReady = action === 'launch-kimi' || action === 'restart-kimi';
-    const compatBlocked = modelSyncBlocked && (action === 'connect-kimi' || action === 'prepare-native');
+    const compatBlocked = modelSyncBlocked && (action === 'connect-kimi' || action === 'prepare-native' || action === 'recover-integration');
     const pending = state.pendingAction === action;
     /* 直连重启未完成时，同步与高级恢复都不能再触发一次导入。
        只限直连：网关的回执可能来自更早的一次操作，锁住按钮会挡住重试。 */
     const restartBlocked = savedIntegrationMode(data) === 'direct' && directRestartRequired(data)
-      && (action === 'connect-kimi' || action === 'prepare-native');
+      && (action === 'connect-kimi' || action === 'prepare-native' || action === 'recover-integration');
     button.disabled = busy || compatBlocked || restartBlocked || (needsReady && (!ready || (reuseLogin && alreadyRunning)));
     if (button.id === 'native-launch') setText(button, ACTION_LABEL[action]);
     if (reuseLogin) setText(button, '诊断：沿用登录，隔离 Work');
@@ -2296,8 +2480,12 @@ function renderUpdates(data) {
      期间只说明进度（详细进度在设置页），绝不再引用后端不存在的安装接口。 */
   const updateInProgress = ['downloading', 'verifying', 'waiting_idle', 'applying'].includes(st);
   const notice = Boolean(available && available.version) && (st === 'available' || updateInProgress || st === 'error');
+  const hp = data?.hotpatch || null;
+  const hpCurrent = String(hp?.currentBundleVersion || '').trim();
+  const hpAvailVer = String(hp?.available?.bundleVersion || '').trim();
+  const hotpatchAvail = Boolean(hpAvailVer) && hp?.state !== 'up_to_date' && (hp?.state === 'available' || !hpCurrent || hpAvailVer !== hpCurrent);
   const navDot = $('nav-update-dot');
-  if (navDot) navDot.hidden = !(Boolean(available && available.version) && st === 'available');
+  if (navDot) navDot.hidden = !((Boolean(available && available.version) && st === 'available') || hotpatchAvail);
   const banner = $('update-banner');
   const bannerText = $('update-banner-text');
   if (banner && bannerText) {
@@ -2492,8 +2680,218 @@ async function updateAction(action, body = {}, okMessage = '') {
   return result;
 }
 
+function hotpatchCurrentVersion(hp) {
+  return String(hp?.currentBundleVersion || '').trim();
+}
+
+function hotpatchAvailableVersion(hp) {
+  return String(hp?.available?.bundleVersion || '').trim();
+}
+
+function hotpatchHasAvailable(hp) {
+  const avail = hotpatchAvailableVersion(hp);
+  if (!avail || hp?.state === 'up_to_date') return false;
+  const current = hotpatchCurrentVersion(hp);
+  return hp?.state === 'available' || !current || avail !== current;
+}
+
+function hotpatchErrorText(hp) {
+  const err = hp?.lastError;
+  if (!err) return '';
+  if (typeof err === 'string') return err.trim();
+  return String(err.message || err.code || '').trim();
+}
+
+function normalizeHotpatchScopes(hp) {
+  const raw = []
+    .concat(Array.isArray(hp?.activeComponents) ? hp.activeComponents : [])
+    .concat(Array.isArray(hp?.available?.components) ? hp.available.components : []);
+  const out = new Set();
+  for (const item of raw) {
+    const token = String(item || '').trim().toLowerCase();
+    if (!token) continue;
+    if (token.includes('provider')) out.add('providers');
+    else if (token.includes('front') || token === 'ui' || token.includes('panel') || token.includes('web')) out.add('frontend');
+    else if (token.includes('inject') || token.includes('translat')) out.add('translation');
+    else if (token.includes('compat') || token.includes('rule')) out.add('compat');
+  }
+  return out;
+}
+
+function renderHotpatch(data) {
+  const hp = (data && data.hotpatch && typeof data.hotpatch === 'object') ? data.hotpatch : {};
+  const st = hp.state || 'idle';
+  const pendingAction = state.hotpatchPendingAction || null;
+  const rollingBack = pendingAction === 'rollback';
+  const checking = pendingAction === 'check' || st === 'checking';
+  const applying = (pendingAction === 'apply' || st === 'applying') && !rollingBack;
+  const busy = Boolean(state.hotpatchBusy) || st === 'checking' || st === 'applying';
+  const currentVersion = hotpatchCurrentVersion(hp);
+  const availVersion = hotpatchAvailableVersion(hp);
+  const available = availVersion ? hp.available : null;
+  const hasAvailable = hotpatchHasAvailable(hp);
+  const canRollback = typeof hp.canRollback === 'boolean' ? hp.canRollback : Boolean(currentVersion);
+
+  setText($('hp-current'), currentVersion || '使用内置默认');
+
+  const activeScopes = normalizeHotpatchScopes(hp);
+  const scopesHost = $('hp-scopes');
+  if (scopesHost && typeof scopesHost.querySelectorAll === 'function') {
+    scopesHost.querySelectorAll('[data-hp-scope]').forEach((tag) => {
+      const scope = tag.dataset?.hpScope || '';
+      tag.dataset.active = activeScopes.has(scope) ? 'true' : 'false';
+    });
+  }
+
+  let tone = 'neutral';
+  let statusText = currentVersion ? '已启用热更包 ' + currentVersion : '尚未检查热更新';
+  if (checking) {
+    tone = 'warn';
+    statusText = '正在检查轻量热更新…';
+  } else if (rollingBack) {
+    tone = 'warn';
+    statusText = '正在回退至内置默认资源…';
+  } else if (applying) {
+    tone = 'warn';
+    statusText = '正在下载并应用热更包…';
+  } else if (st === 'error') {
+    tone = 'bad';
+    statusText = hasAvailable ? '热更包 ' + availVersion + ' 应用未完成，可重试' : '热更新检查或应用未完成';
+  } else if (hasAvailable) {
+    tone = 'warn';
+    const sizeText = available.size ? ' · ' + fmtBytes(available.size) : '';
+    statusText = '发现可用热更包 ' + availVersion + sizeText;
+  } else if (st === 'applied') {
+    tone = 'ok';
+    statusText = currentVersion ? '已应用热更包 ' + currentVersion : '热更包已应用';
+  } else if (st === 'up_to_date') {
+    tone = 'ok';
+    statusText = currentVersion ? '热更包已是最新（' + currentVersion + '）' : '当前已是最新资源';
+  } else if (hp.lastCheckedAt) {
+    statusText = (currentVersion ? '运行中 ' + currentVersion + ' · ' : '') + '上次检查 ' + fmtTime(hp.lastCheckedAt);
+  }
+  setDot($('hp-dot'), tone);
+  setText($('hp-status'), statusText);
+
+  const notesText = (hasAvailable && available?.notes) || '';
+  const notesEl = $('hp-notes');
+  if (notesEl) {
+    setHidden(notesEl, !notesText);
+    setText(notesEl, notesText);
+  }
+
+  const errText = hotpatchErrorText(hp);
+  const errEl = $('hp-error');
+  if (errEl) {
+    setHidden(errEl, !errText);
+    setText(errEl, errText);
+  }
+
+  const checkBtn = $('hp-check');
+  if (checkBtn) checkBtn.disabled = busy;
+  const applyBtn = $('hp-apply');
+  if (applyBtn) {
+    applyBtn.hidden = !hasAvailable;
+    applyBtn.disabled = busy;
+    setText(applyBtn, applying ? '正在应用…' : '立即应用（免重装）');
+  }
+  const rollbackBtn = $('hp-rollback');
+  if (rollbackBtn) {
+    rollbackBtn.hidden = !canRollback;
+    rollbackBtn.disabled = busy;
+    setText(rollbackBtn, rollingBack ? '正在回退…' : '回退内置');
+  }
+
+  const hpBanner = $('hotpatch-banner');
+  const hpBannerText = $('hotpatch-banner-text');
+  const hpBannerApply = $('hotpatch-banner-apply');
+  if (hpBanner && hpBannerText) {
+    const showBanner = hasAvailable && !busy && st !== 'error';
+    hpBanner.hidden = !showBanner;
+    if (showBanner) {
+      setText(hpBannerText, `发现轻量热更包 ${availVersion}，无需重装大包即可更新服务商字典、界面或兼容规则。`);
+      if (hpBannerApply) hpBannerApply.disabled = busy;
+    }
+  }
+}
+
+async function hotpatchAction(action) {
+  const endpoint = action === 'check'
+    ? API.hotpatchCheck
+    : action === 'apply'
+      ? API.hotpatchApply
+      : action === 'rollback'
+        ? API.hotpatchRollback
+        : '';
+  if (!endpoint || state.hotpatchBusy) return null;
+  state.hotpatchBusy = true;
+  state.hotpatchPendingAction = action;
+  if (state.data) renderHotpatch(state.data);
+  try {
+    const result = await request(endpoint, { method: 'POST', body: {} });
+    const nextHp = result?.hotpatch
+      || (result && typeof result === 'object' && ('state' in result || 'available' in result || 'currentBundleVersion' in result || 'lastError' in result) ? result : null);
+    if (nextHp && state.data) {
+      state.data.hotpatch = nextHp;
+    }
+    if (result?.state && state.data) {
+      state.data.hotpatch = result.state.hotpatch || state.data.hotpatch;
+    }
+    state.hotpatchPendingAction = null;
+    if (state.data) {
+      renderHotpatch(state.data);
+      renderUpdates(state.data);
+    }
+    const reloadUI = result?.reloadUI === true;
+    const errMsg = hotpatchErrorText(nextHp);
+    if (action === 'check') {
+      const avail = hotpatchAvailableVersion(nextHp);
+      if (hotpatchHasAvailable(nextHp)) {
+        showToast('发现轻量热更包 ' + avail + '，可免重装立即应用。', 'ok');
+      } else if (nextHp?.state === 'error' || errMsg) {
+        showToast(errMsg || '检查热更新未完成。', 'error');
+      } else {
+        showToast('轻量热更新资源包已是最新。', 'ok');
+      }
+    } else if (action === 'apply') {
+      if (nextHp?.state === 'error' || result?.ok === false) {
+        showToast(errMsg || '应用热更包未完成。', 'error');
+      } else if (reloadUI) {
+        showToast('热更包已应用，正在刷新界面以载入最新页面…', 'ok');
+        if (typeof location !== 'undefined' && typeof location.reload === 'function') {
+          window.setTimeout(() => location.reload(), 250);
+        }
+      } else {
+        await Promise.allSettled([loadProviders(), loadState({ silent: true })]);
+        showToast('热更包已应用，最新资源包已生效。', 'ok');
+      }
+    } else if (action === 'rollback') {
+      if (nextHp?.state === 'error' || result?.ok === false) {
+        showToast(errMsg || '回退热更包未完成。', 'error');
+      } else if (reloadUI) {
+        showToast('已回退至内置默认资源，正在刷新界面…', 'ok');
+        if (typeof location !== 'undefined' && typeof location.reload === 'function') {
+          window.setTimeout(() => location.reload(), 250);
+        }
+      } else {
+        await Promise.allSettled([loadProviders(), loadState({ silent: true })]);
+        showToast('已回退至内置默认资源包。', 'ok');
+      }
+    }
+    return result;
+  } finally {
+    state.hotpatchBusy = false;
+    state.hotpatchPendingAction = null;
+    if (state.data) {
+      renderHotpatch(state.data);
+      renderUpdates(state.data);
+    }
+  }
+}
+
 function renderPreviewLifecycle(data) {
   renderUpdates(data);
+  if (typeof renderHotpatch === 'function') renderHotpatch(data);
   setText($('preview-service-state'), data.service?.state === 'running' ? '后台运行中' : '后台状态未确认');
   const operation = data.service?.operation;
   const busy = operation && ['pending', 'running'].includes(operation.phase);
@@ -2630,8 +3028,11 @@ async function previewServiceAction(action) {
 function resetRecentSignature() { recentSignature = ''; }
 
 export {
+  buildCompatDiagnosticFingerprint,
   cancelIntegrationModeConfirm,
+  checkCompatUpdates,
   confirmIntegrationMode,
+  copyCompatFingerprint,
   requestIntegrationModeConfirm,
   exportDiagnostics,
   directImportComplete,
@@ -2641,11 +3042,13 @@ export {
   directStaticHostsReady,
   dismissQuickstartGuide,
   effectiveIntegrationMode,
+  hotpatchAction,
   isInFlight,
   previewServiceAction,
   refreshOverviewToday,
   renderActions,
   renderAutoTakeover,
+  renderHotpatch,
   renderIntegrationMode,
   renderOperation,
   renderOverview,

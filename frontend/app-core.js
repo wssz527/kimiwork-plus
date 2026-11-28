@@ -25,6 +25,9 @@ const API = {
   updatesSettings: '/api/updates/settings',
   updatesCancel: '/api/updates/cancel',
   updatesRollback: '/api/updates/rollback',
+  hotpatchCheck: '/api/updates/hotpatch/check',
+  hotpatchApply: '/api/updates/hotpatch/apply',
+  hotpatchRollback: '/api/updates/hotpatch/rollback',
 };
 
 const POLL_MS = 2000;
@@ -95,6 +98,7 @@ const DISCOVERY_REASON = {
 const UPSTREAM_REASON = {
   ...DISCOVERY_REASON,
   connection_unavailable: '该连接不在当前已配置的连接中；检查按行进行，不会隐式挑选。',
+  probe_missing_key: '当前连接缺少 API Key，请填写后再测试连接。',
 };
 
 
@@ -221,12 +225,34 @@ const ACTION_LABEL = {
   'auto-sync': '自动同步模型目录',
   'auto-takeover': '自动重新接管 Kimi',
   'check-compatibility': '官方版本自检',
+  'recover-integration': '一键恢复接入',
+};
+
+const ACTION_STAGE_LABEL = {
+  'redetect-install': '重新定位官方 Kimi',
+  redetect_install: '重新定位官方 Kimi',
+  'check-compatibility': '执行兼容自检',
+  check_compatibility: '执行兼容自检',
+  'prepare-byok': '准备本机接入环境',
+  prepare_byok: '准备本机接入环境',
+  'takeover-kimi': '接管官方 Kimi 进程',
+  takeover_kimi: '接管官方 Kimi 进程',
+  'import-models': '导入并校验第三方模型',
+  import_models: '导入并校验第三方模型',
+  'import-direct': '写入直连模型配置',
+  import_direct: '写入直连模型配置',
 };
 
 const ACTION_STATE = {
   running: '进行中',
   prepared: '已准备',
   starting: '启动请求已发出',
+  'redetect-install': '重新定位官方 Kimi',
+  'check-compatibility': '执行兼容自检',
+  'prepare-byok': '准备本机接入环境',
+  'takeover-kimi': '接管官方 Kimi 进程',
+  'import-models': '导入并校验第三方模型',
+  'import-direct': '写入直连模型配置',
   'waiting-kimi-exit': '等待 Kimi 退出',
   'waiting-idle': '等待 Kimi 空闲',
   'waiting-quit': '等待 Kimi 正常退出',
@@ -545,6 +571,12 @@ const dom = {
   updateBannerText: $('update-banner-text'),
   updateBannerPrimary: $('update-banner-primary'),
   updateBannerNotes: $('update-banner-notes'),
+  hotpatchBanner: $('hotpatch-banner'),
+  hotpatchBannerText: $('hotpatch-banner-text'),
+  hotpatchBannerApply: $('hotpatch-banner-apply'),
+  hotpatchBannerOpen: $('hotpatch-banner-open'),
+  compatCheckUpdates: $('compat-check-updates'),
+  compatCopyFingerprint: $('compat-copy-fingerprint'),
 
   opbar: $('opbar'),
   opbarDot: $('opbar-dot'),
@@ -589,11 +621,14 @@ const dom = {
   quickstartSteps: $('quickstart-steps'),
   overviewTodayRequests: $('overview-today-requests'),
   overviewTodayTokens: $('overview-today-tokens'),
+  overviewWorkFoot: $('overview-work-foot'),
+  overviewRecoverBtn: $('overview-recover-btn'),
   overviewIssueCard: $('overview-issue-card'),
   overviewIssueDot: $('overview-issue-dot'),
   overviewIssueTitle: $('overview-issue-title'),
   overviewIssueNote: $('overview-issue-note'),
   overviewIssueAction: $('overview-issue-action'),
+  overviewIssueSecondary: $('overview-issue-secondary'),
   factConfigDot: $('fact-config-dot'),
   factConfig: $('fact-config'),
   factConfigFile: $('fact-config-file'),
@@ -682,8 +717,13 @@ const dom = {
   applyVerdictNote: $('apply-verdict-note'),
 
   onboardPreset: $('ob-preset'),
+  onboardPresetQuery: $('ob-preset-q'),
+  onboardPresetChips: $('ob-preset-chips'),
+  onboardPresetFilterHint: $('ob-preset-filter-hint'),
   onboardPresetHint: $('ob-preset-hint'),
+  onboardGatewayHint: $('ob-gateway-hint'),
   onboardKey: $('ob-key'),
+  onboardKeyLabel: $('ob-key-label'),
   onboardKeyHint: $('ob-key-hint'),
   onboardBase: $('ob-base'),
   onboardName: $('ob-name'),
@@ -697,9 +737,12 @@ const dom = {
   onboardCatalogue: $('ob-catalogue'),
   onboardCatalogueCount: $('ob-catalogue-count'),
   onboardCatalogueNote: $('ob-catalogue-note'),
+  onboardCustomModelId: $('ob-custom-model-id'),
+  onboardCustomModelAdd: $('ob-custom-model-add'),
   onboardModels: $('ob-models'),
   onboardModelQuery: $('ob-model-q'),
   onboardSelectAll: $('ob-select-all'),
+  onboardSelectFeatured: $('ob-select-featured'),
   onboardModelsEmpty: $('ob-models-empty'),
   onboardBatchChat: $('ob-batch-chat'),
   onboardBatchContext: $('ob-batch-context'),
@@ -835,6 +878,16 @@ const dom = {
 
   updCurrent: $('upd-current'),
   updCurrentSub: $('upd-current-sub'),
+  hpPanel: $('hotpatch-panel'),
+  hpCurrent: $('hp-current'),
+  hpScopes: $('hp-scopes'),
+  hpDot: $('hp-dot'),
+  hpStatus: $('hp-status'),
+  hpNotes: $('hp-notes'),
+  hpError: $('hp-error'),
+  hpCheck: $('hp-check'),
+  hpApply: $('hp-apply'),
+  hpRollback: $('hp-rollback'),
 
   convGuide: $('conv-guide'),
   convGuideText: $('conv-guide-text'),
@@ -885,7 +938,7 @@ const state = {
     busy: false, seq: 0, hint: null, scope: null },
   /* 接入向导：连接字段、上游目录候选与被勾选的模型留在本地草稿里，
      直到用户点「保存」才写配置；轮询不得覆盖正在输入的 Key。 */
-  onboard: { discovery: null, discoveryFor: null, seq: 0, busy: false, saving: false, touched: false, query: '', saveErrors: [], protocol: null, protocolMode: 'auto', upstreamProtocol: '', protocolTouched: false, probeResult: null },
+  onboard: { discovery: null, discoveryFor: null, seq: 0, busy: false, saving: false, touched: false, query: '', presetQuery: '', saveErrors: [], protocol: null, protocolMode: 'auto', upstreamProtocol: '', protocolTouched: false, probeResult: null },
   /* 后端明确拒绝过 apply-connections 后记住结论：轮询不得把“自动应用不可用”
      改回“等待应用”，否则界面会在两份互相矛盾的结论之间来回跳。 */
   applyUnsupported: false,
@@ -918,6 +971,9 @@ const state = {
   stateReadEpoch: 0,
   overviewToday: { key: null, requests: null, totalTokens: null, loading: false, fetchedAt: 0, requestCount: -1 },
   overviewIssueAction: null,
+  overviewIssueSecondaryAction: null,
+  hotpatchBusy: false,
+  hotpatchPendingAction: null,
   toastTimer: null,
   started: false,
   actionButtons: [],
@@ -1384,6 +1440,7 @@ function actionUUID() {
 export {
   $,
   ACTION_LABEL,
+  ACTION_STAGE_LABEL,
   ACTION_STATE,
   API,
   ApiError,

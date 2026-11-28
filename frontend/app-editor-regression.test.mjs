@@ -699,6 +699,42 @@ test('runDiscovery failure preserves picker reason through subsequent searchCand
   assert.equal(state.picker.models.length, 1);
 });
 
+test('editingBusy pauses polling while typing in v1.1.18 preset search, wizard custom model or conn-picker custom model inputs', () => {
+  const state = {
+    composing: false, modelsSaving: false, connsSaving: false, connDeletingId: null, subagentSaving: false,
+    onboard: { saving: false, busy: false },
+    conns: { editing: null },
+    connPicker: { connectionId: null, loading: false, saving: false },
+  };
+  const presetQuery = { id: 'ob-preset-q', dataset: {} };
+  const customModel = { id: 'ob-custom-model-id', dataset: {} };
+  const pickerCustom = { dataset: { connPickerCustomInput: 'ds' } };
+  const documentStub = { activeElement: null };
+  const dom = {
+    onboardModels: { contains: () => false },
+    connEditor: { contains: () => false },
+    onboardPresetQuery: presetQuery,
+    onboardCustomModelId: customModel,
+  };
+  const editingBusy = new Function('state', 'document', 'dom', `
+    const onboardEditingText = () => false;
+    ${appFunction('editingBusy')}
+    return editingBusy;
+  `)(state, documentStub, dom);
+
+  assert.equal(editingBusy(), false);
+  documentStub.activeElement = presetQuery;
+  assert.equal(editingBusy(), true, 'focused preset search input must pause polling');
+  documentStub.activeElement = customModel;
+  assert.equal(editingBusy(), true, 'focused wizard custom model input must pause polling');
+  documentStub.activeElement = pickerCustom;
+  assert.equal(editingBusy(), false, 'detached picker custom input does not block when no picker is open');
+  state.connPicker.connectionId = 'ds';
+  assert.equal(editingBusy(), true, 'focused conn-picker custom model input must pause polling');
+  documentStub.activeElement = null;
+  assert.equal(editingBusy(), false);
+});
+
 /* 事件回调在源码里是内联的，用花括号配对截出整段。 */
 function appFunctionSpan(text, token) {
   const start = text.indexOf(token);
