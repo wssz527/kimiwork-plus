@@ -12,7 +12,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/wssz527/kimiwork-plus/assets/injection"
 	"github.com/wssz527/kimiwork-plus/internal/appupdate"
 	"github.com/wssz527/kimiwork-plus/internal/bridge"
 	"github.com/wssz527/kimiwork-plus/internal/core"
@@ -167,19 +166,21 @@ func run() error {
 	if e != nil {
 		return e
 	}
-	patches, e := hotpatch.NewManager(hotpatch.Options{
+	var patches *hotpatch.Manager
+	patches, e = hotpatch.NewManager(hotpatch.Options{
 		StateDir:       *dir,
 		CurrentVersion: bridge.Version,
 		CurrentChannel: func() string { return core.String(updates.State()["channel"]) },
+		OnApplied: func(_ []string) {
+			bridge.SyncHotpatchOverrides(patches)
+		},
 	})
 	if e != nil {
 		updates.Close()
 		return e
 	}
-	injection.SetTranslationRendererOverride(func() ([]byte, bool) {
-		return patches.ReadInjection("translation-renderer.v1.js")
-	})
-	defer injection.SetTranslationRendererOverride(nil)
+	bridge.SyncHotpatchOverrides(patches)
+	defer bridge.SyncHotpatchOverrides(nil)
 	service := &bridge.Service{Store: store, StateDir: *dir, Keys: keys, Migration: migration, Updates: updates, Hotpatch: patches, Gateway: gateway, OnConfig: gateway.Apply, Extra: gateway.Action}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -187,6 +188,7 @@ func run() error {
 	if e = service.Start(*port, func() error {
 		native, err := bridge.AttachNative(ctx, service, gateway)
 		if err == nil && native != nil {
+			native.SetRecoveryCheckHook(bridge.HotpatchRecoveryCheckHook(patches))
 			nativeRef.Store(native)
 		}
 		return err

@@ -290,6 +290,24 @@ func message(code string) string {
 		return "当前登录会话无法使用系统钥匙串，请检查应用签名和会话权限；密钥未写入。"
 	case "credential_session_unavailable":
 		return "当前后台会话不能显示授权窗口，请从应用窗口重新保存。"
+	case "hotpatch_unavailable":
+		return "当前服务未启用轻量热更新能力。"
+	case "hotpatch_check_failed":
+		return "检查轻量热更新失败，请检查网络连接后重试。"
+	case "hotpatch_core_version_incompatible":
+		return "该热更新资源包需要更新主程序版本后才能使用，请先更新 KimiWork + 主程序。"
+	case "hotpatch_not_available":
+		return "请先检查轻量热更新，确认有可用资源包后再应用。"
+	case "hotpatch_download_failed":
+		return "下载轻量热更新资源包失败，请重试。"
+	case "hotpatch_verification_failed":
+		return "轻量热更新资源包签名校验未通过，已拒绝应用。"
+	case "hotpatch_invalid_archive":
+		return "轻量热更新资源包内容异常，已拒绝应用。"
+	case "hotpatch_storage_failed":
+		return "保存或激活轻量热更新资源包失败，已保留当前内置版本。"
+	case "hotpatch_rollback_unavailable":
+		return "当前正在使用内置默认版本，无需回退。"
 	case "credential_authorization_required":
 		return "此条目需要系统授权，请从应用窗口重新保存并响应系统提示。"
 	case "credential_authorization_cancelled":
