@@ -179,7 +179,7 @@ func TestCredentialStageDoesNotReplaceCurrentOnConflict(t *testing.T) {
 func TestAutoTakeoverHTTPSetting(t *testing.T) {
 	fixture := newDirectHTTPFixture(t)
 	status, state := fixture.call(t, http.MethodGet, "/api/state", nil)
-	if status != http.StatusOK || state[core.AutoTakeoverKey] != false {
+	if status != http.StatusOK || state[core.AutoTakeoverKey] != true {
 		t.Fatalf("default state: %d %v", status, state[core.AutoTakeoverKey])
 	}
 	const path = "/api/auto-takeover"

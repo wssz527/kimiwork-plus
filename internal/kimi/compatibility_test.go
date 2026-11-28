@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -187,26 +188,28 @@ func TestCheckCompatibilityVerdictsAndGuards(t *testing.T) {
 		}
 	})
 
-	t.Run("unlisted new version passes basic checks", func(t *testing.T) {
-		archive := buildTestAsar(t, map[string]string{
-			"package.json":                       `{"version":"3.2.99"}`,
-			"out/preload/preload-kimi-agent.mjs": `contextBridge.exposeInMainWorld("kimiAgentAPI",{getUserProfile:()=>{},byokSources:{list:()=>{}}})`,
-			"out/preload/preload-claw.mjs":       `contextBridge.exposeInMainWorld("clawBridgeAPI",{byokSources:{list:()=>{},preview:()=>{},save:()=>{}}})`,
+	for _, version := range []string{"3.2.99", "4.1.0"} {
+		t.Run(version+" passes the capability contract", func(t *testing.T) {
+			archive := buildTestAsar(t, map[string]string{
+				"package.json":                       `{"version":"` + version + `"}`,
+				"out/preload/preload-kimi-agent.mjs": `contextBridge.exposeInMainWorld("kimiAgentAPI",{getUserProfile:()=>{},byokSources:{list:()=>{}}})`,
+				"out/preload/preload-claw.mjs":       `contextBridge.exposeInMainWorld("clawBridgeAPI",{byokSources:{list:()=>{},preview:()=>{},save:()=>{}}})`,
+			})
+			newContract := *verifiedContract
+			newContract.Version = version
+			report, _ := CheckCompatibility(context.Background(), CompatibilityOptions{
+				Installation: Installation{Archive: archive},
+				WorkHome:     t.TempDir(),
+				Contract:     &newContract,
+			})
+			if report.Status != CompatStatusVerified || report.Summary != "兼容" || !report.VerifiedVersion || report.OfficialVersion != version {
+				t.Fatalf("unexpected report: %+v", report)
+			}
+			if report.Guards.ModelSyncWriteBlocked || report.Guards.AccountSwitchWriteBlocked {
+				t.Fatalf("unexpected guards: %+v", report.Guards)
+			}
 		})
-		newContract := *verifiedContract
-		newContract.Version = "3.2.99"
-		report, _ := CheckCompatibility(context.Background(), CompatibilityOptions{
-			Installation: Installation{Archive: archive, Version: "3.2.99"},
-			WorkHome:     t.TempDir(),
-			Contract:     &newContract,
-		})
-		if report.Status != CompatStatusNewVersionPass || report.Summary != "新版本，自检兼容" {
-			t.Fatalf("unexpected report: %+v", report)
-		}
-		if report.VerifiedVersion || report.Guards.ModelSyncWriteBlocked || report.Guards.AccountSwitchWriteBlocked {
-			t.Fatalf("unexpected flags/guards: %+v", report)
-		}
-	})
+	}
 
 	t.Run("catalog failure blocks model sync only", func(t *testing.T) {
 		archive := buildTestAsar(t, map[string]string{
@@ -289,6 +292,98 @@ func TestCheckCompatibilityVerdictsAndGuards(t *testing.T) {
 			t.Fatalf("unexpected loaded observation: %+v", got)
 		}
 	})
+}
+
+func TestCompatibilityRulesOverride(t *testing.T) {
+	t.Cleanup(func() { SetCompatRulesOverride(nil) })
+	archive := buildTestAsar(t, map[string]string{
+		"out/preload/preload-kimi-agent.mjs": `contextBridge.exposeInMainWorld("kimiAgentAPIV2",{getUserProfile:()=>{},getByokProfile:()=>{}})`,
+		"out/preload/preload-claw.mjs":       `contextBridge.exposeInMainWorld("clawBridgeAPIV2",{importByokModels:()=>{}})`,
+	})
+	opts := CompatibilityOptions{Installation: Installation{Archive: archive}, Contract: &ContractResult{State: StateVerified}}
+	assertReport := func(status string, modelBlocked, accountBlocked bool) {
+		t.Helper()
+		report, _ := CheckCompatibility(context.Background(), opts)
+		if report.Status != status || report.Guards.ModelSyncWriteBlocked != modelBlocked || report.Guards.AccountSwitchWriteBlocked != accountBlocked {
+			t.Fatalf("report = %+v", report)
+		}
+	}
+	assertReport(CompatStatusDegraded, true, true)
+	rules := &CompatRulesOverride{ExtraAgentAPISymbols: []string{"kimiAgentAPIV2"}, ExtraClawAPISymbols: []string{"BridgeAPI"}}
+	SetCompatRulesOverride(rules)
+	assertReport(CompatStatusDegraded, true, false)
+	rules.ExtraClawAPISymbols[0] = "clawBridgeAPIV2"
+	assertReport(CompatStatusDegraded, true, false)
+	SetCompatRulesOverride(rules)
+	assertReport(CompatStatusVerified, false, false)
+	SetCompatRulesOverride(nil)
+	assertReport(CompatStatusDegraded, true, true)
+}
+
+func TestCompatibilityFingerprintRedactsDiagnosticDetails(t *testing.T) {
+	archive := buildTestAsar(t, map[string]string{
+		"out/preload/preload-kimi-agent.mjs": `contextBridge.exposeInMainWorld("kimiAgentAPI",{getUserProfile:()=>{}})`,
+		"out/preload/preload-claw.mjs":       `contextBridge.exposeInMainWorld("clawBridgeAPI",{importByokModels:()=>{}})`,
+	})
+	sha := strings.Repeat("0123456789abcdef", 4)
+	report, _ := CheckCompatibility(context.Background(), CompatibilityOptions{
+		Installation: Installation{Archive: archive, Version: "4.1.0"},
+		WorkHome:     t.TempDir(),
+		Contract:     &ContractResult{State: StateUnverified, Reason: "closure_failed:/tmp/private/key sk-abcdef user@example.com", SHA256: sha},
+		Capabilities: &WorkCapabilities{KernelVersion: "1.2.3", KernelCommit: "deadbee1"},
+	})
+	want := `officialVersion=4.1.0
+kernelVersion=1.2.3
+kernelCommit=deadbee1
+archiveSha256=0123456789abcdef
+status=degraded
+checks.catalog=fail (closure_failed)
+checks.accountApi=fail (missing:getByokProfile_or_byokSources.list)
+checks.storeFormat=absent (store_not_created)
+affectedFeatures=model_sync`
+	if report.DiagnosticFingerprint != want {
+		t.Fatalf("fingerprint =\n%s\nwant\n%s", report.DiagnosticFingerprint, want)
+	}
+	report.OfficialVersion = "4.1.0\npath=/tmp/private"
+	report.KernelVersion, report.KernelCommit = "secret-token", "user@example.com"
+	clean := CompatibilityFingerprintSummary(report)
+	for _, sensitive := range []string{"/tmp/private", "sk-abcdef", "user@example.com", "secret-token", sha} {
+		if strings.Contains(clean, sensitive) {
+			t.Fatalf("fingerprint exposed %q: %s", sensitive, clean)
+		}
+	}
+}
+
+func TestCompatibilityDetectsEveryOfficialMetadataChange(t *testing.T) {
+	contract := ContractResult{State: StateVerified, Version: "4.1.0", SHA256: "current-hash"}
+	caps := WorkCapabilities{KernelVersion: "1.2.3", KernelCommit: "abcdef12"}
+	baseline := OfficialObservation{OfficialVersion: contract.Version, KernelVersion: caps.KernelVersion, KernelCommit: caps.KernelCommit, ArchiveSHA256: contract.SHA256}
+	for name, alter := range map[string]func(*OfficialObservation){
+		"unchanged":      func(*OfficialObservation) {},
+		"official":       func(o *OfficialObservation) { o.OfficialVersion = "3.2.29" },
+		"kernel version": func(o *OfficialObservation) { o.KernelVersion = "1.2.2" },
+		"kernel commit":  func(o *OfficialObservation) { o.KernelCommit = "deadbeef" },
+		"archive":        func(o *OfficialObservation) { o.ArchiveSHA256 = "previous-hash" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			previous := baseline
+			alter(&previous)
+			report, _ := CheckCompatibility(context.Background(), CompatibilityOptions{Contract: &contract, Capabilities: &caps, Previous: &previous})
+			if report.VersionChanged != (name != "unchanged") {
+				t.Fatalf("report = %+v", report)
+			}
+		})
+	}
+}
+
+func TestCompatibilityUnavailableBlocksBothWrites(t *testing.T) {
+	report, _ := CheckCompatibility(context.Background(), CompatibilityOptions{
+		Contract: &ContractResult{State: StateUnavailable, Reason: "archive_missing"},
+	})
+	if report.Status != CompatStatusUnavailable || report.Summary != "未检测到官方 Kimi" || report.VerifiedVersion ||
+		!report.Guards.ModelSyncWriteBlocked || !report.Guards.AccountSwitchWriteBlocked {
+		t.Fatalf("report = %+v", report)
+	}
 }
 
 func TestInstalledCompatibilityReadOnly(t *testing.T) {

@@ -201,7 +201,13 @@ func diagnosticsOperation(operation map[string]any) core.Document {
 	if value, ok := operation["finishedAt"]; ok {
 		out["finishedAt"] = documentInt64(value)
 	}
-	if imported := diagnosticImportOf(operation["result"]); imported != nil {
+	if recovery, ok := operation["result"].(nativeRecoveryResult); ok {
+		out["action"] = recoverIntegrationAction
+		out["compatibility"] = diagnosticsCompatibility(recovery.Compatibility)
+		if imported := diagnosticImportOf(recovery.ImportResult); imported != nil {
+			out["import"] = diagnosticImportView(imported)
+		}
+	} else if imported := diagnosticImportOf(operation["result"]); imported != nil {
 		out["import"] = diagnosticImportView(imported)
 	} else if imported := diagnosticImportDocument(core.Object(operation["result"])); imported != nil {
 		out["import"] = diagnosticImportView(imported)
@@ -219,16 +225,17 @@ func diagnosticsCompatibility(report kimi.CompatibilityReport) core.Document {
 		})
 	}
 	return core.Document{
-		"status":           diagnosticText(report.Status, 24),
-		"officialVersion":  diagnosticText(report.OfficialVersion, 64),
-		"verifiedVersion":  report.VerifiedVersion,
-		"kernelVersion":    diagnosticText(report.KernelVersion, 64),
-		"kernelCommit":     diagnosticText(report.KernelCommit, 64),
-		"archiveSha256":    diagnosticText(report.ArchiveSHA256, 64),
-		"versionChanged":   report.VersionChanged,
-		"previousVersion":  diagnosticText(report.PreviousVersion, 64),
-		"checkedAt":        report.CheckedAt,
-		"affectedFeatures": features,
+		"diagnosticFingerprint": kimi.CompatibilityFingerprintSummary(report),
+		"status":                diagnosticText(report.Status, 24),
+		"officialVersion":       diagnosticText(report.OfficialVersion, 64),
+		"verifiedVersion":       report.VerifiedVersion,
+		"kernelVersion":         diagnosticText(report.KernelVersion, 64),
+		"kernelCommit":          diagnosticText(report.KernelCommit, 64),
+		"archiveSha256":         diagnosticText(report.ArchiveSHA256, 64),
+		"versionChanged":        report.VersionChanged,
+		"previousVersion":       diagnosticText(report.PreviousVersion, 64),
+		"checkedAt":             report.CheckedAt,
+		"affectedFeatures":      features,
 		"guards": core.Document{
 			"modelSyncWriteBlocked":     report.Guards.ModelSyncWriteBlocked,
 			"accountSwitchWriteBlocked": report.Guards.AccountSwitchWriteBlocked,

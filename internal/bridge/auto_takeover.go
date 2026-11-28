@@ -90,6 +90,27 @@ func (c *autoTakeoverCoordinator) clearUnmanagedLocked() {
 	c.unmanagedFirstSeen = time.Time{}
 }
 
+func (c *autoTakeoverCoordinator) forgetAttempt() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.attemptedSig = ""
+	c.lastAttemptAt = time.Time{}
+}
+
+func (c *autoTakeoverCoordinator) recoverySucceeded(enabled bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.clearUnmanagedLocked()
+	c.lastAttemptAt = time.Time{}
+	c.snapshot.Enabled = enabled
+	c.snapshot.LastSuccessAt = c.now().UnixMilli()
+	if enabled {
+		c.setStateLocked("recovered", "")
+	} else {
+		c.setStateLocked("disabled", "")
+	}
+}
+
 func (c *autoTakeoverCoordinator) observe(ctx context.Context, pids []int, known bool, install kimi.Installation) {
 	n := c.native
 	d, _, err := n.service.Store.Read()
@@ -188,6 +209,7 @@ func (c *autoTakeoverCoordinator) takeOver(ctx context.Context, cancel context.C
 		if n.compatibilityFingerprintChanged() {
 			n.runCompatibilityCheck(deadline, nil, true)
 		}
+		n.scheduleCompatibilityCatchUp(deadline)
 	}
 
 	n.finishOperation(id, "done", nil, err)

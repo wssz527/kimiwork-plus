@@ -435,12 +435,12 @@ func TestDeleteConnectionPrunesModelReferences(t *testing.T) {
 
 func TestAutoTakeoverConfiguration(t *testing.T) {
 	d := Document{"connections": []any{}, "models": []any{}}
-	if AutoTakeover(d) || Validate(d) != nil {
-		t.Fatal("an absent setting should be valid and disabled")
+	if !AutoTakeover(d) || Validate(d) != nil {
+		t.Fatal("an absent setting should be valid and enabled")
 	}
 	for _, value := range []any{nil, true, false} {
 		d[AutoTakeoverKey] = value
-		if err := Validate(d); err != nil || AutoTakeover(d) != (value == true) {
+		if err := Validate(d); err != nil || AutoTakeover(d) != (value != false) {
 			t.Fatalf("value %v: enabled=%v, err=%v", value, AutoTakeover(d), err)
 		}
 	}

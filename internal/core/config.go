@@ -80,7 +80,10 @@ func KimiK3Compatibility(d Document) bool {
 
 const AutoTakeoverKey = "autoTakeover"
 
-func AutoTakeover(d Document) bool { return d[AutoTakeoverKey] == true }
+func AutoTakeover(d Document) bool {
+	value := d[AutoTakeoverKey]
+	return value == nil || value == true
+}
 
 func Rows(v any) []any { r, _ := v.([]any); return r }
 func Object(v any) map[string]any {

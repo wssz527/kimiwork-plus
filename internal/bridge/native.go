@@ -20,7 +20,11 @@ import (
 	"github.com/wssz527/kimiwork-plus/internal/protocol"
 )
 
+const recoverIntegrationAction = "recover-integration"
+
 type Native struct {
+	OnBeforeRecoveryCheck  func(context.Context) bool
+	recoveryRules          *recoveryRulesCheck
 	mu                     sync.Mutex
 	compatMu               sync.Mutex
 	profileMu              sync.Mutex
@@ -76,14 +80,15 @@ type Native struct {
 	restartOfficial func(context.Context) error
 	// The probes below exist so a test can place the process and the readback
 	// without starting or touching a real Kimi.
-	discoverInstallation  func() []kimi.Installation
-	managedProbe          func() bool
-	runningProbe          func() bool
-	staticHostsProbe      func() bool
-	autoSyncReconcile     func(context.Context) kimi.IntegrationResult
-	autoSync              *autoSyncCoordinator
-	autoTakeover          *autoTakeoverCoordinator
-	gatewayActiveRequests func() int
+	inspectCompatibilityContract func(context.Context, kimi.ProbeOptions) kimi.ContractResult
+	discoverInstallation         func() []kimi.Installation
+	managedProbe                 func() bool
+	runningProbe                 func() bool
+	staticHostsProbe             func() bool
+	autoSyncReconcile            func(context.Context) kimi.IntegrationResult
+	autoSync                     *autoSyncCoordinator
+	autoTakeover                 *autoTakeoverCoordinator
+	gatewayActiveRequests        func() int
 	// operationStart holds the saved surface digest a manual prepare started
 	// from, keyed by operation id. It is private: the published operation keeps
 	// its existing shape, and the entry is dropped when that operation finishes.
@@ -273,9 +278,14 @@ func (n *Native) watch(ctx context.Context) {
 
 func (n *Native) watchStep(ctx context.Context, configObserved os.FileInfo) os.FileInfo {
 	n.mu.Lock()
-	takingOver := n.operation["action"] == autoTakeoverAction && n.operation["state"] == "running"
+	action := ""
+	if n.operation["state"] == "running" {
+		action = core.String(n.operation["action"])
+	}
 	n.mu.Unlock()
-	if !takingOver {
+	recovering := action == recoverIntegrationAction
+	restarting := recovering || action == autoTakeoverAction
+	if !restarting {
 		n.maybeRecheckCompatibility(ctx)
 	}
 	modelBlocked := n.modelSyncWriteBlocked()
@@ -303,7 +313,7 @@ func (n *Native) watchStep(ctx context.Context, configObserved os.FileInfo) os.F
 	}
 
 	n.controller.Tick(ctx)
-	if !modelBlocked && !takingOver {
+	if !modelBlocked && !restarting {
 		// The readback answers for the document it was made against. Two saves
 		// can land between it and the read below, so the store revision has to be
 		// the same on both sides before the readback settles anything.
@@ -318,8 +328,10 @@ func (n *Native) watchStep(ctx context.Context, configObserved os.FileInfo) os.F
 	if n.autoTakeover != nil {
 		n.autoTakeover.observe(ctx, pids, known, settings.Installation)
 	}
-	if err := n.syncWorkHome(); err == nil {
-		configObserved = n.reconcile(configObserved)
+	if !recovering {
+		if err := n.syncWorkHome(); err == nil {
+			configObserved = n.reconcile(configObserved)
+		}
 	}
 	if n.workUsage != nil {
 		n.workUsage.Sync()
@@ -455,7 +467,7 @@ type nativeImportReceipt struct {
 // nativeImportAction reports whether action runs a model import. Only those
 // operations produce a receipt.
 func nativeImportAction(action string) bool {
-	return action == "connect-kimi" || action == "prepare-native" || action == "auto-sync"
+	return action == "connect-kimi" || action == "prepare-native" || action == recoverIntegrationAction || action == "auto-sync"
 }
 
 func importResultValue(value any) (kimi.ImportResult, bool) {
@@ -465,6 +477,10 @@ func importResultValue(value any) (kimi.ImportResult, bool) {
 	case *kimi.ImportResult:
 		if typed != nil {
 			return *typed, true
+		}
+	case nativeRecoveryResult:
+		if typed.ImportResult != nil {
+			return *typed.ImportResult, true
 		}
 	}
 	return kimi.ImportResult{}, false
@@ -707,7 +723,7 @@ func (n *Native) Action(ctx context.Context, in core.Document) (any, error) {
 		return core.Document{"operation": operation}, nil
 	}
 	switch action {
-	case "launch-kimi", "open-work", "restart-kimi", "connect-kimi", "disconnect-models", "prepare-native", "remove-dns", "check-translation", "check-compatibility", "apply-connections", "account-capture", "account-begin-add", "account-complete-add", "account-cancel-add", "account-switch", "account-remove", "set-swarm":
+	case "launch-kimi", "open-work", "restart-kimi", "connect-kimi", recoverIntegrationAction, "disconnect-models", "prepare-native", "remove-dns", "check-translation", "check-compatibility", "apply-connections", "account-capture", "account-begin-add", "account-complete-add", "account-cancel-add", "account-switch", "account-remove", "set-swarm":
 	default:
 		n.logOperationRejected(action, "native_preview_unavailable")
 		return nil, errors.New("native_preview_unavailable")
@@ -726,7 +742,7 @@ func (n *Native) Action(ctx context.Context, in core.Document) (any, error) {
 	waitForResult := offline || action == "open-work"
 	run := func() error {
 		timeout := 45 * time.Second
-		if action == "prepare-native" || action == "remove-dns" || action == "connect-kimi" || action == "disconnect-models" {
+		if action == "prepare-native" || action == "remove-dns" || action == "connect-kimi" || action == "disconnect-models" || action == recoverIntegrationAction {
 			// Both import routes settle the BYOK gate first, and that can need one
 			// administrator prompt. The launch, the bridge budget (and one OpenWork
 			// retry if Kimi was hidden in the tray) all share this deadline.
@@ -747,6 +763,8 @@ func (n *Native) Action(ctx context.Context, in core.Document) (any, error) {
 		case "check-compatibility":
 			report := n.runCompatibilityCheck(deadline, nil, true)
 			result = core.Document{"compatibility": report}
+		case recoverIntegrationAction:
+			result, state, err = n.recoverIntegration(deadline, id)
 		case "set-swarm":
 			result, err = n.setSwarm(deadline, swarmKey, swarmEnabled)
 		case "account-capture", "account-begin-add", "account-complete-add", "account-cancel-add", "account-switch", "account-remove":
@@ -851,14 +869,7 @@ func (n *Native) Action(ctx context.Context, in core.Document) (any, error) {
 			// needs is settled by the same call.
 			n.setOperationStage(id, diagnosticStagePrepare)
 			if err = n.prepareBYOK(deadline); err == nil {
-				importRun, stage := n.importModelsWithAutoStart, diagnosticStageImportModels
-				if n.isDirectMode() {
-					importRun = func(ctx context.Context) (kimi.ImportResult, error) { return n.importDirect(ctx) }
-					stage = diagnosticStageImportDirect
-				}
-				n.setOperationStage(id, stage)
-				imported, err = importRun(deadline)
-				imported, err = n.importAfterStaleFeatureDisabled(deadline, imported, err, importRun)
+				imported, err = n.importConfiguredModels(deadline, id, diagnosticStageImportDirect)
 			}
 			if err == nil {
 				err = importResultError(imported)
@@ -883,16 +894,9 @@ func (n *Native) Action(ctx context.Context, in core.Document) (any, error) {
 			n.cleanupOrphanedLegacy()
 			n.setOperationStage(id, diagnosticStagePrepare)
 			err = n.prepareBYOK(deadline)
-			importRun, stage := n.importModelsWithAutoStart, diagnosticStageImportModels
-			if n.isDirectMode() {
-				importRun = func(ctx context.Context) (kimi.ImportResult, error) { return n.importDirect(ctx) }
-				stage = diagnosticStageImportDirect
-			}
 			var imported *kimi.ImportResult
 			if err == nil {
-				n.setOperationStage(id, stage)
-				value, importErr := importRun(deadline)
-				value, importErr = n.importAfterStaleFeatureDisabled(deadline, value, importErr, importRun)
+				value, importErr := n.importConfiguredModels(deadline, id, diagnosticStageImportDirect)
 				if value.OK || value.State != "" || value.Reason != "" {
 					imported = &value
 				}
@@ -951,6 +955,109 @@ func (n *Native) Action(ctx context.Context, in core.Document) (any, error) {
 		go run()
 	}
 	return core.Document{"operation": initial}, nil
+}
+
+type nativeRecoveryResult struct {
+	*kimi.ImportResult
+	Compatibility kimi.CompatibilityReport `json:"compatibility"`
+}
+
+func (n *Native) recoverIntegration(ctx context.Context, id string) (nativeRecoveryResult, string, error) {
+	n.setOperationStage(id, "redetect-install")
+	if err := n.refreshControllerInstallationForce(); err != nil {
+		return nativeRecoveryResult{}, "", err
+	}
+	n.setOperationStage(id, "check-compatibility")
+	n.tryRecoveryRules(ctx)
+	result := nativeRecoveryResult{Compatibility: n.runCompatibilityCheck(ctx, nil, true)}
+	if n.modelSyncWriteBlocked() {
+		if n.service.Updates != nil {
+			go n.checkRecoveryAppUpdate(context.WithoutCancel(ctx))
+		}
+		return result, "", errors.New(kimi.CompatErrModelSyncBlocked)
+	}
+	if err := ctx.Err(); err != nil {
+		return result, "", err
+	}
+
+	n.setOperationStage(id, "prepare-byok")
+	n.cleanupOrphanedLegacy()
+	if err := n.prepareBYOK(ctx); err != nil {
+		return result, "", err
+	}
+	n.setOperationStage(id, "takeover-kimi")
+	if !n.managedKimiRunning() {
+		running, err := n.recoveryOfficialRunning()
+		if err != nil {
+			return result, "", err
+		}
+		if running {
+			err = n.restartManagedOfficial(ctx)
+		} else {
+			err = n.ensureManagedKimi(ctx)
+		}
+		if err != nil {
+			return result, "", err
+		}
+	}
+	if err := n.syncWorkHome(); err != nil {
+		return result, "", err
+	}
+
+	d, _, err := n.service.Store.Read()
+	if err != nil {
+		return result, "", err
+	}
+	if n.autoTakeover != nil {
+		n.autoTakeover.recoverySucceeded(core.AutoTakeover(d))
+	}
+	state := "prepared"
+	if len(core.Rows(d["models"])) > 0 {
+		imported, err := n.importConfiguredModels(ctx, id, diagnosticStageImportModels)
+		if importReceiptPresent(imported) {
+			result.ImportResult = &imported
+		}
+		if err == nil {
+			err = importResultError(imported)
+		}
+		if err != nil {
+			return result, state, err
+		}
+		if imported.State != "" && imported.State != kimi.ImportStateAccepted && imported.State != kimi.ImportStateApplied {
+			state = imported.State
+		}
+		if n.policies != nil {
+			if current, _, readErr := n.service.Store.Read(); readErr == nil {
+				_ = n.policies.Configure(current)
+			}
+		}
+	}
+	return result, state, nil
+}
+
+func (n *Native) recoveryOfficialRunning() (bool, error) {
+	if n.runningProbe != nil {
+		return n.runningProbe(), nil
+	}
+	application := n.controller.Settings().Installation.Application
+	if application == "" {
+		return false, errors.New("kimi_application_missing")
+	}
+	pids, known, reason := kimi.WithIdentityTimeout(application)
+	if !known {
+		return false, errors.New(reason)
+	}
+	return len(pids) > 0, nil
+}
+
+func (n *Native) importConfiguredModels(ctx context.Context, id, directStage string) (kimi.ImportResult, error) {
+	run, stage := n.importModelsWithAutoStart, diagnosticStageImportModels
+	if n.isDirectMode() {
+		run, stage = n.importDirect, directStage
+	}
+	n.setOperationStage(id, stage)
+	imported, err := run(ctx)
+	return n.importAfterStaleFeatureDisabled(ctx, imported, err, run)
 }
 
 func (n *Native) openWork(ctx context.Context) error {
@@ -1104,7 +1211,7 @@ func (n *Native) beginOperation(ctx context.Context, action string) (string, err
 	n.operation = core.Document{"id": id, "action": action, "state": "running", "startedAt": time.Now().UnixMilli()}
 	n.opSuspended = true
 	n.mu.Unlock()
-	if action == "connect-kimi" || action == "prepare-native" {
+	if action == "connect-kimi" || action == "prepare-native" || action == recoverIntegrationAction {
 		digest := n.currentSurfaceDigest()
 		n.mu.Lock()
 		n.recordOperationStartLocked(id, digest)
@@ -1196,7 +1303,9 @@ func (n *Native) finishOperation(id, state string, result any, err error) {
 	delete(n.operationStart, id)
 	finishedDisconnect := action == "disconnect-models" && err == nil
 	autoRemoved, _ := result.(kimi.DisconnectResult)
-	if finishedDisconnect || action == "auto-sync" && err == nil && autoRemoved.OK {
+	recovery, finishedRecovery := result.(nativeRecoveryResult)
+	if finishedDisconnect || action == "auto-sync" && err == nil && autoRemoved.OK ||
+		finishedRecovery && err == nil && recovery.ImportResult == nil {
 		n.receipt = nil
 	}
 	if finishedDisconnect {
@@ -1218,14 +1327,25 @@ func (n *Native) finishOperation(id, state string, result any, err error) {
 	n.mu.Unlock()
 	// The diagnostic write happens with Native.mu released: a stalled disk must
 	// not block readers of the operation state, and a failed write is ignored.
+	logResult := result
+	if finishedRecovery {
+		logResult = recovery.ImportResult
+	}
 	if reason == "" {
-		if imported := diagnosticImportOf(result); imported != nil {
+		if imported := diagnosticImportOf(logResult); imported != nil {
 			reason = imported.Reason
 		}
 	}
-	n.logOperationFinished(id, action, stage, state, reason, duration, result)
+	n.logOperationFinished(id, action, stage, state, reason, duration, logResult)
 	if !finishedDisconnect {
-		n.autoSync.operationFinished(action, startedDigest, result, err)
+		syncAction := action
+		if action == recoverIntegrationAction {
+			syncAction = "connect-kimi"
+		}
+		n.autoSync.operationFinished(syncAction, startedDigest, result, err)
+		if finishedRecovery && err == nil {
+			n.autoSync.settleRecovery(startedDigest, recovery.ImportResult)
+		}
 	}
 	if suspended {
 		n.autoSync.resume()

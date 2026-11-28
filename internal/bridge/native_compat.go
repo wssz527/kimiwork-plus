@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wssz527/kimiwork-plus/internal/core"
 	"github.com/wssz527/kimiwork-plus/internal/kimi"
 )
 
@@ -80,7 +81,6 @@ func (n *Native) refreshControllerInstallationForce() error {
 // Inspect subprocess run.
 func (n *Native) runCompatibilityCheck(ctx context.Context, reuseContract *kimi.ContractResult, forceRedetect bool) kimi.CompatibilityReport {
 	n.compatMu.Lock()
-	defer n.compatMu.Unlock()
 
 	install := n.controller.Settings().Installation
 	if forceRedetect || install.Archive == "" {
@@ -110,6 +110,10 @@ func (n *Native) runCompatibilityCheck(ctx context.Context, reuseContract *kimi.
 		cancel()
 	}
 
+	if reuseContract == nil && n.inspectCompatibilityContract != nil {
+		contract := n.inspectCompatibilityContract(ctx, kimi.ProbeOptions{Archive: install.Archive})
+		reuseContract = &contract
+	}
 	opts := kimi.CompatibilityOptions{
 		Installation: install,
 		WorkHome:     workHome,
@@ -123,6 +127,11 @@ func (n *Native) runCompatibilityCheck(ctx context.Context, reuseContract *kimi.
 	_ = kimi.SaveOfficialObservation(n.service.StateDir, report)
 
 	n.mu.Lock()
+	priorStatus := n.compatibility.Status
+	var action string
+	if n.operation["state"] == "running" {
+		action = core.String(n.operation["action"])
+	}
 	contractCopy := contract
 	n.contract = &contractCopy
 	n.workCapabilities = capabilities
@@ -132,7 +141,131 @@ func (n *Native) runCompatibilityCheck(ctx context.Context, reuseContract *kimi.
 		n.compatLiveProbedPID = livePID
 	}
 	n.mu.Unlock()
+	n.compatMu.Unlock()
+	n.handleCompatibilityResult(ctx, report, priorStatus, action, status.ManagedPID > 0 || n.managedKimiRunning())
 	return report
+}
+
+func (n *Native) handleCompatibilityResult(ctx context.Context, report kimi.CompatibilityReport, priorStatus, action string, managed bool) {
+	if report.Status == kimi.CompatStatusVerified && (report.VersionChanged || priorStatus == kimi.CompatStatusDegraded) {
+		if n.autoTakeover != nil {
+			n.autoTakeover.forgetAttempt()
+		}
+		if managed && action != recoverIntegrationAction && action != autoTakeoverAction {
+			n.scheduleCompatibilityCatchUp(ctx)
+		}
+	}
+	if action != recoverIntegrationAction && report.Status == kimi.CompatStatusDegraded && (priorStatus != report.Status || report.VersionChanged) {
+		go func() {
+			parent := context.WithoutCancel(ctx)
+			if n.autoSync != nil {
+				parent = n.autoSync.ctx
+			}
+			checkCtx, cancel := context.WithTimeout(parent, 30*time.Second)
+			defer cancel()
+			status := report.Status
+			if n.tryRecoveryRules(checkCtx) && checkCtx.Err() == nil {
+				status = n.runCompatibilityCheck(checkCtx, nil, true).Status
+			}
+			if status == kimi.CompatStatusDegraded && checkCtx.Err() == nil {
+				n.checkRecoveryAppUpdate(checkCtx)
+			}
+		}()
+	}
+}
+
+type recoveryRulesCheck struct {
+	done    chan struct{}
+	applied bool
+}
+
+func (n *Native) SetRecoveryCheckHook(hook func(context.Context) bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.OnBeforeRecoveryCheck = hook
+}
+
+func (n *Native) tryRecoveryRules(ctx context.Context) bool {
+	deadline, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	n.mu.Lock()
+	check := n.recoveryRules
+	if check == nil {
+		hook := n.OnBeforeRecoveryCheck
+		if hook == nil || deadline.Err() != nil {
+			n.mu.Unlock()
+			return false
+		}
+		check = &recoveryRulesCheck{done: make(chan struct{})}
+		n.recoveryRules = check
+		go func() {
+			check.applied = hook(deadline)
+			n.mu.Lock()
+			n.recoveryRules = nil
+			close(check.done)
+			n.mu.Unlock()
+		}()
+	}
+	n.mu.Unlock()
+	select {
+	case <-check.done:
+		return check.applied
+	case <-deadline.Done():
+		return false
+	}
+}
+
+func (n *Native) checkRecoveryAppUpdate(parent context.Context) {
+	if n.service == nil || n.service.Updates == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(parent, 30*time.Second)
+	defer cancel()
+	_, _ = n.service.Updates.CheckNow(ctx)
+}
+
+func (n *Native) scheduleCompatibilityCatchUp(ctx context.Context) {
+	c := n.autoSync
+	if c == nil || c.isDisconnected() || n.modelSyncWriteBlocked() || ctx.Err() != nil || n.service == nil || n.service.Store == nil {
+		return
+	}
+	d, _, err := n.service.Store.Read()
+	if err != nil || len(core.Rows(d["models"])) == 0 {
+		return
+	}
+	if current := c.reconcile(ctx); current.Applied && current.Adopted {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopped || c.disconnected || ctx.Err() != nil {
+		return
+	}
+	c.synced, c.syncedAdopted = "", false
+	c.pending, c.repairOnly = true, false
+	c.setStateLocked(autoSyncScheduled, "")
+	c.armLocked(0)
+}
+
+func (c *autoSyncCoordinator) settleRecovery(startedDigest string, imported *kimi.ImportResult) {
+	if c == nil || startedDigest == "" || c.native.currentSurfaceDigest() != startedDigest {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopped || (c.pending && c.target != "" && c.target != startedDigest) {
+		return
+	}
+	if imported == nil && !c.pending {
+		c.synced, c.syncedAdopted = "", false
+		c.setStateLocked(autoSyncIdle, "")
+	} else if imported == nil {
+		return
+	} else if imported.State == kimi.ImportStateWaitingLogin {
+		c.setStateLocked(autoSyncWaitingLogin, firstCode(imported.Reason, kimi.NativeWaitingLogin))
+	} else if imported.State == kimi.ImportStateAccepted && !imported.Applied && !imported.RequiresRestart {
+		c.setStateLocked(autoSyncIdle, "")
+	}
 }
 
 func (n *Native) compatibilityFingerprintChanged() bool {
@@ -193,9 +326,17 @@ func (n *Native) maybeRecheckCompatibility(ctx context.Context) {
 			})
 			_ = kimi.SaveOfficialObservation(n.service.StateDir, report)
 			n.mu.Lock()
+			priorStatus := n.compatibility.Status
+			var action string
+			if n.operation["state"] == "running" {
+				action = core.String(n.operation["action"])
+			}
 			n.compatibility = report
 			n.compatLiveProbedPID = status.ManagedPID
 			n.mu.Unlock()
+			n.compatMu.Unlock()
+			n.handleCompatibilityResult(ctx, report, priorStatus, action, true)
+			return
 		}
 	}
 	n.compatMu.Unlock()
