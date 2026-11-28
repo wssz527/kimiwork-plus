@@ -53,6 +53,12 @@ func catalogHint(id, name string, context int, reasoning, image bool, efforts []
 	}
 }
 
+func catalogHintWithoutTools(id, name string, context int, reasoning, image bool, efforts []string, price *ReferencePricing, aliases ...string) ModelCatalogHint {
+	hint := catalogHint(id, name, context, reasoning, image, efforts, price, aliases...)
+	hint.Tools = false
+	return hint
+}
+
 var (
 	standardEfforts = []string{"low", "medium", "high"}
 	extendedEfforts = []string{"low", "medium", "high", "xhigh"}
@@ -60,37 +66,64 @@ var (
 )
 
 var catalogMaxOutputTokens = map[string]int{
-	"deepseek-chat":          8192,
-	"deepseek-reasoner":      65536,
-	"deepseek-v4-pro":        384000,
-	"deepseek-v4-flash":      384000,
-	"glm-4.6":                131072,
-	"glm-4.7":                131072,
-	"glm-5":                  131072,
-	"glm-5.3-flash":          131072,
-	"glm-5.3":                131072,
-	"qwen3.8-max":            131072,
-	"qwen3.7-plus":           131072,
-	"gpt-4o-mini":            16384,
-	"gpt-4o":                 16384,
-	"gpt-4.1-nano":           32768,
-	"gpt-4.1-mini":           32768,
-	"gpt-4.1":                32768,
-	"gpt-5-mini":             128000,
-	"gpt-5":                  128000,
-	"claude-3-7-sonnet":      64000,
-	"claude-sonnet-4-5":      64000,
-	"claude-sonnet-4-6":      64000,
-	"claude-sonnet-4":        64000,
-	"claude-opus-4-6":        64000,
-	"claude-opus-4-5":        64000,
-	"claude-opus-4":          32000,
-	"gemini-2.5-pro":         65536,
-	"gemini-2.5-flash-lite":  65536,
-	"gemini-2.5-flash":       65536,
-	"gemini-3-pro-preview":   65536,
-	"gemini-3-flash-preview": 65536,
-	"gemini-3.1-pro-preview": 65536,
+	"deepseek-chat":            8192,
+	"deepseek-reasoner":        65536,
+	"deepseek-v4-pro":          384000,
+	"deepseek-v4-flash":        384000,
+	"glm-4.6":                  131072,
+	"glm-4.7":                  131072,
+	"glm-5":                    131072,
+	"glm-5.3-flash":            131072,
+	"glm-5.3":                  131072,
+	"qwen3.8-max":              131072,
+	"qwen3.7-plus":             131072,
+	"gpt-4o-mini":              16384,
+	"gpt-4o":                   16384,
+	"gpt-4.1-nano":             32768,
+	"gpt-4.1-mini":             32768,
+	"gpt-4.1":                  32768,
+	"gpt-5-mini":               128000,
+	"gpt-5":                    128000,
+	"claude-3-7-sonnet":        64000,
+	"claude-sonnet-4-5":        64000,
+	"claude-sonnet-4-6":        64000,
+	"claude-sonnet-4":          64000,
+	"claude-opus-4-6":          64000,
+	"claude-opus-4-5":          64000,
+	"claude-opus-4":            32000,
+	"gemini-2.5-pro":           65536,
+	"gemini-2.5-flash-lite":    65536,
+	"gemini-2.5-flash":         65536,
+	"gemini-3-pro-preview":     65536,
+	"gemini-3-flash-preview":   65536,
+	"gemini-3.1-pro-preview":   65536,
+	"claude-fable-5-2":         128000,
+	"claude-haiku-5-5":         128000,
+	"deepseek-r1:32b":          32768,
+	"deepseek-v4.1-flash":      384000,
+	"gemini-4-argon":           65536,
+	"gemini-4-neon":            65536,
+	"gpt-6-luna":               128000,
+	"gpt-6.2-astra":            128000,
+	"gpt-6.2-sol":              128000,
+	"grok-4.7":                 500000,
+	"hy3":                      128000,
+	"hy4":                      65536,
+	"kimi-k3.1-pro":            1048576,
+	"llama3.3":                 8192,
+	"mimo-v2.5-pro":            131072,
+	"mimo-v2.6-flash":          131072,
+	"mimo-v2.6-pro":            131072,
+	"minimax-m2.5":             131072,
+	"minimax-m2.7":             131072,
+	"minimax-m3":               524288,
+	"minimax-m3.1-flash":       524288,
+	"mistral-large-4-0":        262144,
+	"mistral-medium-3-5-26-04": 209715,
+	"qwen3.8-flash":            131072,
+	"qwen3:32b":                16384,
+	"step-3.5-flash":           256000,
+	"step-5-preview":           65536,
 }
 
 var modelCatalogHints = []ModelCatalogHint{
@@ -103,15 +136,15 @@ var modelCatalogHints = []ModelCatalogHint{
 	catalogHint("glm-4.6", "GLM-4.6", 204800, true, false, nil, referencePrice("USD", 0.60, 2.20, 0.11)),
 	catalogHint("glm-4.7", "GLM-4.7", 204800, true, false, nil, referencePrice("USD", 0.60, 2.20, 0.11)),
 	catalogHint("glm-5", "GLM-5", 204800, true, false, nil, referencePrice("USD", 1, 3.20, 0.20)),
-	catalogHint("glm-5.3-flash", "GLM-5.3 Flash", 1048576, true, false, glmEfforts, nil),
-	catalogHint("glm-5.3", "GLM-5.3", 1048576, true, false, glmEfforts, nil),
+	catalogHint("glm-5.3-flash", "GLM-5.3 Flash", 1048576, true, true, glmEfforts, nil, "glm-5.3-flash*"),
+	catalogHint("glm-5.3", "GLM-5.3", 1048576, true, false, glmEfforts, nil, "glm-5.3-*"),
 	catalogHint("qwen-max", "Qwen Max", 32768, false, false, nil, referencePrice("CNY", 2.40, 9.60), "qwen-max-latest", "qwen-max-20*"),
 	catalogHint("qwen-plus", "Qwen Plus", 131072, true, false, nil, referencePrice("CNY", 0.80, 2), "qwen-plus-latest", "qwen-plus-20*"),
 	catalogHint("qwen3-coder-plus", "Qwen3 Coder Plus", 1048576, false, false, nil, referencePrice("CNY", 4, 16), "qwen3-coder-plus-20*", "qwen3-coder-480b-a35b-instruct"),
 	catalogHint("qwen-coder-plus", "Qwen Coder Plus", 131072, false, false, nil, referencePrice("CNY", 3.50, 7), "qwen2.5-coder-32b-instruct"),
 	catalogHint("qwen3-max", "Qwen3 Max", 262144, true, false, nil, referencePrice("CNY", 6, 24), "qwen3-max-20*"),
 	catalogHint("qwen3-235b-a22b", "Qwen3 235B", 131072, true, false, nil, nil, "qwen3-235b-a22b-*"),
-	catalogHint("qwen3.8-max", "Qwen3.8 Max", 1000000, true, false, []string{"none", "low", "medium", "xhigh"}, nil),
+	catalogHint("qwen3.8-max", "Qwen3.8 Max", 1000000, true, true, []string{"none", "low", "medium", "xhigh"}, nil, "qwen3.8-max-*"),
 	catalogHint("qwen3.7-plus", "Qwen3.7 Plus", 1000000, true, false, nil, nil),
 	catalogHint("gpt-4o-mini", "GPT-4o mini", 128000, false, true, nil, referencePrice("USD", 0.15, 0.60, 0.075), "gpt-4o-mini-20*"),
 	catalogHint("gpt-4o", "GPT-4o", 128000, false, true, nil, referencePrice("USD", 2.50, 10, 1.25), "gpt-4o-20*"),
@@ -154,19 +187,47 @@ var modelCatalogHints = []ModelCatalogHint{
 	catalogHint("moonshot-v1-8k", "Moonshot V1 8K", 8192, false, false, nil, referencePrice("CNY", 12, 12)),
 	catalogHint("k3", "Kimi K3", 1048576, true, true, glmEfforts, nil, "kimi-k3"),
 	catalogHint("k3-256k", "Kimi K3 256K", 262144, true, true, glmEfforts, nil, "kimi-k3-256k"),
+	catalogHint("claude-fable-5-2", "Claude Fable 5.2", 1000000, true, true, []string{"low", "medium", "high", "xhigh", "max"}, nil, "claude-fable-5-2*"),
+	catalogHint("claude-haiku-5-5", "Claude Haiku 5.5", 1000000, true, true, []string{"low", "medium", "high", "xhigh", "max"}, nil, "claude-haiku-5-5*"),
+	catalogHintWithoutTools("deepseek-r1:32b", "DeepSeek R1 Distill Qwen 32B", 131072, true, false, nil, nil, "deepseek-r1:32b-*"),
+	catalogHint("deepseek-v4.1-flash", "DeepSeek V4.1 Flash 1017", 1000000, true, true, []string{"low", "high", "max"}, nil, "deepseek-v4.1-flash*"),
+	catalogHint("gemini-4-argon", "Gemini 4 Argon", 1048576, true, true, []string{"low", "medium", "high"}, nil, "gemini-4-argon*"),
+	catalogHint("gemini-4-neon", "Gemini 4 Neon", 1048576, true, true, []string{"low", "medium", "high", "xhigh"}, nil, "gemini-4-neon*"),
+	catalogHint("gpt-6-luna", "GPT-6 Luna", 1050000, true, true, []string{"none", "low", "medium", "high", "xhigh", "max"}, nil, "gpt-6-luna*"),
+	catalogHint("gpt-6.2-astra", "GPT-6.2 Astra", 1050000, true, true, []string{"low", "medium", "high", "xhigh", "max"}, nil, "gpt-6.2-astra*"),
+	catalogHint("gpt-6.2-sol", "GPT-6.2 Sol", 1050000, true, true, []string{"low", "medium", "high", "xhigh", "max"}, nil, "gpt-6.2-sol*"),
+	catalogHint("grok-4.7", "Grok 4.7", 500000, true, true, []string{"low", "medium", "high", "xhigh"}, nil, "grok-4.7*"),
+	catalogHint("hy3", "Hy3", 256000, true, false, []string{"none", "low", "high"}, nil, "hy3*"),
+	catalogHint("hy4", "Hy4", 1048576, true, true, []string{"none", "high"}, nil, "hy4*"),
+	catalogHint("kimi-k3.1-pro", "Kimi K3.1 Pro", 1048576, true, true, []string{"low", "high", "max"}, nil, "kimi-k3.1-pro*"),
+	catalogHint("llama3.3", "Llama 3.3 70B", 131072, false, false, nil, nil, "llama3.3-*"),
+	catalogHint("mimo-v2.5-pro", "MiMo-V2.5-Pro", 1048576, true, true, nil, nil, "mimo-v2.5*"),
+	catalogHint("mimo-v2.6-flash", "MiMo-V2.6-Flash", 1048576, true, true, nil, nil, "mimo-v2.6-flash*"),
+	catalogHint("mimo-v2.6-pro", "MiMo-V2.6-Pro", 1048576, true, true, nil, nil, "mimo-v2.6*"),
+	catalogHint("minimax-m2.5", "MiniMax M2.5", 204800, true, false, nil, nil, "minimax-m2.5*"),
+	catalogHint("minimax-m2.7", "MiniMax M2.7", 204800, true, false, nil, nil, "minimax-m2.7*"),
+	catalogHint("minimax-m3.1-flash", "MiniMax M3.1 Flash", 1000000, true, true, []string{"low", "medium", "high", "xhigh", "max"}, nil, "minimax-m3.1-flash*"),
+	catalogHint("minimax-m3", "MiniMax M3", 1000000, true, true, nil, nil, "minimax-m3*"),
+	catalogHint("mistral-large-4-0", "Mistral Large 4", 1048576, true, true, []string{"none", "high"}, nil, "mistral-large-4-0*", "mistral-large-4", "mistral-large-4-*"),
+	catalogHint("mistral-medium-3-5-26-04", "Mistral Medium 3.5", 262144, true, true, []string{"none", "high"}, nil, "mistral-medium-3-5-26-04-*"),
+	catalogHint("qwen3.8-flash", "Qwen3.8 Flash", 1000000, true, true, []string{"low", "medium", "xhigh"}, nil, "qwen3.8-flash*"),
+	catalogHint("qwen3:32b", "Qwen3 32B", 40960, true, false, nil, nil, "qwen3:32b-*"),
+	catalogHint("step-3.5-flash", "Step 3.5 Flash", 256000, true, false, nil, nil, "step-3.5-flash*"),
+	catalogHint("step-5-preview", "Step 5 Preview", 1000000, true, true, []string{"low", "medium", "high"}, nil, "step-5-preview*"),
 }
 
 func modelCatalogHint(row map[string]any) *ModelCatalogHint {
+	hints := activeProviderCatalog().hints
 	for _, value := range []any{row["upstreamModelId"], row["id"]} {
 		id := strings.ToLower(strings.TrimSpace(String(value)))
 		if slash := strings.LastIndexByte(id, '/'); slash >= 0 {
 			id = id[slash+1:]
 		}
-		for i := range modelCatalogHints {
-			for _, pattern := range modelCatalogHints[i].Patterns {
+		for i := range hints {
+			for _, pattern := range hints[i].Patterns {
 				prefix, wildcard := strings.CutSuffix(pattern, "*")
 				if id == pattern || (wildcard && strings.HasPrefix(id, prefix)) {
-					return &modelCatalogHints[i]
+					return &hints[i]
 				}
 			}
 		}

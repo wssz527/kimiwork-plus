@@ -843,3 +843,96 @@ func TestGatewayUpstreamTimeoutReportedAs504NotCancelled(t *testing.T) {
 		}
 	})
 }
+
+func TestGatewayProviderSessionPrecedenceAndStableFallback(t *testing.T) {
+	upstream := newUpstream(t, func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"pong"}}]}`))
+	})
+	provider, plain := "opencode-go", "other"
+	backend, err := protocol.NewBackend([]protocol.Endpoint{
+		{ID: provider, BaseURL: upstream.server.URL, APIKey: "fixture", SessionHeader: "x-opencode-session", UserAgent: "KimiWorkPlus/1.1.18"},
+		{ID: plain, BaseURL: upstream.server.URL, APIKey: "fixture"},
+	}, []protocol.Model{
+		chatModel("opencode", func(model *protocol.Model) { model.ConnectionID = &provider }),
+		chatModel("plain", func(model *protocol.Model) { model.ConnectionID = &plain }),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, gateway := startGateway(t, upstream.server.URL, nil, func(c *protocol.Config) {
+		c.Backend = backend
+		c.Instructions = "Rules shared by every conversation"
+	})
+	request := func(model, opening, cache string, turn bool, headers map[string]string) http.Header {
+		t.Helper()
+		messages := []any{map[string]any{"role": "system", "content": "Common system message"}, map[string]any{"role": "user", "content": opening}}
+		if turn {
+			messages = append(messages, map[string]any{"role": "assistant", "content": "reply"}, map[string]any{"role": "user", "content": "Next turn"})
+		}
+		response, body := post(t, gateway, "/chat/completions", map[string]any{"model": model, "messages": messages, "prompt_cache_key": cache}, headers)
+		if response.StatusCode != http.StatusOK {
+			t.Fatalf("gateway HTTP %d: %s", response.StatusCode, body)
+		}
+		calls := upstream.captured()
+		return calls[len(calls)-1].Headers
+	}
+	const session = "x-opencode-session"
+	for _, tc := range []struct {
+		headers map[string]string
+		want    string
+	}{
+		{map[string]string{"X-OpenCode-Session": "vendor", "X-Session-ID": "standard", "session_id": "legacy", "User-Agent": "client"}, "vendor"},
+		{map[string]string{"X-Session-ID": "standard", "session_id": "legacy"}, "standard"},
+		{map[string]string{"session_id": "legacy"}, "legacy"},
+		{nil, "cache"},
+	} {
+		headers := request("opencode", "private opening", "cache", false, tc.headers)
+		if headers.Get(session) != tc.want || headers.Get("User-Agent") != "KimiWorkPlus/1.1.18" {
+			t.Fatalf("precedence %q: %v", tc.want, headers)
+		}
+	}
+	first := request("opencode", " private\n\topening ", "", false, nil).Get(session)
+	second := request("opencode", "private opening", "", true, nil).Get(session)
+	other := request("opencode", "a separate conversation", "", false, nil).Get(session)
+	if !strings.HasPrefix(first, "ses_kwp_") || len(first) != len("ses_kwp_")+16 || first != second || first == other || strings.Contains(first, "private") {
+		t.Fatalf("fallback sessions = %q, %q, %q", first, second, other)
+	}
+	if headers := request("plain", "private opening", "", false, map[string]string{session: "vendor", "User-Agent": "client"}); headers.Get(session) != "" || strings.Contains(headers.Get("User-Agent"), "KimiWorkPlus") {
+		t.Fatalf("unrelated upstream received provider headers: %v", headers)
+	}
+}
+
+func TestBackendProviderHeadersThroughProtocolConversions(t *testing.T) {
+	upstream := newUpstream(t, func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"message":"fixture"}}`))
+	})
+	id := "provider"
+	backend, err := protocol.NewBackend([]protocol.Endpoint{{ID: id, BaseURL: upstream.server.URL, APIKey: "fixture", SessionHeader: "X-OpenCode-Session", UserAgent: "KimiWorkPlus/test"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anthropic, responses := protocol.ProtocolAnthropic, protocol.ProtocolResponses
+	for _, tc := range []struct {
+		route string
+		wire  *string
+		body  string
+		path  string
+	}{
+		{protocol.ProtocolChat, &anthropic, `{"model":"test","messages":[{"role":"user","content":"same opening"}],"max_tokens":32}`, "/messages"},
+		{protocol.ProtocolChat, &responses, `{"model":"test","messages":[{"role":"user","content":"same opening"}]}`, "/responses"},
+		{protocol.ProtocolResponses, nil, `{"model":"test","input":[{"role":"user","content":[{"type":"input_text","text":"same opening"}]}]}`, "/responses"},
+	} {
+		model := &protocol.Model{Protocol: tc.route, UpstreamProtocol: tc.wire}
+		response, err := backend.Request(t.Context(), tc.route, []byte(tc.body), protocol.RequestOptions{ConnectionID: &id, Model: model})
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		calls := upstream.captured()
+		call := calls[len(calls)-1]
+		if call.URL != tc.path || call.Headers.Get("User-Agent") != "KimiWorkPlus/test" || call.Headers.Get("X-OpenCode-Session") == "" || call.Headers.Get("X-OpenCode-Session") != calls[0].Headers.Get("X-OpenCode-Session") {
+			t.Fatalf("converted request %s: %+v", tc.path, call)
+		}
+	}
+}

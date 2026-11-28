@@ -4,14 +4,13 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
-	"unicode/utf16"
 
 	"github.com/wssz527/kimiwork-plus/internal/protocol"
 )
@@ -19,214 +18,120 @@ import (
 //go:embed providers.json
 var providersJSON []byte
 
-var modelCatalogHintsJSON, _ = json.Marshal(modelCatalogHints)
+type providerCatalog struct {
+	providers []byte
+	presets   map[string]json.RawMessage
+	hints     []ModelCatalogHint
+	hintsJSON []byte
+}
 
-func providerPresets() Document {
-	var d Document
-	_ = json.Unmarshal(providersJSON, &d)
-	return d
+func indexPresets(providers []byte) map[string]json.RawMessage {
+	var data struct {
+		Presets []json.RawMessage `json:"presets"`
+	}
+	if json.Unmarshal(providers, &data) != nil || data.Presets == nil {
+		return nil
+	}
+	presets := make(map[string]json.RawMessage, len(data.Presets))
+	for _, raw := range data.Presets {
+		var preset struct{ ID string }
+		if json.Unmarshal(raw, &preset) != nil || preset.ID == "" || presets[preset.ID] != nil {
+			return nil
+		}
+		presets[preset.ID] = raw
+	}
+	return presets
+}
+
+var embeddedCatalog = func() *providerCatalog {
+	encoded, _ := json.Marshal(modelCatalogHints)
+	return &providerCatalog{providers: providersJSON, presets: indexPresets(providersJSON), hints: modelCatalogHints, hintsJSON: encoded}
+}()
+var catalogOverride atomic.Pointer[providerCatalog]
+
+// SetProvidersOverride replaces the supplied catalog inputs as one snapshot.
+// A nil input uses the corresponding embedded data. Invalid data leaves the active snapshot in place.
+func SetProvidersOverride(providersBytes []byte, hints []ModelCatalogHint) {
+	if providersBytes == nil && hints == nil {
+		catalogOverride.Store(nil)
+		return
+	}
+	catalog := *embeddedCatalog
+	if providersBytes != nil {
+		catalog.providers = append([]byte(nil), providersBytes...)
+		catalog.presets = indexPresets(catalog.providers)
+		if catalog.presets == nil {
+			return
+		}
+	}
+	if hints != nil {
+		var err error
+		catalog.hintsJSON, err = json.Marshal(hints)
+		catalog.hints = nil
+		if err != nil || json.Unmarshal(catalog.hintsJSON, &catalog.hints) != nil {
+			return
+		}
+	}
+	catalogOverride.Store(&catalog)
+}
+
+func activeProviderCatalog() *providerCatalog {
+	if catalog := catalogOverride.Load(); catalog != nil {
+		return catalog
+	}
+	return embeddedCatalog
 }
 
 func Providers() Document {
-	d := providerPresets()
+	catalog := activeProviderCatalog()
+	var d Document
+	_ = json.Unmarshal(catalog.providers, &d)
 	var hints []any
-	_ = json.Unmarshal(modelCatalogHintsJSON, &hints)
+	_ = json.Unmarshal(catalog.hintsJSON, &hints)
 	d["modelCatalogHints"] = hints
 	return d
 }
+
 func Preset(id string) map[string]any {
-	for _, v := range Rows(providerPresets()["presets"]) {
-		p := Object(v)
-		if p["id"] == id {
-			return p
-		}
+	raw := activeProviderCatalog().presets[id]
+	if raw == nil {
+		return nil
 	}
-	return nil
+	var preset map[string]any
+	_ = json.Unmarshal(raw, &preset)
+	return preset
 }
 
 var effortPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
 
-func textLimit(v any, max int) string {
-	s := strings.TrimSpace(String(v))
-	if len(utf16.Encode([]rune(s))) > max {
-		return ""
-	}
-	for _, r := range s {
-		if r < 32 || r == 127 {
-			return ""
+func PresetProtocols(preset map[string]any) []string {
+	var protocols []string
+	for _, value := range Rows(preset["protocols"]) {
+		if wire := String(value); wire == protocol.ProtocolChat || wire == protocol.ProtocolResponses {
+			protocols = append(protocols, wire)
 		}
 	}
-	return s
+	return protocols
 }
-func catalogProtocols(row, preset map[string]any) []any {
-	status := map[string]string{"chat": "absent", "responses": "absent"}
-	stated := false
-	declared := 0
-	if ps, ok := row["protocols"].([]any); ok {
-		stated = true
-		for _, v := range ps[:min(len(ps), 8)] {
-			p := String(v)
-			if p == "chat" || p == "responses" {
-				declared++
-				status[p] = "yes"
-			}
-		}
-	}
-	if caps := Object(row["api_capabilities"]); caps != nil {
-		stated = true
-		for name, v := range caps {
-			p := ""
-			switch name {
-			case "responses":
-				p = "responses"
-			case "chat", "chat_completions", "completions":
-				p = "chat"
-			}
-			if p == "" {
-				continue
-			}
-			declared++
-			verdict := "unreadable"
-			if v == nil || v == false {
-				verdict = "no"
-			} else if v == true {
-				verdict = "yes"
-			} else if obj := Object(v); obj != nil {
-				if supported, ok := obj["supported"]; !ok || supported == true {
-					verdict = "yes"
-				} else if supported == nil || supported == false {
-					verdict = "no"
-				}
-			}
-			if verdict == "no" {
-				status[p] = "no"
-			} else if verdict == "yes" && status[p] != "no" {
-				status[p] = "yes"
-			} else if status[p] == "absent" {
-				status[p] = verdict
-			}
-		}
-	}
-	out := []any{}
-	if stated && declared == 0 {
-		return out
-	}
-	affirmative := status["chat"] == "yes" || status["responses"] == "yes"
-	allowed := Rows(preset["protocols"])
-	for _, p := range []string{"chat", "responses"} {
-		inPreset := false
-		for _, v := range allowed {
-			if v == p {
-				inPreset = true
-			}
-		}
-		if affirmative {
-			if status[p] == "yes" && (len(allowed) == 0 || inPreset) {
-				out = append(out, p)
-			}
-		} else if inPreset && status[p] == "absent" {
-			out = append(out, p)
-		}
-	}
-	return out
-}
+
 func ParseDiscovered(rows []any, presetID, sourceURL, checkedAt string) []any {
-	p := Preset(presetID)
-	out := []any{}
-	seen := map[string]bool{}
+	return parseDiscovered(rows, Preset(presetID), sourceURL, checkedAt)
+}
+
+func parseDiscovered(rows []any, preset map[string]any, sourceURL, checkedAt string) []any {
+	models := protocol.ParseCatalogModels(rows, PresetProtocols(preset), preset["translatesAllTextModels"] == true)
+	out := make([]any, 0, len(models))
 	source := Document{"checkedAt": checkedAt[:min(len(checkedAt), 10)]}
-	if u, e := url.Parse(sourceURL); e == nil && u.Scheme == "https" && u.User == nil {
+	if u, err := url.Parse(sourceURL); err == nil && u.Scheme == "https" && u.User == nil {
 		source["url"] = u.String()
 	}
-	for _, v := range rows[:min(len(rows), 2000)] {
-		r := Object(v)
-		id := textLimit(r["id"], 200)
-		if id == "" || seen[id] {
-			continue
-		}
-		seen[id] = true
-		m := Document{"id": id, "protocols": catalogProtocols(r, p), "source": source}
-		name := textLimit(r["name"], 200)
-		if name == "" {
-			name = textLimit(r["display_name"], 200)
-		}
-		if name != "" && name != id {
-			m["name"] = name
-		}
-		for target, fields := range map[string][]string{"contextWindow": {"context_window", "contextWindow", "context_length"}, "maxOutputTokens": {"max_output_tokens", "maxOutputTokens"}, "tools": {"tools", "supports_tools", "supports_tool_call", "tool_call"}, "reasoning": {"reasoning", "supports_reasoning"}} {
-			for _, key := range fields {
-				value, ok := r[key]
-				if !ok || value == nil {
-					continue
-				}
-				if target == "tools" || target == "reasoning" {
-					if b, ok := value.(bool); ok {
-						m[target] = b
-						break
-					}
-					continue
-				}
-				max := float64(100000000)
-				if target == "maxOutputTokens" {
-					max = 10000000
-				}
-				if n, ok := value.(float64); ok && n > 0 && n <= max && n == float64(int64(n)) {
-					m[target] = n
-				}
-				break
-			}
-		}
-		if c, ok := m["contextWindow"].(float64); ok {
-			if n, ok := m["maxOutputTokens"].(float64); ok && n > c {
-				delete(m, "maxOutputTokens")
-			}
-		}
-		modalities := Rows(r["input_modalities"])
-		if modalities == nil {
-			modalities = Rows(r["inputModalities"])
-		}
-		if modalities == nil {
-			modalities = Rows(Object(r["modalities"])["input"])
-		}
-		mods := uniqueStrings(modalities, 8, 2, func(s string) bool { return s == "text" || s == "image" })
-		if len(mods) > 0 {
-			m["inputModalities"] = mods
-		}
-		efforts := Rows(Object(r["effort"])["supported_levels"])
-		if efforts == nil {
-			efforts = Rows(r["reasoning_efforts"])
-		}
-		if efforts == nil {
-			efforts = Rows(r["reasoningEfforts"])
-		}
-		if efforts == nil {
-			efforts = Rows(r["reasoning_levels"])
-		}
-		if efforts == nil {
-			for _, row := range Rows(r["supported_reasoning_levels"]) {
-				if effort := String(Object(row)["effort"]); effort != "" {
-					efforts = append(efforts, effort)
-				}
-			}
-		}
-		es := uniqueStrings(efforts, 32, 16, effortPattern.MatchString)
-		if len(es) > 0 {
-			m["reasoningEfforts"] = es
-		}
-		aliases := uniqueStrings(Rows(r["aliases"]), 16, 8, func(s string) bool { return s != "" && s != id && textLimit(s, 200) == s })
-		if len(aliases) > 0 {
-			m["aliases"] = aliases
-		}
-		if desc := textLimit(r["description"], 1000); desc != "" {
-			m["description"] = desc
-		}
-		out = append(out, m)
-		if len(out) >= 500 {
-			break
-		}
+	for _, model := range models {
+		model["source"] = source
+		out = append(out, model)
 	}
 	return out
 }
+
 func uniqueStrings(values []any, scan, limit int, valid func(string) bool) []any {
 	out := []any{}
 	seen := map[string]bool{}
@@ -242,23 +147,56 @@ func uniqueStrings(values []any, scan, limit int, valid func(string) bool) []any
 	}
 	return out
 }
-func Discover(ctx context.Context, base, key, preset string) (Document, error) {
+func PresetOptionalAPIKey(base string, preset map[string]any) bool {
+	return preset["optionalApiKey"] == true && protocol.IsLoopbackBaseURL(base)
+}
+
+func PresetModelsURL(base string, preset map[string]any) (endpoint string, public bool) {
+	presetBase, err := BaseURL(String(preset["baseURL"]))
+	if err != nil || !protocol.SameUpstreamOrigin(base, presetBase) {
+		return "", false
+	}
+	actual, _ := url.Parse(base)
+	expected, _ := url.Parse(presetBase)
+	if actual.EscapedPath() != expected.EscapedPath() {
+		return "", false
+	}
+	endpoint, err = BaseURL(String(preset["modelsURL"]))
+	if err != nil || !protocol.SameUpstreamOrigin(base, endpoint) {
+		return "", false
+	}
+	return endpoint, preset["publicModels"] == true
+}
+
+func Discover(ctx context.Context, base, key, presetID string) (Document, error) {
 	base, e := BaseURL(base)
 	if e != nil {
 		return nil, e
 	}
-	if key == "" {
-		return nil, errors.New("invalid_api_key")
+	preset := Preset(presetID)
+	modelsURL, public := PresetModelsURL(base, preset)
+	if modelsURL == "" {
+		modelsURL = base + "/models"
 	}
-	req, e := http.NewRequestWithContext(ctx, "GET", base+"/models", nil)
+	optional := PresetOptionalAPIKey(base, preset)
+	if strings.ContainsAny(key, "\r\n\x00") || (key == "" && !optional && !public) {
+		return nil, protocol.ErrInvalidAPIKey
+	}
+	if optional && key == "local" {
+		key = ""
+	}
+	req, e := http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, nil)
 	if e != nil {
 		return nil, e
 	}
-	if preset == "anthropic" {
+	if presetID == "anthropic" {
 		req.Header.Set("x-api-key", key)
 		req.Header.Set("anthropic-version", protocol.AnthropicVersion)
-	} else {
+	} else if key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	if ua := String(preset["userAgent"]); ua != "" && protocol.SameUpstreamOrigin(base, String(preset["baseURL"])) {
+		req.Header.Set("User-Agent", ua)
 	}
 	req.Header.Set("Accept", "application/json")
 	client := http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -284,22 +222,11 @@ func Discover(ctx context.Context, base, key, preset string) (Document, error) {
 	if len(b) > 2*1024*1024 {
 		return failed("discovery_too_large"), nil
 	}
-	var payload any
-	if json.Unmarshal(b, &payload) != nil {
-		return failed("discovery_invalid_catalog"), nil
-	}
-	rows := Rows(payload)
-	if rows == nil {
-		obj := Object(payload)
-		rows = Rows(obj["data"])
-		if rows == nil {
-			rows = Rows(obj["models"])
-		}
-	}
-	if rows == nil {
+	rows, ok := protocol.DecodeCatalog(b)
+	if !ok {
 		return failed("discovery_invalid_catalog"), nil
 	}
 	checkedAt := time.Now().UTC().Format(time.RFC3339Nano)
-	models := ParseDiscovered(rows, preset, base+"/models", checkedAt)
-	return Document{"state": "passed", "models": models, "modelCount": len(models), "httpStatus": res.StatusCode, "source": "discovery", "sourceURL": base + "/models", "presetId": preset, "checkedAt": checkedAt}, nil
+	models := parseDiscovered(rows, preset, modelsURL, checkedAt)
+	return Document{"state": "passed", "models": models, "modelCount": len(models), "httpStatus": res.StatusCode, "source": "discovery", "sourceURL": modelsURL, "presetId": presetID, "checkedAt": checkedAt}, nil
 }

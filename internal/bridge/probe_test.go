@@ -183,3 +183,44 @@ func TestProbeHTTPValidation(t *testing.T) {
 		t.Fatalf("HTTP %d: %s", w.Code, w.Body.String())
 	}
 }
+
+func TestProbePanelScopesPresetMetadataToItsBase(t *testing.T) {
+	var publicCalls, vendorCalls, alternateCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/catalog/models":
+			publicCalls.Add(1)
+			if r.UserAgent() != "KimiWorkPlus/"+Version {
+				t.Errorf("catalog user agent = %q", r.UserAgent())
+			}
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"test","type":"chat","limit":{"context":16000,"output":4096},"api":{"messages":{}}}]}`)
+		case "/vendor/chat/completions":
+			vendorCalls.Add(1)
+			if r.Header.Get("x-opencode-session") != "ses_kwp_probe" || r.UserAgent() != "KimiWorkPlus/"+Version || r.Header.Get("Authorization") != "Bearer fixture-key" {
+				t.Errorf("vendor probe headers = %v", r.Header)
+			}
+			_, _ = fmt.Fprint(w, `{}`)
+		case "/alternate/models":
+			alternateCalls.Add(1)
+			_, _ = fmt.Fprint(w, `{"data":[]}`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	core.SetProvidersOverride(fmt.Appendf(nil, `{"presets":[{"id":"opencode-go","baseURL":%q,"modelsURL":%q,"publicModels":true,"protocols":["chat","responses"],"translatesAllTextModels":true,"sessionHeader":"x-opencode-session","userAgent":"KimiWorkPlus"}]}`, upstream.URL+"/vendor", upstream.URL+"/catalog/models"), nil)
+	t.Cleanup(func() { core.SetProvidersOverride(nil, nil) })
+	service := &Service{Endpoint: Endpoint{URL: "http://127.0.0.1:4242", Key: "panel"}}
+	result := probePanel(t, service, fmt.Sprintf(`{"baseUrl":%q,"presetId":"opencode-go","protocol":"chat","apiKey":"fixture-key"}`, upstream.URL+"/vendor/"))
+	if !result.OK || len(result.Catalog.Models) != 1 || !slices.Equal(result.Catalog.Models[0].Protocols, []string{"chat", "responses"}) || result.Catalog.Models[0].MaxOutputTokens != 4096 {
+		t.Fatalf("panel catalog = %+v", result)
+	}
+	result = probePanel(t, service, fmt.Sprintf(`{"baseUrl":%q,"presetId":"opencode-go","protocol":"chat","apiKey":"fixture-key"}`, upstream.URL+"/alternate"))
+	if !result.OK || !result.Catalog.Supported || publicCalls.Load() != 1 || vendorCalls.Load() != 1 || alternateCalls.Load() != 1 {
+		t.Fatalf("panel alternate = %+v, counts %d, %d, %d", result, publicCalls.Load(), vendorCalls.Load(), alternateCalls.Load())
+	}
+	if header, agent := presetRequestHeaders("https://coincidental.invalid/v1", core.Preset("opencode-go")); header != "" || agent != "" {
+		t.Fatalf("unrelated origin received preset metadata %q %q", header, agent)
+	}
+}

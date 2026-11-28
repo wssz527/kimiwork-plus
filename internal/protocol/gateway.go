@@ -816,6 +816,11 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, record *Record
 			headers[name] = value
 		}
 	}
+	for name := range g.config.Backend.sessionHeaders {
+		if value := r.Header.Get(name); value != "" {
+			headers[name] = value
+		}
+	}
 	promptCacheKey := ""
 	if raw, ok := document.Get("prompt_cache_key"); ok {
 		_ = json.Unmarshal(raw, &promptCacheKey)

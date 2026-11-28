@@ -106,6 +106,9 @@ func (r *Runtime) Apply(d core.Document) error {
 	for _, v := range core.Rows(d["connections"]) {
 		c := core.Object(v)
 		id := core.String(c["id"])
+		base := core.String(c["baseURL"])
+		preset := core.Preset(core.String(c["providerPresetId"]))
+		optionalKey := core.PresetOptionalAPIKey(base, preset)
 		key := ""
 		if r.keys != nil {
 			key, e = credentialFor(c, r.keys)
@@ -113,14 +116,19 @@ func (r *Runtime) Apply(d core.Document) error {
 				continue
 			}
 		}
-		if key == "" {
+		if key == "" && !optionalKey {
 			continue
+		}
+		if optionalKey && key == "local" {
+			key = ""
 		}
 		protocols := []string{}
 		for _, p := range core.Rows(c["protocols"]) {
 			protocols = append(protocols, core.String(p))
 		}
-		endpoints = append(endpoints, protocol.Endpoint{ID: id, BaseURL: core.String(c["baseURL"]), APIKey: key, Protocols: protocols})
+		endpoint := protocol.Endpoint{ID: id, BaseURL: base, APIKey: key, Protocols: protocols, OptionalAPIKey: optionalKey}
+		endpoint.SessionHeader, endpoint.UserAgent = presetRequestHeaders(base, preset)
+		endpoints = append(endpoints, endpoint)
 		contexts[id] = protocol.UsageContext{ConnectionID: optional(id), ProviderID: optional(core.String(c["providerPresetId"])), Account: optional(id), APIKeyID: optional(key)}
 	}
 	backend, e := protocol.NewBackend(endpoints, models)
@@ -158,6 +166,16 @@ func (r *Runtime) Apply(d core.Document) error {
 	r.mu.Unlock()
 	return nil
 }
+func presetRequestHeaders(base string, preset map[string]any) (sessionHeader, userAgent string) {
+	if protocol.SameUpstreamOrigin(base, core.String(preset["baseURL"])) {
+		sessionHeader = core.String(preset["sessionHeader"])
+		if agent := core.String(preset["userAgent"]); agent != "" {
+			userAgent = agent + "/" + Version
+		}
+	}
+	return sessionHeader, userAgent
+}
+
 func optional(s string) *string {
 	if s == "" {
 		return nil

@@ -324,3 +324,90 @@ func TestRuntimeKeepsALegacyMultiProtocolConnection(t *testing.T) {
 		t.Fatalf("the legacy declaration was rewritten: %#v", stored["connections"])
 	}
 }
+
+func TestOllamaConnectionCanDiscoverProbeAndForwardWithoutAuthorization(t *testing.T) {
+	var gets, posts int
+	var mu sync.Mutex
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if _, present := r.Header["Authorization"]; present {
+			t.Error("keyless Ollama received Authorization")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/models":
+			gets++
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"qwen3:32b"}]}`)
+		case "/v1/chat/completions":
+			posts++
+			var payload core.Document
+			if err := json.NewDecoder(r.Body).Decode(&payload); err != nil || payload["model"] != "qwen3:32b" {
+				t.Errorf("Ollama payload = %v (%v)", payload, err)
+			}
+			_, _ = fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"local pong"}}]}`)
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+	dir := filepath.Join(t.TempDir(), "state")
+	store, err := core.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := CacheKeys(testKeys{})
+	runtime, err := NewRuntime(dir, store, keys)
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := &Service{Store: store, Keys: keys, StateDir: dir, Gateway: runtime, Endpoint: Endpoint{URL: "http://127.0.0.1:4242", Key: "panel"}, OnConfig: runtime.Apply}
+	call := func(path string, body core.Document) *httptest.ResponseRecorder {
+		t.Helper()
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response := callPanel(t, service, http.MethodPost, path, string(encoded))
+		if response.Code != http.StatusOK {
+			t.Fatalf("%s HTTP %d: %s", path, response.Code, response.Body)
+		}
+		return response
+	}
+	for _, key := range []string{"", "local"} {
+		_, revision, err := store.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		call("/api/connections", core.Document{"revision": revision, "connections": []any{core.Document{
+			"id": "ollama-test", "name": "Ollama", "baseURL": upstream.URL + "/v1", "providerPresetId": "ollama", "protocols": []string{"chat"}, "apiKey": key,
+		}}})
+		if result := probePanel(t, service, `{"connectionId":"ollama-test"}`); !result.OK || !result.Catalog.ModelFound || result.TestedModel != "qwen3:32b" {
+			t.Fatalf("probe = %+v", result)
+		}
+		result := call("/api/discovery", core.Document{"connectionId": "ollama-test"})
+		if !strings.Contains(result.Body.String(), `"id":"qwen3:32b"`) {
+			t.Fatalf("discovery = %s", result.Body)
+		}
+		_, revision, err = store.Read()
+		if err != nil {
+			t.Fatal(err)
+		}
+		call("/api/models", core.Document{"revision": revision, "models": []any{core.Document{
+			"id": "kimi-ollama-qwen", "upstreamModelId": "qwen3:32b", "protocol": "chat", "connectionId": "ollama-test",
+		}}})
+		request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"kimi-ollama-qwen","messages":[{"role":"user","content":"ping"}]}`))
+		request.Header.Set("Authorization", "Bearer "+runtime.Token())
+		response := httptest.NewRecorder()
+		runtime.ServeHTTP(response, request)
+		if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), "local pong") {
+			t.Fatalf("forward HTTP %d: %s", response.Code, response.Body)
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if gets != 4 || posts != 4 {
+		t.Fatalf("Ollama got %d catalog requests and %d inference requests", gets, posts)
+	}
+}

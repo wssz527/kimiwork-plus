@@ -9,14 +9,33 @@ import (
 )
 
 func TestProviderPresetsAndCatalogHints(t *testing.T) {
-	ids := []string{"kimi-code-cn", "kimi-code-global", "deepseek", "zhipu-coding-cn-chat", "zhipu-coding-cn-responses", "zhipu-api-cn", "zai-coding-global-chat", "zai-coding-global-responses", "zai-api-global", "qwen-coding", "qwen-api", "openai", "openrouter", "siliconflow", "volcengine", "moonshot-cn", "gemini-openai", "xai", "anthropic"}
+	ids := []string{
+		"kimi-code-cn", "kimi-code-global", "deepseek", "zhipu-coding-cn-chat", "zhipu-coding-cn-responses", "zhipu-api-cn", "zai-coding-global-chat", "zai-coding-global-responses", "zai-api-global", "qwen-coding", "qwen-api", "openai", "openrouter", "siliconflow", "volcengine", "moonshot-cn", "gemini-openai", "xai", "anthropic",
+		"opencode-go", "opencode-zen", "opendesign", "minimax-cn", "minimax-global", "stepfun-cn", "stepfun-plan-cn", "xiaomi-mimo", "xiaomi-mimo-plan-cn", "tencent-tokenhub", "tencent-hunyuan", "baidu-qianfan", "modelscope", "groq", "mistral", "together", "fireworks", "deepinfra", "ollama", "lmstudio",
+	}
 	providers := Providers()
 	got := []string{}
-	for _, value := range Rows(providers["presets"]) {
+	for index, value := range Rows(providers["presets"]) {
 		row := Object(value)
-		got = append(got, String(row["id"]))
-		if _, err := ValidateBaseURL(String(row["baseURL"])); err != nil || len(Rows(row["models"])) == 0 {
-			t.Fatalf("invalid preset %s: %v", row["id"], err)
+		id := String(row["id"])
+		got = append(got, id)
+		if _, err := ValidateBaseURL(String(row["baseURL"])); err != nil || (id != "lmstudio" && len(Rows(row["models"])) == 0) {
+			t.Fatalf("invalid preset %s: %v", id, err)
+		}
+		for _, name := range []string{"modelsURL", "sessionHeader", "userAgent", "requiresGateway", "optionalApiKey", "translatesAllTextModels"} {
+			if _, ok := row[name]; !ok {
+				t.Errorf("preset %s is missing %s", id, name)
+			}
+		}
+		if index >= 19 {
+			for _, value := range Rows(row["models"]) {
+				model := Object(value)
+				for _, field := range []string{"contextWindow", "maxOutputTokens", "tools", "reasoning", "inputModalities", "reasoningEfforts", "source"} {
+					if _, ok := model[field]; !ok {
+						t.Errorf("%s model %s is missing %s", id, model["id"], field)
+					}
+				}
+			}
 		}
 	}
 	if !slices.Equal(ids, got) {
@@ -189,5 +208,30 @@ func TestBudgetCatalogPricingRespectsCurrencyAndManualPrices(t *testing.T) {
 	prices, err = PriceTable(d)
 	if err != nil || !prices.Has("qwen-plus") || prices.Has("aliased") || !prices.Has("gpt-4o") {
 		t.Fatalf("CNY price table = %v (%v)", prices, err)
+	}
+}
+
+func TestLatestModelFamiliesResolveVendorAliases(t *testing.T) {
+	for _, tc := range []struct {
+		id, family string
+		output     int
+	}{
+		{"deepseek/deepseek-v4.1-flash-1017", "deepseek-v4.1-flash", 384000},
+		{"moonshotai/kimi-k3.1-pro-highspeed", "kimi-k3.1-pro", 1048576},
+		{"MiniMaxAI/MiniMax-M2.7-highspeed", "minimax-m2.7", 131072},
+		{"MiniMaxAI/MiniMax-M3.1-Flash-fast", "minimax-m3.1-flash", 524288},
+		{"xiaomi/MiMo-V2.6-Pro-UltraSpeed", "mimo-v2.6-pro", 131072},
+		{"stepfun/step-3.5-flash-2603", "step-3.5-flash", 256000},
+		{"tencent/hy4-preview", "hy4", 65536},
+		{"zhipu/glm-5.3-flashx", "glm-5.3-flash", 131072},
+		{"openai/gpt-6.2-astra-2026-10-15", "gpt-6.2-astra", 128000},
+		{"anthropic/claude-haiku-5-5-2026-10-07", "claude-haiku-5-5", 128000},
+		{"google/gemini-4-neon-preview", "gemini-4-neon", 65536},
+		{"mistral/mistral-large-4-2610", "mistral-large-4-0", 262144},
+	} {
+		hint := modelCatalogHint(Document{"upstreamModelId": tc.id})
+		if hint == nil || hint.ID != tc.family || hint.MaxOutputTokens != tc.output {
+			t.Errorf("%s: hint = %+v", tc.id, hint)
+		}
 	}
 }
