@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -14,6 +15,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/wssz527/kimiwork-plus/internal/hotpatch"
 )
 
 type manifest struct {
@@ -48,88 +51,162 @@ func (s *stringList) Set(v string) error {
 }
 
 func main() {
-	genKeyDir := flag.String("gen-key", "", "generate a new ed25519 release signing keypair into this directory")
-	privKeyPath := flag.String("key", "", "path to ed25519 private key file (hex or base64)")
-	version := flag.String("version", "", "release semver (without v prefix, e.g. 1.0.1)")
-	channel := flag.String("channel", "stable", "release channel (stable or preview)")
-	name := flag.String("name", "", "release display title")
-	notes := flag.String("notes", "", "release notes text")
-	notesFile := flag.String("notes-file", "", "path to file containing release notes")
-	baseURL := flag.String("base-url", "", "optional base URL prepended to artifact filenames")
-	outPath := flag.String("out", "update-manifest.json", "output manifest JSON path")
-	var artifacts stringList
-	flag.Var(&artifacts, "artifact", "artifact spec platform:arch:filepath[:url] (repeatable)")
-	flag.Parse()
-
-	if *genKeyDir != "" {
-		if err := generateKeypair(*genKeyDir); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+	if err := run(os.Args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
 		}
-		return
-	}
-
-	if *privKeyPath == "" || *version == "" || len(artifacts) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: signrelease -gen-key <dir> | -key <privkey> -version <semver> [-channel stable|preview] [-notes ...] [-base-url ...] -artifact platform:arch:filepath[:url] [-out update-manifest.json]")
-		os.Exit(2)
-	}
-
-	priv, err := loadPrivateKey(*privKeyPath)
-	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
+		var usage usageError
+		if errors.As(err, &usage) {
+			os.Exit(2)
+		}
 		os.Exit(1)
 	}
+}
 
+type usageError struct{ error }
+
+func run(args []string) error {
+	flags := flag.NewFlagSet("signrelease", flag.ContinueOnError)
+	mode := flags.String("mode", "release", "signing mode (release or hotpatch)")
+	genKeyDir := flags.String("gen-key", "", "generate a new ed25519 release signing keypair into this directory")
+	privKeyPath := flags.String("key", "", "path to ed25519 private key file (hex or base64)")
+	version := flags.String("version", "", "release semver (without v prefix, e.g. 1.0.1)")
+	channel := flags.String("channel", "stable", "release channel (stable or preview)")
+	name := flags.String("name", "", "release display title")
+	notes := flags.String("notes", "", "release notes text")
+	notesFile := flags.String("notes-file", "", "path to file containing release notes")
+	baseURL := flags.String("base-url", "", "optional base URL prepended to artifact filenames")
+	outPath := flags.String("out", "", "output manifest path (defaults to update-manifest.json or hotpatch-manifest.json)")
+	bundleVersion := flags.String("bundle-version", "", "hotpatch bundle version")
+	minCore := flags.String("min-core", "", "minimum compatible core version")
+	maxCore := flags.String("max-core", "", "maximum compatible core version (optional)")
+	components := flags.String("components", "", "comma-separated hotpatch components")
+	tarball := flags.String("tarball", "", "path to the hotpatch tar.gz")
+	var artifacts stringList
+	flags.Var(&artifacts, "artifact", "artifact spec platform:arch:filepath[:url] (repeatable)")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return err
+		}
+		return usageError{err}
+	}
+	if *genKeyDir != "" {
+		return generateKeypair(*genKeyDir)
+	}
+	if *privKeyPath == "" {
+		return usageError{errors.New("-key is required")}
+	}
+	switch *mode {
+	case "release":
+		if *version == "" || len(artifacts) == 0 {
+			return usageError{errors.New("release mode requires -version and -artifact platform:arch:filepath[:url]")}
+		}
+		if *outPath == "" {
+			*outPath = "update-manifest.json"
+		}
+	case "hotpatch":
+		if *bundleVersion == "" || *minCore == "" || *components == "" || *tarball == "" {
+			return usageError{errors.New("hotpatch mode requires -bundle-version, -min-core, -components and -tarball")}
+		}
+		if *outPath == "" {
+			*outPath = "hotpatch-manifest.json"
+		}
+	default:
+		return usageError{fmt.Errorf("unknown signing mode %q", *mode)}
+	}
+	priv, err := loadPrivateKey(*privKeyPath)
+	if err != nil {
+		return err
+	}
 	releaseNotes := *notes
 	if *notesFile != "" {
 		raw, err := os.ReadFile(*notesFile)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			return err
 		}
 		releaseNotes = strings.TrimSpace(string(raw))
 	}
-
+	if err := os.MkdirAll(filepath.Dir(*outPath), 0o755); err != nil {
+		return err
+	}
+	publishedAt := time.Now().UTC().Format(time.RFC3339)
+	if *mode == "hotpatch" {
+		m := hotpatch.Manifest{
+			SchemaVersion: 1, BundleVersion: strings.TrimSpace(*bundleVersion), Channel: strings.TrimSpace(*channel),
+			MinCoreVersion: strings.TrimSpace(*minCore), MaxCoreVersion: strings.TrimSpace(*maxCore),
+			Notes: releaseNotes, PublishedAt: publishedAt, Components: strings.Split(*components, ","),
+		}
+		for i := range m.Components {
+			m.Components[i] = strings.TrimSpace(m.Components[i])
+		}
+		return signHotpatch(priv, m, *tarball, *baseURL, *outPath)
+	}
 	m := manifest{
-		SchemaVersion: 1,
-		Version:       strings.TrimPrefix(strings.TrimSpace(*version), "v"),
-		Channel:       strings.TrimSpace(*channel),
-		Name:          strings.TrimSpace(*name),
-		Notes:         releaseNotes,
-		PublishedAt:   time.Now().UTC().Format(time.RFC3339),
+		SchemaVersion: 1, Version: strings.TrimPrefix(strings.TrimSpace(*version), "v"), Channel: strings.TrimSpace(*channel),
+		Name: strings.TrimSpace(*name), Notes: releaseNotes, PublishedAt: publishedAt,
 	}
 	if m.Name == "" {
 		m.Name = "KimiWork + " + m.Version
 	}
-
 	for _, spec := range artifacts {
-		art, sigB64, err := signArtifactSpec(priv, spec, *baseURL)
+		artifact, err := signArtifactSpec(priv, spec, *baseURL)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+			return err
 		}
-		m.Artifacts = append(m.Artifacts, art)
-		sigPath := filepath.Join(filepath.Dir(*outPath), art.Filename+".sig")
-		if err := os.WriteFile(sigPath, []byte(sigB64+"\n"), 0o644); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+		if err = writeSignature(*outPath, artifact.Filename, artifact.Signature); err != nil {
+			return err
 		}
+		m.Artifacts = append(m.Artifacts, artifact)
 	}
-
 	raw, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(*outPath), 0o755); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+	return writeManifest(*outPath, raw, len(m.Artifacts))
+}
+
+func signHotpatch(priv ed25519.PrivateKey, m hotpatch.Manifest, tarball, baseURL, outPath string) error {
+	file, err := os.Open(tarball)
+	if err != nil {
+		return err
 	}
-	if err := os.WriteFile(*outPath, append(raw, '\n'), 0o644); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, hotpatch.MaxArchiveSize+1))
+	if err != nil {
+		return err
 	}
-	fmt.Printf("Signed manifest %s (%d artifacts)\n", *outPath, len(m.Artifacts))
+	if err = hotpatch.ValidateArchive(data, m.Components); err != nil {
+		return err
+	}
+	digest := sha256.Sum256(data)
+	m.Artifact = signedArtifact(priv, filepath.Base(tarball), "", baseURL, int64(len(data)), digest[:])
+	if err = m.Validate(); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
+	}
+	if len(raw)+1 > hotpatch.MaxManifestSize {
+		return errors.New("hotpatch manifest exceeds 1 MiB")
+	}
+	if err = writeSignature(outPath, m.Artifact.Filename, m.Artifact.Signature); err != nil {
+		return err
+	}
+	return writeManifest(outPath, raw, 1)
+}
+
+func writeSignature(outPath, filename, signature string) error {
+	return os.WriteFile(filepath.Join(filepath.Dir(outPath), filename+".sig"), []byte(signature+"\n"), 0o644)
+}
+
+func writeManifest(outPath string, data []byte, artifacts int) error {
+	if err := os.WriteFile(outPath, append(data, '\n'), 0o644); err != nil {
+		return err
+	}
+	fmt.Printf("Signed manifest %s (%d artifacts)\n", outPath, artifacts)
+	return nil
 }
 
 func generateKeypair(dir string) error {
@@ -171,17 +248,17 @@ func loadPrivateKey(path string) (ed25519.PrivateKey, error) {
 	return nil, fmt.Errorf("invalid ed25519 private key in %s", path)
 }
 
-func signArtifactSpec(priv ed25519.PrivateKey, spec, baseURL string) (manifestArtifact, string, error) {
+func signArtifactSpec(priv ed25519.PrivateKey, spec, baseURL string) (manifestArtifact, error) {
 	// Format: platform:arch:filepath[:url] (note Windows paths are unlikely here; split max 4 with care for http(s)://)
 	first := strings.IndexByte(spec, ':')
 	if first < 0 {
-		return manifestArtifact{}, "", fmt.Errorf("invalid artifact spec %q", spec)
+		return manifestArtifact{}, fmt.Errorf("invalid artifact spec %q", spec)
 	}
 	platformName := spec[:first]
 	rest := spec[first+1:]
 	second := strings.IndexByte(rest, ':')
 	if second < 0 {
-		return manifestArtifact{}, "", fmt.Errorf("invalid artifact spec %q", spec)
+		return manifestArtifact{}, fmt.Errorf("invalid artifact spec %q", spec)
 	}
 	archName := rest[:second]
 	pathAndURL := rest[second+1:]
@@ -198,41 +275,43 @@ func signArtifactSpec(priv ed25519.PrivateKey, spec, baseURL string) (manifestAr
 
 	f, err := os.Open(filePath)
 	if err != nil {
-		return manifestArtifact{}, "", err
+		return manifestArtifact{}, err
 	}
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil {
-		return manifestArtifact{}, "", err
+		return manifestArtifact{}, err
 	}
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
-		return manifestArtifact{}, "", err
+		return manifestArtifact{}, err
 	}
-	digest := h.Sum(nil)
-	sig := ed25519.Sign(priv, digest)
-
 	filename := filepath.Base(filePath)
-	if artURL == "" {
-		if baseURL != "" {
-			artURL = strings.TrimRight(baseURL, "/") + "/" + filename
-		} else {
-			artURL = filename
-		}
-	}
-	filetype := strings.TrimPrefix(strings.ToLower(filepath.Ext(filename)), ".")
-	sigB64 := base64.StdEncoding.EncodeToString(sig)
-
+	proof := signedArtifact(priv, filename, artURL, baseURL, info.Size(), h.Sum(nil))
 	return manifestArtifact{
-		URL:           artURL,
-		Filename:      filename,
-		Filetype:      filetype,
-		Size:          info.Size(),
+		URL:           proof.URL,
+		Filename:      proof.Filename,
+		Filetype:      strings.TrimPrefix(strings.ToLower(filepath.Ext(filename)), "."),
+		Size:          proof.Size,
 		Platform:      platformName,
 		Arch:          archName,
-		DigestAlgo:    "sha256",
-		Digest:        base64.StdEncoding.EncodeToString(digest),
-		SignatureAlgo: "ed25519",
-		Signature:     sigB64,
-	}, sigB64, nil
+		DigestAlgo:    proof.DigestAlgo,
+		Digest:        proof.Digest,
+		SignatureAlgo: proof.SignatureAlgo,
+		Signature:     proof.Signature,
+	}, nil
+}
+
+func signedArtifact(priv ed25519.PrivateKey, filename, artURL, baseURL string, size int64, digest []byte) hotpatch.Artifact {
+	if artURL == "" {
+		artURL = filename
+		if baseURL != "" {
+			artURL = strings.TrimRight(baseURL, "/") + "/" + filename
+		}
+	}
+	return hotpatch.Artifact{
+		URL: artURL, Filename: filename, Size: size,
+		DigestAlgo: "sha256", Digest: base64.StdEncoding.EncodeToString(digest),
+		SignatureAlgo: "ed25519", Signature: base64.StdEncoding.EncodeToString(ed25519.Sign(priv, digest)),
+	}
 }

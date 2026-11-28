@@ -12,9 +12,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/wssz527/kimiwork-plus/assets/injection"
 	"github.com/wssz527/kimiwork-plus/internal/appupdate"
 	"github.com/wssz527/kimiwork-plus/internal/bridge"
 	"github.com/wssz527/kimiwork-plus/internal/core"
+	"github.com/wssz527/kimiwork-plus/internal/hotpatch"
 	"github.com/wssz527/kimiwork-plus/internal/kimi"
 	"github.com/wssz527/kimiwork-plus/internal/platform"
 )
@@ -165,7 +167,20 @@ func run() error {
 	if e != nil {
 		return e
 	}
-	service := &bridge.Service{Store: store, StateDir: *dir, Keys: keys, Migration: migration, Updates: updates, Gateway: gateway, OnConfig: gateway.Apply, Extra: gateway.Action}
+	patches, e := hotpatch.NewManager(hotpatch.Options{
+		StateDir:       *dir,
+		CurrentVersion: bridge.Version,
+		CurrentChannel: func() string { return core.String(updates.State()["channel"]) },
+	})
+	if e != nil {
+		updates.Close()
+		return e
+	}
+	injection.SetTranslationRendererOverride(func() ([]byte, bool) {
+		return patches.ReadInjection("translation-renderer.v1.js")
+	})
+	defer injection.SetTranslationRendererOverride(nil)
+	service := &bridge.Service{Store: store, StateDir: *dir, Keys: keys, Migration: migration, Updates: updates, Hotpatch: patches, Gateway: gateway, OnConfig: gateway.Apply, Extra: gateway.Action}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	service.SetStop(stop)

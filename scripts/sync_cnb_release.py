@@ -28,7 +28,9 @@ def _is_checksum_file(name: str) -> bool:
 
 def _is_manifest_file(name: str) -> bool:
     lower = name.lower()
-    return lower == "manifest.json" or (lower.startswith("update-manifest") and lower.endswith(".json"))
+    return lower == "manifest.json" or (
+        lower.startswith(("update-manifest", "hotpatch-manifest")) and lower.endswith(".json")
+    )
 
 
 def ordered_assets(paths):

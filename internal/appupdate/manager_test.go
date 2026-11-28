@@ -2646,3 +2646,41 @@ func TestCopyHelperBinaryUsesPrivateStateDirAndMode0700(t *testing.T) {
 		t.Fatalf("expected fallback helper in TempDir, got %q", fallbackDst)
 	}
 }
+
+func TestManifestSelectsMacArchitectureWithUniversalFallback(t *testing.T) {
+	artifacts := []map[string]any{
+		{"platform": "darwin", "arch": "arm64", "filename": "macos-arm64.zip", "url": "macos-arm64.zip"},
+		{"platform": "darwin", "arch": "amd64", "filename": "macos-amd64.zip", "url": "macos-amd64.zip"},
+		{"platform": "darwin", "filename": "macos-universal.zip", "url": "macos-universal.zip"},
+		{"platform": "windows", "arch": "amd64", "filename": "windows-amd64.zip", "url": "windows-amd64.zip"},
+	}
+	for _, artifact := range artifacts {
+		artifact["filetype"] = "zip"
+		artifact["size"] = 123
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"schemaVersion": 1, "version": "1.1.18", "channel": "stable", "artifacts": artifacts,
+		})
+	}))
+	defer server.Close()
+	provider, err := newMirrorFallbackProvider(mirrorProviderConfig{Repo: "owner/repo", Channel: "stable"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ platform, arch, filename string }{
+		{"darwin", "arm64", "macos-arm64.zip"},
+		{"darwin", "amd64", "macos-amd64.zip"},
+		{"darwin", "386", "macos-universal.zip"},
+		{"windows", "amd64", "windows-amd64.zip"},
+	} {
+		t.Run(tc.platform+"/"+tc.arch, func(t *testing.T) {
+			rel, err := provider.fetchDirectManifest(t.Context(), "test", server.URL+"/manifest.json", updater.CheckRequest{
+				CurrentVersion: "1.1.17", Platform: tc.platform, Arch: tc.arch,
+			})
+			if err != nil || rel == nil || rel.Artifact.Filename != tc.filename {
+				t.Fatalf("want %s, got %+v, %v", tc.filename, rel, err)
+			}
+		})
+	}
+}

@@ -22,6 +22,7 @@ import (
 	"github.com/wssz527/kimiwork-plus/frontend"
 	"github.com/wssz527/kimiwork-plus/internal/appupdate"
 	"github.com/wssz527/kimiwork-plus/internal/core"
+	"github.com/wssz527/kimiwork-plus/internal/hotpatch"
 	"github.com/wssz527/kimiwork-plus/internal/platform"
 	"github.com/wssz527/kimiwork-plus/internal/quota"
 	"github.com/wssz527/kimiwork-plus/internal/webtools"
@@ -44,6 +45,7 @@ type Service struct {
 	Keys        KeyStore
 	Migration   *MigrationCoordinator
 	Updates     *appupdate.Manager
+	Hotpatch    *hotpatch.Manager
 	OpenURL     func(string) error
 	ExportDir   string
 	StateDir    string
@@ -386,7 +388,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			name = "index.html"
 		}
 		if !strings.Contains(name, "/") && (strings.HasSuffix(name, ".html") || strings.HasSuffix(name, ".css") || strings.HasSuffix(name, ".js")) {
-			if b, e := frontend.Assets.ReadFile(name); e == nil {
+			if b, ok := s.readFrontend(name); ok {
 				w.Header().Set("Content-Type", mime.TypeByExtension(filepath.Ext(name)))
 				w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'")
 				if r.Method != "HEAD" {
@@ -439,6 +441,16 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	reply(w, status, out)
 }
+func (s *Service) readFrontend(name string) ([]byte, bool) {
+	if s.Hotpatch != nil {
+		if data, ok := s.Hotpatch.ReadFrontend(name); ok {
+			return data, true
+		}
+	}
+	data, err := frontend.Assets.ReadFile(name)
+	return data, err == nil
+}
+
 func (s *Service) action(ctx context.Context, method, path string, in core.Document) (any, error) {
 	if method == "GET" {
 		switch path {
@@ -453,6 +465,11 @@ func (s *Service) action(ctx context.Context, method, path string, in core.Docum
 			return core.Providers(), nil
 		case "/api/service":
 			return s.lifecycleAction(ctx, core.Document{"action": "status-service"})
+		case "/api/updates/hotpatch":
+			if s.Hotpatch == nil {
+				return nil, errors.New("hotpatch_unavailable")
+			}
+			return core.Document{"hotpatch": s.Hotpatch.Status()}, nil
 		case "/api/updates":
 			if s.Updates == nil {
 				return core.Document{"currentVersion": Version, "buildId": BuildID, "state": "local"}, nil
@@ -507,6 +524,8 @@ func (s *Service) action(ctx context.Context, method, path string, in core.Docum
 				return nil, err
 			}
 			return core.Document{"ok": true, "path": savedPath}, nil
+		case "/api/updates/hotpatch/check", "/api/updates/hotpatch/apply", "/api/updates/hotpatch/rollback":
+			return s.hotpatchAction(ctx, path)
 		case "/api/updates/check":
 			if s.Updates == nil {
 				return nil, errors.New("updates_unavailable")
@@ -906,6 +925,30 @@ func writePrivateExportFile(dir, base string, data []byte) (string, error) {
 	return "", os.ErrExist
 }
 
+func (s *Service) hotpatchAction(ctx context.Context, path string) (core.Document, error) {
+	if s.Hotpatch == nil {
+		return nil, errors.New("hotpatch_unavailable")
+	}
+	var status hotpatch.Status
+	var err error
+	switch path {
+	case "/api/updates/hotpatch/check":
+		status, err = s.Hotpatch.Check(ctx)
+	case "/api/updates/hotpatch/apply":
+		status, err = s.Hotpatch.Apply(ctx)
+	case "/api/updates/hotpatch/rollback":
+		status, err = s.Hotpatch.Rollback()
+	}
+	if errors.Is(err, hotpatch.ErrBusy) {
+		return nil, errors.New("operation_busy")
+	}
+	result := core.Document{"ok": err == nil, "hotpatch": status}
+	if path != "/api/updates/hotpatch/check" {
+		result["reloadUI"] = status.FrontendChanged
+	}
+	return result, nil
+}
+
 func (s *Service) State() (core.Document, error) {
 	d, rev, e := s.Store.Read()
 	if e != nil {
@@ -963,6 +1006,9 @@ func (s *Service) State() (core.Document, error) {
 		for k, v := range s.NativeState() {
 			state[k] = v
 		}
+	}
+	if s.Hotpatch != nil {
+		state["hotpatch"] = s.Hotpatch.Status()
 	}
 	return state, nil
 }
