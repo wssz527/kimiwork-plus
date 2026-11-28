@@ -1,11 +1,6 @@
 #!/bin/bash
 set -euo pipefail
 
-# Build, sign, and verify macOS Universal + Windows amd64 release assets for KimiWork +.
-# Produces a single host-agnostic update-manifest.json using relative artifact URLs so
-# the same manifest works on both CNB domestic mirror and GitHub Releases (and remains
-# compatible with v1.1.3+ clients).
-
 cd "$(dirname "$0")/.."
 
 : "${GO:=go}"
@@ -20,6 +15,7 @@ cd "$(dirname "$0")/.."
 : "${UPDATE_GITHUB_REPO:=}"
 : "${UPDATE_MIRROR_BASE:=}"
 : "${MANIFEST_BASE_URL:=}"
+: "${BUILD_UNIVERSAL_DMG:=0}"
 
 if [ ! -f "$SIGNING_KEY" ]; then
   echo "Release signing key not found: $SIGNING_KEY" >&2
@@ -30,35 +26,42 @@ if [ ! -f "$NOTES_FILE" ]; then
   exit 1
 fi
 
-MAC_OUT="$OUTPUT_DIR/macos"
 WIN_OUT="$OUTPUT_DIR/windows"
 ASSETS_OUT="$OUTPUT_DIR/release-assets"
-mkdir -p "$MAC_OUT" "$WIN_OUT" "$ASSETS_OUT"
+mkdir -p "$WIN_OUT" "$ASSETS_OUT"
 
-echo "==> Building macOS Universal app, zip, and dmg ($VERSION / $BUILD_ID)"
-GO="$GO" VERSION="$VERSION" BUILD_ID="$BUILD_ID" \
-  CODESIGN_IDENTITY="$CODESIGN_IDENTITY" \
-  UPDATE_PUBLIC_KEY="$UPDATE_PUBLIC_KEY" \
-  UPDATE_GITHUB_REPO="$UPDATE_GITHUB_REPO" \
-  UPDATE_MIRROR_BASE="$UPDATE_MIRROR_BASE" \
-  OUTPUT_DIR="$MAC_OUT" \
-  bash build/macos-dmg.sh
+build_mac() {
+  local arch="$1" mac_out="$OUTPUT_DIR/macos/$1"
+  echo "==> Building macOS $arch app, zip, and dmg ($VERSION / $BUILD_ID)"
+  GO="$GO" VERSION="$VERSION" BUILD_ID="$BUILD_ID" \
+    CODESIGN_IDENTITY="$CODESIGN_IDENTITY" ARCH="$arch" \
+    UPDATE_PUBLIC_KEY="$UPDATE_PUBLIC_KEY" UPDATE_GITHUB_REPO="$UPDATE_GITHUB_REPO" \
+    UPDATE_MIRROR_BASE="$UPDATE_MIRROR_BASE" OUTPUT_DIR="$mac_out" \
+    bash build/macos-dmg.sh
+  cp "$mac_out/KimiWorkPlus-${VERSION}-macos-${arch}.dmg" "$ASSETS_OUT/"
+  if [ "$arch" != "universal" ]; then
+    cp "$mac_out/KimiWorkPlus-${VERSION}-macos-${arch}.zip" "$ASSETS_OUT/"
+  fi
+}
+
+build_mac arm64
+build_mac amd64
+if [ "$BUILD_UNIVERSAL_DMG" = "1" ]; then
+  build_mac universal
+fi
 
 echo "==> Building Windows amd64 binaries, zip, and setup.exe ($VERSION / $BUILD_ID)"
 GO="$GO" VERSION="$VERSION" BUILD_ID="$BUILD_ID" \
-  UPDATE_PUBLIC_KEY="$UPDATE_PUBLIC_KEY" \
-  UPDATE_GITHUB_REPO="$UPDATE_GITHUB_REPO" \
-  UPDATE_MIRROR_BASE="$UPDATE_MIRROR_BASE" \
-  OUTPUT_DIR="$WIN_OUT" \
+  UPDATE_PUBLIC_KEY="$UPDATE_PUBLIC_KEY" UPDATE_GITHUB_REPO="$UPDATE_GITHUB_REPO" \
+  UPDATE_MIRROR_BASE="$UPDATE_MIRROR_BASE" OUTPUT_DIR="$WIN_OUT" \
   bash build/windows.sh
 
-MAC_ZIP="KimiWorkPlus-${VERSION}-macos-universal.zip"
-MAC_DMG="KimiWorkPlus-${VERSION}-macos-universal.dmg"
+MAC_ARM64_ZIP="KimiWorkPlus-${VERSION}-macos-arm64.zip"
+MAC_ARM64_DMG="KimiWorkPlus-${VERSION}-macos-arm64.dmg"
+MAC_AMD64_ZIP="KimiWorkPlus-${VERSION}-macos-amd64.zip"
+MAC_AMD64_DMG="KimiWorkPlus-${VERSION}-macos-amd64.dmg"
 WIN_ZIP="KimiWorkPlus-${VERSION}-windows-amd64.zip"
 WIN_SETUP="KimiWorkPlus-${VERSION}-windows-amd64-setup.exe"
-
-cp "$MAC_OUT/$MAC_ZIP" "$ASSETS_OUT/$MAC_ZIP"
-cp "$MAC_OUT/$MAC_DMG" "$ASSETS_OUT/$MAC_DMG"
 cp "$WIN_OUT/$WIN_ZIP" "$ASSETS_OUT/$WIN_ZIP"
 cp "$WIN_OUT/$WIN_SETUP" "$ASSETS_OUT/$WIN_SETUP"
 
@@ -73,7 +76,8 @@ SIGN_ARGS=(
   -version "$VERSION"
   -channel "$CHANNEL"
   -notes-file "$NOTES_FILE"
-  -artifact "darwin::$ASSETS_OUT/$MAC_ZIP"
+  -artifact "darwin:arm64:$ASSETS_OUT/$MAC_ARM64_ZIP"
+  -artifact "darwin:amd64:$ASSETS_OUT/$MAC_AMD64_ZIP"
   -artifact "windows:amd64:$ASSETS_OUT/$WIN_ZIP"
   -out "$ASSETS_OUT/$MANIFEST_NAME"
 )
@@ -82,16 +86,18 @@ if [ -n "$MANIFEST_BASE_URL" ]; then
 fi
 env -u GOOS -u GOARCH CGO_ENABLED=0 "$GO" run ./cmd/signrelease "${SIGN_ARGS[@]}"
 
+CHECKSUM_ASSETS=(
+  "$MAC_ARM64_DMG" "$MAC_ARM64_ZIP" "${MAC_ARM64_ZIP}.sig"
+  "$MAC_AMD64_DMG" "$MAC_AMD64_ZIP" "${MAC_AMD64_ZIP}.sig"
+  "$WIN_SETUP" "$WIN_ZIP" "${WIN_ZIP}.sig" "$MANIFEST_NAME"
+)
+if [ "$BUILD_UNIVERSAL_DMG" = "1" ]; then
+  CHECKSUM_ASSETS+=("KimiWorkPlus-${VERSION}-macos-universal.dmg")
+fi
 (
   cd "$ASSETS_OUT"
-  shasum -a 256 \
-    "$MAC_DMG" \
-    "$MAC_ZIP" \
-    "${MAC_ZIP}.sig" \
-    "$WIN_SETUP" \
-    "$WIN_ZIP" \
-    "${WIN_ZIP}.sig" \
-    "$MANIFEST_NAME" > SHA256SUMS.txt
+  shasum -a 256 "${CHECKSUM_ASSETS[@]}" > SHA256SUMS.txt
+  shasum -a 256 -c SHA256SUMS.txt
 )
 
 echo "==> Packaged release assets in $ASSETS_OUT"

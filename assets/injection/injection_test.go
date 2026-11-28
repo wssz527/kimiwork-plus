@@ -3,6 +3,7 @@ package injection
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"strings"
 	"testing"
 )
 
@@ -73,4 +74,30 @@ func contains(haystack, needle string) bool {
 		}
 	}
 	return false
+}
+
+func TestTranslationRendererOverrideAndFallback(t *testing.T) {
+	embedded, metadata, err := TranslationRenderer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { SetTranslationRendererOverride(nil) })
+	patched := []byte(strings.Join(requiredMarkers, ";\n"))
+	SetTranslationRendererOverride(func() ([]byte, bool) { return patched, true })
+	data, asset, err := TranslationRenderer()
+	digest := sha256.Sum256(patched)
+	if err != nil || string(data) != string(patched) || asset.SHA256 != hex.EncodeToString(digest[:]) || asset.Bytes != len(patched) {
+		t.Fatalf("override = %q, %+v, %v", data, asset, err)
+	}
+	for _, missing := range requiredMarkers {
+		broken := []byte(strings.ReplaceAll(string(patched), missing+";\n", ""))
+		if missing == requiredMarkers[len(requiredMarkers)-1] {
+			broken = []byte(strings.TrimSuffix(string(patched), missing))
+		}
+		SetTranslationRendererOverride(func() ([]byte, bool) { return broken, true })
+		data, asset, err = TranslationRenderer()
+		if err != nil || string(data) != string(embedded) || asset != metadata {
+			t.Fatalf("override missing %s did not fall back: %+v, %v", missing, asset, err)
+		}
+	}
 }

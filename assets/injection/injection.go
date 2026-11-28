@@ -6,8 +6,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
-	"strings"
+	"sync"
 )
 
 // The injection assets are versioned JavaScript payloads. They are executed by
@@ -54,27 +55,61 @@ var requiredMarkers = []string{
 	"__kwgTranslationGeneration",
 }
 
-// TranslationRenderer returns the payload bytes and its descriptor.
-//
-// The bytes are returned exactly as embedded. The host appends a small preamble
-// (scope, generation, settings) before them; this package never prepends or
-// rewrites the payload itself.
+var markerPatterns = func() []*regexp.Regexp {
+	patterns := make([]*regexp.Regexp, 0, len(requiredMarkers))
+	for _, marker := range requiredMarkers {
+		patterns = append(patterns, regexp.MustCompile(`(?:^|[^\pL\pN_$])`+marker+`(?:$|[^\pL\pN_$])`))
+	}
+	return patterns
+}()
+
+var rendererOverride struct {
+	sync.RWMutex
+	read func() ([]byte, bool)
+}
+
+func SetTranslationRendererOverride(read func() ([]byte, bool)) {
+	rendererOverride.Lock()
+	rendererOverride.read = read
+	rendererOverride.Unlock()
+}
+
+func ValidateTranslationRenderer(data []byte) error {
+	for i, pattern := range markerPatterns {
+		if !pattern.Match(data) {
+			return fmt.Errorf("%w: %s", ErrContractMismatch, requiredMarkers[i])
+		}
+	}
+	return nil
+}
+
+// TranslationRenderer returns the active payload bytes and their descriptor.
 func TranslationRenderer() ([]byte, Asset, error) {
+	rendererOverride.RLock()
+	read := rendererOverride.read
+	rendererOverride.RUnlock()
+	if read != nil {
+		if data, ok := read(); ok && ValidateTranslationRenderer(data) == nil {
+			return data, describeRenderer(data), nil
+		}
+	}
 	data, err := assets.ReadFile(rendererFile)
 	if err != nil {
 		return nil, Asset{}, fmt.Errorf("%w: %s", ErrAssetMissing, rendererFile)
 	}
-	for _, marker := range requiredMarkers {
-		if !strings.Contains(string(data), marker) {
-			return nil, Asset{}, fmt.Errorf("%w: %s", ErrContractMismatch, marker)
-		}
+	if err := ValidateTranslationRenderer(data); err != nil {
+		return nil, Asset{}, err
 	}
-	digest := sha256.Sum256(data)
-	return data, Asset{Name: rendererFile, Version: rendererVersion,
-		SHA256: hex.EncodeToString(digest[:]), Bytes: len(data)}, nil
+	return data, describeRenderer(data), nil
 }
 
-// Describe lists every embedded payload without returning its bytes.
+func describeRenderer(data []byte) Asset {
+	digest := sha256.Sum256(data)
+	return Asset{Name: rendererFile, Version: rendererVersion,
+		SHA256: hex.EncodeToString(digest[:]), Bytes: len(data)}
+}
+
+// Describe lists active payload descriptors without returning their bytes.
 func Describe() ([]Asset, error) {
 	_, asset, err := TranslationRenderer()
 	if err != nil {

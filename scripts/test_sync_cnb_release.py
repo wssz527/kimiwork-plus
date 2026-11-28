@@ -142,6 +142,23 @@ class SyncCNBReleaseTest(unittest.TestCase):
         self.assertEqual(server.confirmed, uploaded)
         self.assertEqual(server.uploaded_bytes["update-manifest.json"], b'{"schemaVersion":1,"version":"1.1.4"}')
 
+    def test_hotpatch_manifests_upload_after_archives_and_checksums(self):
+        names = [
+            "hotpatch-manifest-preview.json",
+            "SHA256SUMS.txt",
+            "KimiWorkPlus-hotpatch-2026.11.29.1.tar.gz.sig",
+            "hotpatch-manifest.json",
+            "KimiWorkPlus-hotpatch-2026.11.29.1.tar.gz",
+            "update-manifest.json",
+        ]
+        paths = [self.tmpdir / name for name in names]
+        for path in paths:
+            path.touch()
+        self.assertEqual([path.name for path in sync.ordered_assets(paths)], [
+            names[2], names[4], names[1], names[0], names[3], names[5],
+        ])
+        self.assertFalse(sync._is_manifest_file("hotpatch-manifest.json.sig"))
+
     def test_existing_release_reused_and_transient_error_retries(self):
         server = FakeCNBServer(existing_release_id="rel-99")
         server.fail_first_upload = True
