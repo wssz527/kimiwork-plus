@@ -448,7 +448,7 @@ async function confirmActionResult(action, opId) {
     }
     return;
   }
-  if (action === 'recover-integration' && (op.state === 'done' || op.state === 'synced' || op.state === 'ready')) {
+  if (action === 'recover-integration' && ['prepared', 'applied', 'done', 'synced', 'ready'].includes(op.state)) {
     showToast('一键恢复接入已完成，模型目录已恢复就绪。', 'ok');
     return;
   }
@@ -1358,6 +1358,7 @@ function bindEvents() {
       if (!state.conns.editing) return;
       if (field === dom.ceKey) state.conns.editing.keyEdited = true;
       readConnectionEditor();
+      if (field === dom.ceBase) renderConnectionEditor();
       if (state.conns.editing.errors && state.conns.editing.errors.length) {
         state.conns.editing.errors = [];
         setConnErrors([]);

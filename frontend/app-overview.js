@@ -1321,12 +1321,13 @@ async function checkCompatUpdates() {
   } catch {
     updFailed = true;
   }
-  const hpAvail = Boolean(hp?.available?.version) && (hp?.state === 'available' || hp.available.version !== hp?.activeVersion);
+  const hpAvailVer = hotpatchAvailableVersion(hp);
+  const hpAvail = hotpatchHasAvailable(hp);
   const updAvail = Boolean(upd?.available?.version) && upd?.state === 'available';
   if (hpAvail) {
     setView('maintenance');
     revealWorkspaceSection('hotpatch-panel');
-    showToast('发现兼容热更包 ' + hp.available.version + '，可点击「立即应用（免重装）」。', 'ok');
+    showToast('发现兼容热更包 ' + hpAvailVer + '，可点击「立即应用（免重装）」。', 'ok');
     return { hotpatch: hp, updates: upd };
   }
   if (updAvail) {
@@ -2480,8 +2481,9 @@ function renderUpdates(data) {
   const updateInProgress = ['downloading', 'verifying', 'waiting_idle', 'applying'].includes(st);
   const notice = Boolean(available && available.version) && (st === 'available' || updateInProgress || st === 'error');
   const hp = data?.hotpatch || null;
-  const hpActive = hp?.activeVersion || hp?.currentVersion || hp?.installedVersion || hp?.applied?.version || '';
-  const hotpatchAvail = Boolean(hp?.available?.version) && (hp?.state === 'available' || !hpActive || hp.available.version !== hpActive);
+  const hpCurrent = String(hp?.currentBundleVersion || '').trim();
+  const hpAvailVer = String(hp?.available?.bundleVersion || '').trim();
+  const hotpatchAvail = Boolean(hpAvailVer) && hp?.state !== 'up_to_date' && (hp?.state === 'available' || !hpCurrent || hpAvailVer !== hpCurrent);
   const navDot = $('nav-update-dot');
   if (navDot) navDot.hidden = !((Boolean(available && available.version) && st === 'available') || hotpatchAvail);
   const banner = $('update-banner');
@@ -2678,19 +2680,39 @@ async function updateAction(action, body = {}, okMessage = '') {
   return result;
 }
 
+function hotpatchCurrentVersion(hp) {
+  return String(hp?.currentBundleVersion || '').trim();
+}
+
+function hotpatchAvailableVersion(hp) {
+  return String(hp?.available?.bundleVersion || '').trim();
+}
+
+function hotpatchHasAvailable(hp) {
+  const avail = hotpatchAvailableVersion(hp);
+  if (!avail || hp?.state === 'up_to_date') return false;
+  const current = hotpatchCurrentVersion(hp);
+  return hp?.state === 'available' || !current || avail !== current;
+}
+
+function hotpatchErrorText(hp) {
+  const err = hp?.lastError;
+  if (!err) return '';
+  if (typeof err === 'string') return err.trim();
+  return String(err.message || err.code || '').trim();
+}
+
 function normalizeHotpatchScopes(hp) {
   const raw = []
-    .concat(Array.isArray(hp?.scopes) ? hp.scopes : [])
-    .concat(Array.isArray(hp?.components) ? hp.components : [])
-    .concat(Array.isArray(hp?.available?.scopes) ? hp.available.scopes : [])
-    .concat(Array.isArray(hp?.applied?.scopes) ? hp.applied.scopes : []);
+    .concat(Array.isArray(hp?.activeComponents) ? hp.activeComponents : [])
+    .concat(Array.isArray(hp?.available?.components) ? hp.available.components : []);
   const out = new Set();
   for (const item of raw) {
     const token = String(item || '').trim().toLowerCase();
     if (!token) continue;
     if (token.includes('provider')) out.add('providers');
     else if (token.includes('front') || token === 'ui' || token.includes('panel') || token.includes('web')) out.add('frontend');
-    else if (token.includes('translat')) out.add('translation');
+    else if (token.includes('inject') || token.includes('translat')) out.add('translation');
     else if (token.includes('compat') || token.includes('rule')) out.add('compat');
   }
   return out;
@@ -2699,13 +2721,18 @@ function normalizeHotpatchScopes(hp) {
 function renderHotpatch(data) {
   const hp = (data && data.hotpatch && typeof data.hotpatch === 'object') ? data.hotpatch : {};
   const st = hp.state || 'idle';
-  const busy = Boolean(state.hotpatchBusy) || ['checking', 'downloading', 'verifying', 'applying', 'rolling_back'].includes(st);
-  const activeVersion = hp.activeVersion || hp.currentVersion || hp.installedVersion || hp.applied?.version || '';
-  const available = hp.available && typeof hp.available === 'object' && hp.available.version ? hp.available : null;
-  const hasAvailable = Boolean(available) && (st === 'available' || st === 'error' || !activeVersion || available.version !== activeVersion);
-  const canRollback = hp.canRollback === true || hp.rollbackAvailable === true || Boolean(activeVersion);
+  const pendingAction = state.hotpatchPendingAction || null;
+  const rollingBack = pendingAction === 'rollback';
+  const checking = pendingAction === 'check' || st === 'checking';
+  const applying = (pendingAction === 'apply' || st === 'applying') && !rollingBack;
+  const busy = Boolean(state.hotpatchBusy) || st === 'checking' || st === 'applying';
+  const currentVersion = hotpatchCurrentVersion(hp);
+  const availVersion = hotpatchAvailableVersion(hp);
+  const available = availVersion ? hp.available : null;
+  const hasAvailable = hotpatchHasAvailable(hp);
+  const canRollback = typeof hp.canRollback === 'boolean' ? hp.canRollback : Boolean(currentVersion);
 
-  setText($('hp-current'), activeVersion || '使用内置默认');
+  setText($('hp-current'), currentVersion || '使用内置默认');
 
   const activeScopes = normalizeHotpatchScopes(hp);
   const scopesHost = $('hp-scopes');
@@ -2717,46 +2744,43 @@ function renderHotpatch(data) {
   }
 
   let tone = 'neutral';
-  let statusText = activeVersion ? '已启用热更包 ' + activeVersion : '尚未检查热更新';
-  if (st === 'checking') {
+  let statusText = currentVersion ? '已启用热更包 ' + currentVersion : '尚未检查热更新';
+  if (checking) {
     tone = 'warn';
     statusText = '正在检查轻量热更新…';
-  } else if (st === 'applying' || st === 'downloading' || st === 'verifying') {
-    tone = 'warn';
-    statusText = '正在下载并应用热更包…';
-  } else if (st === 'rolling_back') {
+  } else if (rollingBack) {
     tone = 'warn';
     statusText = '正在回退至内置默认资源…';
+  } else if (applying) {
+    tone = 'warn';
+    statusText = '正在下载并应用热更包…';
+  } else if (st === 'error') {
+    tone = 'bad';
+    statusText = hasAvailable ? '热更包 ' + availVersion + ' 应用未完成，可重试' : '热更新检查或应用未完成';
   } else if (hasAvailable) {
     tone = 'warn';
     const sizeText = available.size ? ' · ' + fmtBytes(available.size) : '';
-    statusText = '发现可用热更包 ' + available.version + sizeText;
+    statusText = '发现可用热更包 ' + availVersion + sizeText;
   } else if (st === 'applied') {
     tone = 'ok';
-    statusText = activeVersion ? '已应用热更包 ' + activeVersion : '热更包已应用';
+    statusText = currentVersion ? '已应用热更包 ' + currentVersion : '热更包已应用';
   } else if (st === 'up_to_date') {
     tone = 'ok';
-    statusText = activeVersion ? '热更包已是最新（' + activeVersion + '）' : '当前已是最新资源';
-  } else if (st === 'rolled_back') {
-    tone = 'neutral';
-    statusText = '已回退至内置默认资源';
-  } else if (st === 'error') {
-    tone = 'bad';
-    statusText = '热更新检查或应用未完成';
+    statusText = currentVersion ? '热更包已是最新（' + currentVersion + '）' : '当前已是最新资源';
   } else if (hp.lastCheckedAt) {
-    statusText = (activeVersion ? '运行中 ' + activeVersion + ' · ' : '') + '上次检查 ' + fmtTime(hp.lastCheckedAt);
+    statusText = (currentVersion ? '运行中 ' + currentVersion + ' · ' : '') + '上次检查 ' + fmtTime(hp.lastCheckedAt);
   }
   setDot($('hp-dot'), tone);
   setText($('hp-status'), statusText);
 
-  const notesText = (hasAvailable && available?.notes) || hp.notes || hp.applied?.notes || '';
+  const notesText = (hasAvailable && available?.notes) || '';
   const notesEl = $('hp-notes');
   if (notesEl) {
     setHidden(notesEl, !notesText);
     setText(notesEl, notesText);
   }
 
-  const errText = typeof hp.error === 'string' ? hp.error : (hp.error?.message || '');
+  const errText = hotpatchErrorText(hp);
   const errEl = $('hp-error');
   if (errEl) {
     setHidden(errEl, !errText);
@@ -2769,22 +2793,23 @@ function renderHotpatch(data) {
   if (applyBtn) {
     applyBtn.hidden = !hasAvailable;
     applyBtn.disabled = busy;
-    setText(applyBtn, st === 'applying' ? '正在应用…' : '立即应用（免重装）');
+    setText(applyBtn, applying ? '正在应用…' : '立即应用（免重装）');
   }
   const rollbackBtn = $('hp-rollback');
   if (rollbackBtn) {
     rollbackBtn.hidden = !canRollback;
     rollbackBtn.disabled = busy;
+    setText(rollbackBtn, rollingBack ? '正在回退…' : '回退内置');
   }
 
   const hpBanner = $('hotpatch-banner');
   const hpBannerText = $('hotpatch-banner-text');
   const hpBannerApply = $('hotpatch-banner-apply');
   if (hpBanner && hpBannerText) {
-    const showBanner = hasAvailable && !busy;
+    const showBanner = hasAvailable && !busy && st !== 'error';
     hpBanner.hidden = !showBanner;
     if (showBanner) {
-      setText(hpBannerText, `发现轻量热更包 ${available.version}，无需重装大包即可更新服务商字典、界面或兼容规则。`);
+      setText(hpBannerText, `发现轻量热更包 ${availVersion}，无需重装大包即可更新服务商字典、界面或兼容规则。`);
       if (hpBannerApply) hpBannerApply.disabled = busy;
     }
   }
@@ -2800,33 +2825,38 @@ async function hotpatchAction(action) {
         : '';
   if (!endpoint || state.hotpatchBusy) return null;
   state.hotpatchBusy = true;
+  state.hotpatchPendingAction = action;
   if (state.data) renderHotpatch(state.data);
   try {
     const result = await request(endpoint, { method: 'POST', body: {} });
-    const nextHp = result?.hotpatch || (result && typeof result === 'object' && ('state' in result || 'available' in result || 'activeVersion' in result) ? result : null);
+    const nextHp = result?.hotpatch
+      || (result && typeof result === 'object' && ('state' in result || 'available' in result || 'currentBundleVersion' in result || 'lastError' in result) ? result : null);
     if (nextHp && state.data) {
       state.data.hotpatch = nextHp;
     }
     if (result?.state && state.data) {
       state.data.hotpatch = result.state.hotpatch || state.data.hotpatch;
     }
+    state.hotpatchPendingAction = null;
     if (state.data) {
       renderHotpatch(state.data);
       renderUpdates(state.data);
     }
-    const reloadUI = result?.reloadUI === true || nextHp?.reloadUI === true;
+    const reloadUI = result?.reloadUI === true;
+    const errMsg = hotpatchErrorText(nextHp);
     if (action === 'check') {
-      const avail = nextHp?.available?.version;
-      const active = nextHp?.activeVersion || nextHp?.currentVersion || '';
-      if (avail && (nextHp?.state === 'available' || !active || avail !== active)) {
+      const avail = hotpatchAvailableVersion(nextHp);
+      if (hotpatchHasAvailable(nextHp)) {
         showToast('发现轻量热更包 ' + avail + '，可免重装立即应用。', 'ok');
-      } else if (nextHp?.error) {
-        showToast(typeof nextHp.error === 'string' ? nextHp.error : (nextHp.error.message || '检查热更新未完成。'), 'error');
+      } else if (nextHp?.state === 'error' || errMsg) {
+        showToast(errMsg || '检查热更新未完成。', 'error');
       } else {
         showToast('轻量热更新资源包已是最新。', 'ok');
       }
     } else if (action === 'apply') {
-      if (reloadUI) {
+      if (nextHp?.state === 'error' || result?.ok === false) {
+        showToast(errMsg || '应用热更包未完成。', 'error');
+      } else if (reloadUI) {
         showToast('热更包已应用，正在刷新界面以载入最新页面…', 'ok');
         if (typeof location !== 'undefined' && typeof location.reload === 'function') {
           window.setTimeout(() => location.reload(), 250);
@@ -2836,7 +2866,9 @@ async function hotpatchAction(action) {
         showToast('热更包已应用，最新资源包已生效。', 'ok');
       }
     } else if (action === 'rollback') {
-      if (reloadUI) {
+      if (nextHp?.state === 'error' || result?.ok === false) {
+        showToast(errMsg || '回退热更包未完成。', 'error');
+      } else if (reloadUI) {
         showToast('已回退至内置默认资源，正在刷新界面…', 'ok');
         if (typeof location !== 'undefined' && typeof location.reload === 'function') {
           window.setTimeout(() => location.reload(), 250);
@@ -2849,6 +2881,7 @@ async function hotpatchAction(action) {
     return result;
   } finally {
     state.hotpatchBusy = false;
+    state.hotpatchPendingAction = null;
     if (state.data) {
       renderHotpatch(state.data);
       renderUpdates(state.data);

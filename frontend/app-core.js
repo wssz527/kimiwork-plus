@@ -98,6 +98,7 @@ const DISCOVERY_REASON = {
 const UPSTREAM_REASON = {
   ...DISCOVERY_REASON,
   connection_unavailable: '该连接不在当前已配置的连接中；检查按行进行，不会隐式挑选。',
+  probe_missing_key: '当前连接缺少 API Key，请填写后再测试连接。',
 };
 
 
@@ -238,6 +239,8 @@ const ACTION_STAGE_LABEL = {
   takeover_kimi: '接管官方 Kimi 进程',
   'import-models': '导入并校验第三方模型',
   import_models: '导入并校验第三方模型',
+  'import-direct': '写入直连模型配置',
+  import_direct: '写入直连模型配置',
 };
 
 const ACTION_STATE = {
@@ -249,6 +252,7 @@ const ACTION_STATE = {
   'prepare-byok': '准备本机接入环境',
   'takeover-kimi': '接管官方 Kimi 进程',
   'import-models': '导入并校验第三方模型',
+  'import-direct': '写入直连模型配置',
   'waiting-kimi-exit': '等待 Kimi 退出',
   'waiting-idle': '等待 Kimi 空闲',
   'waiting-quit': '等待 Kimi 正常退出',
@@ -969,6 +973,7 @@ const state = {
   overviewIssueAction: null,
   overviewIssueSecondaryAction: null,
   hotpatchBusy: false,
+  hotpatchPendingAction: null,
   toastTimer: null,
   started: false,
   actionButtons: [],

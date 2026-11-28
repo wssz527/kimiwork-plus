@@ -8497,27 +8497,40 @@ test('auto-takeover renders toggle, status states, persists via POST /api/auto-t
 
 /* ---------- v1.1.18：三步极简向导、自定义模型、纯能力契约、一键恢复接入与轻量热更新 ---------- */
 
-test('v1.1.18 providerPresetGroup classifies local, aggregator, cn and global presets and keyword filter keeps custom group', () => {
+test('v1.1.18 providerPresetGroup classifies local, aggregator, cn and global presets and quick chips match real backend IDs', () => {
   const presets = [
     { id: 'opencode-go', name: 'OpenCode Go', requiresGateway: true },
     { id: 'opencode-zen', name: 'OpenCode Zen' },
     { id: 'opendesign', name: 'OpenDesign Cloud' },
     { id: 'ollama', name: 'Ollama', region: 'local', kind: 'local', optionalApiKey: true },
     { id: 'lmstudio', name: 'LM Studio', kind: 'local', optionalApiKey: true },
+    { id: 'deepseek', name: 'DeepSeek', region: 'cn' },
+    { id: 'kimi-code-cn', name: 'Kimi Code 国内', region: 'cn', kind: 'coding' },
+    { id: 'kimi-code-global', name: 'Kimi Code Global', region: 'global', kind: 'coding' },
+    { id: 'zhipu-coding-cn-chat', name: '智谱 Coding', region: 'cn', kind: 'coding' },
+    { id: 'zhipu-api-cn', name: '智谱 API', region: 'cn' },
+    { id: 'qwen-coding', name: '千问 Coding', region: 'cn', kind: 'coding' },
+    { id: 'qwen-api', name: '千问 API', region: 'cn' },
     { id: 'minimax-cn', name: 'MiniMax 国内' },
     { id: 'stepfun-cn', name: 'StepFun' },
-    { id: 'xiaomi-mimo-v2', name: 'Xiaomi MiMo' },
-    { id: 'tencent-hunyuan', name: 'Tencent Hunyuan' },
+    { id: 'xiaomi-mimo', name: 'Xiaomi MiMo' },
+    { id: 'tencent-tokenhub', name: 'Tencent TokenHub' },
+    { id: 'siliconflow', name: 'SiliconFlow' },
+    { id: 'volcengine', name: 'Volcengine', region: 'cn' },
+    { id: 'moonshot-cn', name: 'Moonshot 国内', region: 'cn' },
     { id: 'baidu-qianfan', name: 'Baidu Qianfan' },
     { id: 'modelscope', name: 'ModelScope' },
     { id: 'minimax-global', name: 'MiniMax Global' },
+    { id: 'openai', name: 'OpenAI', region: 'global' },
+    { id: 'anthropic', name: 'Anthropic', region: 'global' },
+    { id: 'gemini-openai', name: 'Gemini', region: 'global' },
+    { id: 'xai', name: 'xAI', region: 'global' },
+    { id: 'openrouter', name: 'OpenRouter' },
     { id: 'groq', name: 'Groq' },
     { id: 'mistral', name: 'Mistral' },
     { id: 'together', name: 'Together' },
     { id: 'fireworks', name: 'Fireworks' },
     { id: 'deepinfra', name: 'DeepInfra' },
-    { id: 'deepseek', name: 'DeepSeek', region: 'cn' },
-    { id: 'openai', name: 'OpenAI', region: 'global' },
   ];
   const connText = readFileSync(new URL('./app-connections.js', import.meta.url), 'utf8');
   const constantsSlice = connText.slice(connText.indexOf('const PRESET_GROUP_ORDER ='), connText.indexOf('\nfunction providerPresetGroup('));
@@ -8554,13 +8567,13 @@ test('v1.1.18 providerPresetGroup classifies local, aggregator, cn and global pr
       (el, t) => { if (el) el.textContent = String(t ?? ''); },
       String,
     );
-    for (const id of ['opencode-go', 'opencode-zen', 'opendesign', 'ollama', 'lmstudio']) {
+    for (const id of ['opencode-go', 'opencode-zen', 'opendesign', 'ollama', 'lmstudio', 'openrouter']) {
       assert.equal(api.providerPresetGroup(presets.find(p => p.id === id)), '聚合与本地', id);
     }
-    for (const id of ['minimax-cn', 'stepfun-cn', 'xiaomi-mimo-v2', 'tencent-hunyuan', 'baidu-qianfan', 'modelscope']) {
+    for (const id of ['minimax-cn', 'stepfun-cn', 'xiaomi-mimo', 'tencent-tokenhub', 'baidu-qianfan', 'modelscope', 'kimi-code-cn', 'zhipu-coding-cn-chat', 'qwen-coding']) {
       assert.equal(api.providerPresetGroup(presets.find(p => p.id === id)), '国内常用', id);
     }
-    for (const id of ['minimax-global', 'groq', 'mistral', 'together', 'fireworks', 'deepinfra']) {
+    for (const id of ['minimax-global', 'groq', 'mistral', 'together', 'fireworks', 'deepinfra', 'kimi-code-global']) {
       assert.equal(api.providerPresetGroup(presets.find(p => p.id === id)), '海外主流', id);
     }
 
@@ -8570,12 +8583,14 @@ test('v1.1.18 providerPresetGroup classifies local, aggregator, cn and global pr
     assert.deepEqual(stepGroups.at(-1).options.map(o => o.value), ['']);
 
     const hunyuanGroups = api.providerPresetGroups('混元');
-    assert.deepEqual(hunyuanGroups[0].options.map(o => o.value), ['tencent-hunyuan']);
+    assert.deepEqual(hunyuanGroups[0].options.map(o => o.value), ['tencent-tokenhub']);
 
+    // All 12 quick chips must resolve cleanly against real backend preset IDs plus custom provider
     api.renderOnboardPresetChips();
-    assert.ok(chipsHost.children.some(c => c.dataset.onboardPresetChip === 'opencode-go'));
-    assert.ok(chipsHost.children.some(c => c.dataset.onboardPresetChip === 'ollama'));
-    assert.equal(chipsHost.children.at(-1).dataset.onboardPresetChip, '');
+    assert.deepEqual(
+      chipsHost.children.map(c => c.dataset.onboardPresetChip),
+      ['opencode-go', 'opencode-zen', 'opendesign', 'deepseek', 'kimi-code-cn', 'zhipu-coding-cn-chat', 'qwen-coding', 'minimax-cn', 'openai', 'anthropic', 'openrouter', 'ollama', ''],
+    );
     assert.equal(chipsHost.children.at(-1).textContent, '自定义服务商');
 
     state.onboard.presetQuery = 'opencode';
@@ -8600,6 +8615,7 @@ test('v1.1.18 wizard handles requiresGateway hint, optionalApiKey keyless local 
     {
       id: 'ollama', name: 'Ollama', baseURL: 'http://127.0.0.1:11434/v1',
       protocols: ['chat'], region: 'local', kind: 'local', optionalApiKey: true,
+      models: [{ id: 'qwen3:32b', name: 'Qwen 3 32B', featured: true, contextWindow: 131072, tools: true }],
     },
   ];
   const state = {
@@ -8637,7 +8653,8 @@ test('v1.1.18 wizard handles requiresGateway hint, optionalApiKey keyless local 
     "const CONNECTION_ID_HINT = '标识无效';",
     'const LOOPBACK = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);',
     sourceHelpers,
-    ...['normalizeBaseURL', 'isAnthropicPreset', 'providerPresets', 'providerPreset', 'presetsSuggestedId',
+    ...['normalizeBaseURL', 'isLoopbackBaseURL', 'presetSupportsOptionalApiKey', 'allowsOptionalApiKey', 'isProbeAuthError',
+      'isAnthropicPreset', 'providerPresets', 'providerPreset', 'presetsSuggestedId',
       'uniqueConnectionId', 'protocolList', 'connectionRowsOf', 'connectionProtocol', 'savedOnboardTarget',
       'savedOnboardRow', 'staleSuggested', 'onboardSuggestedId', 'onboardSuggestedName', 'syncOnboardProtocolToDraft',
       'onboardProtocol', 'onboardConnectionValues', 'onboardEndpointKey', 'syncOnboardEndpoint',
@@ -8646,16 +8663,17 @@ test('v1.1.18 wizard handles requiresGateway hint, optionalApiKey keyless local 
       'probeBody', 'onboardModelRows', 'selectedOnboardModels', 'positiveInteger', 'routeIdFor',
       'currentConnectionLimit', 'buildOnboardRow', 'previousOnboardModel', 'onboardExistingModels',
       'protocolLabel', 'onboardProblems', 'onboardConnectionPayload', 'applyOnboardPreset',
-      'discoverOnboardModels', 'selectFeaturedOnboardModels', 'addOnboardCustomModel'].map(sourceFunction),
-    'const upstreamReasonText = c => c || "";',
+      'validateConnectionDraft', 'discoverOnboardModels', 'selectFeaturedOnboardModels', 'addOnboardCustomModel'].map(sourceFunction),
+    'const upstreamReasonText = c => (c === "probe_missing_key" ? "当前连接缺少 API Key，请填写后再测试连接。" : (c || ""));',
     'const markOnboardEdited = () => { state.onboard.touched = true; };',
     'const clearOnboardSaveErrors = () => {};',
     'const renderOnboard = () => {};',
-    'return { applyOnboardPreset, probeBody, onboardProblems, onboardConnectionPayload, discoverOnboardModels, selectFeaturedOnboardModels, addOnboardCustomModel, enrichProbeCatalogRow };',
+    'return { allowsOptionalApiKey, applyOnboardPreset, probeBody, onboardProblems, onboardConnectionPayload, validateConnectionDraft, discoverOnboardModels, selectFeaturedOnboardModels, addOnboardCustomModel, enrichProbeCatalogRow };',
   ].join('\n');
+  let probeResponse = { ok: false, reason: 'discovery_http_error', message: '上游关闭了 /models' };
   const api = new Function('state', 'dom', 'API', 'request', 'setText', 'setHidden', 'showToast', 'fmtCount', code)(
     state, dom, { connectionsProbe: '/api/connections/probe' },
-    async () => ({ ok: false, reason: 'discovery_http_error', message: '上游关闭了 /models' }),
+    async () => probeResponse,
     (el, t) => { if (el) el.textContent = String(t ?? ''); },
     (el, h) => { if (el) el.hidden = Boolean(h); },
     (msg, tone) => toasts.push([msg, tone]),
@@ -8694,11 +8712,13 @@ test('v1.1.18 wizard handles requiresGateway hint, optionalApiKey keyless local 
   assert.equal(custom.reasoning, true);
   assert.equal(state.onboard.discovery.models[0].id, 'gpt-6.2-sol');
 
-  // Ollama local preset allows keyless probe and save with loopback placeholder
+  // Ollama local preset allows keyless probe and save ONLY on loopback addresses
   dom.onboardPreset.value = 'ollama';
   api.applyOnboardPreset('ollama');
   assert.equal(dom.onboardGatewayHint.hidden, true);
   assert.equal(dom.onboardKeyLabel.textContent, 'API Key（本机服务可留空）');
+  assert.equal(api.allowsOptionalApiKey('ollama', 'http://127.0.0.1:11434/v1'), true);
+  assert.equal(api.allowsOptionalApiKey('ollama', 'https://ollama.remote.example/v1'), false);
   dom.onboardKey.value = '';
   const probe = api.probeBody({
     id: 'ollama', baseURL: 'http://127.0.0.1:11434/v1', apiKey: '', providerPresetId: 'ollama', optionalApiKey: true,
@@ -8711,6 +8731,42 @@ test('v1.1.18 wizard handles requiresGateway hint, optionalApiKey keyless local 
   assert.deepEqual(check.problems, []);
   const payload = api.onboardConnectionPayload(check.values, null);
   assert.equal(payload.apiKey, 'local');
+  const localDraftValid = api.validateConnectionDraft({
+    id: 'ollama', name: 'Ollama', providerPresetId: 'ollama', baseURL: 'http://127.0.0.1:11434/v1', apiKey: '', protocols: ['chat'],
+  }, []);
+  assert.deepEqual(localDraftValid.errors, []);
+
+  // Changing Ollama baseURL to a non-loopback host requires an API key everywhere and never masks probe_missing_key
+  dom.onboardBase.value = 'https://ollama.remote.example/v1';
+  const remoteProbe = api.probeBody({
+    id: 'ollama', baseURL: 'https://ollama.remote.example/v1', apiKey: '', providerPresetId: 'ollama', optionalApiKey: true,
+  }, null);
+  assert.match(remoteProbe.error, /请先填写 API Key/);
+  const remoteCheck = api.onboardProblems({
+    models: [{ id: 'qwen3:32b', upstreamModelId: 'qwen3:32b', contextWindow: 131072, tools: true, selected: true, efforts: [], metadataKind: 'manual' }],
+  });
+  assert.ok(remoteCheck.problems.some(p => p.includes('请填写 API Key')));
+  const remotePayload = api.onboardConnectionPayload(remoteCheck.values, null);
+  assert.equal(remotePayload.apiKey, undefined);
+  const remoteDraftInvalid = api.validateConnectionDraft({
+    id: 'ollama', name: 'Ollama Remote', providerPresetId: 'ollama', baseURL: 'https://ollama.remote.example/v1', apiKey: '', protocols: ['chat'],
+  }, []);
+  assert.ok(remoteDraftInvalid.errors.some(e => e.includes('请填写 API Key')));
+
+  // Probe returning probe_missing_key / 401 must surface auth error directly without soft-fallback preset models
+  dom.onboardKey.value = 'bad-or-missing';
+  state.onboard.discovery = null;
+  state.onboard.discoveryFor = null;
+  probeResponse = { ok: false, reason: 'probe_missing_key', message: '非本机地址需要填写 API Key' };
+  await api.discoverOnboardModels();
+  assert.equal(state.onboard.discovery, null, 'probe_missing_key must not load fallback preset models');
+  assert.equal(dom.onboardDiscoverState.textContent, '非本机地址需要填写 API Key');
+  assert.deepEqual(toasts.at(-1), ['非本机地址需要填写 API Key', 'error']);
+
+  probeResponse = { ok: false, status: 401, reason: 'upstream_unauthorized', message: 'API Key 无效（401）' };
+  await api.discoverOnboardModels();
+  assert.equal(state.onboard.discovery, null, '401 auth failure must not load fallback preset models');
+  assert.deepEqual(toasts.at(-1), ['API Key 无效（401）', 'error']);
 
   // Switching to custom opens advanced fields
   dom.onboardPreset.value = '';
@@ -8797,7 +8853,13 @@ test('v1.1.18 compatibility contract, degraded dual actions, recover-integration
   assert.equal(ACTION_STAGE_LABEL['prepare-byok'], '准备本机接入环境');
   assert.equal(ACTION_STAGE_LABEL['takeover-kimi'], '接管官方 Kimi 进程');
   assert.equal(ACTION_STAGE_LABEL['import-models'], '导入并校验第三方模型');
+  assert.equal(ACTION_STAGE_LABEL['import-direct'], '写入直连模型配置');
+  assert.equal(ACTION_STAGE_LABEL['import_direct'], '写入直连模型配置');
   assert.equal(ACTION_STATE['import-models'], '导入并校验第三方模型');
+  assert.equal(ACTION_STATE['import-direct'], '写入直连模型配置');
+
+  const appText = readFileSync(new URL('./app.js', import.meta.url), 'utf8');
+  assert.match(appText, /action === 'recover-integration'[\s\S]*'prepared'[\s\S]*'applied'[\s\S]*'done'[\s\S]*'synced'[\s\S]*'ready'/);
 
   // 3. Capability-based compatibility + degraded dual actions + fingerprint copy + checkCompatUpdates
   const nodes = {};
@@ -8829,6 +8891,7 @@ test('v1.1.18 compatibility contract, degraded dual actions, recover-integration
   const state = {
     view: 'overview',
     hotpatchBusy: false,
+    hotpatchPendingAction: null,
     data: {
       gateway: { state: 'running' },
       updates: { currentVersion: '1.1.18', buildId: '1.1.18-abc' },
@@ -8840,9 +8903,10 @@ test('v1.1.18 compatibility contract, degraded dual actions, recover-integration
         checks: { catalog: { status: 'fail', reason: 'schema_changed' }, accountApi: { status: 'pass' }, storeFormat: { status: 'fail', format: 'unknown' } },
         guards: { modelSyncWriteBlocked: true, accountSwitchWriteBlocked: false },
       },
-      hotpatch: { state: 'idle' },
+      hotpatch: { state: 'idle', currentBundleVersion: '', embeddedCoreVersion: '1.1.18', activeComponents: [], canRollback: false, lastError: null },
     },
   };
+  let rollbackMidState = null;
   const compatAndHp = new Function(
     '$', 'state', 'API', 'request', 'setDot', 'setHidden', 'setText', 'fmtCount', 'fmtTime', 'reasonText',
     'showToast', 'setView', 'revealWorkspaceSection', 'loadProviders', 'loadState', 'navigator', 'window', 'location',
@@ -8853,10 +8917,23 @@ test('v1.1.18 compatibility contract, degraded dual actions, recover-integration
       sourceFunction('renderCompatibility'),
       sourceFunction('buildCompatDiagnosticFingerprint'),
       sourceFunction('copyCompatFingerprint'),
+      sourceFunction('hotpatchCurrentVersion'),
+      sourceFunction('hotpatchAvailableVersion'),
+      sourceFunction('hotpatchHasAvailable'),
+      sourceFunction('hotpatchErrorText'),
       sourceFunction('normalizeHotpatchScopes'),
       sourceFunction('renderHotpatch'),
       sourceFunction('hotpatchAction'),
-      'const renderUpdates = () => {};',
+      'const updateChannelCopy = () => ({ label: "", note: "" });',
+      'const updateStateMeta = () => ({ tone: "neutral", word: "" });',
+      'const renderUpdates = (d) => {',
+      '  const hp = d?.hotpatch || null;',
+      '  const cur = String(hp?.currentBundleVersion || "").trim();',
+      '  const av = String(hp?.available?.bundleVersion || "").trim();',
+      '  const hpAvail = Boolean(av) && hp?.state !== "up_to_date" && (hp?.state === "available" || !cur || av !== cur);',
+      '  const dot = $("nav-update-dot");',
+      '  if (dot) dot.hidden = !hpAvail;',
+      '};',
       sourceFunction('checkCompatUpdates'),
       'return { renderCompatibility, buildCompatDiagnosticFingerprint, copyCompatFingerprint, checkCompatUpdates, renderHotpatch, hotpatchAction };',
     ].join('\n'),
@@ -8866,13 +8943,65 @@ test('v1.1.18 compatibility contract, degraded dual actions, recover-integration
     async (path) => {
       posts.push(path);
       if (path === '/api/updates/hotpatch/check') {
-        return { hotpatch: { state: 'available', available: { version: 'hp-20261129', notes: '新增 OpenCode 预设与兼容规则', scopes: ['providers', 'compat'], size: 42000 } } };
+        return {
+          ok: true,
+          hotpatch: {
+            state: 'available',
+            currentBundleVersion: '',
+            embeddedCoreVersion: '1.1.18',
+            activeComponents: [],
+            available: {
+              bundleVersion: 'hp-20261129',
+              notes: '新增 OpenCode 预设与兼容规则',
+              size: 42000,
+              components: ['providers', 'injection', 'compat'],
+              source: 'cnb',
+              publishedAt: '2026-11-29T00:00:00Z',
+            },
+            activeSource: 'embedded',
+            lastCheckedAt: '2026-11-29T05:00:00Z',
+            appliedAt: '',
+            canRollback: false,
+            lastError: null,
+          },
+        };
       }
       if (path === '/api/updates/hotpatch/apply') {
-        return { reloadUI: false, hotpatch: { state: 'applied', activeVersion: 'hp-20261129', scopes: ['providers', 'compat'], canRollback: true } };
+        return {
+          ok: true,
+          reloadUI: false,
+          hotpatch: {
+            state: 'applied',
+            currentBundleVersion: 'hp-20261129',
+            embeddedCoreVersion: '1.1.18',
+            activeComponents: ['providers', 'injection', 'compat'],
+            available: null,
+            activeSource: 'hotpatch',
+            lastCheckedAt: '2026-11-29T05:00:00Z',
+            appliedAt: '2026-11-29T05:01:00Z',
+            canRollback: true,
+            lastError: null,
+          },
+        };
       }
       if (path === '/api/updates/hotpatch/rollback') {
-        return { reloadUI: true, hotpatch: { state: 'rolled_back', activeVersion: '', canRollback: false } };
+        rollbackMidState = { status: nodes['hp-status'].textContent, rollbackBtn: nodes['hp-rollback'].textContent };
+        return {
+          ok: true,
+          reloadUI: true,
+          hotpatch: {
+            state: 'idle',
+            currentBundleVersion: '',
+            embeddedCoreVersion: '1.1.18',
+            activeComponents: [],
+            available: null,
+            activeSource: 'embedded',
+            lastCheckedAt: '2026-11-29T05:00:00Z',
+            appliedAt: '',
+            canRollback: false,
+            lastError: null,
+          },
+        };
       }
       return { updates: { state: 'up_to_date' } };
     },
@@ -8922,19 +9051,72 @@ test('v1.1.18 compatibility contract, degraded dual actions, recover-integration
   assert.deepEqual(posts.slice(0, 2), ['/api/updates/hotpatch/check', '/api/updates/check']);
   assert.deepEqual(navCalls, [['view', 'maintenance'], ['section', 'hotpatch-panel']]);
   assert.equal(nodes['hp-apply'].hidden, false);
+  assert.equal(nodes['hotpatch-banner'].hidden, false);
+  assert.match(nodes['hotpatch-banner-text'].textContent, /hp-20261129/);
+  assert.equal(nodes['nav-update-dot'].hidden, false);
   assert.equal(scopeTags.find(t => t.dataset.hpScope === 'providers').dataset.active, 'true');
+  assert.equal(scopeTags.find(t => t.dataset.hpScope === 'translation').dataset.active, 'true');
   assert.equal(scopeTags.find(t => t.dataset.hpScope === 'compat').dataset.active, 'true');
+  assert.equal(scopeTags.find(t => t.dataset.hpScope === 'frontend').dataset.active, 'false');
+  assert.match(toasts.at(-1)[0], /发现兼容热更包 hp-20261129/);
 
-  // Hotpatch apply (no reloadUI) refreshes providers + state; rollback (reloadUI: true) triggers reload
+  // Hotpatch error state surfaces lastError.message cleanly while retaining apply retry button
+  compatAndHp.renderHotpatch({
+    hotpatch: {
+      state: 'error',
+      currentBundleVersion: '',
+      available: { bundleVersion: 'hp-20261129', components: ['providers'] },
+      canRollback: false,
+      lastError: { stage: 'verify', code: 'signature_invalid', message: '热更包签名校验失败' },
+    },
+  });
+  assert.equal(nodes['hp-dot'].dataset.tone, 'bad');
+  assert.equal(nodes['hp-error'].hidden, false);
+  assert.equal(nodes['hp-error'].textContent, '热更包签名校验失败');
+  assert.equal(nodes['hp-apply'].hidden, false);
+  assert.equal(nodes['hotpatch-banner'].hidden, true);
+
+  // Hotpatch apply (no reloadUI) refreshes providers + state; rollback (reloadUI: true) distinguishes rollback wording and triggers reload
   await compatAndHp.hotpatchAction('apply');
   assert.equal(providersReloaded, 1);
   assert.equal(stateReloaded, 1);
   assert.equal(reloaded, false);
   assert.equal(nodes['hp-current'].textContent, 'hp-20261129');
   assert.equal(nodes['hp-rollback'].hidden, false);
+  assert.equal(nodes['hp-apply'].hidden, true);
+  assert.equal(nodes['nav-update-dot'].hidden, true);
 
   await compatAndHp.hotpatchAction('rollback');
+  assert.equal(rollbackMidState.status, '正在回退至内置默认资源…');
+  assert.equal(rollbackMidState.rollbackBtn, '正在回退…');
   assert.equal(reloaded, true);
+  assert.equal(nodes['hp-current'].textContent, '使用内置默认');
+  assert.equal(nodes['hp-rollback'].hidden, true);
+
+  // Verify real renderUpdates drives #nav-update-dot from backend hotpatch bundleVersion contract
+  const navDot = { hidden: true };
+  const realRenderUpdates = new Function('$', 'document', 'state', 'setDot', 'setText', 'fmtTime', `
+    const credentialAuthPending = () => false;
+    const scheduleUpdateFastPoll = () => {};
+    const waitForUpdateReconnect = () => {};
+    ${sourceFunction('fmtBytes')}
+    ${sourceFunction('normalizeUpdateSourceKind')}
+    ${sourceFunction('updateSourceLabel')}
+    ${sourceFunction('safeHttpUrl')}
+    ${sourceFunction('updateStateSummary')}
+    ${sourceFunction('renderUpdates')}
+    return renderUpdates;
+  `)((id) => (id === 'nav-update-dot' ? navDot : null), { activeElement: null }, { view: 'maintenance' }, () => {}, () => {}, () => '12:00:00');
+  realRenderUpdates({
+    updates: { currentVersion: '1.1.18', state: 'up_to_date' },
+    hotpatch: { state: 'available', currentBundleVersion: '', available: { bundleVersion: 'hp-20261129' } },
+  });
+  assert.equal(navDot.hidden, false, 'real renderUpdates shows nav dot when hotpatch available.bundleVersion is new');
+  realRenderUpdates({
+    updates: { currentVersion: '1.1.18', state: 'up_to_date' },
+    hotpatch: { state: 'applied', currentBundleVersion: 'hp-20261129', available: { bundleVersion: 'hp-20261129' } },
+  });
+  assert.equal(navDot.hidden, true, 'real renderUpdates hides nav dot once currentBundleVersion matches available.bundleVersion');
 
   // 4. Overview issue & Work card expose recover-integration
   const computeIssue = new Function(`

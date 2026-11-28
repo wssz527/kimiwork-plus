@@ -20,6 +20,39 @@ function normalizeBaseURL(value) {
   return { value: url.href.replace(/\/$/, '') };
 }
 
+function isLoopbackBaseURL(value) {
+  const text = String(value || '').trim();
+  if (!text) return false;
+  try {
+    return LOOPBACK.has(new URL(text).hostname);
+  } catch {
+    return false;
+  }
+}
+
+function presetSupportsOptionalApiKey(presetOrId) {
+  const preset = typeof presetOrId === 'string'
+    ? (typeof providerPreset === 'function' ? providerPreset(presetOrId) : null)
+    : presetOrId;
+  return Boolean(preset && typeof preset === 'object'
+    && (preset.optionalApiKey === true || preset.region === 'local' || preset.kind === 'local'));
+}
+
+function allowsOptionalApiKey(presetOrId, baseURL) {
+  return presetSupportsOptionalApiKey(presetOrId) && isLoopbackBaseURL(baseURL);
+}
+
+function isProbeAuthError(res) {
+  if (!res || typeof res !== 'object') return false;
+  const reason = String(res.reason || res.code || '').trim().toLowerCase();
+  if (['probe_missing_key', 'missing_key', 'unauthorized', 'upstream_unauthorized', 'forbidden', 'upstream_forbidden', 'invalid_api_key', 'auth_failed'].includes(reason)) {
+    return true;
+  }
+  if (/missing[_-]?key|unauth|forbid|invalid[_-]?key|auth/i.test(reason)) return true;
+  const status = Number(res.status || res.statusCode || res.httpStatus || res.catalog?.status || 0);
+  return status === 401 || status === 403;
+}
+
 function connectionSource(data) {
   const connection = (data && data.connection) || {};
   return connection.saved || connection.active || null;
@@ -301,7 +334,9 @@ function validateConnectionDraft(draft, rows, { originalId = null } = {}) {
   }
 
   const apiKey = String(draft.apiKey || '');
-  if (!apiKey.trim() && !draft.secretSet && !(originalId && (rows || []).some((row) => row.id === originalId && row.apiKeySet))) {
+  const optionalKey = typeof allowsOptionalApiKey === 'function'
+    && allowsOptionalApiKey(draft.providerPresetId, base.value || draft.baseURL);
+  if (!apiKey.trim() && !draft.secretSet && !optionalKey && !(originalId && (rows || []).some((row) => row.id === originalId && row.apiKeySet))) {
     errors.push('请填写 API Key。留空只用于保持已保存的 Key。');
   }
   if (apiKey && /[\u0000-\u001f]/.test(apiKey)) errors.push('API Key 不能包含换行或控制字符。');
@@ -716,7 +751,7 @@ function onboardConnectionValues() {
     baseURL,
     apiKey: String(dom.onboardKey ? dom.onboardKey.value : ''),
     providerPresetId,
-    optionalApiKey: Boolean(preset && (preset.optionalApiKey === true || preset.region === 'local' || preset.kind === 'local')),
+    optionalApiKey: typeof allowsOptionalApiKey === 'function' && allowsOptionalApiKey(preset, baseURL),
     requiresGateway: Boolean(preset && preset.requiresGateway === true),
     protocol: onboardProtocol(),
     protocolMode: state.onboard?.protocolMode || onboardProtocol() || 'auto',
@@ -1169,20 +1204,19 @@ function onboardExistingModels(connectionId) {
 function onboardProblems({ models = [] } = {}) {
   const problems = [];
   const values = onboardConnectionValues();
+  const normalizedBase = values.baseURL ? normalizeBaseURL(values.baseURL) : { value: '' };
   if (!values.baseURL) problems.push('请填写 API 基础地址。');
-  else {
-    const base = normalizeBaseURL(values.baseURL);
-    if (base.error) problems.push(base.error);
-  }
+  else if (normalizedBase.error) problems.push(normalizedBase.error);
   if (!values.id) problems.push('请填写连接标识。');
   else if (!CONNECTION_ID_PATTERN.test(values.id)) problems.push(CONNECTION_ID_HINT);
   if (!values.name) problems.push('请填写显示名称。');
   /* 保存时才需要 Key：只有同一个已保存连接、同一个地址可以留空以保留原值。
      读目录是另一件事，它在保存前就允许只带本次填写的 Key。 */
   const saved = savedOnboardRow(values.id);
-  const keepKey = Boolean(saved && saved.apiKeySet && normalizeBaseURL(values.baseURL).value === saved.baseURL);
+  const keepKey = Boolean(saved && saved.apiKeySet && normalizedBase.value === saved.baseURL);
   const preset = typeof providerPreset === 'function' ? providerPreset(values.providerPresetId) : null;
-  const optionalKey = Boolean(values.optionalApiKey || (preset && (preset.optionalApiKey === true || preset.region === 'local' || preset.kind === 'local')));
+  const optionalKey = typeof allowsOptionalApiKey === 'function'
+    && allowsOptionalApiKey(preset || (values.optionalApiKey ? { optionalApiKey: true } : null), normalizedBase.value || values.baseURL);
   if (!values.apiKey.trim() && !keepKey && !optionalKey) problems.push('请填写 API Key。');
   const protocol = values.protocol;
   if (protocol !== 'chat' && protocol !== 'responses') {
@@ -1638,15 +1672,20 @@ function renderOnboard() {
     setHidden(dom.onboardGatewayHint, !needsGw);
     if (needsGw) setText(dom.onboardGatewayHint, '该服务商依赖网关注入会话标识，请保持在「本机网关」模式使用。');
   }
-  const optionalKey = Boolean(selectedPreset && (selectedPreset.optionalApiKey === true || selectedPreset.region === 'local' || selectedPreset.kind === 'local'));
+  const localPreset = typeof presetSupportsOptionalApiKey === 'function' && presetSupportsOptionalApiKey(selectedPreset);
+  const optionalKey = typeof allowsOptionalApiKey === 'function' && allowsOptionalApiKey(selectedPreset, values.baseURL);
   if (dom.onboardKeyLabel) {
     setText(dom.onboardKeyLabel, optionalKey ? 'API Key（本机服务可留空）' : '第二步：填写 API Key');
   }
   if (dom.onboardKey) {
     dom.onboardKey.placeholder = optionalKey ? '可留空（本机免密服务）' : '';
   }
-  if (dom.onboardKeyHint && optionalKey) {
-    setText(dom.onboardKeyHint, '本机服务可留空 API Key，直接点击「连接并加载模型」即可。');
+  if (dom.onboardKeyHint) {
+    if (optionalKey) {
+      setText(dom.onboardKeyHint, '本机服务可留空 API Key，直接点击「连接并加载模型」即可。');
+    } else if (localPreset) {
+      setText(dom.onboardKeyHint, '当前地址不是本机回环地址，必须填写 API Key；只写入本机系统凭据存储。');
+    }
   }
   if (typeof renderOnboardPresetChips === 'function') renderOnboardPresetChips();
   const protocol = onboardProtocol();
@@ -1808,7 +1847,8 @@ function probeBody(values, saved, { protocolMode = 'auto', model = '' } = {}) {
   const sameEndpoint = Boolean(saved && saved.baseURL === base.value);
   const typedKey = String(values.apiKey || '').trim();
   const preset = typeof providerPreset === 'function' ? providerPreset(values.providerPresetId) : null;
-  const optionalKey = Boolean(values.optionalApiKey || (preset && (preset.optionalApiKey === true || preset.region === 'local' || preset.kind === 'local')));
+  const optionalKey = typeof allowsOptionalApiKey === 'function'
+    && allowsOptionalApiKey(preset || (values.optionalApiKey ? { optionalApiKey: true } : null), base.value);
   if (!typedKey && !sameEndpoint && !optionalKey) {
     return { error: '请先填写 API Key；测试连接只使用本次填写的密钥，不会复用其它连接的凭据。' };
   }
@@ -2020,7 +2060,8 @@ async function discoverOnboardModels() {
       };
     }
     if (!res || !res.ok) {
-      if (applyFallbackPresetModels()) {
+      const authBlocked = typeof isProbeAuthError === 'function' && isProbeAuthError(res);
+      if (!authBlocked && applyFallbackPresetModels()) {
         const fallbackMsg = '未能读取上游目录，已载入该服务商常用模型，也可直接手动输入自定义模型 ID。';
         if (dom.onboardDiscoverState) setText(dom.onboardDiscoverState, fallbackMsg);
         showToast(fallbackMsg, 'warn');
@@ -2124,13 +2165,11 @@ function useRecommendedOnboardModels() {
 function onboardConnectionPayload(values, saved) {
   const protocol = values.protocol;
   let apiKey = String(values.apiKey || '').trim();
-  if (!apiKey && values.optionalApiKey === true && !(saved && saved.apiKeySet)) {
-    try {
-      const host = new URL(String(values.baseURL || '').trim()).hostname;
-      if (['127.0.0.1', '[::1]', 'localhost', '::1'].includes(host)) apiKey = 'local';
-    } catch {
-      /* 忽略非法 URL，交由上游校验处理 */
-    }
+  const preset = typeof providerPreset === 'function' ? providerPreset(values.providerPresetId) : null;
+  if (!apiKey && !(saved && saved.apiKeySet)
+    && typeof allowsOptionalApiKey === 'function'
+    && allowsOptionalApiKey(preset || (values.optionalApiKey ? { optionalApiKey: true } : null), values.baseURL)) {
+    apiKey = 'local';
   }
   return {
     id: values.id,
@@ -2304,7 +2343,8 @@ function applyOnboardPreset(presetId) {
     dom.onboardGatewayHint.hidden = !needsGw;
     if (needsGw) setText(dom.onboardGatewayHint, '该服务商依赖网关注入会话标识，请保持在「本机网关」模式使用。');
   }
-  const optionalKey = preset.optionalApiKey === true || preset.region === 'local' || preset.kind === 'local';
+  const optionalKey = typeof allowsOptionalApiKey === 'function'
+    && allowsOptionalApiKey(preset, dom.onboardBase.value || preset.baseURL);
   if (dom.onboardKeyLabel) {
     setText(dom.onboardKeyLabel, optionalKey ? 'API Key（本机服务可留空）' : '第二步：填写 API Key');
   }
@@ -2358,8 +2398,8 @@ function providerPresetLabel(preset) {
 
 const PRESET_SEARCH_ALIASES = [
   ['阶跃', ['stepfun']],
-  ['混元', ['tencent', 'hunyuan']],
-  ['腾讯', ['tencent', 'hunyuan']],
+  ['混元', ['tencent', 'hunyuan', 'tokenhub']],
+  ['腾讯', ['tencent', 'hunyuan', 'tokenhub']],
   ['千问', ['dashscope', 'qwen', 'bailian', 'aliyun']],
   ['通义', ['dashscope', 'qwen', 'bailian', 'aliyun']],
   ['阿里', ['dashscope', 'qwen', 'bailian', 'aliyun']],
@@ -2394,11 +2434,12 @@ function presetMatchesFilter(preset, query) {
 const ONBOARD_QUICK_CHIPS = [
   { label: 'OpenCode Go', ids: ['opencode-go'] },
   { label: 'OpenCode Zen', ids: ['opencode-zen'] },
-  { label: 'OpenDesign Cloud', ids: ['opendesign', 'opendesign-cloud'] },
+  { label: 'OpenDesign Cloud', ids: ['opendesign'] },
   { label: 'DeepSeek', ids: ['deepseek'] },
-  { label: 'Kimi Code', ids: ['kimi-code', 'moonshot-kimi-code', 'moonshot-cn', 'moonshot'] },
-  { label: '智谱', ids: ['zhipu-coding', 'zhipu-cn', 'zhipu', 'bigmodel'] },
-  { label: '千问', ids: ['dashscope-cn', 'dashscope', 'qwen'] },
+  { label: 'Kimi Code', ids: ['kimi-code-cn', 'kimi-code-global', 'moonshot-cn'] },
+  { label: '智谱 GLM', ids: ['zhipu-coding-cn-chat', 'zhipu-api-cn'] },
+  { label: '千问', ids: ['qwen-coding', 'qwen-api'] },
+  { label: 'MiniMax', ids: ['minimax-cn'] },
   { label: 'OpenAI', ids: ['openai'] },
   { label: 'Anthropic', ids: ['anthropic'] },
   { label: 'OpenRouter', ids: ['openrouter'] },
@@ -3090,13 +3131,16 @@ function renderConnectionEditor({ force = false } = {}) {
       : '选择服务商会自动填充接口地址与默认标识；自定义地址请展开下方高级选项。');
   }
   const cePresetObj = providerPreset(draft.providerPresetId);
-  const ceOptionalKey = Boolean(cePresetObj && (cePresetObj.optionalApiKey === true || cePresetObj.region === 'local' || cePresetObj.kind === 'local'));
+  const ceLocalPreset = typeof presetSupportsOptionalApiKey === 'function' && presetSupportsOptionalApiKey(cePresetObj);
+  const ceOptionalKey = typeof allowsOptionalApiKey === 'function' && allowsOptionalApiKey(cePresetObj, draft.baseURL);
   if (dom.ceKeyHint) {
     setText(dom.ceKeyHint, editing.originalId
       ? '已保存的 Key 不会显示。未改地址时留空表示保持现有值。'
       : ceOptionalKey
         ? '本机服务可留空 API Key；若本机开启了鉴权也可填写。'
-        : '新连接必须填写 API Key；只写入本机私有凭据文件，不回显。');
+        : ceLocalPreset
+          ? '当前地址不是本机回环地址，必须填写 API Key；只写入本机私有凭据文件，不回显。'
+          : '新连接必须填写 API Key；只写入本机私有凭据文件，不回显。');
   }
   if (dom.ceKey) {
     if (force || (!editing.keyEdited && !isInputActive(dom.ceKey))) dom.ceKey.value = '';
@@ -3140,17 +3184,8 @@ async function saveConnections() {
     for (const row of missingKey) {
       if (savedIds.has(row.id)) continue;
       const preset = providerPreset(row.providerPresetId);
-      const optionalKey = Boolean(preset && (preset.optionalApiKey === true || preset.region === 'local' || preset.kind === 'local'));
-      if (optionalKey) {
-        try {
-          const host = new URL(String(row.baseURL || '').trim()).hostname;
-          if (LOOPBACK.has(host)) {
-            row.apiKey = 'local';
-            continue;
-          }
-        } catch {
-          /* ignore */
-        }
+      if (allowsOptionalApiKey(preset, row.baseURL)) {
+        row.apiKey = 'local';
         continue;
       }
       needsKey.push(row);
