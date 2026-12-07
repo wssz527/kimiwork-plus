@@ -114,3 +114,38 @@ func TestNonStreamingCompletionHasExplicitOutcome(t *testing.T) {
 		t.Fatalf("record %+v", record)
 	}
 }
+
+func TestGatewayPreservesStreamTerminalEvidence(t *testing.T) {
+	for _, test := range []struct {
+		name, route, body, code string
+		outcome                 protocol.Outcome
+		tokens                  int64
+	}{
+		{"last usage wins", "/chat/completions", "data: {\"usage\":{\"total_tokens\":11}}\n\ndata: {\"choices\":[{\"finish_reason\":\"stop\"}],\"usage\":{\"total_tokens\":34}}\n\ndata: [DONE]\n\n", "", protocol.OutcomeCompleted, 34},
+		{"embedded error", "/chat/completions", "data: {\"error\":{\"type\":\"overloaded_error\"}}\n\n", "upstream_stream_failed", protocol.OutcomeFailed, 0},
+		{"length finish", "/chat/completions", "data: {\"choices\":[{\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n", "", protocol.OutcomeIncomplete, 0},
+		{"response failed", "/responses", "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"id\":\"r\",\"status\":\"failed\"}}\n\n", "upstream_stream_failed", protocol.OutcomeFailed, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			fake := newUpstream(t, func(w http.ResponseWriter, _ *http.Request, _ []byte) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte(test.body))
+			})
+			m := chatModel("terminal-model")
+			p := map[string]any{"model": m.ID, "messages": []any{}, "stream": true}
+			if test.route == "/responses" {
+				m = responsesModel(m.ID)
+				p = map[string]any{"model": m.ID, "input": "hi", "stream": true}
+			}
+			gateway, url := startGateway(t, fake.server.URL, []protocol.Model{m}, nil)
+			response, _ := post(t, url, test.route, p, nil)
+			record := gateway.Metrics().Recent[0]
+			if response.StatusCode != 200 || record.Outcome != string(test.outcome) || record.Error != test.code {
+				t.Fatalf("HTTP %d, record %+v", response.StatusCode, record)
+			}
+			if test.tokens > 0 && (record.Usage == nil || record.Usage.TotalTokens == nil || *record.Usage.TotalTokens != test.tokens) {
+				t.Fatalf("usage %+v", record.Usage)
+			}
+		})
+	}
+}

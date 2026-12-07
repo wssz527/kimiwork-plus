@@ -12,7 +12,19 @@ func ReadPrivateFile(path string, limit int64) ([]byte, error) {
 	if e != nil {
 		return nil, e
 	}
-	if !info.Mode().IsRegular() || info.Size() > limit || (runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) {
+	return readPrivateFile(path, info, limit)
+}
+
+func privateFileAllowed(info os.FileInfo, limit int64) bool {
+	return info.Mode().IsRegular() && info.Size() <= limit && (runtime.GOOS == "windows" || info.Mode().Perm()&0077 == 0)
+}
+
+func sameFileVersion(a, b os.FileInfo) bool {
+	return a != nil && b != nil && a.Size() == b.Size() && a.Mode() == b.Mode() && a.ModTime().Equal(b.ModTime()) && os.SameFile(a, b)
+}
+
+func readPrivateFile(path string, info os.FileInfo, limit int64) ([]byte, error) {
+	if !privateFileAllowed(info, limit) {
 		return nil, errors.New("private_file_permissions")
 	}
 	f, e := os.Open(path)
@@ -24,7 +36,7 @@ func ReadPrivateFile(path string, limit int64) ([]byte, error) {
 	if e != nil {
 		return nil, e
 	}
-	if !os.SameFile(info, opened) {
+	if !sameFileVersion(info, opened) {
 		return nil, errors.New("private_file_changed")
 	}
 	b, e := io.ReadAll(io.LimitReader(f, limit+1))

@@ -855,7 +855,7 @@ func AnthropicErrorBody(raw []byte, status int) []byte {
 			if value, ok := inner["message"].(string); ok {
 				message = value
 				if len(message) > 512 {
-					message = message[:512]
+					message = truncateUTF8(message, 512)
 				}
 			}
 		}

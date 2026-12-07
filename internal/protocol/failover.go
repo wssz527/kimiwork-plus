@@ -139,7 +139,8 @@ func (g *Gateway) tryCandidates(ctx context.Context, route string, document *Doc
 		attemptModel := *selected
 		attemptModel.UpstreamProtocol = candidate.UpstreamProtocol
 		reply, err := g.config.Backend.Request(ctx, route, document.Bytes(), RequestOptions{
-			Headers: headers, ConnectionID: candidate.ConnectionID, Model: &attemptModel})
+			Headers: headers, ConnectionID: candidate.ConnectionID, Model: &attemptModel,
+			PromptCacheKey: promptCacheKey, sessionDocument: document})
 		if err != nil {
 			result.failure = err
 			if ctx.Err() != nil || !retryableError(err) || index == len(live)-1 {

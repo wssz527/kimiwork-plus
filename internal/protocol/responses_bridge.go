@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"strings"
-	"unicode/utf8"
 )
 
 // This file bridges the OpenAI Chat shape Kimi's client speaks and the OpenAI
@@ -642,13 +641,7 @@ func ResponsesErrorBody(raw []byte, status int) []byte {
 			typ = "api_error"
 		}
 	}
-	if len(message) > 512 {
-		cut := 512
-		for cut > 0 && !utf8.RuneStart(message[cut]) {
-			cut--
-		}
-		message = message[:cut]
-	}
+	message = truncateUTF8(message, 512)
 	if message == "" {
 		message = "upstream_http_" + itoa(status)
 	}
@@ -666,10 +659,7 @@ func ResponsesErrorBody(raw []byte, status int) []byte {
 // is reported as incomplete, and a failed stream never fabricates `[DONE]`.
 type ResponsesChatStreamTranslator struct {
 	maxBuffered int
-	buffer      string
-	eventName   string
-	eventData   []string
-	partial     []byte
+	events      sseEvents
 	responseID  string
 	model       string
 	started     bool
@@ -688,12 +678,12 @@ type responsesStreamItem struct {
 	toolIndex        int
 	callID           string
 	name             string
-	text             string
+	text             strings.Builder
 	textSent         int
-	reasoning        string
+	reasoning        strings.Builder
 	reasoningSent    int
 	reasoningChannel string
-	arguments        string
+	arguments        strings.Builder
 	argsSent         int
 	announced        bool
 }
@@ -718,84 +708,20 @@ func (t *ResponsesChatStreamTranslator) Outcome() Outcome {
 // Closed reports whether a terminal frame has been emitted.
 func (t *ResponsesChatStreamTranslator) Closed() bool { return t != nil && t.closed }
 
-// Push feeds one upstream chunk and returns the bytes to forward.
+// Push feeds one upstream chunk and returns bytes to forward.
 func (t *ResponsesChatStreamTranslator) Push(chunk []byte) []byte {
 	if t == nil || t.closed {
 		return nil
 	}
-	t.buffer += string(decodeSSEChunk(&t.partial, chunk))
-	if len(t.buffer) > t.maxBuffered {
-		out := t.fail("upstream_event_too_large", "upstream_sse_event_too_large")
-		t.buffer = ""
-		return out
-	}
-	var out bytes.Buffer
-	for {
-		line, ok := takeSSELine(&t.buffer)
-		if !ok {
-			break
-		}
-		if text := t.line(line); len(text) > 0 {
-			out.Write(text)
-		}
-		if t.closed {
-			t.buffer = ""
-			break
-		}
-	}
-	return out.Bytes()
+	return t.events.translate(chunk, false, t.maxBuffered, t.Closed, t.event, t.fail)
 }
 
-// End flushes whatever the upstream left behind. A stream without its terminal
-// event is incomplete, never completed.
+// End flushes the final event and marks a stream without a terminal event incomplete.
 func (t *ResponsesChatStreamTranslator) End() []byte {
 	if t == nil || t.closed {
 		return nil
 	}
-	t.buffer += string(decodeSSEChunk(&t.partial, nil))
-	var out bytes.Buffer
-	if strings.HasSuffix(t.buffer, "\r") {
-		t.buffer = t.buffer[:len(t.buffer)-1]
-	}
-	if t.buffer != "" {
-		out.Write(t.line(t.buffer))
-	}
-	t.buffer = ""
-	if !t.closed {
-		out.Write(t.line(""))
-	}
-	if !t.closed {
-		out.Write(t.fail("incomplete_stream", "upstream_message_stop_missing"))
-	}
-	return out.Bytes()
-}
-
-func (t *ResponsesChatStreamTranslator) line(line string) []byte {
-	if line != "" {
-		switch {
-		case strings.HasPrefix(line, "event:"):
-			t.eventName = strings.TrimSpace(line[len("event:"):])
-		case strings.HasPrefix(line, "data:"):
-			t.eventData = append(t.eventData, strings.TrimSpace(line[len("data:"):]))
-		}
-		return nil
-	}
-	raw := strings.Join(t.eventData, "\n")
-	event := t.eventName
-	t.eventName = ""
-	t.eventData = nil
-	if raw == "" || raw == "[DONE]" {
-		return nil
-	}
-	var value map[string]any
-	if json.Unmarshal([]byte(raw), &value) != nil {
-		return t.fail("invalid_upstream_event", "upstream_sse_json_invalid")
-	}
-	typ, _ := value["type"].(string)
-	if typ == "" {
-		typ = event
-	}
-	return t.event(typ, value)
+	return t.events.translate(nil, true, t.maxBuffered, t.Closed, t.event, t.fail)
 }
 
 func (t *ResponsesChatStreamTranslator) event(typ string, value map[string]any) []byte {
@@ -854,31 +780,15 @@ func (t *ResponsesChatStreamTranslator) ensureStarted() []byte {
 		return nil
 	}
 	t.started = true
-	return t.chunk(map[string]any{"role": "assistant"})
+	return t.chunk(chatDeltaFields{Role: "assistant"})
 }
 
-func (t *ResponsesChatStreamTranslator) chunk(delta map[string]any) []byte {
-	payload := map[string]any{"object": "chat.completion.chunk",
-		"choices": []any{map[string]any{"index": 0, "delta": delta}}}
-	if t.responseID != "" {
-		payload["id"] = t.responseID
-	}
-	if t.model != "" {
-		payload["model"] = t.model
-	}
-	return []byte("data: " + rawJSON(payload) + "\n\n")
+func (t *ResponsesChatStreamTranslator) chunk(delta chatDeltaFields) []byte {
+	return chatDeltaPacket{Choices: [1]chatDeltaChoice{{Delta: delta}}, ID: t.responseID, Model: t.model, Object: "chat.completion.chunk"}.frame()
 }
 
 func (t *ResponsesChatStreamTranslator) finishChunk(reason string) []byte {
-	payload := map[string]any{"object": "chat.completion.chunk",
-		"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": reason}}}
-	if t.responseID != "" {
-		payload["id"] = t.responseID
-	}
-	if t.model != "" {
-		payload["model"] = t.model
-	}
-	return []byte("data: " + rawJSON(payload) + "\n\n")
+	return chatDeltaPacket{Choices: [1]chatDeltaChoice{{FinishReason: reason}}, ID: t.responseID, Model: t.model, Object: "chat.completion.chunk"}.frame()
 }
 
 func (t *ResponsesChatStreamTranslator) item(id string, index int, kind string) *responsesStreamItem {
@@ -1021,9 +931,8 @@ func (t *ResponsesChatStreamTranslator) announceTool(item *responsesStreamItem) 
 	item.toolIndex = t.toolCount
 	t.toolCount++
 	t.hasToolCall = true
-	return t.chunk(map[string]any{"tool_calls": []any{map[string]any{"index": item.toolIndex,
-		"id": firstString(item.callID, item.id), "type": "function",
-		"function": map[string]any{"name": item.name, "arguments": ""}}}})
+	id := firstString(item.callID, item.id)
+	return t.chunk(chatDeltaFields{Tools: []chatToolDelta{{Index: item.toolIndex, ID: &id, Type: "function", Function: chatFunctionDelta{Name: &item.name}}}})
 }
 
 func (t *ResponsesChatStreamTranslator) fillArguments(item *responsesStreamItem, full string) []byte {
@@ -1031,22 +940,21 @@ func (t *ResponsesChatStreamTranslator) fillArguments(item *responsesStreamItem,
 		return nil
 	}
 	emitted := item.argsSent
-	if emitted > len(item.arguments) {
-		emitted = len(item.arguments)
+	if emitted > item.arguments.Len() {
+		emitted = item.arguments.Len()
 	}
-	if !strings.HasPrefix(full, item.arguments[:emitted]) {
+	if !strings.HasPrefix(full, item.arguments.String()[:emitted]) {
 		// The full form cannot be reconciled with what the client already has,
 		// so nothing is invented.
 		return nil
 	}
 	tail := full[emitted:]
-	item.arguments = full
+	replaceStreamText(&item.arguments, full)
 	item.argsSent = len(full)
 	if !item.announced {
 		return nil
 	}
-	return t.chunk(map[string]any{"tool_calls": []any{map[string]any{"index": item.toolIndex,
-		"function": map[string]any{"arguments": tail}}}})
+	return t.chunk(argumentsDeltaFields(item.toolIndex, tail))
 }
 
 func (t *ResponsesChatStreamTranslator) textDelta(value map[string]any) []byte {
@@ -1056,11 +964,11 @@ func (t *ResponsesChatStreamTranslator) textDelta(value map[string]any) []byte {
 	}
 	item := t.itemFor(value, "message")
 	item.kind = "message"
-	item.text += delta
-	item.textSent = len(item.text)
+	item.text.WriteString(delta)
+	item.textSent = item.text.Len()
 	var out bytes.Buffer
 	out.Write(t.ensureStarted())
-	out.Write(t.chunk(map[string]any{"content": delta}))
+	out.Write(t.chunk(chatDeltaFields{Content: &delta}))
 	return out.Bytes()
 }
 
@@ -1083,18 +991,18 @@ func (t *ResponsesChatStreamTranslator) fillText(item *responsesStreamItem, full
 		return nil
 	}
 	emitted := item.textSent
-	if emitted > len(item.text) {
-		emitted = len(item.text)
+	if emitted > item.text.Len() {
+		emitted = item.text.Len()
 	}
-	if !strings.HasPrefix(full, item.text[:emitted]) {
+	if !strings.HasPrefix(full, item.text.String()[:emitted]) {
 		return nil
 	}
 	tail := full[emitted:]
-	item.text = full
+	replaceStreamText(&item.text, full)
 	item.textSent = len(full)
 	var out bytes.Buffer
 	out.Write(t.ensureStarted())
-	out.Write(t.chunk(map[string]any{"content": tail}))
+	out.Write(t.chunk(chatDeltaFields{Content: &tail}))
 	return out.Bytes()
 }
 
@@ -1112,11 +1020,11 @@ func (t *ResponsesChatStreamTranslator) reasoningDelta(value map[string]any, cha
 		return nil
 	}
 	item.reasoningChannel = channel
-	item.reasoning += delta
-	item.reasoningSent = len(item.reasoning)
+	item.reasoning.WriteString(delta)
+	item.reasoningSent = item.reasoning.Len()
 	var out bytes.Buffer
 	out.Write(t.ensureStarted())
-	out.Write(t.chunk(map[string]any{"reasoning_content": delta}))
+	out.Write(t.chunk(chatDeltaFields{Reasoning: &delta}))
 	return out.Bytes()
 }
 
@@ -1151,19 +1059,19 @@ func (t *ResponsesChatStreamTranslator) fillReasoning(item *responsesStreamItem,
 		return nil
 	}
 	emitted := item.reasoningSent
-	if emitted > len(item.reasoning) {
-		emitted = len(item.reasoning)
+	if emitted > item.reasoning.Len() {
+		emitted = item.reasoning.Len()
 	}
-	if item.reasoningChannel != "" && !strings.HasPrefix(full, item.reasoning[:emitted]) {
+	if item.reasoningChannel != "" && !strings.HasPrefix(full, item.reasoning.String()[:emitted]) {
 		return nil
 	}
 	tail := full[emitted:]
 	item.reasoningChannel = channel
-	item.reasoning = full
+	replaceStreamText(&item.reasoning, full)
 	item.reasoningSent = len(full)
 	var out bytes.Buffer
 	out.Write(t.ensureStarted())
-	out.Write(t.chunk(map[string]any{"reasoning_content": tail}))
+	out.Write(t.chunk(chatDeltaFields{Reasoning: &tail}))
 	return out.Bytes()
 }
 
@@ -1176,15 +1084,14 @@ func (t *ResponsesChatStreamTranslator) argumentsDelta(value map[string]any) []b
 	if item.kind != "function_call" {
 		item.kind = "function_call"
 	}
-	item.arguments += delta
+	item.arguments.WriteString(delta)
 	if !item.announced {
 		// Without the item's name the first tool frame cannot be formed; the full
 		// arguments are sent on output_item.done or the terminal event.
 		return nil
 	}
-	item.argsSent = len(item.arguments)
-	return t.chunk(map[string]any{"tool_calls": []any{map[string]any{"index": item.toolIndex,
-		"function": map[string]any{"arguments": delta}}}})
+	item.argsSent = item.arguments.Len()
+	return t.chunk(argumentsDeltaFields(item.toolIndex, delta))
 }
 
 func (t *ResponsesChatStreamTranslator) argumentsDone(value map[string]any) []byte {
@@ -1202,7 +1109,7 @@ func (t *ResponsesChatStreamTranslator) argumentsDone(value map[string]any) []by
 	if item.name == "" && !item.announced {
 		// Without a name the first tool frame cannot be formed; the arguments wait
 		// for output_item.done or the terminal event, which carry it.
-		item.arguments = arguments
+		replaceStreamText(&item.arguments, arguments)
 		return nil
 	}
 	var out bytes.Buffer

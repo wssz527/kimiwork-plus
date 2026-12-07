@@ -936,3 +936,61 @@ func TestBackendProviderHeadersThroughProtocolConversions(t *testing.T) {
 		}
 	}
 }
+
+func TestGatewayAnthropicNestedCacheAndResponsesTool(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		name := "nested cache"
+		if stream {
+			name = "responses tool"
+		}
+		t.Run(name, func(t *testing.T) {
+			fake := newUpstream(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
+				if !strings.HasSuffix(r.URL.Path, "/messages") {
+					t.Errorf("Anthropic upstream path %q", r.URL.Path)
+				}
+				if !stream {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"id":"msg","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5,"cache_creation":{"ephemeral_5m_input_tokens":7,"ephemeral_1h_input_tokens":3}}}`)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				for _, event := range []string{
+					`{"type":"message_start","message":{"id":"msg","model":"claude-test","usage":{"input_tokens":10}}}`,
+					`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tool_fx","name":"read_file"}}`,
+					`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}`,
+					`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"a.txt\"}"}}`,
+					`{"type":"content_block_stop","index":0}`,
+					`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":7}}`,
+					`{"type":"message_stop"}`,
+				} {
+					_, _ = io.WriteString(w, "data: "+event+"\n\n")
+				}
+			})
+			m := chatModel("claude-test")
+			route := "/chat/completions"
+			payload := map[string]any{"model": m.ID, "messages": []any{map[string]any{"role": "user", "content": "hi"}}}
+			if stream {
+				m, route = responsesModel(m.ID), "/responses"
+				payload = map[string]any{"model": m.ID, "input": "read", "stream": true}
+			}
+			anthropic := protocol.ProtocolAnthropic
+			m.UpstreamProtocol = &anthropic
+			gateway, url := startGateway(t, fake.server.URL, []protocol.Model{m}, nil)
+			response, body := post(t, url, route, payload, nil)
+			record := gateway.Metrics().Recent[0]
+			if response.StatusCode != 200 || record.Outcome != string(protocol.OutcomeCompleted) {
+				t.Fatalf("HTTP %d, record %+v, body %s", response.StatusCode, record, body)
+			}
+			if !stream && (record.Usage == nil || record.Usage.CacheWriteTokens == nil || *record.Usage.CacheWriteTokens != 10) {
+				t.Fatalf("cache usage %+v", record.Usage)
+			}
+			if stream {
+				for _, expected := range []string{"response.function_call_arguments.delta", "response.completed", "tool_fx", "read_file", "a.txt"} {
+					if !strings.Contains(body, expected) {
+						t.Fatalf("event stream missing %q: %s", expected, body)
+					}
+				}
+			}
+		})
+	}
+}

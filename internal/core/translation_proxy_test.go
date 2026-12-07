@@ -81,7 +81,7 @@ func TestTranslationProxyPrefersEnvironment(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		proxy, err := defaultTranslationTransport.Proxy(req)
+		proxy, err := defaultTranslationClient.Transport.(*http.Transport).Proxy(req)
 		if err != nil || proxy == nil || proxy.String() != want {
 			t.Fatalf("environment proxy = %v, %v, want %s", proxy, err, want)
 		}

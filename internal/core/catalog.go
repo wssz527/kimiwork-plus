@@ -18,35 +18,94 @@ import (
 //go:embed providers.json
 var providersJSON []byte
 
-type providerCatalog struct {
-	providers []byte
-	presets   map[string]json.RawMessage
-	hints     []ModelCatalogHint
-	hintsJSON []byte
+type prefixHint struct {
+	prefix    string
+	hintIndex int
 }
 
-func indexPresets(providers []byte) map[string]json.RawMessage {
-	var data struct {
-		Presets []json.RawMessage `json:"presets"`
-	}
-	if json.Unmarshal(providers, &data) != nil || data.Presets == nil {
+type providerCatalog struct {
+	providersDoc Document
+	presets      map[string]map[string]any
+	hints        []ModelCatalogHint
+	exactHints   map[string]int
+	prefixHints  [256][]prefixHint
+	catchAllHint int
+}
+
+func buildProviderCatalog(providers []byte, hints []ModelCatalogHint) *providerCatalog {
+	var doc Document
+	if json.Unmarshal(providers, &doc) != nil {
 		return nil
 	}
-	presets := make(map[string]json.RawMessage, len(data.Presets))
-	for _, raw := range data.Presets {
-		var preset struct{ ID string }
-		if json.Unmarshal(raw, &preset) != nil || preset.ID == "" || presets[preset.ID] != nil {
+	rows := Rows(doc["presets"])
+	if rows == nil {
+		return nil
+	}
+	presets := make(map[string]map[string]any, len(rows))
+	for _, row := range rows {
+		preset := Object(row)
+		id := String(preset["id"])
+		if id == "" || presets[id] != nil {
 			return nil
 		}
-		presets[preset.ID] = raw
+		presets[id] = preset
 	}
-	return presets
+	encoded, err := json.Marshal(hints)
+	if err != nil {
+		return nil
+	}
+	var hintsDoc []any
+	if json.Unmarshal(encoded, &hintsDoc) != nil {
+		return nil
+	}
+	hints = nil
+	if json.Unmarshal(encoded, &hints) != nil {
+		return nil
+	}
+	doc["modelCatalogHints"] = hintsDoc
+	catalog := &providerCatalog{providersDoc: doc, presets: presets, hints: hints, exactHints: make(map[string]int), catchAllHint: -1}
+	for i, hint := range hints {
+		for _, pattern := range hint.Patterns {
+			if prefix, wildcard := strings.CutSuffix(pattern, "*"); wildcard {
+				if prefix == "" {
+					if catalog.catchAllHint < 0 {
+						catalog.catchAllHint = i
+					}
+				} else {
+					key := prefix[0]
+					catalog.prefixHints[key] = append(catalog.prefixHints[key], prefixHint{prefix, i})
+				}
+			} else if _, exists := catalog.exactHints[pattern]; !exists {
+				catalog.exactHints[pattern] = i
+			}
+		}
+	}
+	// Preserve the original declaration order even when an exact id also
+	// matches a wildcard declared earlier.
+	for id, index := range catalog.exactHints {
+		if prefix := catalog.prefixMatch(id); prefix >= 0 && prefix < index {
+			catalog.exactHints[id] = prefix
+		}
+	}
+	return catalog
 }
 
-var embeddedCatalog = func() *providerCatalog {
-	encoded, _ := json.Marshal(modelCatalogHints)
-	return &providerCatalog{providers: providersJSON, presets: indexPresets(providersJSON), hints: modelCatalogHints, hintsJSON: encoded}
-}()
+func (catalog *providerCatalog) prefixMatch(id string) int {
+	fallback := catalog.catchAllHint
+	if id != "" {
+		for _, hint := range catalog.prefixHints[id[0]] {
+			if fallback >= 0 && hint.hintIndex >= fallback {
+				break
+			}
+			if strings.HasPrefix(id, hint.prefix) {
+				return hint.hintIndex
+			}
+		}
+	}
+	return fallback
+}
+
+var embeddedCatalog = buildProviderCatalog(providersJSON, modelCatalogHints)
 var catalogOverride atomic.Pointer[providerCatalog]
 
 // SetProvidersOverride replaces the supplied catalog inputs as one snapshot.
@@ -56,23 +115,15 @@ func SetProvidersOverride(providersBytes []byte, hints []ModelCatalogHint) {
 		catalogOverride.Store(nil)
 		return
 	}
-	catalog := *embeddedCatalog
-	if providersBytes != nil {
-		catalog.providers = append([]byte(nil), providersBytes...)
-		catalog.presets = indexPresets(catalog.providers)
-		if catalog.presets == nil {
-			return
-		}
+	if providersBytes == nil {
+		providersBytes = providersJSON
 	}
-	if hints != nil {
-		var err error
-		catalog.hintsJSON, err = json.Marshal(hints)
-		catalog.hints = nil
-		if err != nil || json.Unmarshal(catalog.hintsJSON, &catalog.hints) != nil {
-			return
-		}
+	if hints == nil {
+		hints = modelCatalogHints
 	}
-	catalogOverride.Store(&catalog)
+	if catalog := buildProviderCatalog(providersBytes, hints); catalog != nil {
+		catalogOverride.Store(catalog)
+	}
 }
 
 func activeProviderCatalog() *providerCatalog {
@@ -83,23 +134,13 @@ func activeProviderCatalog() *providerCatalog {
 }
 
 func Providers() Document {
-	catalog := activeProviderCatalog()
-	var d Document
-	_ = json.Unmarshal(catalog.providers, &d)
-	var hints []any
-	_ = json.Unmarshal(catalog.hintsJSON, &hints)
-	d["modelCatalogHints"] = hints
-	return d
+	return cloneDocument(activeProviderCatalog().providersDoc)
 }
 
+func presetReadOnly(id string) map[string]any { return activeProviderCatalog().presets[id] }
+
 func Preset(id string) map[string]any {
-	raw := activeProviderCatalog().presets[id]
-	if raw == nil {
-		return nil
-	}
-	var preset map[string]any
-	_ = json.Unmarshal(raw, &preset)
-	return preset
+	return map[string]any(cloneDocument(Document(presetReadOnly(id))))
 }
 
 var effortPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)
@@ -115,7 +156,7 @@ func PresetProtocols(preset map[string]any) []string {
 }
 
 func ParseDiscovered(rows []any, presetID, sourceURL, checkedAt string) []any {
-	return parseDiscovered(rows, Preset(presetID), sourceURL, checkedAt)
+	return parseDiscovered(rows, presetReadOnly(presetID), sourceURL, checkedAt)
 }
 
 func parseDiscovered(rows []any, preset map[string]any, sourceURL, checkedAt string) []any {
@@ -126,27 +167,12 @@ func parseDiscovered(rows []any, preset map[string]any, sourceURL, checkedAt str
 		source["url"] = u.String()
 	}
 	for _, model := range models {
-		model["source"] = source
+		model["source"] = cloneDocument(source)
 		out = append(out, model)
 	}
 	return out
 }
 
-func uniqueStrings(values []any, scan, limit int, valid func(string) bool) []any {
-	out := []any{}
-	seen := map[string]bool{}
-	for _, v := range values[:min(len(values), scan)] {
-		s, ok := v.(string)
-		if ok && !seen[s] && valid(s) {
-			seen[s] = true
-			out = append(out, s)
-			if len(out) >= limit {
-				break
-			}
-		}
-	}
-	return out
-}
 func PresetOptionalAPIKey(base string, preset map[string]any) bool {
 	return preset["optionalApiKey"] == true && protocol.IsLoopbackBaseURL(base)
 }
@@ -168,12 +194,17 @@ func PresetModelsURL(base string, preset map[string]any) (endpoint string, publi
 	return endpoint, preset["publicModels"] == true
 }
 
+var discoveryClient = http.Client{
+	Timeout:       15 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
 func Discover(ctx context.Context, base, key, presetID string) (Document, error) {
 	base, e := BaseURL(base)
 	if e != nil {
 		return nil, e
 	}
-	preset := Preset(presetID)
+	preset := presetReadOnly(presetID)
 	modelsURL, public := PresetModelsURL(base, preset)
 	if modelsURL == "" {
 		modelsURL = base + "/models"
@@ -199,8 +230,7 @@ func Discover(ctx context.Context, base, key, presetID string) (Document, error)
 		req.Header.Set("User-Agent", ua)
 	}
 	req.Header.Set("Accept", "application/json")
-	client := http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	res, e := client.Do(req)
+	res, e := discoveryClient.Do(req)
 	if e != nil {
 		reason := "discovery_unavailable"
 		if ctx.Err() != nil {

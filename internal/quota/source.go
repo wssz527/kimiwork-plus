@@ -24,6 +24,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"math"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"sort"
@@ -126,39 +127,38 @@ func round6(value float64) float64 { return math.Round(value*1e6) / 1e6 }
 // is "unknown", which is not 0. DeepSeek returns its amounts as strings, so this
 // conversion is load-bearing rather than defensive.
 func ToAmount(value any) *float64 {
+	var amount float64
 	switch item := value.(type) {
 	case float64:
-		if math.IsNaN(item) || math.IsInf(item, 0) || math.Abs(item) > maxAmount {
-			return nil
-		}
-		result := round6(item)
-		return &result
+		amount = item
 	case int64:
-		result := float64(item)
-		return &result
+		amount = float64(item)
 	case int:
-		result := float64(item)
-		return &result
+		amount = float64(item)
 	case json.Number:
-		parsed, err := strconv.ParseFloat(item.String(), 64)
-		if err != nil || math.Abs(parsed) > maxAmount {
+		parsed, err := item.Float64()
+		if err != nil {
 			return nil
 		}
-		result := round6(parsed)
-		return &result
+		amount = parsed
 	case string:
 		trimmed := strings.TrimSpace(item)
 		if !numericString.MatchString(trimmed) {
 			return nil
 		}
 		parsed, err := strconv.ParseFloat(trimmed, 64)
-		if err != nil || math.IsInf(parsed, 0) || math.Abs(parsed) > maxAmount {
+		if err != nil {
 			return nil
 		}
-		result := round6(parsed)
-		return &result
+		amount = parsed
+	default:
+		return nil
 	}
-	return nil
+	if math.IsNaN(amount) || math.Abs(amount) > maxAmount {
+		return nil
+	}
+	result := round6(amount)
+	return &result
 }
 
 var isoInstant = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}`)
@@ -182,15 +182,15 @@ func ToTimestamp(value any) *int64 {
 		result := int64(ms)
 		return &result
 	case int64:
-		if item <= 0 {
+		if item <= 0 || item >= 8640000000000000 {
 			return nil
 		}
-		ms := item
-		if ms <= 1e11 {
-			ms *= 1000
+		if item <= 1e11 {
+			item *= 1000
 		}
-		result := ms
-		return &result
+		return &item
+	case int:
+		return ToTimestamp(int64(item))
 	case string:
 		trimmed := strings.TrimSpace(item)
 		if !isoInstant.MatchString(trimmed) {
@@ -257,24 +257,16 @@ func ipv4Parts(host string) []int {
 		if part == "" || len(part) > 3 {
 			return nil
 		}
-		value := atoiSafe(part)
-		if value < 0 || value > 255 {
+		if strings.Trim(part, "0123456789") != "" {
+			return nil
+		}
+		value, err := strconv.Atoi(part)
+		if err != nil || value > 255 {
 			return nil
 		}
 		out[i] = value
 	}
 	return out
-}
-
-func atoiSafe(value string) int {
-	result := 0
-	for _, r := range value {
-		if r < '0' || r > '9' {
-			return -1
-		}
-		result = result*10 + int(r-'0')
-	}
-	return result
 }
 
 func isPrivateIPv4(parts []int) bool {
@@ -329,20 +321,18 @@ func isBlockedHost(host string) bool {
 		return isPrivateIPv4(parts)
 	}
 	if strings.Contains(host, ":") {
-		// IPv6 literal: unique-local, link-local, multicast, unspecified, and
-		// IPv4-mapped forms of the ranges above.
-		if host == "::" || host == "::1" {
+		address, err := netip.ParseAddr(host)
+		if err != nil {
 			return true
 		}
-		for _, prefix := range []string{"fc", "fd", "fe8", "fe9", "fea", "feb", "ff"} {
-			if strings.HasPrefix(host, prefix) {
-				return true
+		address = address.Unmap()
+		if address.Is4() {
+			if address.IsLoopback() {
+				return false
 			}
+			return isPrivateIPv4(ipv4Parts(address.String()))
 		}
-		if strings.HasPrefix(host, "::ffff:") {
-			return isBlockedHost(host[len("::ffff:"):])
-		}
-		return false
+		return address.IsPrivate() || address.IsLinkLocalUnicast() || address.IsMulticast() || address.IsUnspecified()
 	}
 	for _, suffix := range blockedSuffixes {
 		if host == suffix[1:] || strings.HasSuffix(host, suffix) {
@@ -385,7 +375,7 @@ func CheckEndpoint(raw string) CheckResult {
 	if parsed.Scheme != "https" && parsed.Scheme != "http" {
 		return CheckResult{Code: "invalid_endpoint"}
 	}
-	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+	if parsed.User != nil || parsed.ForceQuery || parsed.RawQuery != "" || strings.Contains(value, "#") {
 		return CheckResult{Code: "invalid_endpoint"}
 	}
 	host := normalizeHostname(parsed.Hostname())
@@ -443,8 +433,8 @@ func ReadPath(document any, dotted string) (any, bool) {
 			if !ok {
 				return nil, false
 			}
-			index := atoiSafe(segment)
-			if index < 0 || index >= len(rows) {
+			index, err := strconv.Atoi(segment)
+			if err != nil || index >= len(rows) {
 				return nil, false
 			}
 			current = rows[index]

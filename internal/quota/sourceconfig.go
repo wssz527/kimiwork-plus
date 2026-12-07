@@ -2,6 +2,8 @@ package quota
 
 import (
 	"encoding/json"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -25,53 +27,72 @@ type Preset struct {
 
 func str(value string) *string { return &value }
 
-// Presets are the documented adapters plus the custom one.
-func Presets() []Preset {
-	return []Preset{
-		{Adapter: "deepseek", ProviderID: "deepseek", SourceName: "DeepSeek 余额", Kind: "api_balance",
-			Unit: str("CNY"), Supported: true, CredentialRef: "deepseek:default",
-			CredentialHint: str("DeepSeek 平台 API Key"),
-			OfficialPage:   str("https://api-docs.deepseek.com/api/get-user-balance"),
-			ConsoleURL:     str("https://platform.deepseek.com/"),
-			Notes:          []string{"按币种分行显示总余额；同一账户的 CNY 与 USD 是两个余额，不可相加。"}},
-		{Adapter: "moonshot-cn", ProviderID: "moonshot-open-cn", SourceName: "Kimi 开放平台余额（国内）",
-			Kind: "api_balance", Unit: str("CNY"), Supported: true, CredentialRef: "moonshot:default",
-			CredentialHint: str("Kimi 开放平台 API Key（platform.kimi.com / platform.moonshot.cn）"),
-			OfficialPage:   str("https://platform.moonshot.cn/docs/api/balance"),
-			ConsoleURL:     str("https://platform.moonshot.cn/"),
-			Notes:          []string{"这是开放平台按量余额，与 Kimi Code 会员订阅额度是两个产品、两套 Key。"}},
-		{Adapter: "moonshot-global", ProviderID: "moonshot-open-global", SourceName: "Kimi 开放平台余额（国际）",
-			Kind: "api_balance", Unit: str("USD"), Supported: true, CredentialRef: "moonshot:global",
-			CredentialHint: str("Kimi 开放平台 API Key（platform.kimi.ai）"),
-			OfficialPage:   str("https://platform.kimi.ai/docs/api/balance"),
-			ConsoleURL:     str("https://platform.kimi.ai/"),
-			Notes:          []string{"国内站与国际站的 Key 互不通用，混用会返回 401。"}},
-		{Adapter: "kimi-code", ProviderID: "kimi-code", SourceName: "Kimi Code 订阅额度", Kind: "coding_plan",
-			Unit: nil, Supported: false, CredentialRef: "kimi-code:default", CredentialHint: nil,
-			OfficialPage: str("https://www.kimi.com/code/docs/kimi-code/membership.html"),
-			ConsoleURL:   str("https://www.kimi.com/code/console"),
-			Notes: []string{
-				"Kimi Code 2.4.1 的本机服务器提供实验性只读额度接口，需要运行服务器并明确授权访问令牌；本版本尚未接入。",
-				"可在官方控制台查看额度。本产品不自动读取服务器令牌、控制台登录态或 Cookie。",
-			}},
-		{Adapter: "custom", ProviderID: "custom", SourceName: "自定义余额来源", Kind: "api_balance",
-			Unit: nil, Supported: true, CredentialRef: "custom:default",
-			CredentialHint: str("该服务自己签发的 Key 或令牌"), OfficialPage: nil, ConsoleURL: nil, Notes: []string{}},
-	}
+var presetList = []Preset{
+	{Adapter: "deepseek", ProviderID: "deepseek", SourceName: "DeepSeek 余额", Kind: "api_balance",
+		Unit: str("CNY"), Supported: true, CredentialRef: "deepseek:default",
+		CredentialHint: str("DeepSeek 平台 API Key"),
+		OfficialPage:   str("https://api-docs.deepseek.com/api/get-user-balance"),
+		ConsoleURL:     str("https://platform.deepseek.com/"),
+		Notes:          []string{"按币种分行显示总余额；同一账户的 CNY 与 USD 是两个余额，不可相加。"}},
+	{Adapter: "moonshot-cn", ProviderID: "moonshot-open-cn", SourceName: "Kimi 开放平台余额（国内）",
+		Kind: "api_balance", Unit: str("CNY"), Supported: true, CredentialRef: "moonshot:default",
+		CredentialHint: str("Kimi 开放平台 API Key（platform.kimi.com / platform.moonshot.cn）"),
+		OfficialPage:   str("https://platform.moonshot.cn/docs/api/balance"),
+		ConsoleURL:     str("https://platform.moonshot.cn/"),
+		Notes:          []string{"这是开放平台按量余额，与 Kimi Code 会员订阅额度是两个产品、两套 Key。"}},
+	{Adapter: "moonshot-global", ProviderID: "moonshot-open-global", SourceName: "Kimi 开放平台余额（国际）",
+		Kind: "api_balance", Unit: str("USD"), Supported: true, CredentialRef: "moonshot:global",
+		CredentialHint: str("Kimi 开放平台 API Key（platform.kimi.ai）"),
+		OfficialPage:   str("https://platform.kimi.ai/docs/api/balance"),
+		ConsoleURL:     str("https://platform.kimi.ai/"),
+		Notes:          []string{"国内站与国际站的 Key 互不通用，混用会返回 401。"}},
+	{Adapter: "kimi-code", ProviderID: "kimi-code", SourceName: "Kimi Code 订阅额度", Kind: "coding_plan",
+		Unit: nil, Supported: false, CredentialRef: "kimi-code:default", CredentialHint: nil,
+		OfficialPage: str("https://www.kimi.com/code/docs/kimi-code/membership.html"),
+		ConsoleURL:   str("https://www.kimi.com/code/console"),
+		Notes: []string{
+			"Kimi Code 2.4.1 的本机服务器提供实验性只读额度接口，需要运行服务器并明确授权访问令牌；本版本尚未接入。",
+			"可在官方控制台查看额度。本产品不自动读取服务器令牌、控制台登录态或 Cookie。",
+		}},
+	{Adapter: "custom", ProviderID: "custom", SourceName: "自定义余额来源", Kind: "api_balance",
+		Unit: nil, Supported: true, CredentialRef: "custom:default",
+		CredentialHint: str("该服务自己签发的 Key 或令牌"), OfficialPage: nil, ConsoleURL: nil, Notes: []string{}},
 }
 
-func presetFor(adapter string) *Preset {
-	for _, preset := range Presets() {
-		if preset.Adapter == adapter {
-			copied := preset
-			return &copied
-		}
+var presetIndex = func() map[string]*Preset {
+	index := make(map[string]*Preset, len(presetList))
+	for i := range presetList {
+		index[presetList[i].Adapter] = &presetList[i]
 	}
-	return nil
+	return index
+}()
+
+func copyString(value *string) *string {
+	if value == nil {
+		return nil
+	}
+	return str(*value)
 }
+
+// Presets are the documented adapters plus the custom one.
+func Presets() []Preset {
+	result := slices.Clone(presetList)
+	for i := range result {
+		p := &result[i]
+		p.Unit = copyString(p.Unit)
+		p.CredentialHint = copyString(p.CredentialHint)
+		p.OfficialPage = copyString(p.OfficialPage)
+		p.ConsoleURL = copyString(p.ConsoleURL)
+		p.Notes = slices.Clone(p.Notes)
+	}
+	return result
+}
+
+func presetFor(adapter string) *Preset { return presetIndex[adapter] }
 
 // Source is one stored quota source, in the only shape this package keeps.
 type Source struct {
+	generation    uint64
 	SourceID      string            `json:"sourceId"`
 	Adapter       string            `json:"adapter"`
 	ProviderID    string            `json:"providerId"`
@@ -131,7 +152,7 @@ func NormalizeSource(input map[string]any) (Source, error) {
 		}
 		sourceName = value
 	}
-	unit := preset.Unit
+	unit := copyString(preset.Unit)
 	if preset.Adapter == "kimi-code" {
 		// Nothing to configure beyond identity: there is no request to make.
 		return Source{SourceID: sourceID, Adapter: adapter, ProviderID: preset.ProviderID,
@@ -357,28 +378,22 @@ type SourceView struct {
 func Describe(source Source) SourceView {
 	preset := presetFor(source.Adapter)
 	view := SourceView{SourceID: source.SourceID, Adapter: source.Adapter, ProviderID: source.ProviderID,
-		SourceName: source.SourceName, Kind: source.Kind, Unit: source.Unit, Supported: source.Supported,
-		CredentialRef: source.CredentialRef, AccountLabel: source.AccountLabel, Notes: []string{}}
+		SourceName: source.SourceName, Kind: source.Kind, Unit: copyString(source.Unit), Supported: source.Supported,
+		CredentialRef: source.CredentialRef, AccountLabel: copyString(source.AccountLabel), Notes: []string{}}
 	if source.Adapter == "custom" {
 		view.Method = source.Method
 		view.Endpoint = source.Endpoint
 		view.Host = source.Host
-		view.Fields = map[string]string{}
-		for key, value := range source.Fields {
-			view.Fields[key] = value
-		}
-		view.Auth = map[string]string{}
-		for key, value := range source.Auth {
-			view.Auth[key] = value
-		}
+		view.Fields = maps.Clone(source.Fields)
+		view.Auth = maps.Clone(source.Auth)
 		if len(source.Body) > 0 {
 			view.Body = source.Body
 		}
-		view.WindowLabel = source.WindowLabel
+		view.WindowLabel = copyString(source.WindowLabel)
 	}
 	if preset != nil {
-		view.OfficialPage = preset.OfficialPage
-		view.ConsoleURL = preset.ConsoleURL
+		view.OfficialPage = copyString(preset.OfficialPage)
+		view.ConsoleURL = copyString(preset.ConsoleURL)
 		view.Notes = append(view.Notes, preset.Notes...)
 	}
 	return view

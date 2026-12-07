@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"math"
 	"net"
 	"net/http"
@@ -186,6 +185,9 @@ type codeAttempt struct {
 type CodeUsage struct {
 	mu           sync.Mutex
 	refreshMu    sync.Mutex
+	probeMu      sync.Mutex
+	keyMu        sync.Mutex
+	selectionMu  sync.Mutex
 	keys         KeyStore
 	workKey      func() string
 	localKey     func() string
@@ -244,8 +246,7 @@ func NewCodeUsage(options CodeUsageOptions) *CodeUsage {
 		}
 	}
 	service.loadSelection()
-	service.mu.Lock()
-	service.detectLocked()
+	service.lockDetected()
 	service.mu.Unlock()
 	return service
 }
@@ -297,55 +298,23 @@ func (c *CodeUsage) loadSelection() {
 	c.cache.LastReadAt = &stamp
 }
 
-func (c *CodeUsage) saveSelectionLocked() {
+func (c *CodeUsage) saveSelection() {
 	if c.stateFile == "" {
 		return
 	}
-	directory := filepath.Dir(c.stateFile)
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		c.setCacheError("store_unavailable")
-		return
-	}
-	if dirStat, err := os.Lstat(directory); err != nil || dirStat.Mode()&os.ModeSymlink != 0 ||
-		!dirStat.IsDir() {
-		c.setCacheError("store_unavailable")
-		return
-	}
-	if stat, err := os.Lstat(c.stateFile); err == nil {
-		if stat.Mode()&os.ModeSymlink != 0 || !stat.Mode().IsRegular() {
-			c.setCacheError("store_unavailable")
-			return
-		}
-	} else if !os.IsNotExist(err) {
-		c.setCacheError("store_unavailable")
-		return
-	}
-	encoded, err := json.MarshalIndent(map[string]any{"schemaVersion": codeUsageSchema,
-		"selected": c.selected, "localAdopted": c.localAdopted}, "", "  ")
-	if err != nil {
-		c.setCacheError("store_unavailable")
-		return
-	}
-	encoded = append(encoded, '\n')
-	temporary := c.stateFile + "." + randomToken() + ".tmp"
-	handle, err := os.OpenFile(temporary, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		c.setCacheError("store_unavailable")
-		return
-	}
-	_, writeErr := handle.Write(encoded)
-	closeErr := handle.Close()
-	if writeErr != nil || closeErr != nil {
-		_ = os.Remove(temporary)
-		c.setCacheError("store_unavailable")
-		return
-	}
-	if err := os.Rename(temporary, c.stateFile); err != nil {
-		_ = os.Remove(temporary)
-		c.setCacheError("store_unavailable")
-		return
-	}
+	c.selectionMu.Lock()
+	defer c.selectionMu.Unlock()
+	c.mu.Lock()
+	selected, adopted := c.selected, c.localAdopted
+	c.mu.Unlock()
+	err := writePrivateJSON(c.stateFile, map[string]any{"schemaVersion": codeUsageSchema, "selected": selected, "localAdopted": adopted})
 	stamp := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err != nil {
+		c.setCacheError("store_unavailable")
+		return
+	}
 	c.cache.LastWriteAt = &stamp
 	c.cache.Error = nil
 }
@@ -387,81 +356,80 @@ func (c *CodeUsage) localCredential() (string, bool) {
 	return readSecret(c.localKey())
 }
 
-// detectLocked re-reads which sources hold a credential. The Work resolver is
-// called here and again at the start of every refresh, which is what makes the
-// card follow an account switched in Work.
-func (c *CodeUsage) detectLocked() {
-	for _, source := range []string{CodeSourceManual, CodeSourceWork, CodeSourceLocal} {
-		c.availability[source] = CodeMissing
-		c.accounts[source] = ""
-	}
-	if c.keys == nil {
-		c.availability[CodeSourceManual] = CodeUnavailable
-	} else if value, err := c.keys.Get(codeManualRef); err != nil {
-		c.availability[CodeSourceManual] = CodeUnavailable
-	} else if secret, ok := readSecret(value); ok {
-		c.availability[CodeSourceManual] = CodeAvailable
-		c.accounts[CodeSourceManual] = AccountTag(secret)
-	}
-	if c.workKey == nil {
-		c.availability[CodeSourceWork] = CodeUnavailable
-	} else if secret, ok := c.workCredential(); ok {
-		c.availability[CodeSourceWork] = CodeAvailable
-		c.accounts[CodeSourceWork] = AccountTag(secret)
-	}
-	if c.localKey == nil {
-		c.availability[CodeSourceLocal] = CodeUnavailable
-	} else if secret, ok := c.localCredential(); ok {
-		c.accounts[CodeSourceLocal] = AccountTag(secret)
-		// Detection never adopts: this sign-in belongs to another product, and
-		// using it is the person's decision.
-		if c.localAdopted {
-			c.availability[CodeSourceLocal] = CodeAvailable
-		} else {
-			c.availability[CodeSourceLocal] = CodeUnadopted
+// lockDetected returns with the state mutex held after probing outside it.
+// Probes are ordered, and manual reads are serialized with manual writes.
+func (c *CodeUsage) lockDetected() {
+	c.probeMu.Lock()
+	defer c.probeMu.Unlock()
+	work, _ := c.workCredential()
+	local, _ := c.localCredential()
+	c.keyMu.Lock()
+	defer c.keyMu.Unlock()
+	manual, manualAvailable := "", false
+	if c.keys != nil {
+		if value, err := c.keys.Get(codeManualRef); err == nil {
+			manual, _ = readSecret(value)
+			manualAvailable = true
 		}
+	}
+	c.mu.Lock()
+	for _, item := range [...]struct {
+		source, key string
+		available   bool
+	}{
+		{CodeSourceManual, manual, manualAvailable}, {CodeSourceWork, work, c.workKey != nil}, {CodeSourceLocal, local, c.localKey != nil},
+	} {
+		status := CodeUnavailable
+		if item.available {
+			status = CodeMissing
+		}
+		if item.key != "" {
+			status = CodeAvailable
+			if item.source == CodeSourceLocal && !c.localAdopted {
+				status = CodeUnadopted
+			}
+		}
+		c.availability[item.source] = status
+		c.accounts[item.source] = AccountTag(item.key)
 	}
 }
 
-// resolveLocked returns the source a refresh should use and its credential. An
-// explicit selection is honoured even when it cannot answer, so a person who
-// picked a source is told that source is missing rather than silently read on
-// another one.
-func (c *CodeUsage) resolveLocked() (string, string) {
-	if c.selected != "" {
-		switch c.selected {
-		case CodeSourceManual:
-			if c.keys != nil {
-				if value, err := c.keys.Get(codeManualRef); err == nil {
-					if secret, ok := readSecret(value); ok {
-						return CodeSourceManual, secret
-					}
-				}
-			}
-		case CodeSourceWork:
-			if secret, ok := c.workCredential(); ok {
-				return CodeSourceWork, secret
-			}
-		case CodeSourceLocal:
-			if c.localAdopted {
-				if secret, ok := c.localCredential(); ok {
-					return CodeSourceLocal, secret
-				}
-			}
+func (c *CodeUsage) manualCredential() (string, bool) {
+	if c.keys == nil {
+		return "", false
+	}
+	c.keyMu.Lock()
+	defer c.keyMu.Unlock()
+	value, err := c.keys.Get(codeManualRef)
+	if err != nil {
+		return "", false
+	}
+	return readSecret(value)
+}
+
+func (c *CodeUsage) resolveCredential(selected string, localAdopted bool) (string, string) {
+	switch selected {
+	case CodeSourceManual:
+		key, _ := c.manualCredential()
+		return selected, key
+	case CodeSourceWork:
+		key, _ := c.workCredential()
+		return selected, key
+	case CodeSourceLocal:
+		if localAdopted {
+			key, _ := c.localCredential()
+			return selected, key
 		}
-		return c.selected, ""
-	}
-	if c.keys != nil {
-		if value, err := c.keys.Get(codeManualRef); err == nil {
-			if secret, ok := readSecret(value); ok {
-				return CodeSourceManual, secret
-			}
+		return selected, ""
+	default:
+		if key, ok := c.manualCredential(); ok {
+			return CodeSourceManual, key
 		}
+		if key, ok := c.workCredential(); ok {
+			return CodeSourceWork, key
+		}
+		return "", ""
 	}
-	if secret, ok := c.workCredential(); ok {
-		return CodeSourceWork, secret
-	}
-	return "", ""
 }
 
 func (c *CodeUsage) effectiveSourceLocked() string {
@@ -679,44 +647,11 @@ func (c *CodeUsage) request(ctx context.Context, key string) (any, string, *int)
 	}
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("Authorization", "Bearer "+key)
-	reply, err := c.client.Do(request)
-	if err != nil {
-		if isTimeoutError(ctx, err) {
-			return nil, "timeout", nil
-		}
-		return nil, "network_error", nil
+	document, code, status := doJSONRequest(c.client, request, "network_error")
+	if status != nil && *status == http.StatusNotFound {
+		code = "usage_endpoint_unavailable"
 	}
-	defer func() { _ = reply.Body.Close() }()
-	if reply.StatusCode < 200 || reply.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(reply.Body, maxErrorBodyBytes))
-		status := reply.StatusCode
-		switch {
-		case status == 401 || status == 403:
-			return nil, "auth_rejected", &status
-		case status == 404:
-			// The official client's reading: this key is not a Kimi Code key.
-			return nil, "usage_endpoint_unavailable", &status
-		case status == 429:
-			return nil, "rate_limited", &status
-		default:
-			return nil, "upstream_error", &status
-		}
-	}
-	raw, err := io.ReadAll(io.LimitReader(reply.Body, maxResponseBytes+1))
-	if err != nil {
-		if isTimeoutError(ctx, err) {
-			return nil, "timeout", nil
-		}
-		return nil, "network_error", nil
-	}
-	if len(raw) > maxResponseBytes {
-		return nil, "response_too_large", nil
-	}
-	var document any
-	if json.Unmarshal(raw, &document) != nil {
-		return nil, "invalid_response", nil
-	}
-	return document, "", nil
+	return document, code, status
 }
 
 // --- refresh ---------------------------------------------------------------
@@ -728,19 +663,31 @@ func (c *CodeUsage) Refresh(ctx context.Context, force bool) CodeUsageRefresh {
 	c.refreshMu.Lock()
 	defer c.refreshMu.Unlock()
 
-	c.mu.Lock()
-	c.detectLocked()
-	expected := c.effectiveSourceLocked()
-	source, key := c.resolveLocked()
-	if expected != "" && (key == "" || source != expected) {
-		c.accounts[expected] = ""
-		if c.availability[expected] == CodeAvailable {
-			c.availability[expected] = CodeMissing
+	c.lockDetected()
+	var source, key string
+	for {
+		selected, adopted, expected := c.selected, c.localAdopted, c.currentIdentityLocked()
+		c.mu.Unlock()
+		source, key = c.resolveCredential(selected, adopted)
+		c.mu.Lock()
+		if selected != c.selected || adopted != c.localAdopted || expected != c.currentIdentityLocked() {
+			if ctx.Err() != nil {
+				c.mu.Unlock()
+				return CodeUsageRefresh{Status: "error", ErrorReason: optString("timeout"), Notes: []string{}}
+			}
+			continue
 		}
-	}
-	if key != "" {
-		c.accounts[source] = AccountTag(key)
-		c.availability[source] = CodeAvailable
+		if expected.source != "" && (key == "" || source != expected.source) {
+			c.accounts[expected.source] = ""
+			if c.availability[expected.source] == CodeAvailable {
+				c.availability[expected.source] = CodeMissing
+			}
+		}
+		if key != "" {
+			c.accounts[source] = AccountTag(key)
+			c.availability[source] = CodeAvailable
+		}
+		break
 	}
 	identity := c.currentIdentityLocked()
 	attemptedAt := c.now()
@@ -912,8 +859,7 @@ func (c *CodeUsage) Action(ctx context.Context, action string, input map[string]
 	case "", CodeActionState:
 		return map[string]any{"state": c.State()}, nil
 	case CodeActionDetect:
-		c.mu.Lock()
-		c.detectLocked()
+		c.lockDetected()
 		c.mu.Unlock()
 		return map[string]any{"state": c.State()}, nil
 	case CodeActionSelect:
@@ -932,8 +878,8 @@ func (c *CodeUsage) Action(ctx context.Context, action string, input map[string]
 			c.availability[CodeSourceLocal] = CodeAvailable
 		}
 		c.selected = source
-		c.saveSelectionLocked()
 		c.mu.Unlock()
+		c.saveSelection()
 		return map[string]any{"state": c.State()}, nil
 	case CodeActionSaveManual:
 		if c.keys == nil {
@@ -948,6 +894,8 @@ func (c *CodeUsage) Action(ctx context.Context, action string, input map[string]
 		}
 		return map[string]any{"state": c.State()}, nil
 	case CodeActionClearManual:
+		c.keyMu.Lock()
+		defer c.keyMu.Unlock()
 		if c.keys != nil {
 			// The key is deleted first: a store that refuses must not leave the
 			// card claiming a source that no longer exists.
@@ -961,8 +909,8 @@ func (c *CodeUsage) Action(ctx context.Context, action string, input map[string]
 		if c.selected == CodeSourceManual {
 			c.selected = ""
 		}
-		c.saveSelectionLocked()
 		c.mu.Unlock()
+		c.saveSelection()
 		return map[string]any{"state": c.State()}, nil
 	case CodeActionRefresh:
 		force := false
@@ -984,6 +932,8 @@ func (c *CodeUsage) Action(ctx context.Context, action string, input map[string]
 // request, so the previous value is put back rather than the new one kept; the
 // old key is never deleted by a failed replacement.
 func (c *CodeUsage) replaceManual(secret string) error {
+	c.keyMu.Lock()
+	defer c.keyMu.Unlock()
 	previous, hadPrevious := "", false
 	if value, err := c.keys.Get(codeManualRef); err == nil {
 		previous, hadPrevious = value, value != ""
@@ -1002,8 +952,8 @@ func (c *CodeUsage) replaceManual(secret string) error {
 	c.availability[CodeSourceManual] = CodeAvailable
 	c.accounts[CodeSourceManual] = AccountTag(secret)
 	c.selected = CodeSourceManual
-	c.saveSelectionLocked()
 	c.mu.Unlock()
+	c.saveSelection()
 	return nil
 }
 

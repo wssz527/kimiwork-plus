@@ -26,6 +26,7 @@
 package webtools
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -37,11 +38,13 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/wssz527/kimiwork-plus/internal/core"
+	"github.com/wssz527/kimiwork-plus/internal/protocol"
 )
 
 // The vendor endpoints this adapter talks to.
@@ -113,7 +116,7 @@ func vendorFailure(label string, status int, detail string) *Error {
 	switch {
 	case status == 401 || status == 403:
 		return &Error{Code: "web_adapter_auth_failed",
-			Message: prefix + "the search service rejected its API key (HTTP " + itoa(status) + ")" + suffix,
+			Message: prefix + "the search service rejected its API key (HTTP " + strconv.Itoa(status) + ")" + suffix,
 			Status:  401, VendorStatus: status}
 	case status == 429:
 		return &Error{Code: "web_adapter_rate_limited",
@@ -121,35 +124,14 @@ func vendorFailure(label string, status int, detail string) *Error {
 			Status:  429, VendorStatus: status}
 	case status >= 400 && status < 500:
 		return &Error{Code: "web_adapter_invalid_request",
-			Message: prefix + "the search service refused the request (HTTP " + itoa(status) + ")" + suffix,
+			Message: prefix + "the search service refused the request (HTTP " + strconv.Itoa(status) + ")" + suffix,
 			Status:  400, VendorStatus: status}
 	default:
 		return &Error{Code: "web_adapter_upstream_error",
-			Message: prefix + "the search service answered HTTP " + itoa(status) + suffix,
+			Message: prefix + "the search service answered HTTP " + strconv.Itoa(status) + suffix,
 			Status:  502, VendorStatus: status}
 	}
 }
-
-func itoa(value int) string {
-	if value == 0 {
-		return "0"
-	}
-	negative := value < 0
-	if negative {
-		value = -value
-	}
-	digits := []byte{}
-	for value > 0 {
-		digits = append([]byte{byte('0' + value%10)}, digits...)
-		value /= 10
-	}
-	if negative {
-		return "-" + string(digits)
-	}
-	return string(digits)
-}
-
-// --- bounds ----------------------------------------------------------------
 
 var controlPattern = regexp.MustCompile(`[\x00-\x1f\x7f]`)
 
@@ -173,10 +155,14 @@ func NormalizeServiceURL(raw string) (string, bool) {
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return "", false
 	}
-	if parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+	if parsed.User != nil || parsed.ForceQuery || parsed.RawQuery != "" || strings.Contains(text, "#") {
 		return "", false
 	}
-	if parsed.Scheme == "http" && !loopbackHosts[parsed.Hostname()] {
+	host := parsed.Hostname()
+	if strings.EqualFold(host, "localhost") && host != "localhost" {
+		return "", false
+	}
+	if parsed.Scheme == "http" && !loopbackHosts[strings.ToLower(host)] {
 		return "", false
 	}
 	return parsed.String(), true
@@ -255,7 +241,7 @@ func searchDepth(value string) (string, error) {
 // pair, so Chinese text and emoji survive a cut. The bound is in UTF-16 code
 // units because that is what the legacy JavaScript measured.
 func truncateChars(value string, limit int) string {
-	if utf16Len(value) <= limit {
+	if protocol.UTF16Len(value) <= limit {
 		return value
 	}
 	units := 0
@@ -272,20 +258,8 @@ func truncateChars(value string, limit int) string {
 	return value
 }
 
-func utf16Len(value string) int {
-	units := 0
-	for _, r := range value {
-		if r > 0xffff {
-			units += 2
-		} else {
-			units++
-		}
-	}
-	return units
-}
-
 func truncationNotice(limit int) string {
-	return "\n\n[Content truncated at " + itoa(limit) + " characters.]"
+	return "\n\n[Content truncated at " + strconv.Itoa(limit) + " characters.]"
 }
 
 // --- requests --------------------------------------------------------------
@@ -302,7 +276,7 @@ type FetchRequest struct {
 
 func queryText(request SearchRequest) (string, error) {
 	query := strings.TrimSpace(request.TextQuery)
-	if query == "" || utf16Len(query) > MaxQueryChars {
+	if query == "" || protocol.UTF16Len(query) > MaxQueryChars {
 		return "", failure("web_adapter_invalid_request",
 			"The search request must carry a non-empty \"text_query\" of at most 2000 characters.", 400)
 	}
@@ -338,7 +312,7 @@ func snippetText(value string) string {
 	if plain == "" {
 		return ""
 	}
-	if utf16Len(plain) > MaxSnippetChars {
+	if protocol.UTF16Len(plain) > MaxSnippetChars {
 		return truncateChars(plain, MaxSnippetChars) + "..."
 	}
 	return plain
@@ -381,13 +355,15 @@ type Options struct {
 	Now func() time.Time
 }
 
+var defaultWebClient = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
 func (o Options) client() *http.Client {
 	if o.Client != nil {
 		return o.Client
 	}
-	return &http.Client{
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
+	return defaultWebClient
 }
 
 func (o Options) now() time.Time {
@@ -432,7 +408,7 @@ func postJSON(request postRequest) (map[string]any, error) {
 	}
 	ctx, cancel := contextWithTimeout(ctx, request.timeout)
 	defer cancel()
-	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, request.endpoint, strings.NewReader(string(payload)))
+	httpRequest, err := http.NewRequestWithContext(ctx, http.MethodPost, request.endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return nil, failure("web_adapter_endpoint_invalid", "The search service endpoint is unusable.", 500)
 	}
@@ -593,7 +569,7 @@ func extractContent(document map[string]any, target string) (string, error) {
 		}
 		return "", failure("web_adapter_extract_failed", message+".", 502)
 	}
-	if utf16Len(content) > MaxContentChars {
+	if protocol.UTF16Len(content) > MaxContentChars {
 		return truncateChars(content, MaxContentChars) + truncationNotice(MaxContentChars), nil
 	}
 	return content, nil
@@ -724,7 +700,7 @@ func ProbeService(ctx Context, options Options, searchEndpoint, fetchEndpoint st
 			Results: len(search.SearchResults), ElapsedMS: elapsed()}
 	}
 	return ProbeResult{OK: true, Step: "done", Results: len(search.SearchResults),
-		PageChars: utf16Len(page), ElapsedMS: elapsed()}
+		PageChars: protocol.UTF16Len(page), ElapsedMS: elapsed()}
 }
 
 func errorCode(err error) string {
@@ -795,6 +771,7 @@ func (f FileSettings) Write(body []byte) error {
 
 // Service owns the saved provider choice and the loopback listener.
 type Service struct {
+	commitMu    sync.Mutex
 	mu          sync.Mutex
 	settings    SettingsStore
 	credentials Credentials
@@ -914,7 +891,7 @@ func (s *Service) Start() error {
 	address := listener.Addr().(*net.TCPAddr)
 	s.localToken = token
 	s.listener = listener
-	s.host = "127.0.0.1:" + itoa(address.Port)
+	s.host = "127.0.0.1:" + strconv.Itoa(address.Port)
 	s.baseURL = "http://" + s.host
 	server := &http.Server{Handler: http.HandlerFunc(s.serveHTTP),
 		ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 30 * time.Second}
@@ -950,6 +927,8 @@ func (s *Service) loadOrCreateToken() (string, error) {
 	}
 	return token, nil
 }
+
+var webAdapterErrorPattern = regexp.MustCompile(`^web_adapter_[a-z_]+$`)
 
 var tokenPattern = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
@@ -1004,14 +983,7 @@ func (s *Service) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	ctx, cancel := contextWithCancel(r.Context())
-	defer cancel()
-	// A client that goes away aborts the vendor call instead of leaving it to
-	// finish for nobody.
-	go func() {
-		<-ctx.Done()
-		cancel()
-	}()
+	ctx := r.Context()
 	if !s.authorized(r) {
 		w.WriteHeader(http.StatusForbidden)
 		return
@@ -1118,7 +1090,7 @@ func (s *Service) writeError(w http.ResponseWriter, err error) {
 	status := 400
 	var typed *Error
 	if errors.As(err, &typed) {
-		if regexp.MustCompile(`^web_adapter_[a-z_]+$`).MatchString(typed.Code) {
+		if webAdapterErrorPattern.MatchString(typed.Code) {
 			code = typed.Code
 		}
 		if typed.Status >= 400 && typed.Status <= 504 {
@@ -1192,6 +1164,8 @@ func (s *Service) State(nativeStatus map[string]any) State {
 // listener still has a key the caller can reuse; nothing here leaves a
 // half-applied provider, because the provider itself is only changed by Commit.
 func (s *Service) SaveProvider(provider, apiKey string) (map[string]any, error) {
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
 	if !providers[provider] {
 		return nil, failure("invalid_services", "Unknown service provider.", 400)
 	}
@@ -1228,6 +1202,8 @@ func (s *Service) SaveProvider(provider, apiKey string) (map[string]any, error) 
 // caller can validate and start the adapter first, then commit, then stop the
 // listener if the commit failed.
 func (s *Service) Commit(provider string) error {
+	s.commitMu.Lock()
+	defer s.commitMu.Unlock()
 	if !providers[provider] {
 		return failure("invalid_services", "Unknown service provider.", 400)
 	}

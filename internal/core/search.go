@@ -1,11 +1,13 @@
 package core
 
 import (
-	"golang.org/x/text/unicode/norm"
 	"math"
 	"sort"
 	"strings"
 	"unicode"
+
+	"github.com/wssz527/kimiwork-plus/internal/protocol"
+	"golang.org/x/text/unicode/norm"
 )
 
 func SearchModels(presetID, query string) Document {
@@ -35,27 +37,40 @@ func SearchCatalog(preset map[string]any, discovery Document, query string) Docu
 			discovered[id] = m
 		}
 	}
-	models := []any{}
-	for _, id := range order {
-		models = append(models, mergeCandidate(id, preset, originals[id], discovered[id], String(discovery["sourceURL"])))
+	sourceURL := String(discovery["sourceURL"])
+	if strings.TrimSpace(query) == "" {
+		out := make([]any, 0, min(len(order), 20))
+		for _, id := range order[:min(len(order), 20)] {
+			out = append(out, mergeCandidate(id, preset, originals[id], discovered[id], sourceURL))
+		}
+		return Document{"query": query, "models": out}
 	}
 	q := normalizeSearch(query)
-	if strings.TrimSpace(query) == "" {
-		return Document{"query": query, "models": models[:min(len(models), 20)]}
-	}
 	type match struct {
-		model any
+		id    string
 		tier  int
 		score float64
 	}
 	matches := []match{}
-	for _, v := range models {
-		m := Object(v)
-		id := normalizeSearch(String(m["id"]))
-		labels := []string{normalizeSearch(String(m["name"]))}
-		for _, v := range Rows(m["aliases"]) {
-			labels = append(labels, normalizeSearch(String(v)))
+	qr := []rune(q)
+	qr = qr[:min(len(qr), 64)]
+	limit := max(1, min(4, (len(qr)+2)/3))
+	for _, modelID := range order {
+		old, live := originals[modelID], discovered[modelID]
+		id := normalizeSearch(modelID)
+		name, exists := live["name"]
+		if !exists {
+			name = old["name"]
 		}
+		labels := []string{normalizeSearch(String(name))}
+		for _, aliases := range [2][]any{Rows(old["aliases"]), Rows(live["aliases"])} {
+			for _, alias := range aliases {
+				if name := String(alias); name != "" {
+					labels = append(labels, normalizeSearch(name))
+				}
+			}
+		}
+		labelsWithID := append(labels, id)
 		tier := 4
 		score := math.Inf(1)
 		if id == q {
@@ -69,18 +84,15 @@ func SearchCatalog(preset map[string]any, discovery Document, query string) Docu
 				}
 			}
 			if tier > 1 && len(q) >= 2 {
-				for _, s := range append(labels, id) {
+				for _, s := range labelsWithID {
 					if strings.HasPrefix(s, q) {
 						tier = 2
 						score = 0
 					}
 				}
 			}
-			if tier > 2 && len([]rune(q)) >= 3 {
-				qr := []rune(q)
-				qr = qr[:min(len(qr), 64)]
-				limit := max(1, min(4, (len(qr)+2)/3))
-				for _, s := range append(labels, id) {
+			if tier > 2 && len(qr) >= 3 {
+				for _, s := range labelsWithID {
 					if s == "" {
 						continue
 					}
@@ -90,7 +102,7 @@ func SearchCatalog(preset map[string]any, discovery Document, query string) Docu
 						n = 0.5 + math.Min(1, float64(max(0, len(candidate)-len(qr)))/1000)
 					} else {
 						candidate = candidate[:min(len(candidate), 128)]
-						distance := editDistance(qr, candidate)
+						distance := editDistanceBounded(qr, candidate, limit)
 						if distance <= limit {
 							n = 1 + float64(distance) + math.Abs(float64(len(candidate)-len(qr)))/1000
 						}
@@ -103,7 +115,7 @@ func SearchCatalog(preset map[string]any, discovery Document, query string) Docu
 			}
 		}
 		if tier < 4 {
-			matches = append(matches, match{v, tier, score})
+			matches = append(matches, match{modelID, tier, score})
 		}
 	}
 	sort.SliceStable(matches, func(i, j int) bool {
@@ -112,36 +124,50 @@ func SearchCatalog(preset map[string]any, discovery Document, query string) Docu
 		}
 		return matches[i].score < matches[j].score
 	})
-	out := []any{}
+	out := make([]any, 0, min(len(matches), 20))
 	for _, m := range matches[:min(len(matches), 20)] {
-		out = append(out, m.model)
+		out = append(out, mergeCandidate(m.id, preset, originals[m.id], discovered[m.id], sourceURL))
 	}
 	return Document{"query": query, "models": out}
 }
 func normalizeSearch(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			s = norm.NFKC.String(s)
+			break
+		}
+	}
 	return strings.Map(func(r rune) rune {
 		if unicode.IsLetter(r) || unicode.IsNumber(r) {
 			return unicode.ToLower(r)
 		}
 		return -1
-	}, norm.NFKC.String(s))
+	}, s)
 }
-func editDistance(a, b []rune) int {
-	previous := make([]int, len(b)+1)
+func editDistanceBounded(a, b []rune, limit int) int {
+	if len(a) > len(b)+limit || len(b) > len(a)+limit {
+		return limit + 1
+	}
+	var rows [2][129]int
+	previous, current := rows[0][:len(b)+1], rows[1][:len(b)+1]
 	for j := range previous {
 		previous[j] = j
 	}
 	for i, x := range a {
-		current := make([]int, len(b)+1)
 		current[0] = i + 1
+		rowMin := current[0]
 		for j, y := range b {
 			cost := 0
 			if x != y {
 				cost = 1
 			}
 			current[j+1] = min(previous[j+1]+1, current[j]+1, previous[j]+cost)
+			rowMin = min(rowMin, current[j+1])
 		}
-		previous = current
+		if rowMin > limit {
+			return limit + 1
+		}
+		previous, current = current, previous
 	}
 	return previous[len(b)]
 }
@@ -172,10 +198,12 @@ func mergeCandidate(id string, preset, old, live map[string]any, url string) Doc
 		}
 		if ok {
 			out[field] = v
-			if kind == "discovery" {
-				sources[kind] = sourceFor(kind, live)
-			} else {
-				sources[kind] = sourceFor(kind, old)
+			if sources[kind] == nil {
+				row := old
+				if kind == "discovery" {
+					row = live
+				}
+				sources[kind] = sourceFor(kind, row)
 			}
 			if field == "contextWindow" {
 				out["metadataSource"] = sources[kind]
@@ -188,7 +216,7 @@ func mergeCandidate(id string, preset, old, live map[string]any, url string) Doc
 		out["upstreamProtocol"] = wire
 	}
 	aliases := append(append([]any{}, Rows(old["aliases"])...), Rows(live["aliases"])...)
-	aliases = uniqueStrings(aliases, len(aliases), len(aliases), func(s string) bool { return s != "" })
+	aliases = protocol.UniqueCatalogStrings(aliases, len(aliases), len(aliases), func(s string) bool { return s != "" })
 	if len(aliases) > 0 {
 		out["aliases"] = aliases
 	}
