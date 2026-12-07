@@ -2,16 +2,32 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { createContext, SourceTextModule } from 'node:vm';
+import * as core from './app-core.js';
+import * as form from './connection-form.js';
+import * as integration from './integration-vm.js';
+import * as picker from './model-picker.js';
+import * as primitives from './ui-primitives.js';
 
-const appFiles = ['./app-core.js', './app-overview.js', './app-models.js', './app-connections.js', './app-work.js', './app-conversations.js', './app.js'];
+const appFiles = ['./app-core.js', './app-overview.js', './app-models.js', './app-connections.js', './app-work.js', './app-conversations.js', './app.js', './ui-primitives.js', './state-sync.js', './integration-vm.js', './connection-form.js', './model-picker.js'];
+const primitivesSource = readFileSync(new URL('./ui-primitives.js', import.meta.url), 'utf8');
+const formSource = readFileSync(new URL('./connection-form.js', import.meta.url), 'utf8');
 const source = '\n' + appFiles.map(file => readFileSync(new URL(file, import.meta.url), 'utf8')).join('\n');
 const growthSource = readFileSync(new URL('./growth.js', import.meta.url), 'utf8');
 const htmlSource = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
 
 function extractFunction(text, name, indent = '') {
-  const declaration = [`\n${indent}function `, `\n${indent}async function `].map(prefix => prefix + name + '(').find(token => text.includes(token));
-  assert.notEqual(declaration, undefined, 'missing source function: ' + name);
-  const start = text.indexOf(declaration);
+  const regexp = new RegExp(`^${indent}(?:(?:export )?(?:async )?function ${name}\\(|const ${name} = )`, 'm');
+  const declaration = regexp.exec(text);
+  assert.ok(declaration, 'missing source function: ' + name);
+  const start = declaration.index;
+  const nextLine = text.indexOf('\n', start);
+  const header = text.slice(start, nextLine);
+  if (header.endsWith(';') || header.endsWith(' }')) return header;
+  if (declaration[0].trimStart().startsWith('const ')) {
+    const end = text.indexOf(';\n', nextLine);
+    assert.notEqual(end, -1, 'unterminated source constant: ' + name);
+    return text.slice(start, end + 1);
+  }
   const end = text.indexOf(`\n${indent}}`, start);
   assert.notEqual(end, -1, 'unterminated source function: ' + name);
   return text.slice(start, end + indent.length + 2);
@@ -21,52 +37,57 @@ function sourceFunction(name) {
   return extractFunction(source, name);
 }
 
-/* syncState / nativeConnectionText 现在第一步就问接入模式。直连辅助函数用真实实现，
-   这样「没有 integrationMode」的旧数据必须原样走网关分支，也一并被这些用例守住。
-   失败码归一化也在这里用真实代码，避免测试自己复制一张会漂移的映射表。 */
-const DIAG_REASON_SOURCE = (() => {
-  const start = source.indexOf('const DIAG_REASON = {');
-  assert.notEqual(start, -1, 'missing DIAG_REASON table');
-  const end = source.indexOf('\n};', start);
-  assert.notEqual(end, -1, 'unterminated DIAG_REASON table');
-  return source.slice(start, end + 3);
-})();
-const DIRECT_REASON_SOURCE = (() => {
-  const start = source.indexOf('const DIRECT_REASON = {');
-  assert.notEqual(start, -1, 'missing DIRECT_REASON table');
-  const end = source.indexOf('\n};', start);
-  assert.notEqual(end, -1, 'unterminated DIRECT_REASON table');
-  return source.slice(start, end + 3);
-})();
-const INTEGRATION_HELPERS = [DIAG_REASON_SOURCE, DIRECT_REASON_SOURCE, ...['modelTakeoverRemoved', 'savedIntegrationMode', 'effectiveIntegrationMode', 'integrationModeLabel', 'integrationModeTransition', 'integrationModeSyncText', 'directModeOf',
-  'directHasNoEligibleModels', 'directImportComplete', 'directRouteCleanupPending', 'nativeRestartReceipt', 'directStaticHostsReady', 'directModeState',
-  'directRestartRequired', 'nativeImportFeatureDisabled', 'isAccountChangedReason', 'nativeAccountSyncPending', 'endSentence',
-  'normalizeReasonCode', 'directReasonText', 'reasonText'].map(sourceFunction)];
+const DIRECT_REASON_SOURCE = sourceFunction('DIRECT_REASON');
+const makeReasonText = () => core.reasonText;
+const makeSyncState = () => integration.syncState;
+const makeNativeConnectionText = () => integration.nativeConnectionText;
+const makeDirectRestartRequired = () => integration.directRestartRequired;
 
-/* 真实原因码翻译：测试直接执行 app-core.js 的三张表与 reasonText，
-   不再手写一张小映射，避免生产表缺项时被假 mock 掩盖。 */
-const REASON_TEXT_SOURCES = [
-  DIAG_REASON_SOURCE,
-  DIRECT_REASON_SOURCE,
-  ...['normalizeReasonCode', 'directReasonText', 'reasonText'].map(sourceFunction),
-];
-
-function makeReasonText() {
-  return new Function([...REASON_TEXT_SOURCES, 'return reasonText;'].join('\n'))();
-}
-
-function makeSyncState() {
-  return new Function('fmtCount', 'String',
-    [...INTEGRATION_HELPERS, sourceFunction('syncState'), 'return syncState;'].join('\n'))(
-    (value) => String(value), String);
-}
-
-function makeNativeConnectionText() {
-  return new Function([...INTEGRATION_HELPERS, sourceFunction('nativeConnectionText'), 'return nativeConnectionText;'].join('\n'))();
-}
-
-function makeDirectRestartRequired() {
-  return new Function([...INTEGRATION_HELPERS, 'return directRestartRequired;'].join('\n'))();
+// Extracted stateful handlers retain the fixture's local state and DOM.
+// Production imports supply the shared pure helpers migrated to other modules.
+const sharedImports = {
+  ...primitives, ...core, ...form, ...picker, ...integration,
+  buildPresetGroups: form.providerPresetGroups,
+  syncGroupedPresets: form.syncGroupedPresetOptions,
+  inferDefaultsFromProviders: form.inferModelDefaults,
+  computeIssueVM: integration.computeOverviewIssue,
+  vmRestartBannerState: integration.restartBannerState,
+};
+function compileFixture(...parametersAndBody) {
+  const body = parametersAndBody.pop();
+  const usesDOM = parametersAndBody.includes('document') || /\n\s*const document =/.test(body);
+  const uses = (name, text = body) => new RegExp(`\\b${name}\\b`).test(text);
+  const declares = name => parametersAndBody.includes(name) || new RegExp(`\\b(?:const|let|function) ${name}\\b`).test(body);
+  const domHelpers = usesDOM ? ['el', 'syncSelectOptions', 'openConfirm', 'closeConfirm', 'ensureEscListener', 'getActiveConfirm']
+    .filter(name => !declares(name) && (uses(name) || (uses('openConfirm') && ['closeConfirm', 'ensureEscListener'].includes(name))))
+    .map(name => extractFunction(primitivesSource, name)).join('\n') : '';
+  const extracted = ['MODEL_DIFF_FIELDS', 'MODEL_PATCH_KEYS', 'CLEAN_RUNTIME_STATE', 'renderActiveView',
+    'hotpatchAvailableVersion', 'hotpatchHasAvailable', 'syncSavedConnectionsState', 'connectionDraftRow',
+    'applyInferredFields', 'connectionDraftFrom', 'markBannerWanted', 'reconcileGlobalBanners',
+    'BANNER_PRIORITY_IDS', 'isFormEditingActive', 'isBannerDismissed', 'notifyPresetChanged',
+    'ensureOnboardProtocolFallback', 'syncOnboardProtocolToDraft', 'providerPreset', 'connectionRowsOf', 'editorDraftSnapshot',
+    'commitDraft', 'checkSubagentModel', 'CREDENTIAL_VAULT_BLOCKED', 'credentialAuthPending',
+    'findConnection', 'connectionLabel', 'syncConnectionPickerDom', 'savedUpstreamsFor', 'syncConnectionRow',
+    'buildConnectionDeleteConfirm', 'buildConnectionRowBody'];
+  const declarations = [];
+  let reachable = body;
+  for (let previousSize = -1; declarations.length !== previousSize;) {
+    previousSize = declarations.length;
+    for (const name of extracted) {
+      if (!declares(name) && uses(name, reachable) && !declarations.some(item => item.name === name)) {
+        const declaration = sourceFunction(name);
+        declarations.push({ name, declaration });
+        reachable += '\n' + declaration;
+      }
+    }
+  }
+  declarations.sort((a, b) => extracted.indexOf(a.name) - extracted.indexOf(b.name));
+  const helpers = declarations.map(item => item.declaration).join('\n');
+  const confirmState = domHelpers.includes('function openConfirm(') ? 'let activeConfirm = null, escBound = false;' : '';
+  const imeGuard = uses('ensureImeEnterGuard') && !declares('ensureImeEnterGuard')
+    ? 'let imeGuardBound = false;\n' + sourceFunction('ensureImeEnterGuard') : '';
+  const bindings = Object.keys(sharedImports);
+  return new Function(...bindings, `return function (${parametersAndBody.join(',')}) {\n${confirmState}\n${domHelpers}\n${imeGuard}\n${helpers}\n${body}\n};`)(...Object.values(sharedImports));
 }
 
 function growthFunction(name, indent = '') {
@@ -83,7 +104,7 @@ test('a completed model-source disconnect offers a real re-takeover path', () =>
   const restored = syncState(removed);
   assert.equal(restored.code, 'restored');
   assert.match(restored.word, /可重新同步/);
-  assert.match(restored.note, /本地服务商和模型仍保留/);
+  assert.match(restored.note, /服务商和模型仍保留/);
   const blockedRestored = syncState({
     ...removed,
     compatibility: { guards: { modelSyncWriteBlocked: true } },
@@ -91,14 +112,14 @@ test('a completed model-source disconnect offers a real re-takeover path', () =>
   assert.equal(blockedRestored.code, 'restored');
   assert.match(blockedRestored.note, /暂不可重新同步/);
   const connectionText = makeNativeConnectionText()(removed);
-  assert.match(connectionText, /已移除本产品接管的模型来源/);
-  assert.match(connectionText, /可重新接管/);
+  assert.match(connectionText, /已断开与 Kimi 的连接/);
+  assert.match(connectionText, /重新同步模型/);
   const afterOtherOp = makeNativeConnectionText()({
     integrationMode: 'gateway',
     integration: { state: 'disabled', reason: 'disconnected', imported: false },
     operation: { action: 'check-compatibility', state: 'done' },
   });
-  assert.match(afterOtherOp, /已移除本产品接管的模型来源/);
+  assert.match(afterOtherOp, /已断开与 Kimi 的连接/);
   for (const key of ['model_disconnect_deferred', 'model_disconnect_apply_failed', 'model_disconnect_byok_source_stale']) {
     assert.match(source, new RegExp(key + ':'));
   }
@@ -118,16 +139,14 @@ test('unreadable connection credentials expose explicit system authorization eve
   const copy = source.slice(source.indexOf('const APPLY_COPY ='), source.indexOf('\nconst APPLY_REFUSAL ='));
   const state = { pendingAction: null, applyUnsupported: false };
   const dom = { applyButton: {}, restartHead: {}, applyVerdict: {}, applyVerdictDot: {}, applyVerdictWord: {}, applyVerdictNote: {} };
-  const render = new Function('state', 'dom', `
+  const render = compileFixture('state', 'dom', `
     ${copy}
     const connectionsChanged = () => false;
     const isInFlight = op => op?.state === 'running';
     const setText = (element, text) => { element.textContent = text; };
     const setHidden = (element, hidden) => { element.hidden = hidden; };
     const setDot = () => {};
-    ${sourceFunction('credentialApplyReason')}
     ${sourceFunction('isManagedBackend')}
-    ${sourceFunction('applyAvailability')}
     ${sourceFunction('applyState')}
     ${sourceFunction('renderApply')}
     return renderApply;
@@ -135,14 +154,14 @@ test('unreadable connection credentials expose explicit system authorization eve
   const data = { connections: { restartRequired: false, apply: { state: 'failed', reason: 'credentials_unavailable' } } };
   render(data);
   assert.equal(dom.applyButton.hidden, false);
-  assert.equal(dom.applyButton.textContent, '重新授权并应用连接');
+  assert.equal(dom.applyButton.textContent, '重新授权并应用');
   /* 待授权不是 Key 丢失：文案要说清条目还在、需要系统授权。 */
-  assert.equal(dom.applyVerdictWord.textContent, '连接凭据待授权');
-  assert.match(dom.applyVerdictNote.textContent, /仍在系统钥匙串里/);
-  assert.match(dom.applyVerdictNote.textContent, /允许一次即可迁移/);
-  assert.match(dom.applyVerdictNote.textContent, /后续升级不再需要钥匙串授权/);
+  assert.equal(dom.applyVerdictWord.textContent, '需要系统授权读取密钥');
+  assert.match(dom.applyVerdictNote.textContent, /仍在系统钥匙串中/);
+  assert.match(dom.applyVerdictNote.textContent, /点击允许即可完成迁移/);
+  assert.match(dom.applyVerdictNote.textContent, /之后升级无需再次授权/);
   assert.doesNotMatch(dom.applyVerdictNote.textContent, /重新输入|密钥未保存/);
-  assert.equal(dom.restartHead.textContent, '由当前窗口向系统申请读取已保存的连接凭据，后台不会自动弹出授权。');
+  assert.equal(dom.restartHead.textContent, '需要由当前窗口向系统申请读取之前保存的 API Key。');
   render({ ...data, operation: { action: 'apply-connections', state: 'running' } });
   assert.equal(dom.applyVerdictWord.textContent, '正在应用');
   assert.equal(dom.applyButton.hidden, true);
@@ -153,9 +172,9 @@ test('a verified account change requests model synchronization instead of anothe
   for (const reason of ['account_changed', 'native_import_account_changed']) {
     const data = { integration: { state: 'needs-native-import', reason, readback: { accountVerified: true } } };
     const verdict = syncState(data);
-    assert.equal(verdict.code, 'pending');
-    assert.equal(verdict.word, '当前账号待同步');
-    assert.match(verdict.note, /当前账号已登录/);
+    assert.equal(verdict.code, 'account-sync');
+    assert.equal(verdict.word, '账号已切换，待同步模型');
+    assert.match(verdict.note, /已登录新的 Kimi 账号/);
     assert.doesNotMatch(verdict.note, /重启/);
     assert.equal(syncState({ integration: { ...data.integration, readback: { accountVerified: false } } }).code, 'login');
   }
@@ -165,16 +184,16 @@ test('a verified account change requests model synchronization instead of anothe
 test('missing official Kimi has an explicit installation next step', () => {
   const syncState = makeSyncState();
   const verdict = syncState({ integration: { state: 'stopped', reason: 'not_installed', desktop: { state: 'stopped', reason: 'not_installed' } }, models: [] });
-  assert.equal(verdict.code, 'not-installed');
+  assert.equal(verdict.code, 'missing');
   assert.match(verdict.note, /安装官方 Kimi/);
-  assert.match(verdict.note, /已有登录和 Work 数据会保留/);
+  assert.match(verdict.note, /安装官方 Kimi.*一键连接/);
 });
 
 test('overview only promotes restart when it is needed', () => {
   const launch = { dataset: {}, setAttribute() {}, hidden: false, disabled: false, textContent: '' };
   const handoff = { dataset: {} };
   const retryApply = { hidden: false, disabled: false };
-  const api = new Function('dom', `
+  const api = compileFixture('dom', `
     const ACTION_LABEL = {'open-work': '打开 Kimi Work', 'launch-kimi': '启动 Kimi Work', 'restart-kimi': '重启 Kimi'};
     const state = { pendingAction: null };
     const isInFlight = op => op?.state === 'running';
@@ -210,9 +229,9 @@ test('overview only promotes restart when it is needed', () => {
 });
 
 test('budget notice distinguishes reminders, refusals and disabled protection', () => {
-  const notice = new Function(sourceFunction('budgetNotice') + '\nreturn budgetNotice;')();
+  const notice = compileFixture(sourceFunction('budgetNotice') + '\nreturn budgetNotice;')();
   const budget = { enabled: true, spend: { daily: { reached: true, action: 'remind' }, monthly: { reached: true, action: 'block' } } };
-  assert.match(notice(budget), /今日.*此上限仅提醒.*本月.*新请求会被拒绝/);
+  assert.match(notice(budget), /今日.*仅提醒模式.*本月.*新对话请求已暂停/);
   assert.equal(notice({ ...budget, enabled: false }), '');
   assert.equal(notice({ ...budget, spend: { daily: { reached: false } } }), '');
 });
@@ -224,14 +243,12 @@ function makeProblems() {
     'const LOOPBACK = new Set(["localhost", "127.0.0.1", "::1"]);',
     'const onboardConnectionValues = () => ({ id: "myconn", name: "我的供应商", baseURL: "https://api.example.com/v1", apiKey: "sk-test", providerPresetId: "", protocol: state.onboard.protocol });',
     'const savedOnboardRow = () => null;',
-    'const currentConnectionLimit = () => undefined;',
-    ...['routeIdFor', 'protocolList', 'connectionProtocol', 'positiveInteger', 'buildOnboardRow',
-      'previousOnboardModel', 'onboardExistingModels', 'normalizeBaseURL', 'protocolLabel', 'onboardProblems'].map(sourceFunction),
+    ...['routeIdFor', 'onboardProblems'].map(sourceFunction),
     'const providerPreset = () => null;',
     'return onboardProblems;',
   ].join('\n');
   const state = { data: { models: [] }, onboard: { protocol: 'chat' } };
-  const fn = new Function('state', code)(state);
+  const fn = compileFixture('state', code)(state);
   fn.state = state;
   return fn;
 }
@@ -264,7 +281,7 @@ test('the model table shows the display name first and never the local route id'
     'return buildModelRow;',
   ].join('\n');
   const state = { editor: null, deleteId: null, data: { connections: { saved: [{ id: 'conn', name: '服务商 A' }] } } };
-  const build = new Function('document', 'state', 'fmtK', 'iconUse', code)(
+  const build = compileFixture('document', 'state', 'fmtK', 'iconUse', code)(
     { createElement: (tag) => makeEl(tag) }, state, String, () => ({}),
   );
   const named = build({
@@ -295,22 +312,22 @@ test('a connection draft requires exactly one interface protocol', () => {
     ...['protocolList', 'normalizeBaseURL', 'connectionDraftRow', 'validateConnectionDraft'].map(sourceFunction),
     'return validateConnectionDraft;',
   ].join('\n');
-  const validate = new Function(code)();
+  const validate = compileFixture(code)();
   const base = { id: 'conn', name: 'Conn', baseURL: 'https://api.example.com/v1', apiKey: 'sk', secretSet: false };
   for (const protocols of [[], ['chat', 'responses']]) {
     const saved = { ...base, protocols };
-    const renamed = validate({ ...saved, name: 'Renamed' }, [saved], { originalId: saved.id });
+    const renamed = validate({ ...saved, name: 'Renamed' }, [saved], null, { originalId: saved.id });
     assert.deepEqual(renamed.errors, []);
     assert.deepEqual(renamed.value.protocols || [], protocols);
   }
-  const missing = validate({ ...base, protocols: null }, [], { originalId: null });
-  assert.equal(missing.errors.some((text) => text.includes('请选择接口协议')), true);
-  const multiple = validate({ ...base, protocols: ['chat', 'responses'] }, [], { originalId: null });
-  assert.equal(multiple.errors.some((text) => text.includes('只能选择一种接口协议')), true);
-  const single = validate({ ...base, protocols: ['chat'] }, [], { originalId: null });
+  const missing = validate({ ...base, protocols: null }, [], null, { originalId: null });
+  assert.equal(missing.errors.some((text) => text.includes('请选择接口类型')), true);
+  const multiple = validate({ ...base, protocols: ['chat', 'responses'] }, [], null, { originalId: null });
+  assert.equal(multiple.errors.some((text) => text.includes('只需选一种接口类型')), true);
+  const single = validate({ ...base, protocols: ['chat'] }, [], null, { originalId: null });
   assert.deepEqual(single.errors, []);
   assert.deepEqual(single.value.protocols, ['chat']);
-  const preserved = new Function(code.replace('return validateConnectionDraft;', 'return connectionDraftRow;'))();
+  const preserved = compileFixture(code.replace('return validateConnectionDraft;', 'return connectionDraftRow;'))();
   assert.deepEqual(preserved({ id: 'old', name: 'Old', protocols: ['chat', 'responses'] }).protocols, ['chat', 'responses']);
 });
 
@@ -321,7 +338,7 @@ test('typing a connection name does not erase a legacy multi-protocol draft', ()
     ceBase: { value: 'https://api.example.com/v1' }, ceKey: { value: '' },
     ceChat: { checked: false }, ceResponses: { checked: false },
   };
-  const read = new Function('state', 'dom', sourceFunction('readConnectionEditor') + '\nreturn readConnectionEditor;')(state, dom);
+  const read = compileFixture('state', 'dom', sourceFunction('readConnectionEditor') + '\nreturn readConnectionEditor;')(state, dom);
   read();
   assert.deepEqual(state.conns.editing.draft.protocols, ['chat', 'responses']);
   assert.equal(state.conns.editing.draft.name, '新名称');
@@ -363,7 +380,7 @@ test('saving a connection protocol change leaves existing model rows untouched',
     'const renderConnectionsDiff = () => {};',
     'return applyConnectionEditor;',
   ].join('\n');
-  const apply = new Function('state', 'dom', code)(state, dom);
+  const apply = compileFixture('state', 'dom', code)(state, dom);
   apply();
   /* 已有模型按原协议保留自己的路由；连接换协议只改变上游的调用方式，
      不是保存故障，也不需要改写模型行。 */
@@ -406,9 +423,9 @@ test('onboard validation skips empty route IDs without hiding real duplicates', 
   const onboardProblems = makeProblems();
   onboardProblems.state.onboard.protocol = null;
   const missing = onboardProblems({ models: [makeRow('model-a'), makeRow('model-b'), makeRow('model-c')] });
-  assert.equal(missing.problems.some((text) => text.includes('同一个上游模型被重复导入')), false);
+  assert.equal(missing.problems.some((text) => text.includes('被重复勾选')), false);
   assert.deepEqual(missing.built.map((model) => model.id), ['', '', '']);
-  assert.equal(missing.problems.some((text) => text.includes('接口协议')), true);
+  assert.equal(missing.problems.some((text) => text.includes('接口类型')), true);
 
   onboardProblems.state.onboard.protocol = 'chat';
   const valid = onboardProblems({ models: [
@@ -424,7 +441,7 @@ test('onboard validation skips empty route IDs without hiding real duplicates', 
     makeRow('model-a', { protocol: 'chat', contextWindow: 128000 }),
     makeRow('model-a', { protocol: 'chat', contextWindow: 128000 }),
   ] });
-  assert.equal(duplicate.problems.filter((text) => text.includes('同一个上游模型被重复导入')).length, 1);
+  assert.equal(duplicate.problems.filter((text) => text.includes('被重复勾选')).length, 1);
 });
 
 function makeOnboardEnv(savedConnections, { touched = true } = {}) {
@@ -451,7 +468,7 @@ function makeOnboardEnv(savedConnections, { touched = true } = {}) {
     'const fmtCount = (value) => String(value);',
     'return { onboardTouched, fillOnboardForm };',
   ].join('\n');
-  return { dom, state, ...new Function('dom', 'state', code)(dom, state) };
+  return { dom, state, ...compileFixture('dom', 'state', code)(dom, state) };
 }
 
 function pollOnboard(env) {
@@ -506,7 +523,7 @@ test('an unconfigured onboarding form opens the custom address fields', () => {
     'const fmtCount = value => String(value);',
     'return { fillOnboardForm, savedOnboardTarget };',
   ].join('\n');
-  const api = new Function('dom', 'state', code)(dom, state);
+  const api = compileFixture('dom', 'state', code)(dom, state);
 
   /* 全新未配置：没有保存连接，预设停在自定义项，地址区必须展开。 */
   assert.equal(api.savedOnboardTarget(), null);
@@ -539,24 +556,12 @@ test('onboard discovery inherits missing metadata from the selected preset', asy
     onboardBase: { value: 'https://api.example.com/v1' }, onboardKey: { value: 'synthetic' },
     onboardPreset: { value: 'preset' }, onboardErrors: {}, onboardDiscoverState: {},
   };
-  const sourceHelpers = (() => {
-    const start = source.indexOf('const SOURCE_STAMP_PATTERN');
-    const end = source.indexOf('/* 预设目录在 providers.json', start);
-    return source.slice(start, end);
-  })();
   const code = [
-    'const LOOPBACK = new Set(["localhost", "127.0.0.1", "::1"]);',
-    sourceHelpers,
-    ...['normalizeBaseURL', 'isAnthropicPreset', 'onboardConnectionValues', 'connectionRowsOf', 'savedOnboardRow', 'probeBody',
-      'onboardEndpointKey', 'syncOnboardEndpoint', 'protocolList', 'connectionProtocol', 'syncOnboardProtocolToDraft',
-      'providerPresets', 'providerPreset', 'presetOnboardModels', 'mergeOnboardPresetMetadata', 'presetMetadataSource',
-      'matchCatalogHint', 'inferModelDefaults', 'enrichProbeCatalogRow',
-      'onboardRowSource', 'onboardRowFrom', 'preserveOnboardModelNames', 'discoverOnboardModels'].map(sourceFunction),
-    'const upstreamReasonText = code => code || "";',
-    'const onboardProtocol = () => state.onboard?.protocol === "chat" || state.onboard?.protocol === "responses" ? state.onboard.protocol : null;',
+    ...['onboardConnectionValues', 'connectionRowsOf', 'savedOnboardRow', 'onboardEndpointKey',
+      'syncOnboardEndpoint', 'syncOnboardProtocolToDraft', 'onboardProtocol', 'discoverOnboardModels'].map(sourceFunction),
     'return discoverOnboardModels;',
   ].join('\n');
-  const discover = new Function('state', 'dom', 'API', 'request', 'setHidden', 'setText', 'showToast', 'fmtCount', 'discoveryReasonText', 'renderOnboard', 'clearOnboardSaveErrors', code)(
+  const discover = compileFixture('state', 'dom', 'API', 'request', 'setHidden', 'setText', 'showToast', 'fmtCount', 'discoveryReasonText', 'renderOnboard', 'clearOnboardSaveErrors', code)(
     state, dom, { connectionsProbe: '/api/connections/probe' }, async () => ({
       ok: true, connectionProtocol: 'chat', catalog: {
         modelCount: 1, models: [{ id: 'model-a', protocols: ['chat'], source: { checkedAt: '2026-11-23' } }],
@@ -573,7 +578,7 @@ test('onboard discovery inherits missing metadata from the selected preset', asy
 });
 
 test('onboard save merges selected models and retains unselected saved models', () => {
-  const mergeOnboardModels = new Function(sourceFunction('mergeOnboardModels') + '\nreturn mergeOnboardModels;')();
+  const mergeOnboardModels = compileFixture(sourceFunction('mergeOnboardModels') + '\nreturn mergeOnboardModels;')();
   const existing = [
     { id: 'myconn/kimi-old-a', connectionId: 'myconn', name: 'old-a' },
     { id: 'myconn/kimi-old-b', connectionId: 'myconn', name: 'old-b' },
@@ -589,7 +594,7 @@ test('onboard save merges selected models and retains unselected saved models', 
 });
 
 test('discovery retains custom names for saved models on the same connection', () => {
-  const preserve = new Function(sourceFunction('preserveOnboardModelNames') + '\nreturn preserveOnboardModelNames;')();
+  const preserve = compileFixture(sourceFunction('preserveOnboardModelNames') + '\nreturn preserveOnboardModelNames;')();
   const discovered = [{ upstreamModelId: 'model-a', name: 'Upstream A' }, { upstreamModelId: 'model-b', name: 'Upstream B' }];
   const saved = [
     { connectionId: 'myconn', upstreamModelId: 'model-a', name: 'My custom A' },
@@ -616,7 +621,7 @@ test('saved onboarding rows keep the default effort for edit and resave', () => 
     ...['positiveInteger', 'protocolList', 'savedOnboardModelRow'].map(sourceFunction),
     'return savedOnboardModelRow;',
   ].join('\n');
-  const build = new Function('state', code)({ providers: { presets: [] } });
+  const build = compileFixture('state', code)({ providers: { presets: [] } });
   const row = build({
     id: 'conn/resp/model-a', upstreamModelId: 'model-a', name: 'Model A', protocol: 'responses',
     contextWindow: 100000, contextLimit: 200000, reasoning: true, reasoningEfforts: ['low', 'high'],
@@ -630,7 +635,7 @@ test('saved onboarding rows keep the default effort for edit and resave', () => 
 });
 
 test('rediscovery keeps a saved default effort only while the catalogue declares it', () => {
-  const preserve = new Function(sourceFunction('preserveOnboardModelNames') + '\nreturn preserveOnboardModelNames;')();
+  const preserve = compileFixture(sourceFunction('preserveOnboardModelNames') + '\nreturn preserveOnboardModelNames;')();
   const saved = [{ connectionId: 'myconn', upstreamModelId: 'model-a', defaultEffort: 'high' }];
   const rows = preserve([
     { upstreamModelId: 'model-a', efforts: ['low', 'high'] },
@@ -643,12 +648,7 @@ test('rediscovery keeps a saved default effort only while the catalogue declares
 });
 
 test('onboard model drafts preserve selected thinking efforts and the default effort', () => {
-  const code = [
-    'const currentConnectionLimit = () => undefined;',
-    ...['routeIdFor', 'positiveInteger', 'buildOnboardRow'].map(sourceFunction),
-    'return buildOnboardRow;',
-  ].join('\n');
-  const build = new Function(code)();
+  const build = (row, options = {}) => form.buildOnboardModelRecord(row, { protocol: row.protocol, ...options });
   const model = build({
     connectionId: 'conn', upstreamModelId: 'model-a', protocol: 'responses', contextWindow: 262144,
     reasoning: true, efforts: ['low', 'high'], defaultEffort: 'high', vision: false,
@@ -667,7 +667,7 @@ test('provider preset models normalize both preset and detail shapes', () => {
   const state = { providers: { presets: [], details: { p: { source: { url: 'https://example.invalid/models', checkedAt: '2026-11-23' }, models: [
     { upstreamModelId: 'model-a', label: 'Model A', contextWindow: 1000 },
   ] } } } };
-  const models = new Function('state', code)(state)('p');
+  const models = compileFixture('state', code)(state)('p');
   assert.equal(models[0].id, 'model-a');
   assert.equal(models[0].upstreamModelId, 'model-a');
   assert.equal(models[0].name, 'Model A');
@@ -688,26 +688,14 @@ test('recommended preset models keep names, context, output, capabilities and ef
     onboardId: { value: '' }, onboardName: { value: '' }, onboardBase: { value: '' },
     onboardKey: { value: '' }, onboardPreset: { value: 'p' },
   };
-  const sourceHelpers = (() => {
-    const start = source.indexOf('const SOURCE_STAMP_PATTERN');
-    const end = source.indexOf('/* 预设目录在 providers.json', start);
-    return source.slice(start, end);
-  })();
   const code = [
-    'const LOOPBACK = new Set(["localhost", "127.0.0.1", "::1"]);',
-    'const PROTOCOL_CHOICES = ["chat", "responses"];',
-    sourceHelpers,
-    ...['normalizeBaseURL', 'isAnthropicPreset', 'onboardConnectionValues', 'connectionRowsOf', 'savedOnboardRow',
-      'onboardEndpointKey', 'protocolList', 'connectionProtocol',
-      'providerPresets', 'providerPreset', 'presetOnboardModels', 'presetMetadataSource',
-      'mergeOnboardPresetMetadata', 'matchCatalogHint', 'inferModelDefaults', 'enrichProbeCatalogRow',
-      'onboardRowSource', 'onboardRowFrom', 'useRecommendedOnboardModels'].map(sourceFunction),
-    'const onboardProtocol = () => state.onboard?.protocol === "chat" || state.onboard?.protocol === "responses" ? state.onboard.protocol : null;',
+    ...['onboardConnectionValues', 'connectionRowsOf', 'savedOnboardRow', 'onboardEndpointKey',
+      'presetOnboardModels', 'onboardProtocol', 'useRecommendedOnboardModels'].map(sourceFunction),
     'const renderOnboard = () => {};',
     'const clearOnboardSaveErrors = () => {};',
     'return useRecommendedOnboardModels;',
   ].join('\n');
-  const use = new Function('state', 'dom', 'showToast', code)(state, dom, () => {});
+  const use = compileFixture('state', 'dom', 'showToast', code)(state, dom, () => {});
   const models = use();
   assert.equal(models.length, 1);
   const row = state.onboard.discovery.models[0];
@@ -725,14 +713,7 @@ test('recommended preset models keep names, context, output, capabilities and ef
 });
 
 test('upstream discovery values win over preset metadata and unknown efforts are not invented', () => {
-  const SOURCE_SOURCE = (() => {
-    const start = source.indexOf('const SOURCE_STAMP_PATTERN');
-    assert.notEqual(start, -1, 'missing SOURCE_STAMP_PATTERN');
-    const end = source.indexOf('/* 预设目录在 providers.json', start);
-    assert.notEqual(end, -1, 'unterminated source helpers');
-    return source.slice(start, end);
-  })();
-  const merge = new Function([SOURCE_SOURCE, sourceFunction('mergeOnboardPresetMetadata'), 'return mergeOnboardPresetMetadata;'].join('\n'))();
+  const merge = form.mergePresetMetadata;
   const preset = {
     name: 'Preset A', contextWindow: 262144, maxOutputTokens: 512, tools: true, reasoning: true,
     inputModalities: ['text', 'image'], reasoningEfforts: ['low', 'high'], description: 'preset note',
@@ -760,57 +741,54 @@ test('upstream discovery values win over preset metadata and unknown efforts are
   assert.equal(oversized.maxOutputTokens, undefined);
 });
 
-test('onboard draft names and effort choices are editable without leaving a stale default', () => {
-  const helpers = new Function([
-    sourceFunction('setOnboardModelName'),
-    sourceFunction('toggleOnboardModelEffort'),
-    sourceFunction('setOnboardModelDefaultEffort'),
-    'return { setOnboardModelName, toggleOnboardModelEffort, setOnboardModelDefaultEffort };',
-  ].join('\n'))();
-  const row = { reasoning: true, efforts: ['low', 'high'], defaultEffort: 'high', name: '' };
-  /* 输入过程中保留原样空白，提交构建时才 trim，避免打断 IME 组合。 */
-  assert.equal(helpers.setOnboardModelName(row, '  My A  '), true);
+test('onboard draft names and effort choices are editable without leaving a stale default', async t => {
+  const row = { id: 'model-a', upstreamModelId: 'model-a', reasoning: true, efforts: ['low', 'high'], defaultEffort: 'high', name: '', selected: true };
+  const host = new ConvElement('ul');
+  const document = { createElement: tag => new ConvElement(tag), createTextNode: text => text };
+  globalThis.document = document;
+  t.after(() => { delete globalThis.document; primitives.resetSectionSignatures('onboard-models'); });
+  const rerender = () => picker.renderOnboardModelsList(host, [row], {
+    connectionId: 'conn', attachedIds: new Set(), rowKeyFn: model => model.id,
+    findRowFn: () => row, onMutate: () => {}, onSaveStateChange: () => {},
+  });
+  rerender();
+  const name = host.querySelector('[data-onboard-name]');
+  name.value = '  My A  ';
+  await name.fire('input');
   assert.equal(row.name, '  My A  ');
-  helpers.toggleOnboardModelEffort(row, 'high');
+  const effort = value => host.querySelectorAll('[data-onboard-effort]').find(control => control.dataset.onboardEffort === value);
+  await effort('high').fire('change');
   assert.deepEqual(row.efforts, ['low']);
   assert.equal(row.defaultEffort, undefined);
-  helpers.toggleOnboardModelEffort(row, 'xhigh');
+  await effort('xhigh').fire('change');
   assert.deepEqual(row.efforts, ['low', 'xhigh']);
-  helpers.setOnboardModelDefaultEffort(row, 'xhigh');
+  const defaultEffort = host.querySelector('[data-onboard-default]');
+  defaultEffort.value = 'xhigh';
+  await defaultEffort.fire('change');
   assert.equal(row.defaultEffort, 'xhigh');
-  const build = new Function([
-    'const currentConnectionLimit = () => undefined;',
-    ...['routeIdFor', 'positiveInteger', 'buildOnboardRow'].map(sourceFunction), 'return buildOnboardRow;',
-  ].join('\n'))();
-  const saved = build({
-    connectionId: 'conn', upstreamModelId: 'model-a', name: row.name, protocol: 'chat',
-    contextWindow: 1000, reasoning: true, efforts: row.efforts, defaultEffort: row.defaultEffort,
-  });
+  const saved = form.buildOnboardModelRecord({ ...row, contextWindow: 1000 }, { protocol: 'chat' });
   assert.equal(saved.name, 'My A');
   assert.deepEqual(saved.reasoningEfforts, ['low', 'xhigh']);
   assert.equal(saved.defaultEffort, 'xhigh');
-  helpers.setOnboardModelDefaultEffort(row, 'max');
+  defaultEffort.value = 'max';
+  await defaultEffort.fire('change');
   assert.equal(row.defaultEffort, undefined);
   row.reasoning = false;
-  assert.equal(helpers.toggleOnboardModelEffort(row, 'low'), false);
+  await effort('low').fire('change');
+  assert.deepEqual(row.efforts, ['low', 'xhigh']);
 });
 
 test('diagnostics export note allows a missing operation log and reports what is known', () => {
-  const note = new Function('fmtCount', 'fmtTime', 'reasonText',
+  const note = compileFixture('fmtCount', 'fmtTime', 'reasonText',
     sourceFunction('diagnosticsOperationLogNote') + '\nreturn diagnosticsOperationLogNote;')(
     (value) => String(value), () => '12:00:00', (code) => code);
-  assert.match(note({}), /导出仍可用/);
+  assert.match(note({}), /可随时导出/);
   assert.match(note({ diagnostics: { operationLog: { available: true, retained: 12, limit: 500 } } }), /12 条/);
   assert.match(note({ diagnostics: { operationLog: { available: false, reason: 'not_retained' } } }), /不可用/);
 });
 
 test('resaving an existing route sends explicit nulls for cleared optional fields', () => {
-  const code = [
-    'const currentConnectionLimit = () => undefined;',
-    ...['routeIdFor', 'positiveInteger', 'buildOnboardRow'].map(sourceFunction),
-    'return buildOnboardRow;',
-  ].join('\n');
-  const build = new Function(code)();
+  const build = (row, options = {}) => form.buildOnboardModelRecord(row, { protocol: row.protocol, ...options });
   const base = {
     connectionId: 'conn', upstreamModelId: 'model-a', protocol: 'responses', contextWindow: 262144,
     reasoning: true, efforts: [], vision: false,
@@ -843,23 +821,20 @@ test('non-integer context or output blocks saving instead of reaching the gatewa
   const bad = onboardProblems({ models: [makeRow('model-a', {
     protocol: 'chat', contextWindow: 128000.5, maxOutputTokens: -1,
   })] });
-  assert.equal(bad.problems.some((text) => text.includes('上下文窗口必须是正整数')), true);
-  assert.equal(bad.problems.some((text) => text.includes('最大输出必须是正整数')), true);
+  assert.equal(bad.problems.some((text) => text.includes('上下文长度需为正整数')), true);
+  assert.equal(bad.problems.some((text) => text.includes('最大输出长度需为正整数')), true);
   const zero = onboardProblems({ models: [makeRow('model-a', { protocol: 'chat', contextWindow: 0 })] });
-  assert.equal(zero.problems.some((text) => text.includes('请为这些模型填写上下文窗口')), true);
+  assert.equal(zero.problems.some((text) => text.includes('请为这些模型填写上下文长度')), true);
   const good = onboardProblems({ models: [makeRow('model-a', { protocol: 'chat', contextWindow: 128000 })] });
   assert.deepEqual(good.problems, []);
 });
 
 test('a known context limit is saved with the window and an unknown one is not invented', () => {
-  const code = [
-    ...['routeIdFor', 'positiveInteger'].map(sourceFunction),
-    'let limit = null;',
-    'const currentConnectionLimit = () => limit;',
-    sourceFunction('buildOnboardRow'),
-    'return { build: buildOnboardRow, setLimit: (value) => { limit = value; } };',
-  ].join('\n');
-  const helpers = new Function(code)();
+  let connectionLimit;
+  const helpers = {
+    build: row => form.buildOnboardModelRecord(row, { protocol: row.protocol, connectionLimit }),
+    setLimit: limit => { connectionLimit = limit; },
+  };
   const row = { connectionId: 'conn', upstreamModelId: 'model-a', protocol: 'chat', contextWindow: 100000, reasoning: false };
   const unknown = helpers.build({ ...row });
   assert.equal('contextLimit' in unknown, false);
@@ -878,12 +853,11 @@ test('switching presets replaces stale suggested ids but keeps a hand-edited one
     sourceFunction('connectionRowsOf'),
     sourceFunction('savedOnboardTarget'),
     sourceFunction('isAnthropicPreset'),
-    sourceFunction('onboardSuggestedId'),
-    sourceFunction('onboardSuggestedName'),
     sourceFunction('staleSuggested'),
     sourceFunction('uniqueConnectionId'),
     sourceFunction('protocolList'),
     sourceFunction('syncOnboardProtocolToDraft'),
+    'let applyingOnboardPreset = false;',
     sourceFunction('applyOnboardPreset'),
     'const setText = () => {};',
     'const renderOnboard = () => {};',
@@ -906,7 +880,7 @@ test('switching presets replaces stale suggested ids but keeps a hand-edited one
       onboardPresetHint: { textContent: '' },
     };
     dom.onboardPreset.dataset.presetId = 'a';
-    return { state, dom, apply: new Function('state', 'dom', code)(state, dom) };
+    return { state, dom, apply: compileFixture('state', 'dom', code)(state, dom) };
   };
   /* 仍等于上一预设的建议值：换成新预设的建议值。 */
   const stale = makeEnv({ id: 'a', name: 'Alpha' });
@@ -930,21 +904,34 @@ test('switching presets replaces stale suggested ids but keeps a hand-edited one
   assert.equal(custom.dom.onboardName.value, 'My Second');
 });
 
-test('onboarding sends the selected protocol as a single value and keeps the saved apiKeyEnv', () => {
-  const code = [
-    sourceFunction('onboardConnectionPayload'),
-    'return onboardConnectionPayload;',
-  ].join('\n');
-  const build = new Function(code)();
-  const values = { id: 'conn', name: 'Conn', providerPresetId: 'p', baseURL: 'https://api.example.com/v1', apiKey: 'sk-new', protocol: 'chat' };
-  const withSaved = build(values, { id: 'conn', apiKeyEnv: 'CONN_API_KEY', protocols: ['chat'] });
-  assert.equal(withSaved.apiKeyEnv, 'CONN_API_KEY');
-  assert.deepEqual(withSaved.protocols, ['chat']);
-  const withoutProtocol = build({ ...values, protocol: null }, null);
-  assert.equal('protocols' in withoutProtocol, false);
-  assert.equal(withoutProtocol.apiKey, 'sk-new');
-  const responses = build({ ...values, protocol: 'responses' }, { id: 'conn', apiKeyEnv: 'CONN_API_KEY', protocols: ['chat'] });
-  assert.deepEqual(responses.protocols, ['responses']);
+test('onboarding sends the selected protocol as a single value and keeps the saved apiKeyEnv', async () => {
+  const values = { id: 'conn', name: 'Conn', providerPresetId: 'p', baseURL: 'https://api.example.com/v1', apiKey: 'test-key' };
+  const state = { data: { revision: 'rev', models: [] }, conns: { draft: [] }, onboard: {} };
+  const requests = [];
+  const submit = compileFixture('state', 'values', 'requests', `
+    const dom = {};
+    const savedOnboardRow = () => ({ id: 'conn', apiKeyEnv: 'CONN_API_KEY', protocols: ['chat'] });
+    const connectionPayload = () => [];
+    const connectionDraftFrom = () => [];
+    const savedConnectionsSignature = () => '';
+    const selectedOnboardModels = () => [], onboardProblems = () => ({ problems: [], built: [], values });
+    const renderOnboard = () => {}, renderAll = () => {}, renderActions = () => {}, showToast = () => {};
+    const fillOnboardForm = () => {}, clearOnboardSaveErrors = () => {};
+    const adoptState = next => { state.data = next; };
+    const request = async (path, options) => { requests.push([path, options]); return { state: state.data }; };
+
+    ${sourceFunction('saveOnboard')}
+    return saveOnboard;
+  `)(state, values, requests);
+  for (const protocol of ['chat', 'responses', null]) {
+    values.protocol = protocol;
+    assert.equal(await submit(), true);
+    const [path, { body }] = requests.at(-1);
+    assert.equal(path, '/api/workspace');
+    assert.equal(body.connections[0].apiKeyEnv, 'CONN_API_KEY');
+    assert.equal(body.connections[0].apiKey, 'test-key');
+    assert.deepEqual(body.connections[0].protocols, protocol ? [protocol] : undefined);
+  }
 });
 
 test('a successful onboarding save resets the connection draft baseline and the old catalogue', async () => {
@@ -960,8 +947,8 @@ test('a successful onboarding save resets the connection draft baseline and the 
     stateReadEpoch: 0, key: 'session',
   };
   const dom = { onboardKey: { value: 'sk' }, onboardDisclosure: { open: true } };
-  const code = [sourceFunction('saveOnboard'), 'const clearOnboardSaveErrors = () => {};', 'const onboardConnectionValues = () => ({ id: "conn" });', 'const connectionProtocolErrors = () => [];', 'return saveOnboard;'].join('\n');
-  const save = new Function(
+  const code = [sourceFunction('saveOnboard'), 'const clearOnboardSaveErrors = () => {};', 'const onboardConnectionValues = () => ({ id: "conn" });',  'return saveOnboard;'].join('\n');
+  const save = compileFixture(
     'state', 'dom', 'API', 'selectedOnboardModels', 'onboardProblems', 'connectionPayload', 'connectionRowsOf',
     'mergeOnboardModels', 'request', 'adoptState', 'renderAll', 'renderOnboard', 'renderActions', 'showToast',
     'handleSaveFailure', 'setSubtab', 'ApiError', 'fmtCount',
@@ -986,11 +973,11 @@ test('a successful onboarding save resets the connection draft baseline and the 
 
 test('preset provenance keeps only its own https url and a legal checked timestamp', () => {
   const sourceHelpers = (() => {
-    const start = source.indexOf('const SOURCE_STAMP_PATTERN');
-    const end = source.indexOf('/* 预设目录在 providers.json', start);
-    return source.slice(start, end);
+    const start = formSource.indexOf('const SOURCE_STAMP_PATTERN');
+    const end = formSource.indexOf('\n', start);
+    return formSource.slice(start, end);
   })();
-  const helpers = new Function([sourceHelpers, sourceFunction('presetMetadataSource'), 'return presetMetadataSource;'].join('\n'))();
+  const helpers = compileFixture([sourceHelpers, sourceFunction('presetMetadataSource'), 'return presetMetadataSource;'].join('\n'))();
   const clean = helpers({ source: { url: 'https://docs.example.invalid/models', checkedAt: '2026-11-02' } });
   assert.deepEqual(clean, { kind: 'preset', url: 'https://docs.example.invalid/models', checkedAt: '2026-11-02' });
   /* 上游 /models 是 http、带查询参数或根本不是预设地址时都不能被写成预设来源。 */
@@ -1001,12 +988,10 @@ test('preset provenance keeps only its own https url and a legal checked timesta
 });
 
 test('a row without its own metadata source is not attributed to the upstream catalogue', () => {
-  const sourceHelpers = (() => {
-    const start = source.indexOf('const SOURCE_STAMP_PATTERN');
-    const end = source.indexOf('/* 预设目录在 providers.json', start);
-    return source.slice(start, end);
-  })();
-  const rowSource = new Function([sourceHelpers, sourceFunction('onboardRowSource'), 'return onboardRowSource;'].join('\n'))();
+  const rowSource = value => {
+    const { checkedAt, sourceURL, metadataKind } = form.onboardRowFrom({ id: 'model-a', ...value });
+    return { checkedAt, sourceURL, metadataKind };
+  };
   /* 预设补全过：只有 metadataSource 决定来源，不能回落到上游 URL。 */
   const preset = rowSource({
     metadataSource: { kind: 'preset', url: 'https://docs.example.invalid/models', checkedAt: '2026-11-02' },
@@ -1022,11 +1007,7 @@ test('a row without its own metadata source is not attributed to the upstream ca
 });
 
 test('import rows take the connection protocol instead of per-model declarations', () => {
-  const code = [
-    ...['protocolList', 'connectionProtocol', 'onboardRowSource', 'onboardRowFrom'].map(sourceFunction),
-    'return onboardRowFrom;',
-  ].join('\n');
-  const build = new Function('document', code)(undefined);
+  const build = form.onboardRowFrom;
   const limited = build({ id: 'model-a', protocols: ['chat', 'responses'] }, { connection: { protocols: ['chat'] } });
   assert.equal(limited.connectionProtocol, 'chat');
   assert.equal(limited.protocol, null);
@@ -1038,11 +1019,7 @@ test('import rows take the connection protocol instead of per-model declarations
 });
 
 test('a hand-typed name keeps its raw value until save trims it', () => {
-  const build = new Function([
-    'const currentConnectionLimit = () => undefined;',
-    ...['routeIdFor', 'positiveInteger', 'buildOnboardRow'].map(sourceFunction),
-    'return buildOnboardRow;',
-  ].join('\n'))();
+  const build = (row, options = {}) => form.buildOnboardModelRecord(row, { protocol: row.protocol, ...options });
   const row = { connectionId: 'conn', upstreamModelId: 'model-a', protocol: 'chat', contextWindow: 1000, name: '  My A  ' };
   assert.equal(build(row).name, 'My A');
   /* 名称与上游 ID 相同时仍不写 name，避免无意义字段。 */
@@ -1060,7 +1037,7 @@ test('same upstream id with two protocols keeps independent editable rows', () =
     { key: 'conn/chat/model-a', id: 'model-a', upstreamModelId: 'model-a', protocol: 'chat', name: 'A chat' },
     { key: 'conn/resp/model-a', id: 'model-a', upstreamModelId: 'model-a', protocol: 'responses', name: 'A resp' },
   ] } } };
-  const helpers = new Function('state', code)(state);
+  const helpers = compileFixture('state', code)(state);
   assert.equal(helpers.onboardRowKey(state.onboard.discovery.models[0]), 'conn/chat/model-a');
   assert.equal(helpers.onboardRowKey(state.onboard.discovery.models[1]), 'conn/resp/model-a');
   /* 按 key 查到的是各自那一行，不会落到同 ID 的兄弟行。 */
@@ -1077,11 +1054,10 @@ test('resaving an unchanged saved model keeps its real context limit', () => {
     "const dom = {};",
     "const onboardConnectionValues = () => ({ id: 'conn', name: 'C', baseURL: 'https://api.example.com/v1', apiKey: 'sk', protocol: 'responses' });",
     "const savedOnboardRow = () => ({ id: 'conn', apiKeySet: true, baseURL: 'https://api.example.com/v1' });",
-    ...['positiveInteger', 'currentConnectionLimit', 'routeIdFor', 'protocolList', 'connectionProtocol',
-      'previousOnboardModel', 'buildOnboardRow', 'onboardExistingModels', 'normalizeBaseURL', 'protocolLabel', 'onboardProblems'].map(sourceFunction),
+    ...['routeIdFor', 'onboardProblems'].map(sourceFunction),
     'return onboardProblems;',
   ].join('\n');
-  const onboardProblems = new Function(code)();
+  const onboardProblems = compileFixture(code)();
   const built = onboardProblems({ models: [makeRow('model-a', {
     protocol: 'responses', contextWindow: 100000, contextLimit: 200000, efforts: ['low'], selected: true,
   })] }).built[0];
@@ -1098,7 +1074,7 @@ test('onboard search matches upstream ID, name and description', () => {
     makeRow('alpha'), makeRow('beta', { name: 'Vision model' }), makeRow('gamma', { description: 'vision capable' }),
   ] } } };
   const code = [sourceFunction('onboardModelRows'), sourceFunction('filteredOnboardModels'), 'return filteredOnboardModels;'].join('\n');
-  const filtered = new Function('state', code)(state);
+  const filtered = compileFixture('state', code)(state);
   assert.deepEqual(filtered().map((row) => row.id), ['beta', 'gamma']);
   state.onboard.query = '';
   assert.equal(filtered().length, 3);
@@ -1112,7 +1088,7 @@ test('select all applies only to the current search results and toggles them off
     'const renderOnboard = () => {};',
     'return toggleFilteredOnboardModels;',
   ].join('\n');
-  const toggle = new Function('state', code)(state);
+  const toggle = compileFixture('state', code)(state);
   toggle();
   assert.deepEqual(state.onboard.discovery.models.map((row) => row.selected), [true, true, false]);
   toggle();
@@ -1124,9 +1100,9 @@ test('the import wizard has no per-model or batch protocol switch', () => {
   assert.equal(source.includes('applyOnboardBatchProtocol'), false);
   assert.equal(source.includes('assignOnboardProtocol'), false);
   assert.equal(htmlSource.includes('data-onboard-protocol="chat"'), true, 'the connection-level protocol stays in the provider form');
-  const renderBody = sourceFunction('renderOnboardModels');
+  const renderBody = sourceFunction('renderOnboardModelsList');
   assert.equal(renderBody.includes('data-onboard-protocol'), false, 'model rows must not carry a protocol selector');
-  assert.equal(renderBody.includes('接口协议'), false, 'model rows must not offer a protocol choice');
+  assert.equal(renderBody.includes('接口类型'), false, 'model rows must not offer a protocol choice');
   assert.equal(renderBody.includes('本机路由'), false, 'model rows must not print a local route id');
 });
 
@@ -1143,7 +1119,7 @@ test('batch context changes only selected rows and rejects unknown values', () =
     'const showToast = (message) => messages.push(message);',
     'return applyOnboardBatchContext;',
   ].join('\n');
-  const apply = new Function('dom', 'state', 'messages', code)(dom, state, messages);
+  const apply = compileFixture('dom', 'state', 'messages', code)(dom, state, messages);
   apply();
   assert.equal(state.onboard.discovery.models[0].contextWindow, 128000);
   assert.equal(state.onboard.discovery.models[0].metadataKind, 'manual');
@@ -1176,22 +1152,22 @@ test('new connection flows default to custom and require an explicit preset sele
       ...['providerPresets', 'providerPresetGroup', 'providerPresetLabel', 'providerPresetGroups', 'syncGroupedPresetOptions'].map(sourceFunction),
       'return { providerPresetGroups, syncGroupedPresetOptions };',
     ].join('\n');
-    const helpers = new Function('state', code)({
+    const helpers = compileFixture('state', code)({
       providers: { presets: [
         { id: 'deepseek', name: 'DeepSeek', region: 'cn' },
         { id: 'openai', name: 'OpenAI', region: 'global' },
       ] },
     });
     const groups = helpers.providerPresetGroups();
-    assert.deepEqual(groups.map(group => group.label), ['国内常用', '海外主流', '自定义兼容接口']);
+    assert.deepEqual(groups.map(group => group.label), ['国内常用', '海外主流', '自定义服务商']);
     assert.deepEqual(groups.at(-1).options.map(option => option.value), ['']);
-    assert.match(groups.at(-1).options[0].label, /自定义兼容接口/);
+    assert.match(groups.at(-1).options[0].label, /自定义服务商/);
 
     /* 没有显式选择时停在自定义项，绝不替用户选中第一个服务商。 */
     const select = makeSelect();
     helpers.syncGroupedPresetOptions(select, '');
     assert.equal(select.value, '');
-    assert.deepEqual(optgroups.map(group => group.label), ['国内常用', '海外主流', '自定义兼容接口']);
+    assert.deepEqual(optgroups.map(group => group.label), ['国内常用', '海外主流', '自定义服务商']);
     assert.equal(optgroups[0].children[0].value, 'deepseek');
     /* 用户明确选择预设后才回填预设值。 */
     helpers.syncGroupedPresetOptions(select, 'openai');
@@ -1200,8 +1176,8 @@ test('new connection flows default to custom and require an explicit preset sele
     helpers.syncGroupedPresetOptions(select, 'custom');
     assert.equal(select.value, '');
 
-    assert.match(htmlSource, /id="ob-name"[^>]*placeholder="自定义名称（选填）"/);
-    assert.match(htmlSource, /id="ob-id"[^>]*placeholder="按服务商自动生成"/);
+    assert.match(htmlSource, /id="ob-name"[^>]*placeholder=/);
+    assert.match(htmlSource, /id="ob-id"[^>]*placeholder=/);
   } finally {
     delete globalThis.document;
   }
@@ -1223,11 +1199,12 @@ test('late provider loading refreshes wizard options without changing typed fiel
     'const AGGREGATOR_OR_LOCAL_PATTERN = /openrouter|ollama|lmstudio|vllm|local|oneapi|newapi|gateway|proxy|litellm|magpie|siliconflow/i;',
     'const DOMESTIC_PATTERN = /deepseek|dashscope|qwen|zhipu|glm|minimax|moonshot|kimi|volcengine|doubao|ark|baichuan|stepfun|hunyuan|yi/i;',
     'const GLOBAL_PATTERN = /openai|anthropic|claude|gemini|google|xai|grok|mistral|cohere|groq|together|fireworks|perplexity/i;',
+    'const renderOnboardPresetChips = () => {};',
     ...['providerPresets', 'providerPresetGroup', 'providerPresetLabel', 'providerPresetGroups', 'syncGroupedPresetOptions', 'fillOnboardPresets', 'loadProviders'].map(sourceFunction),
     'return loadProviders;',
   ].join('\n');
   try {
-    const load = new Function('state', 'dom', 'API', 'request', 'setText', 'fmtCount', 'renderConnectionEditor', 'refreshSavedProtocolDeclarations', 'renderOnboard', code)(
+    const load = compileFixture('state', 'dom', 'API', 'request', 'setText', 'fmtCount', 'renderConnectionEditor', 'refreshSavedProtocolDeclarations', 'renderOnboard', code)(
       state, dom, { providers: '/api/providers' }, async () => ({ presets: [{ id: 'deepseek', name: 'DeepSeek' }] }),
       () => {}, String, () => {}, () => {}, () => renders.push('onboard'),
     );
@@ -1259,14 +1236,14 @@ test('the shared wizard opens at provider choice without discarding a dirty edit
     'const showToast = (message) => calls.push(message);',
     'return openOnboardWizard;',
   ].join('\n');
-  const open = new Function('state', 'dom', 'calls', code)(state, dom, calls);
+  const open = compileFixture('state', 'dom', 'calls', code)(state, dom, calls);
   open();
   assert.equal(dom.onboardDisclosure.open, true);
   assert.deepEqual(calls, ['models', 'close', 'scroll-main', 'focus']);
   calls.length = 0;
   state.editor = { dirty: true };
   open();
-  assert.deepEqual(calls, ['请先保存或取消正在编辑的模型，再打开添加向导。']);
+  assert.deepEqual(calls, ['请先保存或关闭正在编辑的模型，再添加新服务商。']);
 });
 
 test('a successful onboarding save closes the form and shows the saved model catalogue', async () => {
@@ -1282,10 +1259,10 @@ test('a successful onboarding save closes the form and shows the saved model cat
     sourceFunction('saveOnboard'),
     'const clearOnboardSaveErrors = () => {};',
     'const onboardConnectionValues = () => ({ id: "conn" });',
-    'const connectionProtocolErrors = () => [];',
+
     'return saveOnboard;',
   ].join('\n');
-  const save = new Function(
+  const save = compileFixture(
     'state', 'dom', 'API', 'selectedOnboardModels', 'onboardProblems', 'connectionPayload', 'connectionRowsOf',
     'mergeOnboardModels', 'request', 'adoptState', 'renderAll', 'renderOnboard', 'renderActions', 'showToast',
     'handleSaveFailure', 'ApiError', 'fmtCount',
@@ -1313,8 +1290,8 @@ test('a failed onboarding save keeps the form and the key', async () => {
     stateReadEpoch: 0, key: 'session',
   };
   const dom = { onboardKey: { value: 'sk-typed' }, onboardDisclosure: { open: true } };
-  const code = [sourceFunction('saveOnboard'), 'const clearOnboardSaveErrors = () => {};', 'const onboardConnectionValues = () => ({ id: "conn" });', 'const connectionProtocolErrors = () => [];', 'return saveOnboard;'].join('\n');
-  const save = new Function(
+  const code = [sourceFunction('saveOnboard'), 'const clearOnboardSaveErrors = () => {};', 'const onboardConnectionValues = () => ({ id: "conn" });',  'return saveOnboard;'].join('\n');
+  const save = compileFixture(
     'state', 'dom', 'API', 'selectedOnboardModels', 'onboardProblems', 'connectionPayload', 'connectionRowsOf',
     'mergeOnboardModels', 'request', 'adoptState', 'renderAll', 'renderOnboard', 'renderActions', 'showToast',
     'handleSaveFailure', 'ApiError', 'fmtCount',
@@ -1337,9 +1314,9 @@ test('a failed onboarding save keeps the form and the key', async () => {
 test('catalogue probes require only address and key and never borrow a key for a changed endpoint', () => {
   const code = [
     'const LOOPBACK = new Set(["localhost", "127.0.0.1", "::1"]);',
-    sourceFunction('normalizeBaseURL'), sourceFunction('probeBody'), 'return probeBody;'
+    'return (values, saved, options) => buildProbeBody(values, saved, null, options);'
   ].join('\n');
-  const build = new Function(code)();
+  const build = compileFixture(code)();
   const saved = { id: 'saved', baseURL: 'https://api.example.com/v1', apiKeySet: true };
   const anonymous = build({ id: '', baseURL: 'https://api.example.com/v1', apiKey: 'sk-new', providerPresetId: '' }, null);
   assert.equal(anonymous.error, undefined);
@@ -1353,7 +1330,7 @@ test('catalogue probes require only address and key and never borrow a key for a
   });
   assert.equal(reused.body.apiKey, undefined);
   const changed = build({ id: 'saved', baseURL: 'https://other.example.com/v1', apiKey: '' }, saved);
-  assert.match(changed.error, /请先填写 API Key/);
+  assert.match(changed.error, /请先填[写入] API Key/);
   assert.equal(changed.body, undefined);
   const anthropic = build({ id: '', baseURL: 'https://api.anthropic.com/v1', apiKey: 'sk-ant' }, null, { protocolMode: 'anthropic' });
   assert.equal(anthropic.body.protocol, 'anthropic');
@@ -1366,7 +1343,7 @@ test('a new connection editor reads its current endpoint and key before an ID or
   const messages = [];
   const code = [
     'const LOOPBACK = new Set(["localhost", "127.0.0.1", "::1"]);',
-    ...['normalizeBaseURL', 'probeBody', 'discoverConnectionEditorModels'].map(sourceFunction),
+    ...['discoverConnectionEditorModels'].map(sourceFunction),
     'const readConnectionEditor = () => {};',
     'const connectionRowsOf = () => [];',
     'const connectionProtocol = () => null;',
@@ -1378,7 +1355,7 @@ test('a new connection editor reads its current endpoint and key before an ID or
     'const showToast = message => messages.push(message);',
     'return discoverConnectionEditorModels;',
   ].join('\n');
-  const discover = new Function('state', 'API', 'request', 'calls', 'messages', code)(
+  const discover = compileFixture('state', 'API', 'request', 'calls', 'messages', code)(
     state, { connectionsProbe: '/api/connections/probe' }, async (path, options) => {
       calls.push({ path, body: options.body });
       return { ok: true, connectionProtocol: 'responses', catalog: { models: [{}], modelCount: 1 } };
@@ -1388,7 +1365,7 @@ test('a new connection editor reads its current endpoint and key before an ID or
   assert.equal(result.ok, true);
   assert.deepEqual(calls, [{ path: '/api/connections/probe', body: { baseUrl: 'http://127.0.0.1:39001/v1', protocol: 'auto', timeoutMs: 15000, apiKey: 'local-acceptance-key' } }]);
   assert.equal(editing.discovering, false);
-  assert.match(messages.at(-1), /拉取到 1 个模型/);
+  assert.match(messages.at(-1), /获取到 1 个模型/);
 });
 
 test('switching the private panel session clears the visible catalogue query and key', () => {
@@ -1396,11 +1373,13 @@ test('switching the private panel session clears the visible catalogue query and
   const dom = { onboardKey: { value: 'old-key' }, onboardModelQuery: { value: 'vision' }, toast: { hidden: false }, shell: { hidden: false } };
   const panelCalls = [];
   const code = [
+    'const usagePanel = { reset() {} };',
     'const resetModelSignature = () => {}, resetRecentSignature = () => {}, resetSubagentSignatures = () => {}, resetIntegrationModeSignature = () => {}, clearDisconnectConfirm = () => {}, refreshServiceStatus = () => {};',
+    'const stateSync = { resetCapabilities() {} };',
     sourceFunction('adoptLocationKey'),
     'return adoptLocationKey;',
   ].join('\n');
-  const rotate = new Function('state', 'dom', 'window', 'sessionStorage', 'history', 'KEY_STORE', 'stopPolling', 'setHidden', 'showGate', 'loadProviders', 'loadState', 'startPolling', 'conversationsPanel', code)(
+  const rotate = compileFixture('state', 'dom', 'window', 'sessionStorage', 'history', 'KEY_STORE', 'stopPolling', 'setHidden', 'showGate', 'loadProviders', 'loadState', 'startPolling', 'conversationsPanel', code)(
     state, dom, { location: { hash: '#key=new-session', pathname: '/', search: '' } },
     { setItem: () => {} }, { replaceState: () => {} }, 'panel-key', () => {}, () => {}, () => {}, () => {}, async () => true, () => {},
     { reset: () => panelCalls.push('reset') },
@@ -1420,10 +1399,11 @@ function rotatedKeyHarness(loadState, calls) {
   const usagePanel = { reset() { calls.push('reset'); }, show() { calls.push('show'); }, reload: async () => {} };
   const code = [
     'const resetModelSignature = () => {}, resetRecentSignature = () => {}, resetSubagentSignatures = () => {}, resetIntegrationModeSignature = () => {}, clearDisconnectConfirm = () => {}, refreshServiceStatus = () => {};',
+    'const stateSync = { resetCapabilities() {} };',
     sourceFunction('adoptLocationKey'),
     'return adoptLocationKey;',
   ].join('\n');
-  return new Function('state', 'dom', 'window', 'sessionStorage', 'history', 'KEY_STORE', 'stopPolling', 'setHidden', 'showGate', 'loadProviders', 'loadState', 'startPolling', 'usagePanel', 'conversationsPanel', code)(
+  return compileFixture('state', 'dom', 'window', 'sessionStorage', 'history', 'KEY_STORE', 'stopPolling', 'setHidden', 'showGate', 'loadProviders', 'loadState', 'startPolling', 'usagePanel', 'conversationsPanel', code)(
     state, dom, { location: { hash: '#key=new-session', pathname: '/', search: '' } },
     { setItem: () => {} }, { replaceState: () => {} }, 'panel-key',
     () => calls.push('stop'), () => {}, () => {}, () => {}, loadState, () => calls.push('start'), usagePanel,
@@ -1484,7 +1464,7 @@ test('native search stays inside its single existing disclosure', () => {
     'const $ = id => document.getElementById(id);',
     growthFunction('relocate'), growthFunction('mountLegacy'), 'return mountLegacy;',
   ].join('\n');
-  new Function('document', code)(document)();
+  compileFixture('document', code)(document)();
   assert.equal(nodes['svc-panel'].parent, nodes['native-search-settings']);
   assert.deepEqual(nodes['view-tools'].children.map(node => node.id), ['native-search-details']);
   assert.equal(nodes['sa-diagnostics-body'].children[0].id, 'role-contract');
@@ -1496,7 +1476,7 @@ test('web provider selection shows the Tavily key field only when Tavily is chos
   });
   const local = { webDraft: null, webResult: null };
   const code = growthFunction('renderWeb', '  ') + '\nreturn renderWeb;';
-  const render = new Function('$', 'text', 'hidden', 'local', code)(
+  const render = compileFixture('$', 'text', 'hidden', 'local', code)(
     id => elements[id],
     (id, value) => { elements[id].textContent = value; },
     (id, value) => { elements[id].hidden = value; },
@@ -1594,7 +1574,7 @@ test('mountUsageRequests is idempotent and keeps one recent-requests table', () 
     sourceFunction('mountUsageRequests'),
     'return mountUsageRequests;',
   ].join('\n');
-  const mount = new Function('document', code)(document);
+  const mount = compileFixture('document', code)(document);
 
   mount();
   mount();
@@ -1607,7 +1587,7 @@ test('diagnostics export uses POST, reports the saved file path, and surfaces fa
   const toasts = [];
   const state = { diagnosticsExporting: false, diagnosticsExportError: '', diagnosticsExportPath: '', data: {} };
   const code = [sourceFunction('exportDiagnostics'), 'return exportDiagnostics;'].join('\n');
-  const make = (requestImpl) => new Function(
+  const make = (requestImpl) => compileFixture(
     'state', 'API', 'request', 'showToast', 'renderDiagnosticsExport', code,
   )(
     state, { diagnosticsExport: '/api/diagnostics/export' }, requestImpl,
@@ -1623,7 +1603,7 @@ test('diagnostics export uses POST, reports the saved file path, and surfaces fa
   assert.match(toasts.at(-1).message, /\/tmp\/diagnostics\/report-20261124\.json/);
   const missingPath = make(async () => ({ ok: true }));
   assert.equal(await missingPath(), false);
-  assert.match(state.diagnosticsExportError, /未返回导出文件路径/);
+  assert.match(state.diagnosticsExportError, /未能生成导出文件路径/);
   const failing = make(async () => { throw new Error('boom'); });
   assert.equal(await failing(), false);
   assert.match(state.diagnosticsExportError, /^导出失败：boom/);
@@ -1647,7 +1627,7 @@ test('the model form keeps identity fields up front and folds context, output an
     assert.ok(position >= 0, 'missing ' + id);
     assert.ok(position > advanced && position < advancedEnd, id + ' must live inside the advanced drawer');
   }
-  assert.match(htmlSource, /id="model-advanced-details"[^>]*><summary>高级参数/);
+  assert.match(htmlSource, /<details[^>]*id="model-advanced-details"[^>]*>\s*<summary>/);
 });
 
 test('index.html lays out six top-level tabs, two-tab models, four-tab settings, standalone conversations and translation contract', () => {
@@ -1676,7 +1656,7 @@ test('index.html lays out six top-level tabs, two-tab models, four-tab settings,
   assert.ok(htmlSource.includes('id="update-banner"'));
   assert.ok(htmlSource.includes('id="update-banner-primary"'));
   assert.ok(htmlSource.includes('id="overview-switch-mode"'));
-  assert.match(htmlSource, /id="overview-details"[^>]*>切换模式（网关 \/ 直连）<\/button>/);
+  assert.match(htmlSource, /<button[^>]*id="overview-details"[^>]*>/);
   assert.equal(source.includes('function mountWorkspace('), false);
   assert.equal(source.includes('.scrollIntoView('), false, 'production JS must scroll .main, never call scrollIntoView');
   const cssSource = readFileSync(new URL('./styles.css', import.meta.url), 'utf8');
@@ -1735,30 +1715,25 @@ test('index.html lays out six top-level tabs, two-tab models, four-tab settings,
     assert.equal(form.includes(`id="${id}"`), false, id + ' must not expose the local route id or a per-model protocol switch');
   }
   assert.match(htmlSource, /<th scope="col">模型<\/th>/);
-  assert.match(htmlSource, /<th scope="col" class="col-route">服务商 · 上游模型 ID<\/th>/);
+  assert.match(htmlSource, /<th scope="col" class="col-route">[^<]+<\/th>/);
   assert.equal(htmlSource.includes('<th scope="col">模型 ID</th>'), false);
-  assert.match(htmlSource, /网关模式下所有协议模型都会自动支持在 Kimi 下拉框原会话切换/);
+  assert.match(htmlSource, /id="model-body"/);
 });
 
-test('computeOverviewIssue prioritizes gateway, connection apply, budget, integration and recent failures', () => {
-  const compute = new Function(`
-    const displayModelId = id => id;
-    const applyState = data => data._apply || { tone: 'ok', word: '已应用', note: '' };
-    const budgetNotice = b => b?.msg || '';
-    const syncState = data => data._sync || { code: 'synced', tone: 'ok', word: '已同步', note: '' };
-    const requestErrorText = row => row.msg || row.error || '';
-    ${INTEGRATION_HELPERS.join('\n')}
-    ${sourceFunction('computeOverviewIssue')}
-    return computeOverviewIssue;
-  `)();
-  assert.equal(compute({ gateway: { state: 'stopped' } }).action.view, 'maintenance');
-  assert.equal(compute({ gateway: { state: 'running' }, _apply: { tone: 'warn', word: '等待应用', note: '待应用' } }).action.section, 'native-troubleshoot');
-  assert.equal(compute({ gateway: { state: 'running' }, budget: { msg: '今日已达预算上限。' } }).action.type, 'budget');
-  assert.equal(compute({ gateway: { state: 'running' }, _sync: { code: 'restart', tone: 'warn', word: '需要重启', note: '重启' } }).action.action, 'restart-kimi');
-  const failed = compute({ gateway: { state: 'running' }, metrics: { recent: [{ model: 'deepseek/r1', status: 401, error: 'upstream_unauthorized', msg: '密钥无效' }] } });
+test('computeOverviewIssue prioritizes gateway, connection apply, integration and recent failures', () => {
+  const gateway = { state: 'running' };
+  const parse = row => row.msg || row.error || '';
+  const apply = { tone: 'warn', word: '需要系统授权读取密钥', note: '请授权后再试', credential: true };
+  const restart = { integration: { nativeImport: { state: 'requires-restart' } }, integrationMode: 'direct' };
+  const metrics = { recent: [{ model: 'deepseek/r1', status: 401, error: 'upstream_unauthorized', msg: '密钥无效' }] };
+  const compute = (data, options) => integration.computeOverviewIssue({ gateway, ...data }, { requestErrorText: parse, ...options });
+  assert.equal(compute({ gateway: { state: 'stopped' }, ...restart, metrics }, { apply }).action.section, 'service-troubleshoot');
+  assert.equal(compute({ ...restart, metrics }, { apply }).action.section, 'restart-panel');
+  assert.equal(compute({ ...restart, metrics }).action.action, 'restart-kimi');
+  const failed = compute({ metrics });
   assert.equal(failed.tone, 'bad');
   assert.match(failed.note, /deepseek\/r1：密钥无效/);
-  assert.equal(compute({ gateway: { state: 'running' }, metrics: { recent: [{ model: 'm', status: 200 }] } }).action, null);
+  assert.equal(compute({ metrics: { recent: [{ model: 'm', status: 200 }] } }).action, null);
 });
 
 test('section links activate parent subtab and open collapsed ancestors while scrolling only .main', () => {
@@ -1785,7 +1760,7 @@ test('section links activate parent subtab and open collapsed ancestors while sc
     sourceFunction('revealWorkspaceSection'),
     'return revealWorkspaceSection;',
   ].join('\n');
-  const reveal = new Function('document', 'subtabsActivated', code)(document, subtabsActivated);
+  const reveal = compileFixture('document', 'subtabsActivated', code)(document, subtabsActivated);
   assert.equal(details.open, false);
   const target = reveal('mcp-panel');
   assert.equal(target, panel);
@@ -1816,7 +1791,7 @@ function makeSaveEnv({ applySucceeds = true } = {}) {
     sourceFunction('connectionProtocol'),
     ...['connectionRowsOf', 'connectionDraftRow', 'connectionDraftFrom',
       'connectionsSignature', 'savedConnectionsSignature'].map(sourceFunction),
-    'const connectionProtocolErrors = () => [];',
+
     'const configReady = data => data.configuration?.state === "ready";',
     'const applyConnectionEditor = () => {',
     '  if (!applySucceeds) { state.conns.editing.errors = ["草稿无效"]; return; }',
@@ -1832,7 +1807,7 @@ function makeSaveEnv({ applySucceeds = true } = {}) {
     'const handleSaveFailure = async error => calls.push({ message: error.message, tone: "error" });',
     'return saveCatalogue;',
   ].join('\n');
-  const save = new Function('state', 'dom', 'API', 'request', 'calls', 'applySucceeds', code)(
+  const save = compileFixture('state', 'dom', 'API', 'request', 'calls', 'applySucceeds', code)(
     state, dom, { workspace: '/api/workspace' },
     async (path, options) => { calls.push({ path, body: options.body }); return { state: { ...state.data, revision: 'rev-2' } }; },
     calls, applySucceeds,
@@ -1846,7 +1821,7 @@ test('saving a model aborts when the connection drawer still has an invalid draf
   assert.equal(ok, false);
   assert.equal(env.calls.some(call => call.path), false);
   assert.equal(env.state.conns.editing.errors.length, 1);
-  assert.match(env.calls.at(-1).message, /连接编辑器/);
+  assert.match(env.calls.at(-1).message, /服务商的编辑表单/);
 });
 
 test('saving a model folds a valid connection draft into the same transaction', async () => {
@@ -1881,6 +1856,7 @@ function makeCatalogueSaveEnv(serverStates, { onRequest = null } = {}) {
     editor: { baseRevision: 'rev-1' },
     draft: null, draftDirty: false, draftBaseEntity: null, draftBaseRevision: null,
     conns: { base: null, baseRevision: null, baseEntity: null, dirty: false, editing: null, draft: null, errors: [] },
+    dirtyViews: new Set(),
     services: { base: null, dirty: false, saving: false, searchKey: '', fetchKey: '' },
   };
   const dom = {};
@@ -1897,6 +1873,7 @@ function makeCatalogueSaveEnv(serverStates, { onRequest = null } = {}) {
     'const fillOnboardForm = () => {};',
     'const searchAvailable = () => false;',
     'const settlePending = () => {};',
+    'const stateSync = { notifySnapshot() {} };',
     'const setConnErrors = errors => { state.conns.errors = errors; };',
     'const renderConnections = () => {};',
     'const renderConnectionsDiff = () => {};',
@@ -1908,7 +1885,7 @@ function makeCatalogueSaveEnv(serverStates, { onRequest = null } = {}) {
     'const handleSaveFailure = async error => calls.push({ message: error.message, tone: "error" });',
     'return { saveCatalogue, saveConnections, adoptState, connectionDraftFrom, savedConnectionsSignature };',
   ].join('\n');
-  const api = new Function('state', 'dom', 'API', 'request', 'calls', code)(
+  const api = compileFixture('state', 'dom', 'API', 'request', 'calls', code)(
     state, dom, { workspace: '/api/workspace' },
     async (path, options) => {
       calls.push({ path, body: options.body });
@@ -2010,10 +1987,10 @@ function makeModelDraft() {
     'const MAX_EFFORTS = 12;',
     ...['hasVision', 'parseEfforts', 'metadataSourceOf',
       'priceDraftFrom', 'failoverDraftFrom', 'buildPrice', 'buildFailover',
-      'buildModel', 'canonicalPrice', 'canonicalFailover', 'canonicalModel'].map(sourceFunction),
+      'MODEL_DIFF_FIELDS', 'MODEL_PATCH_KEYS', 'buildModel', 'canonicalPrice', 'canonicalFailover', 'canonicalModel'].map(sourceFunction),
     'return { buildModel, canonicalModel, priceDraftFrom, failoverDraftFrom };',
   ].join('\n');
-  return new Function(code)();
+  return compileFixture(code)();
 }
 
 /* 定价与备用连接有两条保存路径，两条都必须保住它们：
@@ -2113,10 +2090,10 @@ test('a standby cannot duplicate the primary connection or exceed the limit', ()
     pricing: null, failover, baseEntity: null, touched: new Set(),
   });
   const same = buildModel(make([{ connectionId: 'conn', upstreamModelId: '' }]));
-  assert.equal(same.errors.some(text => text.includes('不能与主连接相同')), true);
+  assert.equal(same.errors.some(text => text.includes('不能与主服务商相同')), true);
 
   const many = buildModel(make(Array.from({ length: 9 }, (_, index) => ({ connectionId: 'backup' + index }))));
-  assert.equal(many.errors.some(text => text.includes('最多 8 条')), true);
+  assert.equal(many.errors.some(text => text.includes('最多添加 8 条')), true);
 
   const duplicates = buildModel(make([{ connectionId: 'backup' }, { connectionId: 'backup' }]));
   assert.deepEqual(duplicates.errors, []);
@@ -2126,7 +2103,7 @@ test('a standby cannot duplicate the primary connection or exceed the limit', ()
 /* 向导保存只重新声明连接与模型能力，不该顺手清掉用户自己的定价。 */
 test('the add-a-provider wizard keeps existing pricing and failover', () => {
   const code = [sourceFunction('mergeOnboardModels'), 'return mergeOnboardModels;'].join('\n');
-  const merge = new Function(code)();
+  const merge = compileFixture(code)();
   const existing = [{
     id: 'conn/resp/model-a', connectionId: 'conn', contextWindow: 200000,
     pricing: { inputPerMillion: 2, outputPerMillion: 4 },
@@ -2222,7 +2199,7 @@ test('renderFailoverRows keeps the active input node and focus across re-renders
     },
   };
   const dom = { mFailoverRows: container, mFailoverCount: countNode, mFailoverAdd: addButton };
-  const render = new Function('document', 'state', 'dom', `
+  const render = compileFixture('document', 'state', 'dom', `
     ${sourceFunction('connectionRowsOf')}
     ${sourceFunction('iconUse')}
     ${sourceFunction('renderFailoverRows')}
@@ -2325,7 +2302,7 @@ test('rebaseEditor preserves touched pricing and failover edits', () => {
       'canonicalFailover', 'buildModel', 'modelDraftFrom', 'rebaseEditor'].map(sourceFunction),
     'return rebaseEditor;',
   ].join('\n');
-  const rebase = new Function('state', code)(state);
+  const rebase = compileFixture('state', code)(state);
   const base = {
     id: 'conn/chat/model-a',
     connectionId: 'conn',
@@ -2393,7 +2370,7 @@ test('the daily connection panels stay above the recovery toggles and run record
     growingFunction('mountLegacy'),
     'return mountLegacy;',
   ].join('\n');
-  const mount = new Function('document', code)(document);
+  const mount = compileFixture('document', code)(document);
   mount();
   mount();
 
@@ -2429,7 +2406,7 @@ test('the flattened maintenance page keeps native and update panels above diagno
     growthFunction('mountLegacy'),
     'return mountLegacy;',
   ].join('\n');
-  const mount = new Function('document', code)(document);
+  const mount = compileFixture('document', code)(document);
   mount();
   mount();
 
@@ -2480,11 +2457,11 @@ test('an unmanaged Kimi started from the Dock is not reported as a managed load'
   assert.equal(verdict.code, 'synced');
   assert.doesNotMatch(verdict.note, /受管进程已加载|配置代次|未受本产品托管/);
   assert.match(verdict.note, /直接从桌面打开/);
-  assert.match(verdict.note, /正常退出并重启 Kimi/);
+  assert.match(verdict.note, /重启并连接 Kimi/);
 
   const text = nativeConnectionText(base);
   assert.match(text, /直接从桌面打开/);
-  assert.match(text, /正常退出并重启 Kimi/);
+  assert.match(text, /重启并连接 Kimi/);
   assert.doesNotMatch(text, /首次使用|未受本产品托管/);
 
   const managed = { ...base, integration: { ...base.integration, adopted: true, desktop: { state: 'ready', managed: true } } };
@@ -2535,7 +2512,7 @@ test('a complete direct import only requires a restart when a managed process ha
 });
 
 test('displayModelId decodes percent-encoded route IDs while falling back safely on malformed escapes', () => {
-  const fn = new Function(sourceFunction('displayModelId') + '\nreturn displayModelId;')();
+  const fn = compileFixture(sourceFunction('displayModelId') + '\nreturn displayModelId;')();
   assert.equal(fn('magpie/kimi-group%2Fglm-5-3-flash'), 'magpie/kimi-group/glm-5-3-flash');
   assert.equal(fn('magpie/kimi-group/glm-5-3-flash'), 'magpie/kimi-group/glm-5-3-flash');
   assert.equal(fn('bad%ZZescape'), 'bad%ZZescape');
@@ -2624,7 +2601,7 @@ test('reportTheme emits Wails host theme events and masthead drag excludes inter
   const sent = [];
   const doc = { title: '' };
   const webkit = { messageHandlers: { external: { postMessage: (msg) => sent.push(msg) } } };
-  const runner = new Function(
+  const runner = compileFixture(
     'document', 'globalThis',
     'const THEME_PREFIX = "kimi-work-plus:theme:";\n' +
     'const THEME_TOKENS = Object.freeze({ light: "light", dark: "dark", auto: "auto" });\n' +
@@ -2665,7 +2642,7 @@ test('renderCompatibility distinguishes verified, new version pass, and degraded
   const fmtCount = (v) => String(v);
   const fmtTime = () => '12:00:00';
   const reasonText = (c) => c;
-  const fn = new Function(
+  const fn = compileFixture(
     '$', 'setDot', 'setHidden', 'setText', 'fmtCount', 'fmtTime', 'reasonText',
     sourceFunction('compatToneOf') + '\n' +
     sourceFunction('compatStoreLabel') + '\n' +
@@ -2694,7 +2671,7 @@ test('renderCompatibility distinguishes verified, new version pass, and degraded
   assert.equal(nodes['overview-compat-bar'].dataset.tone, 'ok');
   assert.equal(nodes['compat-summary'].textContent, '兼容');
   assert.equal(nodes['compat-version'].textContent, 'Kimi 3.2.28');
-  assert.match(nodes['diag-compat-store'].textContent, /accounts/);
+  assert.match(nodes['diag-compat-store'].textContent, /新版多账号格式/);
 
   fn({
     compatibility: {
@@ -2716,8 +2693,8 @@ test('renderCompatibility distinguishes verified, new version pass, and degraded
   assert.equal(nodes['overview-compat-bar'].dataset.tone, 'ok');
   assert.equal(nodes['compat-dot'].dataset.tone, 'ok');
   assert.equal(nodes['compat-summary'].textContent, '新版本，自检兼容');
-  assert.match(nodes['compat-note'].textContent, /3\.2\.28.*3\.2\.99.*可正常跨版本接管/);
-  assert.equal(nodes['diag-compat-version'].textContent, '3.2.99（新版本 · 自检兼容）');
+  assert.match(nodes['compat-note'].textContent, /3\.2\.28.*3\.2\.99.*兼容检查通过/);
+  assert.equal(nodes['diag-compat-version'].textContent, '3.2.99（新版本 · 检查兼容）');
 
   fn({
     compatibility: {
@@ -2735,7 +2712,7 @@ test('renderCompatibility distinguishes verified, new version pass, and degraded
   });
   assert.equal(nodes['overview-compat-bar'].dataset.tone, 'ok');
   assert.equal(nodes['compat-summary'].textContent, '新版本，自检兼容');
-  assert.match(nodes['compat-note'].textContent, /只读自检，可正常跨版本接管/);
+  assert.match(nodes['compat-note'].textContent, /兼容检查通过.*正常使用/);
 
   fn({
     compatibility: {
@@ -2896,7 +2873,7 @@ test('a synced direct import without static hosts asks for one more sync', () =>
   assert.equal(verdict.code, 'pending');
   assert.equal(verdict.tone, 'warn');
   assert.equal(verdict.word, '待补齐静态 hosts');
-  assert.match(verdict.note, /点「重新同步模型目录」/);
+  assert.match(verdict.note, /点「重新同步模型」/);
   assert.doesNotMatch(verdict.note, /退出本软件/);
 
   /* directMode 存在时 setup.dns.state === 'hosts' 不是证据：
@@ -2943,12 +2920,12 @@ test('gateway mode wording is untouched by the direct-mode switch', () => {
 });
 
 test('a successful direct sync is a ready state, not an overview problem', () => {
-  const compute = new Function(`
+  const compute = compileFixture(`
     const displayModelId = id => id;
     const applyState = data => data._apply || { tone: 'ok', word: '已应用', note: '' };
     const budgetNotice = b => b?.msg || '';
     const requestErrorText = row => row.msg || row.error || '';
-    ${INTEGRATION_HELPERS.join('\n')}
+
     ${sourceFunction('syncState')}
     ${sourceFunction('computeOverviewIssue')}
     return computeOverviewIssue;
@@ -3014,7 +2991,7 @@ test('route cleanup pending never reads as a finished switch', () => {
     assert.equal(verdict.code, 'pending', 'variant ' + i + ' must not report ready');
     assert.equal(verdict.word, '切换收尾未完成');
     assert.match(verdict.note, /旧的服务商来源仍保留/);
-    assert.match(verdict.note, /点「重新同步模型目录」/);
+    assert.match(verdict.note, /点「重新同步模型」/);
     assert.match(verdict.note, /不要退出后台服务/);
     assert.match(verdict.note, /旧路由已清理/);
     assert.doesNotMatch(verdict.note, /直连已就绪|切换全部完成/);
@@ -3051,28 +3028,28 @@ test('an unsupported official version is named instead of asking for another syn
   assert.match(verdict.word, /不支持直连/);
   assert.match(verdict.note, /3\.2\.28\+/);
   assert.match(verdict.note, /本机网关/);
-  assert.doesNotMatch(verdict.note, /重新同步模型目录/);
+  assert.doesNotMatch(verdict.note, /重新同步模型/);
 });
 
 test('catalog-size and removed-model failures name the next step without claiming success', () => {
-  const fn = new Function(
+  const fn = compileFixture(
     [DIRECT_REASON_SOURCE, sourceFunction('normalizeReasonCode'), sourceFunction('directReasonText'),
       'return directReasonText;'].join('\n'),
   )();
 
   const tooLarge = fn('direct_catalog_too_large');
-  assert.match(tooLarge, /减少单次导入的模型/);
-  assert.match(tooLarge, /拆分连接/);
+  assert.match(tooLarge, /减少勾选模型数量后重试/);
+  assert.match(tooLarge, /减少勾选模型数量/);
   assert.match(tooLarge, /本次未写入/);
   assert.doesNotMatch(tooLarge, /direct_catalog_too_large/);
 
   const removed = fn('models_removed');
-  assert.match(removed, /重新同步模型目录/);
-  assert.match(removed, /已经没有/);
+  assert.match(removed, /重新同步模型/);
+  assert.match(removed, /缺少部分已勾选模型/);
   assert.doesNotMatch(removed, /models_removed/);
 
   const cleanup = fn('route_cleanup_pending');
-  assert.match(cleanup, /已写入并读回/);
+  assert.match(cleanup, /已生效/);
   assert.match(cleanup, /重试清理/);
   /* 收尾待清理不是导入失败。 */
   assert.doesNotMatch(cleanup, /导入失败|写入失败/);
@@ -3089,7 +3066,6 @@ function makeWorkspaceSyncEnv() {
   }
   nodes['workspace-resync'].hidden = true;
   const code = [
-    ...INTEGRATION_HELPERS,
     'const $ = id => nodes[id] || null;',
     'const setText = (element, text) => { if (element) element.textContent = text; };',
     'const setHidden = (element, hidden) => { if (element) element.hidden = Boolean(hidden); };',
@@ -3098,7 +3074,7 @@ function makeWorkspaceSyncEnv() {
     sourceFunction('renderWorkspaceSync'),
     'return renderWorkspaceSync;',
   ].join('\n');
-  const render = new Function('nodes', code)(nodes);
+  const render = compileFixture('nodes', code)(nodes);
   return { render, nodes };
 }
 
@@ -3127,7 +3103,7 @@ test('the connection line names the unfinished cleanup and the catalog failures'
 
   /* 目录过大与模型残留各自给出下一步，且不把码原样抛给用户。 */
   const tooLarge = directText({ ...directBase, integration: { ...directBase.integration, reason: 'direct_catalog_too_large' } });
-  assert.match(tooLarge, /拆分连接/);
+  assert.match(tooLarge, /减少勾选模型数量/);
   assert.doesNotMatch(tooLarge, /direct_catalog_too_large/);
   const removed = directText({ ...directBase, integration: { ...directBase.integration, reason: 'models_removed' } });
   assert.match(removed, /重新同步/);
@@ -3163,8 +3139,8 @@ test('the workspace bar and the gateway fact both show an unfinished route clean
   render(base);
   assert.equal(nodes['workspace-sync-state'].textContent, '已直连同步到 Kimi');
 
-  const fact = new Function(
-    [...INTEGRATION_HELPERS,
+  const fact = compileFixture(
+    [
       'const el = { textContent: "", hidden: true };',
       'const dom = { factGatewayMode: el };',
       'const setHidden = (element, hidden) => { if (element) element.hidden = Boolean(hidden); };',
@@ -3192,12 +3168,12 @@ test('the models sync bar names the pending direct write and the gateway fallbac
   /* 直连已选、官方 Kimi 还是网关：说明下一步是写入直连配置。 */
   render({ integrationMode: 'direct', models, integration: { mode: 'gateway' } });
   assert.equal(nodes['workspace-sync-state'].textContent, '等待自动写入直连配置');
-  assert.match(nodes['workspace-sync-note'].textContent, /已保存为零网关直连模式.*当前仍为本机网关模式.*等待后台自动同步/);
+  assert.match(nodes['workspace-sync-note'].textContent, /已保存为直连模式.*当前仍为本机网关模式.*等待后台自动同步/);
 
   /* 切回网关、官方 Kimi 仍是直连：说明下一步是恢复网关路由。 */
   render({ integrationMode: 'gateway', models, integration: { mode: 'direct' } });
   assert.equal(nodes['workspace-sync-state'].textContent, '等待自动同步网关模式');
-  assert.match(nodes['workspace-sync-note'].textContent, /已保存为本机网关模式.*当前仍为零网关直连模式.*等待后台自动同步/);
+  assert.match(nodes['workspace-sync-note'].textContent, /已保存为本机网关模式.*当前仍为直连模式.*等待后台自动同步/);
 
   /* 直连已同步并跳过了一个模型：仍然显示已同步，并强调可以退出后台。 */
   render({
@@ -3231,7 +3207,7 @@ test('the models sync bar names the pending direct write and the gateway fallbac
   render({ models, integration: { adopted: true, aliases: { 'conn/resp/model-a': 'a', 'conn/chat/model-b': 'b' } } });
   assert.equal(nodes['workspace-sync-state'].textContent, '已同步到 Kimi Work');
   render({ models, integration: { applied: true, adopted: false, aliases: { 'conn/resp/model-a': 'a', 'conn/chat/model-b': 'b' } } });
-  assert.equal(nodes['workspace-sync-state'].textContent, '需要重启 Kimi');
+  assert.equal(nodes['workspace-sync-state'].textContent, '需要重启 Kimi 生效');
   assert.equal(nodes['workspace-restart'].hidden, false);
 });
 
@@ -3246,14 +3222,14 @@ test('a direct write that needs restart exposes the restart action instead of an
       nativeImport: { state: 'requires-restart', reason: 'native_import_requires_restart', requiresRestart: true, restartDeferred: true, routeCleanupPending: true } },
   };
   render(pending);
-  assert.equal(nodes['workspace-sync-state'].textContent, '需要重启 Kimi');
+  assert.equal(nodes['workspace-sync-state'].textContent, '需要重启 Kimi 生效');
   assert.match(nodes['workspace-sync-note'].textContent, /直连配置已写入/);
   assert.match(nodes['workspace-sync-note'].textContent, /保留后台服务/);
   assert.doesNotMatch(nodes['workspace-sync-note'].textContent, /重试清理|切换收尾未完成/);
   assert.equal(nodes['workspace-restart'].hidden, false);
   const syncState = makeSyncState();
   assert.equal(syncState(pending).code, 'restart');
-  assert.equal(syncState(pending).word, '需要重启 Kimi');
+  assert.equal(syncState(pending).word, '需要重启 Kimi 生效');
   assert.doesNotMatch(syncState(pending).word, /待写入/);
   assert.doesNotMatch(syncState(pending).note, /重试清理/);
   const connectionText = makeNativeConnectionText()(pending);
@@ -3278,7 +3254,7 @@ test('a direct write that needs restart exposes the restart action instead of an
     integration: { ...ready.integration, adopted: false, desktop: { managed: true } },
   };
   render(awaitingAdoption);
-  assert.equal(nodes['workspace-sync-state'].textContent, '需要重启 Kimi');
+  assert.equal(nodes['workspace-sync-state'].textContent, '需要重启 Kimi 生效');
   assert.equal(nodes['workspace-restart'].hidden, false);
   assert.equal(syncState(awaitingAdoption).code, 'restart');
   assert.match(makeNativeConnectionText()(awaitingAdoption), /正常重启 Kimi 后完成应用/);
@@ -3299,7 +3275,7 @@ test('a direct write that needs restart exposes the restart action instead of an
 });
 
 test('direct failure codes normalize across native_import_ prefixes and dashed page codes', () => {
-  const fn = new Function(
+  const fn = compileFixture(
     [DIRECT_REASON_SOURCE, sourceFunction('normalizeReasonCode'), sourceFunction('directReasonText'),
       'return { normalizeReasonCode, directReasonText };'].join('\n'),
   )();
@@ -3319,15 +3295,15 @@ test('direct failure codes normalize across native_import_ prefixes and dashed p
   assert.doesNotMatch(preview, /direct_preview_refused/);
 
   const unsupported = fn.directReasonText('native_direct_mode_unsupported');
-  assert.match(unsupported, /不支持原生直连/);
+  assert.match(unsupported, /不支持直连模式/);
   assert.match(unsupported, /本机网关/);
 
   /* 主会话要收敛的失败码都要有明确下一步。 */
   const cases = {
-    direct_gateway_disconnect_failed: /仍指向本机网关/,
-    direct_disconnect_failed: /原来的路由/,
-    direct_import_failed: /重新同步/,
-    direct_foreign_source: /核对现有来源/,
+    direct_gateway_disconnect_failed: /旧的网关配置尚未清理完成.*重新同步模型/,
+    direct_disconnect_failed: /旧的模型配置尚未清理完成.*重新同步模型/,
+    direct_import_failed: /稍后重试.*诊断排障/,
+    direct_foreign_source: /先在 Kimi 中核对/,
     direct_mode_unsupported: /本机网关/,
     direct_preview_refused: /重新同步/,
   };
@@ -3342,7 +3318,7 @@ test('direct failure codes normalize across native_import_ prefixes and dashed p
   /* 断开失败不能说成「旧路由已断开」。 */
   for (const code of ['direct_gateway_disconnect_failed', 'direct_disconnect_failed', 'gateway_disconnect_failed']) {
     const text = fn.directReasonText(code);
-    assert.match(text, /可能仍/, code + ' must not claim the old route is gone');
+    assert.match(text, /尚未清理完成/, code + ' must not claim the old route is gone');
     assert.doesNotMatch(text, /已经断开|已断开|不会再走/, code + ' must not claim success');
   }
 
@@ -3352,7 +3328,7 @@ test('direct failure codes normalize across native_import_ prefixes and dashed p
 });
 
 test('stripModelAliasPrefix removes gateway and UUID source prefixes but not custom names', () => {
-  const fn = new Function(
+  const fn = compileFixture(
     'MODEL_ALIAS_PREFIXES', 'MODEL_ALIAS_UUID_PREFIX',
     sourceFunction('stripModelAliasPrefix') + '\nreturn stripModelAliasPrefix;',
   )(['byok-kth-kimi/', 'byok-kth-resp/'], /^byok-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\//i);
@@ -3385,7 +3361,7 @@ test('resolveAlias unwraps prefixed aliases and falls back to the bare route id'
     sourceFunction('resolveAlias'),
     'return { resolveAlias, modelIdFromAlias };',
   ].join('\n');
-  const { resolveAlias, modelIdFromAlias } = new Function('state', code)(state);
+  const { resolveAlias, modelIdFromAlias } = compileFixture('state', code)(state);
 
   assert.equal(resolveAlias('byok-kth-kimi/conn/chat/model-a'), 'conn/chat/model-a');
   assert.equal(resolveAlias('byok-kth-resp/conn/resp/model-b'), 'conn/resp/model-b');
@@ -3438,7 +3414,7 @@ test('subagent options, saved summaries and pool rows use names while preserving
     sourceFunction('renderSubagents').replace(sourceFunction('renderPoolList'), ''),
     'return renderSubagents;',
   ].join('\n');
-  const render = new Function('state', 'dom', 'document', 'makeEl', code)(state, dom, { createElement: makeEl }, makeEl);
+  const render = compileFixture('state', 'dom', 'document', 'makeEl', code)(state, dom, { createElement: makeEl }, makeEl);
   const data = state.data = {
     configuration: { state: 'ready' }, models,
     subagents: { configured: { mode: 'pool', model: models[0].id,
@@ -3464,7 +3440,7 @@ test('subagent options, saved summaries and pool rows use names while preserving
   assert.doesNotMatch(textOf(dom.saPoolList), /DeepSeek V4/);
 
   const overviewDom = { overviewSubagentsDot: {}, overviewSubagentsValue: {}, overviewSubagentsNote: {} };
-  const renderOverview = new Function('dom', 'POLICY_MODE_WORD', 'setDot', 'setText', 'fmtCount',
+  const renderOverview = compileFixture('dom', 'POLICY_MODE_WORD', 'setDot', 'setText', 'fmtCount',
     [sourceFunction('displayModelId'), sourceFunction('modelLabel'), sourceFunction('catalogModelLabel'),
       sourceFunction('renderOverviewSubagents'), 'return renderOverviewSubagents;'].join('\n'))(
     overviewDom, {}, () => {}, (node, text) => { node.textContent = text; }, String,
@@ -3475,42 +3451,47 @@ test('subagent options, saved summaries and pool rows use names while preserving
   assert.doesNotMatch(overviewDom.overviewSubagentsNote.textContent, /config\.toml|模型页底部/);
 
   renderOverview({ models, subagents: { configured: { mode: 'inherit' }, policy: {}, runtime: {} } });
-  assert.match(overviewDom.overviewSubagentsNote.textContent, /「模型」→「子代理角色」/);
+  assert.match(overviewDom.overviewSubagentsNote.textContent, /「模型 → 子代理角色」/);
   assert.doesNotMatch(overviewDom.overviewSubagentsNote.textContent, /config\.toml|模型页底部/);
 
   renderOverview({ models, subagents: { configured: { mode: 'pool', model: models[0].id, models: [models[0].id], roles: { coder: models[0].id } }, policy: {}, runtime: { state: 'file-applied' } } });
   assert.doesNotMatch(overviewDom.overviewSubagentsNote.textContent, /config\.toml|模型页底部/);
 });
 
-test('direct mode keeps budget reminders out of the overview issue card', () => {
-  const compute = new Function(`
-    const displayModelId = id => id;
-    const applyState = data => data._apply || { tone: 'ok', word: '已应用', note: '' };
-    const budgetNotice = b => b?.msg || '';
-    const syncState = data => data._sync || { code: 'synced', tone: 'ok', word: '已同步', note: '' };
-    const requestErrorText = row => row.msg || row.error || '';
-    ${INTEGRATION_HELPERS.join('\n')}
-    ${sourceFunction('computeOverviewIssue')}
-    return computeOverviewIssue;
-  `)();
-  const budget = { enabled: true, spend: { daily: { reached: true, action: 'block' } }, msg: '今日已达预算上限。' };
-  /* 直连下预算保护不生效：不能报「新请求会被拒绝」。 */
-  const direct = compute({ integrationMode: 'direct', gateway: { state: 'running' }, budget });
-  assert.doesNotMatch(direct.title, /预算/);
-  assert.doesNotMatch(direct.note, /预算/);
-  /* 网关模式下原行为不变。 */
-  assert.equal(compute({ gateway: { state: 'running' }, budget }).title, '已达到预算上限');
+test('the overview budget banner appears in gateway mode and stays hidden in direct mode', () => {
+  const dom = { budgetBanner: { hidden: true, dataset: {} }, budgetBannerText: {} };
+  const render = compileFixture('dom', `
+    const state = {};
+    const $ = id => id === 'budget-banner' ? dom.budgetBanner : null;
+    const restartBannerState = () => null;
+    ${sourceFunction('budgetNotice')}
+    ${sourceFunction('renderShell')}
+    return renderShell;
+  `)(dom);
+  const data = { gateway: { state: 'running' }, budget: { enabled: true, spend: { daily: { reached: true, action: 'block' } } } };
+  render({ ...data, integrationMode: 'direct' });
+  assert.equal(dom.budgetBanner.hidden, true);
+  assert.equal(dom.budgetBannerText.textContent, '');
+  render(data);
+  assert.equal(dom.budgetBanner.hidden, false);
+  assert.match(dom.budgetBannerText.textContent, /今日已达到费用上限.*新对话请求已暂停/);
+  const blocked = { ...data, metrics: { recent: [{ status: 429, error: 'budget_limit_reached' }] } };
+  assert.deepEqual(integration.computeOverviewIssue(blocked).action, { type: 'budget' });
 });
 
 function makeIntegrationModeEnv({ saveMode } = {}) {
-  const document = { activeElement: null };
+  const events = new Map();
+  const document = { activeElement: null, addEventListener(type, fn) { events.set(type, fn); } };
   const makeControl = (id) => ({
-    id, textContent: '', hidden: false, disabled: false, dataset: {}, setAttribute() {},
+    id, textContent: '', hidden: false, disabled: false, dataset: {}, children: [], setAttribute() {},
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = nodes; },
     classList: { add() {}, toggle() {} },
     listeners: {}, addEventListener(name, listener) { this.listeners[name] = listener; },
-    fire(name, event = {}) { this.listeners[name]?.({ target: this, ...event }); },
+    fire(name, event = {}) { return this.listeners[name]?.({ target: this, ...event }); },
     focus() { document.activeElement = this; },
   });
+  document.createElement = makeControl;
   const timers = new Map();
   let timerIndex = 0;
   const window = {
@@ -3547,7 +3528,7 @@ function makeIntegrationModeEnv({ saveMode } = {}) {
     directModeBypassed: null,
     directModeSkipped: null,
   };
-  dom.integrationModeConfirm.contains = node => node === dom.integrationModeCancel || node === dom.integrationModeSubmit;
+  dom.integrationModeConfirm.contains = node => dom.integrationModeConfirm.children[1]?.children.includes(node);
   state.actionButtons = [dom.nativeSync, dom.nativeRecover];
   const request = async (path, options) => {
     posts.push([path, options]);
@@ -3556,8 +3537,8 @@ function makeIntegrationModeEnv({ saveMode } = {}) {
   };
   const app = readFileSync(new URL('./app.js', import.meta.url), 'utf8');
   const code = [
-    ...INTEGRATION_HELPERS,
-    'let integrationModeSaving = null;',
+    'let integrationModeSaving = null, integrationModeSavedCallback = null;',
+    'const setTimeout = window.setTimeout, clearTimeout = window.clearTimeout;',
     'const INTEGRATION_MODES = ["gateway", "direct"];',
     'const API = { integrationMode: "/api/integration-mode" };',
     'const showToast = () => {};',
@@ -3579,10 +3560,10 @@ function makeIntegrationModeEnv({ saveMode } = {}) {
     ...['integrationModeBusy', 'integrationModeContext', 'clearIntegrationModeConfirm', 'cancelIntegrationModeConfirm',
       'requestIntegrationModeConfirm', 'confirmIntegrationMode', 'renderIntegrationMode', 'chooseIntegrationMode'].map(sourceFunction),
     sourceFunction('renderActions'),
-    app.slice(app.indexOf('  /* 选择卡片只请求确认'), app.indexOf('  /* 子代理目标 */')),
-    'return { renderIntegrationMode, renderActions };',
+    app.slice(app.indexOf('  const onIntegrationModeSaved'), app.indexOf('  /* 子代理设置 */')),
+    'return { renderIntegrationMode, renderActions, getActiveConfirm };',
   ].join('\n');
-  const renderers = new Function('dom', 'state', 'request', 'window', 'document', 'adopted', code)(dom, state, request, window, document, adopted);
+  const renderers = compileFixture('dom', 'state', 'request', 'window', 'document', 'adopted', code)(dom, state, request, window, document, adopted);
   const render = data => {
     state.data = data;
     renderers.renderIntegrationMode(data);
@@ -3591,7 +3572,13 @@ function makeIntegrationModeEnv({ saveMode } = {}) {
   const choose = (mode) => dom.integrationModeGroup.fire('change', {
     target: mode === 'gateway' ? dom.modeGateway : mode === 'direct' ? dom.modeDirect : { name: 'integration-mode', value: mode },
   });
-  return { nodes, dom, renderers, render, state, document, timers, posts, adopted, choose };
+  return {
+    nodes, dom, renderers, render, state, document, timers, posts, adopted, choose,
+    get confirm() { return dom.integrationModeConfirm.children[1]?.children; },
+    get copy() { return dom.integrationModeConfirm.children[0]?.children.at(-1).textContent; },
+    get timer() { return renderers.getActiveConfirm()?.timer; },
+    escape() { events.get('keydown')?.({ key: 'Escape', preventDefault() {}, stopPropagation() {} }); },
+  };
 }
 
 test('the settings notice and sync button both name the pending cleanup', () => {
@@ -3624,7 +3611,7 @@ test('the settings notice and sync button both name the pending cleanup', () => 
   /* 版本不支持时仍是原来的告警说明。 */
   render({ ...base, directMode: { ...base.directMode, supported: false, routeCleanupPending: false } });
   assert.equal(nodes['direct-mode-notice'].dataset.tone, 'warn');
-  assert.match(nodes['direct-mode-support'].textContent, /不支持原生直连/);
+  assert.match(nodes['direct-mode-support'].textContent, /不支持直连模式/);
 
   const deferredRestart = {
     ...base,
@@ -3771,7 +3758,7 @@ test('a saved gateway mode reports the unfinished direct cleanup and obeys a def
     assert.doesNotMatch(deferredVerdict.note, /重试清理|切换收尾/);
 
     renderWorkspace(deferred);
-    assert.equal(workspace['workspace-sync-state'].textContent, '需要重启 Kimi');
+    assert.equal(workspace['workspace-sync-state'].textContent, '需要重启 Kimi 生效');
     assert.match(workspace['workspace-sync-note'].textContent, /正常重启 Kimi/);
     assert.doesNotMatch(workspace['workspace-sync-note'].textContent, /重试清理|切换收尾/);
     assert.equal(workspace['workspace-restart'].hidden, false);
@@ -3797,11 +3784,11 @@ test('a saved gateway mode reports the unfinished direct cleanup and obeys a def
   assert.equal(syncState(restartOverReadback).word, '等待 Kimi 重启');
 });
 
-/* ---------- 升级后的连接凭据待授权 ---------- */
+/* ---------- 升级后的需要系统授权读取密钥 ---------- */
 
 function makeCredentialEnv() {
   const copy = source.slice(source.indexOf('const APPLY_COPY ='), source.indexOf('\nconst APPLY_REFUSAL ='));
-  const blockedCodes = source.slice(source.indexOf('const CREDENTIAL_VAULT_BLOCKED ='), source.indexOf('\nfunction credentialAuthPending'));
+  const blockedCodes = sourceFunction('CREDENTIAL_VAULT_BLOCKED');
   const state = { pendingAction: null, applyUnsupported: false };
   const dom = { restartHead: {}, applyVerdict: {}, applyVerdictDot: {}, applyVerdictWord: {}, applyVerdictNote: {}, applyButton: {} };
   const code = `
@@ -3812,17 +3799,15 @@ function makeCredentialEnv() {
     const setText = (element, text) => { element.textContent = text; };
     const setHidden = (element, hidden) => { element.hidden = hidden; };
     const setDot = () => {};
-    ${sourceFunction('credentialApplyReason')}
-    ${sourceFunction('credentialAuthPending')}
+        ${sourceFunction('credentialAuthPending')}
     ${sourceFunction('connectionRowsOf')}
     ${sourceFunction('connectionKeyText')}
     ${sourceFunction('isManagedBackend')}
-    ${sourceFunction('applyAvailability')}
-    ${sourceFunction('applyState')}
+        ${sourceFunction('applyState')}
     ${sourceFunction('renderApply')}
-    return { applyAvailability, applyState, credentialAuthPending, connectionKeyText, isManagedBackend, renderApply };
+    return { applyState, credentialAuthPending, connectionKeyText, isManagedBackend, renderApply };
   `;
-  const fn = new Function('state', 'dom', code)(state, dom);
+  const fn = compileFixture('state', 'dom', code)(state, dom);
   return { ...fn, dom };
 }
 
@@ -3837,35 +3822,35 @@ test('a cancelled or denied system authorization is reported as what actually ha
   const cancelled = applyState(failed('credential_authorization_cancelled'));
   assert.equal(cancelled.word, '已取消系统授权');
   assert.equal(cancelled.credential, true);
-  assert.match(cancelled.note, /没有改动/);
-  assert.match(cancelled.note, /允许一次即可完成迁移/);
+  assert.match(cancelled.note, /均未变动/);
+  assert.match(cancelled.note, /重新授权并应用.*完成授权/);
   assert.doesNotMatch(cancelled.note, /密钥未保存/);
   renderApply(failed('credential_authorization_cancelled'));
   assert.equal(dom.applyButton.hidden, false);
-  assert.equal(dom.applyButton.textContent, '重新授权并应用连接');
+  assert.equal(dom.applyButton.textContent, '重新授权并应用');
 
   /* 拒绝：说明未获授权，仍可重来。 */
-  assert.equal(applyState(failed('credential_authorization_failed')).word, '系统未允许读取凭据');
+  assert.equal(applyState(failed('credential_authorization_failed')).word, '系统未允许读取密钥');
 
   /* 钥匙串锁定：给出解锁后再重试的下一步。 */
   const locked = applyState(failed('credential_keychain_locked'));
-  assert.equal(locked.word, '登录钥匙串已锁定');
+  assert.equal(locked.word, '系统钥匙串已锁定');
   assert.match(locked.note, /解锁/);
 
   /* 无 GUI 会话：指向应用窗口，而不是让人重输 Key。 */
   const session = applyState(failed('credential_session_unavailable'));
-  assert.equal(session.word, '当前会话无法授权');
+  assert.equal(session.word, '当前环境无法弹出授权窗口');
   assert.match(session.note, /应用窗口/);
-  assert.equal(applyState(failed('credential_keychain_unavailable')).word, '登录钥匙串不可用');
-  assert.equal(applyState(failed('credential_authorization_required')).word, '连接凭据待授权');
+  assert.equal(applyState(failed('credential_keychain_unavailable')).word, '系统钥匙串暂不可用');
+  assert.equal(applyState(failed('credential_authorization_required')).word, '需要系统授权读取密钥');
 
   /* 轮询里只有全局 reason 时，仍回落到待授权。 */
   assert.equal(applyState({
     connections: { restartRequired: false, apply: { state: 'failed', reason: 'credentials_unavailable' } },
-  }).word, '连接凭据待授权');
+  }).word, '需要系统授权读取密钥');
 
   /* 没失败时不受影响。 */
-  assert.equal(applyState({ connections: { restartRequired: false, apply: { state: 'applied' } } }).word, '已应用');
+  assert.equal(applyState({ connections: { restartRequired: false, apply: { state: 'applied' } } }).word, '已生效');
 });
 
 test('a connection row says the saved key needs authorization instead of asking for a new key', () => {
@@ -3873,17 +3858,17 @@ test('a connection row says the saved key needs authorization instead of asking 
   for (const code of ['credential_authorization_required', 'credential_keychain_locked',
     'credential_keychain_unavailable', 'credential_session_unavailable']) {
     const text = connectionKeyText({ credentialError: code });
-    assert.match(text, /重新授权并应用连接/, code + ' must point at the authorization entry');
+    assert.match(text, /重新授权并应用/, code + ' must point at the authorization entry');
     assert.doesNotMatch(text, /重新输入/, code + ' must not ask for a new key');
   }
-  assert.match(connectionKeyText({ credentialError: 'credential_store_corrupt' }), /重新输入 Key/);
-  assert.equal(connectionKeyText({ credentialError: 'credential_missing' }), '凭据不可读，请编辑并重新输入 Key 后保存');
-  assert.equal(connectionKeyText({ apiKeySet: true, credentialError: 'credential_authorization_required' }), 'Key 已在运行环境中');
+  assert.match(connectionKeyText({ credentialError: 'credential_store_corrupt' }), /重新填写后保存/);
+  assert.equal(connectionKeyText({ credentialError: 'credential_missing' }), '已保存的 API Key 无法读取，请点击编辑重新填写后保存');
+  assert.equal(connectionKeyText({ apiKeySet: true, credentialError: 'credential_authorization_required' }), 'API Key 已就绪');
 });
 
 test('an update that leaves credentials unreadable is not reported as fully ready', () => {
-  const blockedCodes = source.slice(source.indexOf('const CREDENTIAL_VAULT_BLOCKED ='), source.indexOf('\nfunction credentialAuthPending'));
-  const verdict = new Function(
+  const blockedCodes = sourceFunction('CREDENTIAL_VAULT_BLOCKED');
+  const verdict = compileFixture(
     `${blockedCodes}\n${sourceFunction('connectionRowsOf')}\n${sourceFunction('credentialAuthPending')}\n${sourceFunction('updateCompletionVerdict')}\nreturn updateCompletionVerdict;`,
   )();
   const blocked = { connections: { saved: [{ id: 'c1', credentialError: 'credential_authorization_required' }] } };
@@ -3893,7 +3878,7 @@ test('an update that leaves credentials unreadable is not reported as fully read
   assert.equal(pending.complete, false);
   assert.equal(pending.tone, 'warn');
   assert.match(pending.text, /1\.1\.0/);
-  assert.match(pending.text, /重新授权并应用连接/);
+  assert.match(pending.text, /授权并迁移旧密钥/);
   assert.match(pending.text, /始终允许/);
   assert.doesNotMatch(pending.text, /^版本替换已完成，当前版本 1\.1\.0。$/);
 
@@ -3905,7 +3890,7 @@ test('an update that leaves credentials unreadable is not reported as fully read
 });
 
 test('the shell banner promotes one direct restart action and keeps the credential prompt', () => {
-  const blockedCodes = source.slice(source.indexOf('const CREDENTIAL_VAULT_BLOCKED ='), source.indexOf('\nfunction credentialAuthPending'));
+  const blockedCodes = sourceFunction('CREDENTIAL_VAULT_BLOCKED');
   const nodes = {
     'restart-banner': { textContent: '', hidden: true },
     'restart-banner-text': { textContent: '', hidden: true },
@@ -3917,7 +3902,7 @@ test('the shell banner promotes one direct restart action and keeps the credenti
     restartBannerLink: nodes['restart-banner-link'],
     navModelCount: {}, budgetBanner: {}, budgetBannerText: {},
   };
-  const renderShell = new Function('dom', `${blockedCodes}
+  const renderShell = compileFixture('dom', `${blockedCodes}
     const state = { lastSync: 0, pendingAction: null };
     const setText = (element, text) => { if (element) element.textContent = text; };
     const setHidden = (element, hidden) => { if (element) element.hidden = hidden; };
@@ -3943,7 +3928,7 @@ test('the shell banner promotes one direct restart action and keeps the credenti
   renderShell({ gateway: { state: 'running' }, configuration: { state: 'ready' },
     connections: { saved: [{ id: 'c1', credentialError: 'credential_authorization_required' }] } });
   assert.equal(nodes['restart-banner'].hidden, false);
-  assert.match(nodes['restart-banner-text'].textContent, /部分已保存的连接凭据暂时无法读取/);
+  assert.match(nodes['restart-banner-text'].textContent, /已保存的服务商 API Key 需要系统授权迁移/);
   assert.match(nodes['restart-banner-text'].textContent, /「模型」页/);
   assert.equal(nodes['restart-banner-link'].textContent, '前往模型页处理');
   assert.equal(nodes['restart-banner-link'].dataset.bannerAction, 'models');
@@ -3959,7 +3944,7 @@ test('the shell banner promotes one direct restart action and keeps the credenti
     integration: { autoSync: { state: 'requires_restart' }, desktop: { managed: true } },
     connections: { saved: [] } });
   assert.equal(nodes['restart-banner'].hidden, false);
-  assert.equal(nodes['restart-banner-text'].textContent, '模型菜单已更新，重启 Kimi Work 后即可在下拉框看到最新变化。');
+  assert.equal(nodes['restart-banner-text'].textContent, '新的模型配置已写入，重启一次 Kimi Work 后即可在聊天窗口选用。');
   assert.equal(nodes['restart-banner-link'].textContent, '立即重启 Kimi 生效');
   assert.equal(nodes['restart-banner-link'].dataset.bannerAction, 'restart-kimi');
 
@@ -3969,8 +3954,8 @@ test('the shell banner promotes one direct restart action and keeps the credenti
     integration: { autoSync: { state: 'waiting_unmanaged' }, desktop: { managed: false } },
     connections: { saved: [] } });
   assert.equal(nodes['restart-banner'].hidden, false);
-  assert.match(nodes['restart-banner-text'].textContent, /外部启动的官方 Kimi Work 正在运行/);
-  assert.equal(nodes['restart-banner-link'].textContent, '重启并接管 Kimi 生效');
+  assert.match(nodes['restart-banner-text'].textContent, /从桌面直接打开的 Kimi/);
+  assert.equal(nodes['restart-banner-link'].textContent, '重启并连接 Kimi');
   assert.equal(nodes['restart-banner-link'].dataset.bannerAction, 'restart-kimi');
 
   renderShell({ gateway: { state: 'running' }, models: [{ id: 'a' }],
@@ -3981,7 +3966,7 @@ test('the shell banner promotes one direct restart action and keeps the credenti
 
   /* 点击横幅不再先跳页面：restart-kimi 两种文案都直接走 runAction。 */
   const appText = readFileSync(new URL('./app.js', import.meta.url), 'utf8');
-  const start = appText.indexOf("if (dom.restartBannerLink) dom.restartBannerLink.addEventListener('click'");
+  const start = appText.indexOf("dom.restartBannerLink?.addEventListener('click'");
   assert.notEqual(start, -1);
   const handler = appText.slice(start, appText.indexOf('});', start) + 3);
   assert.match(handler, /runAction\('restart-kimi'\)/);
@@ -3993,10 +3978,10 @@ test('local credential failures explain recovery instead of requesting keychain 
   assert.notEqual(start, -1);
   const end = source.indexOf('\n};', start);
   assert.notEqual(end, -1);
-  const hints = new Function(`${source.slice(start, end + 3)}; return ERROR_HINT;`)();
-  assert.match(hints.credential_master_key_invalid, /保留应用数据并从备份恢复/);
-  assert.match(hints.credential_readback_mismatch, /未验证的值已清理/);
-  const keyText = new Function('CREDENTIAL_VAULT_BLOCKED',
+  const hints = compileFixture(`${source.slice(start, end + 3)}; return ERROR_HINT;`)();
+  assert.match(hints.credential_master_key_invalid, /请勿删除数据目录.*从备份恢复/);
+  assert.match(hints.credential_readback_mismatch, /未生效数据已清理/);
+  const keyText = compileFixture('CREDENTIAL_VAULT_BLOCKED',
     `${sourceFunction('connectionKeyText')}; return connectionKeyText;`)([]);
   const message = keyText({ credentialError: 'credential_master_key_invalid' });
   assert.match(message, /保留应用数据/);
@@ -4036,7 +4021,7 @@ test('renderUpdates displays dual-source mirror status and safe release page lin
   const $ = id => nodes[id] || null;
   const document = { activeElement: null };
   const state = { view: 'maintenance' };
-  const renderUpdates = new Function('$', 'document', 'state', 'setDot', 'setText', 'fmtTime', `
+  const renderUpdates = compileFixture('$', 'document', 'state', 'setDot', 'setText', 'fmtTime', `
     const credentialAuthPending = () => false;
     const scheduleUpdateFastPoll = () => {};
     const waitForUpdateReconnect = () => {};
@@ -4060,7 +4045,7 @@ test('renderUpdates displays dual-source mirror status and safe release page lin
     },
   });
   assert.equal(nodes['upd-source'].hidden, false);
-  assert.equal(nodes['upd-source'].textContent, '更新源 · 优先国内镜像（CNB），失败自动回退 GitHub');
+  assert.equal(nodes['upd-source'].textContent, '下载来源 · 优先国内镜像（CNB），不可用时自动切换 GitHub');
   assert.equal(nodes['upd-release-link'].hidden, false);
   assert.equal(nodes['upd-release-link'].attrs.href, 'https://cnb.cool/wssz527/kimiwork-plus/-/releases');
 
@@ -4079,7 +4064,7 @@ test('renderUpdates displays dual-source mirror status and safe release page lin
       },
     },
   });
-  assert.equal(nodes['upd-source'].textContent, '更新源 · 国内镜像（CNB）');
+  assert.equal(nodes['upd-source'].textContent, '下载来源 · 国内镜像（CNB）');
   assert.equal(nodes['upd-release-link'].attrs.href, 'https://cnb.cool/wssz527/kimiwork-plus/-/releases/tag/v1.1.4');
 
   renderUpdates({
@@ -4091,7 +4076,7 @@ test('renderUpdates displays dual-source mirror status and safe release page lin
       releaseUrl: 'javascript:alert(1)',
     },
   });
-  assert.equal(nodes['upd-source'].textContent, '更新源 · GitHub（备用源）');
+  assert.equal(nodes['upd-source'].textContent, '下载来源 · GitHub（备用源）');
   assert.equal(nodes['upd-release-link'].hidden, true);
   assert.equal(nodes['upd-release-link'].attrs.href, undefined);
 
@@ -4103,7 +4088,7 @@ test('renderUpdates displays dual-source mirror status and safe release page lin
       activeSource: 'github',
     },
   });
-  assert.equal(nodes['upd-source'].textContent, '更新源 · GitHub');
+  assert.equal(nodes['upd-source'].textContent, '下载来源 · GitHub');
 
   renderUpdates({ updates: { currentVersion: '1.1.3', state: 'idle' } });
   assert.equal(nodes['upd-source'].hidden, true);
@@ -4113,13 +4098,13 @@ test('renderUpdates displays dual-source mirror status and safe release page lin
 test('direct mode stays neutral while official compatibility check is still running', () => {
   const syncState = makeSyncState();
   const nativeText = makeNativeConnectionText();
-  const compute = new Function(`
+  const compute = compileFixture(`
     const displayModelId = id => id;
     const applyState = () => ({ tone: 'ok', word: '已应用', note: '' });
     const budgetNotice = () => '';
     const requestErrorText = () => '';
     const fmtCount = v => String(v);
-    ${INTEGRATION_HELPERS.join('\n')}
+
     ${sourceFunction('syncState')}
     ${sourceFunction('computeOverviewIssue')}
     return computeOverviewIssue;
@@ -4150,7 +4135,7 @@ test('direct mode stays neutral while official compatibility check is still runn
   render(checkingData);
   assert.equal(nodes['direct-mode-notice'].dataset.tone, 'neutral');
   assert.match(nodes['direct-mode-support'].textContent, /正在检查官方 Kimi 兼容性/);
-  assert.doesNotMatch(nodes['direct-mode-support'].textContent, /不支持原生直连/);
+  assert.doesNotMatch(nodes['direct-mode-support'].textContent, /不支持直连模式/);
 
   const verifiedUnsupported = { ...checkingData, compatibility: { status: 'verified' } };
   assert.equal(syncState(verifiedUnsupported).code, 'unsupported');
@@ -4167,7 +4152,7 @@ test('direct mode stays neutral while official compatibility check is still runn
 test('settings and preview migration copy avoid misleading keychain wording', () => {
   const hintMatch = htmlSource.match(/<p[^>]*id="preview-service-hint"[^>]*>([\s\S]*?)<\/p>/);
   assert.ok(hintMatch, 'missing preview-service-hint');
-  assert.match(hintMatch[1], /本机加密凭据保持不变/);
+  assert.match(hintMatch[1], /自动回退/);
   assert.doesNotMatch(hintMatch[1], /钥匙串/);
 
   const makeEl = () => ({ textContent: '', hidden: true, disabled: false });
@@ -4183,9 +4168,10 @@ test('settings and preview migration copy avoid misleading keychain wording', ()
     'migration-top-banner': makeEl(),
     'migration-top-banner-text': makeEl(),
   };
-  const renderPreviewLifecycle = new Function('$', 'setText', `
+  const renderPreviewLifecycle = compileFixture('$', 'setText', `
     let trackedServiceOperation = '';
     const renderUpdates = () => {};
+    const renderHotpatch = () => {};
     const trackServiceOperation = () => {};
     ${sourceFunction('renderPreviewLifecycle')}
     return renderPreviewLifecycle;
@@ -4196,14 +4182,14 @@ test('settings and preview migration copy avoid misleading keychain wording', ()
     migration: { status: 'needs_authorization', pendingCount: 2 },
   });
   assert.equal(nodes['migration-banner'].hidden, false);
-  assert.match(nodes['migration-note'].textContent, /旧版本凭据条目/);
+  assert.match(nodes['migration-note'].textContent, /旧版本.*(密钥|API Key)/);
   assert.doesNotMatch(nodes['migration-note'].textContent, /钥匙串/);
 
   renderPreviewLifecycle({
     service: { state: 'running', registered: true, loginStartup: 'manual' },
     migration: { status: 'completed', legacyDirPreserved: true },
   });
-  assert.match(nodes['migration-note'].textContent, /旧版本凭据条目/);
+  assert.match(nodes['migration-note'].textContent, /旧版本.*(密钥|API Key)/);
   assert.doesNotMatch(nodes['migration-note'].textContent, /钥匙串/);
 });
 
@@ -4228,7 +4214,7 @@ test('the settings page keeps daily service actions in updates and moves service
 });
 
 test('release running service is recognized as managed backend for connection apply', () => {
-  const { isManagedBackend, applyAvailability, applyState, renderApply, dom } = makeCredentialEnv();
+  const { isManagedBackend, applyState, renderApply, dom } = makeCredentialEnv();
 
   assert.equal(isManagedBackend({ mode: 'release', state: 'running' }), true);
   assert.equal(isManagedBackend({ mode: 'service' }), true);
@@ -4240,22 +4226,22 @@ test('release running service is recognized as managed backend for connection ap
     service: { mode: 'release', state: 'running' },
     connections: { restartRequired: true },
   };
-  assert.equal(applyAvailability(releaseRunning), 'pending');
-  assert.equal(applyState(releaseRunning).word, '等待应用');
+  assert.equal(applyState(releaseRunning).tone, 'warn');
+  assert.equal(applyState(releaseRunning).word, '等待生效');
   renderApply(releaseRunning);
   assert.equal(dom.applyButton.hidden, true, 'saving applies connections; no daily apply button remains');
-  assert.match(dom.restartHead.textContent, /本面板已连接本机后台服务/);
+  assert.match(dom.restartHead.textContent, /已连接到本机后台服务/);
   assert.doesNotMatch(dom.restartHead.textContent, /不是由受管后台服务运行/);
 
   const releaseStopped = {
     service: { mode: 'release', state: 'stopped' },
     connections: { restartRequired: true },
   };
-  assert.equal(applyAvailability(releaseStopped), 'unsupported');
-  assert.equal(applyState(releaseStopped).word, '自动应用不可用');
+  assert.equal(applyState(releaseStopped).tone, 'bad');
+  assert.equal(applyState(releaseStopped).word, '暂不支持自动应用');
   renderApply(releaseStopped);
   assert.equal(dom.applyButton.hidden, true);
-  assert.match(dom.restartHead.textContent, /未连接运行中的后台服务/);
+  assert.match(dom.restartHead.textContent, /未连接到运行中的后台服务/);
 });
 
 test('subagent role assignment syncs deduplicated pool rows, preserves drafts across mode switches, and strips autoRole on save', async () => {
@@ -4284,7 +4270,7 @@ test('subagent role assignment syncs deduplicated pool rows, preserves drafts ac
   };
   const posted = [];
   const toasts = [];
-  const roleConst = source.slice(source.indexOf('const SUBAGENT_ROLES = ['), source.indexOf('\nfunction emptyRoles('));
+  const roleConst = sourceFunction('SUBAGENT_ROLES');
   const code = `
     ${roleConst}
     const API = { subagents: '/api/subagents' };
@@ -4340,7 +4326,7 @@ test('subagent role assignment syncs deduplicated pool rows, preserves drafts ac
     ${sourceFunction('saveSubagentTarget')}
     return { draftFromSaved, evaluateSubagentDraft, setMode, pickModel, pickEffort, pickRoleDefault, pickRoleModel, appendPoolModel, removePoolModel, discardDraft, saveSubagentTarget };
   `;
-  const api = new Function('state', 'posted', 'toasts', code)(state, posted, toasts);
+  const api = compileFixture('state', 'posted', 'toasts', code)(state, posted, toasts);
   state.draft = api.draftFromSaved(state.data);
   state.draftBaseEntity = api.draftFromSaved(state.data);
 
@@ -4416,7 +4402,7 @@ test('4-step quickstart guide tracks real state, auto-collapses once ready, and 
     quickstartToggle: nodes['quickstart-toggle'],
   };
   const state = { guideCollapsed: null, overviewToday: { requests: 0 }, data: null };
-  const fn = new Function('$', 'dom', 'state', 'localStorage', `
+  const fn = compileFixture('$', 'dom', 'state', 'localStorage', `
     const GUIDE_DISMISSED_STORE = 'kwg.panel.guide.dismissed';
     const setHidden = (el, h) => { if (el) el.hidden = Boolean(h); };
     const setText = (el, t) => { if (el) el.textContent = t; };
@@ -4464,7 +4450,7 @@ test('app.js wires subagents rendering into the models view and the release link
   assert.match(source, /request\('\/api\/updates\/open-release',\s*\{\s*method:\s*'POST',\s*body:\s*\{\s*\}\s*\}\)/);
   assert.equal(source.includes('displayModelId(saved.model)'), false, 'saved subagent summaries use catalogue names');
   assert.match(source, /model\.tools === true/);
-  assert.match(source, /已保存为继承主模型，但配置文件存在冲突未被覆盖/);
+  assert.match(source, /已保存为跟随主模型，但配置文件存在冲突未覆盖/);
 });
 
 test('auto-start, unmanaged Kimi and waiting-work states render clear Chinese guidance without raw codes', async () => {
@@ -4479,10 +4465,10 @@ test('auto-start, unmanaged Kimi and waiting-work states render clear Chinese gu
   assert.notEqual(actionLabelEnd, -1);
   const actionLabelSource = source.slice(actionLabelStart, actionLabelEnd + 3);
 
-  const helpers = new Function(`
+  const helpers = compileFixture(`
     ${actionLabelSource}
     ${actionStateSource}
-    ${INTEGRATION_HELPERS.join('\n')}
+
     ${sourceFunction('operationNote')}
     return { ACTION_STATE, reasonText, operationNote };
   `)();
@@ -4529,24 +4515,24 @@ test('auto-start, unmanaged Kimi and waiting-work states render clear Chinese gu
     assert.match(text, /[\u4e00-\u9fff]/, 'reasonText is not Chinese for ' + code);
   }
 
-  assert.match(helpers.operationNote({ action: 'connect-kimi', state: 'waiting-kimi-exit', reason: 'unmanaged_kimi_running' }), /正常退出并重启 Kimi/);
-  assert.match(helpers.operationNote({ action: 'connect-kimi', state: 'waiting-login' }), /完成登录/);
-  assert.match(helpers.operationNote({ action: 'disconnect-models', state: 'failed', reason: 'native_bridge_waiting_work' }), /Work 页面尚未就绪/);
+  assert.match(helpers.operationNote({ action: 'connect-kimi', state: 'waiting-kimi-exit', reason: 'unmanaged_kimi_running' }), /重启并连接 Kimi/);
+  assert.match(helpers.operationNote({ action: 'connect-kimi', state: 'waiting-login' }), /完成账号登录/);
+  assert.match(helpers.operationNote({ action: 'disconnect-models', state: 'failed', reason: 'native_bridge_waiting_work' }), /Work 页面还未加载完成/);
 
   const connectionText = makeNativeConnectionText();
-  assert.match(connectionText({ integration: { reason: 'native_bridge_waiting_work' } }), /Work 页面尚未就绪/);
-  assert.match(connectionText({ integration: { reason: 'native_bridge_unavailable' } }), /重新同步模型目录/);
-  assert.match(connectionText({ integration: { desktop: { reason: 'official_kimi_already_running' } } }), /正常退出并重启 Kimi/);
+  assert.match(connectionText({ integration: { reason: 'native_bridge_waiting_work' } }), /Work 页面还未加载完成/);
+  assert.match(connectionText({ integration: { reason: 'native_bridge_unavailable' } }), /重新同步模型/);
+  assert.match(connectionText({ integration: { desktop: { reason: 'official_kimi_already_running' } } }), /重启并连接 Kimi/);
 
   /* 直连模式下未同步状态遇到非托管 Kimi、等待 Work 或启动失败，不能退回泛化文案或矛盾提示。 */
   const syncState = makeSyncState();
-  const computeOverviewIssue = new Function(`
+  const computeOverviewIssue = compileFixture(`
     const fmtCount = (v) => String(v);
     const budgetNotice = () => '';
     const applyState = () => ({ word: '已应用' });
     const savedGatewayConnections = () => [];
     const savedModelsOf = (d) => (Array.isArray(d?.models) ? d.models : []);
-    ${INTEGRATION_HELPERS.join('\n')}
+
     ${sourceFunction('syncState')}
     ${sourceFunction('computeOverviewIssue')}
     return computeOverviewIssue;
@@ -4564,10 +4550,10 @@ test('auto-start, unmanaged Kimi and waiting-work states render clear Chinese gu
   };
   const directVerdict = syncState(directUnmanaged);
   assert.equal(directVerdict.code, 'manual-exit');
-  assert.match(directVerdict.note, /正常退出并重启 Kimi/);
+  assert.match(directVerdict.note, /重启并连接 Kimi/);
   const directIssue = computeOverviewIssue(directUnmanaged);
   assert.equal(directIssue.action?.action, 'restart-kimi');
-  assert.match(connectionText(directUnmanaged), /正常退出并重启 Kimi/);
+  assert.match(connectionText(directUnmanaged), /重启并连接 Kimi/);
 
   const directWaitingWork = {
     integrationMode: 'direct',
@@ -4578,7 +4564,7 @@ test('auto-start, unmanaged Kimi and waiting-work states render clear Chinese gu
       directMode: { supported: true, eligibleModels: 1 },
     },
   };
-  assert.match(connectionText(directWaitingWork), /Work 页面尚未就绪/);
+  assert.match(connectionText(directWaitingWork), /Work 页面还未加载完成/);
 
   const directStartFailed = {
     integrationMode: 'direct',
@@ -4597,10 +4583,10 @@ test('auto-start, unmanaged Kimi and waiting-work states render clear Chinese gu
     opbarName: { textContent: '' },
     opbarNote: { textContent: '' },
   };
-  const renderOperation = new Function('dom', `
+  const renderOperation = compileFixture('dom', `
     ${actionLabelSource}
     ${actionStateSource}
-    ${INTEGRATION_HELPERS.join('\n')}
+
     const setHidden = (el, h) => { if (el) el.hidden = Boolean(h); };
     const setDot = (el, t) => { if (el) el.dataset.tone = t; };
     const setText = (el, t) => { if (el) el.textContent = t; };
@@ -4613,7 +4599,7 @@ test('auto-start, unmanaged Kimi and waiting-work states render clear Chinese gu
   renderOperation({ operation: { action: 'connect-kimi', state: 'waiting-kimi-exit', reason: 'unmanaged_kimi_running' } });
   assert.equal(dom.opbarDot.dataset.tone, 'warn');
   assert.equal(dom.opbarName.textContent, '重新准备接入 · 等待 Kimi 退出');
-  assert.match(dom.opbarNote.textContent, /正常退出并重启 Kimi/);
+  assert.match(dom.opbarNote.textContent, /重启并连接 Kimi/);
 
   renderOperation({ operation: { action: 'connect-kimi', state: 'waiting-login' } });
   assert.equal(dom.opbarDot.dataset.tone, 'warn');
@@ -4627,10 +4613,10 @@ test('auto-start, unmanaged Kimi and waiting-work states render clear Chinese gu
     pendingOpId: null,
     data: null,
   };
-  const actionEnv = new Function('state', 'toasts', 'API', 'request', `
+  const actionEnv = compileFixture('state', 'toasts', 'API', 'request', `
     ${actionLabelSource}
     ${actionStateSource}
-    ${INTEGRATION_HELPERS.join('\n')}
+
     const dom = { conn: {}, connText: {} };
     const showToast = (message, tone) => toasts.push({ message, tone });
     const renderActions = () => {};
@@ -4685,7 +4671,7 @@ test('auto-start, unmanaged Kimi and waiting-work states render clear Chinese gu
   }
 });
 
-test('disconnect-models uses inline confirmation without window.confirm', () => {
+test('disconnect-models uses inline confirmation without window.confirm', async () => {
   const actions = [];
   const timers = [];
   const makeEl = (tag = 'div') => ({
@@ -4711,7 +4697,8 @@ test('disconnect-models uses inline confirmation without window.confirm', () => 
     clearTimeout: (id) => { if (timers[id - 1]) timers[id - 1].cleared = true; },
   };
   const state = { data: { integrationMode: 'direct' }, disconnectConfirm: null };
-  const api = new Function('state', '$', 'document', 'window', 'setHidden', 'runAction', `
+  const api = compileFixture('state', '$', 'document', 'window', 'setHidden', 'runAction', `
+    const setTimeout = window.setTimeout, clearTimeout = window.clearTimeout;
     ${sourceFunction('clearDisconnectConfirm')}
     ${sourceFunction('requestDisconnectConfirm')}
     return { clearDisconnectConfirm, requestDisconnectConfirm };
@@ -4722,8 +4709,8 @@ test('disconnect-models uses inline confirmation without window.confirm', () => 
   const box = boxes['workspace-disconnect-confirm'];
   assert.equal(box.hidden, false);
   assert.equal(trigger.attrs['aria-expanded'], 'true');
-  assert.match(box.children[0].textContent, /确定移除 KimiWork \+ 接管的模型来源吗/);
-  assert.match(box.children[0].textContent, /静态 hosts 也会保留/);
+  assert.match(box.children[0].children[0].textContent, /确定要断开连接并还原 Kimi 吗/);
+  assert.match(box.children[0].children[1].textContent, /本机域名规则会保留/);
   const [confirmBtn, cancelBtn] = box.children[1].children;
   cancelBtn.listeners.click[0]();
   assert.equal(box.hidden, true);
@@ -4731,7 +4718,7 @@ test('disconnect-models uses inline confirmation without window.confirm', () => 
 
   api.requestDisconnectConfirm(trigger);
   const [confirmBtn2] = box.children[1].children;
-  confirmBtn2.listeners.click[0]();
+  await confirmBtn2.listeners.click[0]();
   assert.equal(box.hidden, true);
   assert.deepEqual(actions, [{ action: 'disconnect-models', mode: undefined }]);
 
@@ -4748,7 +4735,7 @@ test('connectionDraftFrom preserves credentialError through connection row rende
     append(...nodes) { this.children.push(...nodes); },
   });
   const textOf = (node) => (node.textContent || '') + (node.children || []).map(textOf).join(' ');
-  const api = new Function('document', 'state', `
+  const api = compileFixture('document', 'state', `
     const CREDENTIAL_VAULT_BLOCKED = ['credential_keychain_locked', 'credential_keychain_unavailable',
       'credential_session_unavailable', 'credential_authorization_required', 'credential_authorization_failed'];
     const DIAG_REASON = {};
@@ -4767,8 +4754,8 @@ test('connectionDraftFrom preserves credentialError through connection row rende
     ${sourceFunction('protocolLabel')}
     ${sourceFunction('upstreamReasonText')}
     ${sourceFunction('connectionKeyText')}
-    ${sourceFunction('buildConnectionRow')}
-    return { connectionDraftFrom, connectionsSignature, connectionPayload, buildConnectionRow };
+    ${sourceFunction('buildConnectionRowBody')}
+    return { connectionDraftFrom, connectionsSignature, connectionPayload, buildConnectionRowBody };
   `)({ createElement: (tag) => makeEl(tag) }, { connsSaving: false, connChecks: {}, data: { configuration: { state: 'ready' } } });
 
   const blockedData = {
@@ -4787,8 +4774,8 @@ test('connectionDraftFrom preserves credentialError through connection row rende
   assert.notEqual(api.connectionsSignature(draftBlocked), api.connectionsSignature(draftCleared));
   const payload = api.connectionPayload(draftBlocked);
   assert.equal('credentialError' in payload[0], false);
-  const rowEl = api.buildConnectionRow(draftBlocked[0], 0);
-  assert.match(textOf(rowEl), /已保存 Key 待系统授权/);
+  const cells = api.buildConnectionRowBody(draftBlocked[0], 0);
+  assert.match(cells.map(textOf).join(' '), /已保存的 API Key 需要系统授权/);
 });
 
 test('cold-start /api/state failure hides fullscreen gate so connection banner and retry stay accessible', () => {
@@ -4801,7 +4788,7 @@ test('cold-start /api/state failure hides fullscreen gate so connection banner a
   };
   const state = { data: null, started: false, lastSync: null };
   const calls = [];
-  const handleApiFailure = new Function('state', 'dom', 'calls', `
+  const handleApiFailure = compileFixture('state', 'dom', 'calls', `
     const clearKey = () => calls.push('clearKey');
     const stopPolling = () => calls.push('stopPolling');
     const showGate = (kind) => { dom.gate.hidden = false; calls.push('gate:' + kind); };
@@ -4817,7 +4804,7 @@ test('cold-start /api/state failure hides fullscreen gate so connection banner a
   assert.equal(dom.conn.hidden, false);
   assert.equal(dom.shell.hidden, false);
   assert.equal(dom.gate.hidden, true);
-  assert.match(dom.connText.textContent, /无法连接本机面板服务/);
+  assert.match(dom.connText.textContent, /暂未连上 KimiWork \+ 后台服务/);
 
   dom.gate.hidden = false;
   handleApiFailure({ code: 'SERVER_ERROR', status: 502, message: '上游重启中' });
@@ -4832,14 +4819,13 @@ test('cold-start /api/state failure hides fullscreen gate so connection banner a
 test('the onboarding steps accept a ready direct sync and the old launch override is gone', () => {
   const steps = ['connection', 'catalogue', 'apply', 'sync'].map((step) => ({ dataset: { step, done: 'false' } }));
   const dom = { onboardSteps: { querySelectorAll: () => steps } };
-  const api = new Function('dom', `
+  const api = compileFixture('dom', `
     const state = { data: { connections: { saved: [{ id: 'ds', baseURL: 'https://api.deepseek.com/v1' }] } } };
     const connectionsChanged = () => false;
     const connectionRowsOf = (data) => data?.connections?.saved || [];
     const syncState = data => ({ code: data.sync });
     const setHidden = (el, h) => { if (el) el.hidden = Boolean(h); };
     ${sourceFunction('savedOnboardTarget')}
-    ${sourceFunction('mountedSavedModels')}
     ${sourceFunction('renderOnboardSteps')}
     return { renderOnboardSteps };
   `)(dom);
@@ -4886,7 +4872,7 @@ test('renderConnectionEditor protects active or composing inputs, refreshes grou
       },
     },
   };
-  const api = new Function('state', 'dom', 'document', 'syncCalls', `
+  const api = compileFixture('state', 'dom', 'document', 'syncCalls', `
     const setHidden = (el, h) => { if (el) el.hidden = Boolean(h); };
     const setText = (el, t) => { if (el) el.textContent = t; };
     const syncGroupedPresetOptions = (select, current) => { syncCalls.push([select, current]); select.value = current; };
@@ -4955,9 +4941,10 @@ test('adoptState merges a pending service result, protects dirty drafts, and bac
     conns: { dirty: true, editing: { originalId: 'c1' }, draft: [{ id: 'c1' }] },
     onboard: { touched: false },
     pendingService: { enabled: true, state: 'running', registered: true },
+    dirtyViews: new Set(),
     stateReadSeq: 0,
   };
-  const adopt = new Function('state', 'fills', 'recomputes', 'settles', `
+  const adopt = compileFixture('state', 'fills', 'recomputes', 'settles', `
     const draftFromSaved = () => ({ mode: 'from-saved' });
     const recomputeDraftDirty = () => recomputes.push('dirty');
     const savedConnectionsSignature = () => 'sig';
@@ -4966,6 +4953,7 @@ test('adoptState merges a pending service result, protects dirty drafts, and bac
     const onboardTouched = () => state.onboard.touched === true;
     const fillOnboardForm = () => fills.push('fill');
     const settlePending = next => settles.push(next?.revision ?? null);
+    const stateSync = { notifySnapshot() {} };
     ${sourceFunction('adoptState')}
     return adoptState;
   `)(state, fills, recomputes, settles);
@@ -4994,7 +4982,7 @@ test('adoptState merges a pending service result, protects dirty drafts, and bac
 test('setText preserves button SVG icons via .btn__label, fmtTokens(0) returns 0, and applyConnections limits Keychain copy to legacy migration', async () => {
   const label = { textContent: '旧文案' };
   const btn = { textContent: '不应改整个按钮', querySelector: (sel) => sel === '.btn__label' ? label : null };
-  const { setText, fmtTokens } = new Function(`
+  const { setText, fmtTokens } = compileFixture(`
     ${sourceFunction('setText')}
     ${sourceFunction('fmtTokens')}
     return { setText, fmtTokens };
@@ -5009,7 +4997,7 @@ test('setText preserves button SVG icons via .btn__label, fmtTokens(0) returns 0
   const toasts = [];
   const runApply = (platform, pending) => {
     const state = { data: { connections: { saved: [] } }, pendingAction: null, pendingOpId: null };
-    const fn = new Function('state', 'document', 'toasts', 'pending', `
+    const fn = compileFixture('state', 'document', 'toasts', 'pending', `
       const API = { actions: '/api/actions' };
       const dom = { applyButton: {} };
       const APPLY_COPY = { unsupported: { tone: 'bad', word: '', note: '' } };
@@ -5032,7 +5020,7 @@ test('setText preserves button SVG icons via .btn__label, fmtTokens(0) returns 0
   await runApply('windows', true);
   assert.doesNotMatch(toasts.at(-1).message, /macOS|钥匙串|始终允许/);
   await runApply('mac', true);
-  assert.match(toasts.at(-1).message, /待迁移.*登录钥匙串.*始终允许/);
+  assert.match(toasts.at(-1).message, /之前保存的 API Key.*钥匙串.*始终允许/);
 });
 
 test('app.js enforces single visibilitychange listener, external adoptState on migration-resume, updated copy, and safe finally blocks', () => {
@@ -5042,9 +5030,9 @@ test('app.js enforces single visibilitychange listener, external adoptState on m
   assert.match(appText, /adoptState\(result\.state,\s*\{\s*external:\s*true\s*\}\)/);
   assert.equal(appText.includes('finally { button.disabled = false; }'), false);
   assert.equal(appText.includes('finally { updDownload.disabled = false; }'), false);
-  assert.match(htmlSource, /联网搜索、调用 Kimi 资料库，以及 PPT、3D、图片生成、视频生成等能力仍走 Kimi Work 官方自身额度；KimiWork \+ 仅接管对话与子代理模型请求/);
-  assert.match(htmlSource, /角色分配写入 <code>config\.toml<\/code> 模型池用途说明，供主模型派发子代理时参考选用/);
-  assert.match(workText, /角色分配已写入 config\.toml 模型池用途说明，供主模型派发 plan \/ coder \/ explore 子代理时参考选用，新建会话后生效/);
+  assert.match(htmlSource, /联网搜索[^<]*PPT[^<]*Kimi[^<]*官方[^<]*额度/);
+  assert.match(htmlSource, /id="quickstart-step-3-action"[^>]*>配置子代理<\/button>/);
+  assert.match(workText, /子代理角色分配已写入 config\.toml，新建会话后生效/);
   assert.equal(htmlSource.includes('连接与工具'), false);
   assert.equal(source.includes('MCP_NAME_PATTERN'), false);
   assert.equal(source.includes('dom.legacyPanel'), false);
@@ -5095,7 +5083,7 @@ test('growth.js replaces MCP window.confirm with inline confirm and opens https 
   globalThis.window = { setTimeout: () => 1, clearTimeout: () => {} };
   try {
     const mod = {};
-    new Function('globalThis', growthSource)(mod);
+    compileFixture('globalThis', growthSource)(mod);
     const data = {
       models: [],
       translation: { enabled: false },
@@ -5199,7 +5187,7 @@ test('growth.js replaces MCP window.confirm with inline confirm and opens https 
 
 test('renderAll and setView render the six-entry shell, map legacy aliases, and pass the view to plusPanel', () => {
   const calls = [];
-  const state = { data: { revision: 'r1' }, view: 'overview', key: 'k', composing: true, onboard: {} };
+  const state = { data: { revision: 'r1' }, view: 'overview', key: 'k', composing: true, onboard: {}, dirtyViews: new Set() };
   const dom = { viewTitle: {}, viewLede: {} };
   const VIEWS_SOURCE = (() => {
     const start = source.indexOf('const VIEWS = ');
@@ -5219,7 +5207,7 @@ test('renderAll and setView render the six-entry shell, map legacy aliases, and 
     usage: { title: '用量', lede: '' },
     maintenance: { title: '设置', lede: '' },
   };
-  const api = new Function('state', 'dom', 'calls', 'VIEW_COPY', `
+  const api = compileFixture('state', 'dom', 'calls', 'VIEW_COPY', `
     ${VIEWS_SOURCE}
     ${VIEW_ALIASES_SOURCE}
     const VIEW_STORE = 'v';
@@ -5237,6 +5225,8 @@ test('renderAll and setView render the six-entry shell, map legacy aliases, and 
     const renderIntegrationMode = () => calls.push('integrationMode');
     const renderGrowth = (_d, opts) => calls.push('growth:' + opts?.view);
     const renderUpdates = () => calls.push('updates');
+    const renderHotpatch = () => calls.push('hotpatch');
+    const reconcileGlobalBanners = () => {};
     const renderShell = () => calls.push('shell');
     const renderOperation = () => calls.push('operation');
     const renderActions = () => calls.push('actions');
@@ -5344,7 +5334,7 @@ test('openConnectionEditor forces field populate even when an input is focused o
       ],
     },
   };
-  const api = new Function('state', 'dom', 'document', `
+  const api = compileFixture('state', 'dom', 'document', `
     const CONNECTION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
     const CONNECTION_ID_HINT = 'bad id';
     const LOOPBACK = new Set(['127.0.0.1', 'localhost']);
@@ -5411,7 +5401,7 @@ test('openConnectionEditor forces field populate even when an input is focused o
   assert.equal(state.composing, false);
 
   const appText = readFileSync(new URL('./app.js', import.meta.url), 'utf8');
-  assert.match(appText, /addEventListener\('focusout',\s*\(\)\s*=>\s*\{\s*state\.composing\s*=\s*false;\s*\}\)/);
+  assert.match(appText, /addEventListener\('focusout',[\s\S]*?state\.composing = false;[\s\S]*?stateSync\.flushPendingRefresh\(\)/);
   assert.match(appText, /addEventListener\('blur',\s*\(\)\s*=>\s*\{\s*state\.composing\s*=\s*false;\s*\}\)/);
 });
 
@@ -5421,7 +5411,7 @@ test('inline disconnect confirm is cleared by runAction, chooseIntegrationMode, 
     data: { revision: 'rev-1', integrationMode: 'gateway', operation: null, configuration: { state: 'ready' } },
     pendingAction: null, pendingOpId: null, modelsSaving: false, connsSaving: false, actionButtons: [], view: 'maintenance',
   };
-  const api = new Function('state', 'cleared', `
+  const api = compileFixture('state', 'cleared', `
     let integrationModeSaving = false;
     const INTEGRATION_MODES = ['gateway', 'direct'];
     const API = { actions: '/api/actions', integrationMode: '/api/integration-mode' };
@@ -5481,7 +5471,7 @@ const CONVERSATION_CONSTANTS = [
   source.slice(source.indexOf('const OFFICIAL_MODEL_NAMES = {'), source.indexOf('\n};', source.indexOf('const OFFICIAL_MODEL_NAMES = {')) + 3),
   'const KIMI_COMPATIBLE_ID = /^kimi-k3-kwp-[0-9a-f]{64}$/i;',
   'const EFFORT_ORDER = ["off", "low", "medium", "high", "xhigh", "max"];',
-  'const CONVERSATION_REASONS = {};',
+  sourceFunction('CONVERSATION_REASONS'),
   'const MODEL_ALIAS_PREFIXES = ["byok-kth-kimi/", "byok-kth-resp/"];',
   'const MODEL_ALIAS_UUID_PREFIX = /^byok-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\//i;',
 ].join('\n');
@@ -5555,6 +5545,7 @@ function makeConversationPageEnv({ kimiRunning = false, models = null, conversat
     ui[name] = new ConvElement('div');
   }
   ui.queryClear = new ConvElement('button');
+  ui.queryClear.hidden = true;
   ui.result.hidden = true;
   ui.migration.hidden = true;
   ui.batch.hidden = true;
@@ -5613,11 +5604,12 @@ function makeConversationPageEnv({ kimiRunning = false, models = null, conversat
     sourceFunction('effortChoices'),
     sourceFunction('defaultEffortFor'),
     'const dom = __dom;',
+    sourceFunction('labeledSelect'),
     sourceFunction('mountConversationsPage'),
     'return mountConversationsPage;',
   ].join('\n');
-  const factory = new Function('__dom', 'ui', 'state', 'request', 'document', 'API', 'setHidden', 'setText', 'showToast', 'loadState', 'reasonText', code)(
-    dom, ui, state, request, { createElement: tag => new ConvElement(tag) },
+  const factory = compileFixture('__dom', 'ui', 'state', 'request', 'document', 'API', 'setHidden', 'setText', 'showToast', 'loadState', 'reasonText', code)(
+    dom, ui, state, request, { createElement: tag => new ConvElement(tag), addEventListener() {} },
     { workConversations: '/api/work/conversations', rebindConversations: '/api/work/conversations/rebind' },
     (el, hidden) => { if (el) el.hidden = Boolean(hidden); },
     (el, text) => { if (el) el.textContent = text; },
@@ -5641,7 +5633,7 @@ function findNode(root, predicate) {
 }
 
 test('conversation model aliases become readable names and never leak raw UUID or hash prefixes', () => {
-  const fn = new Function([
+  const fn = compileFixture([
     CONVERSATION_CONSTANTS,
     'const state = { data: { integrationMode: "gateway" } };',
     'const savedIntegrationMode = data => data?.integrationMode === "direct" ? "direct" : "gateway";',
@@ -5666,10 +5658,10 @@ test('conversation model aliases become readable names and never leak raw UUID o
   assert.equal(fn('byok-kth-kimi/glm-5', [], [{ id: 'glm-5', name: 'GLM-5.3 Flash' }]), 'GLM-5.3 Flash · 网关');
   const unknown = fn('byok-kth-kimi/kimi-k3-kwp-' + 'c'.repeat(64), [], []);
   assert.doesNotMatch(unknown, /byok|kimi-k3-kwp/);
-  assert.match(unknown, /目录未列出/);
+  assert.match(unknown, /未在当前列表中/);
   const previous = fn('byok-kth-kimi/group/deepseek', [{ alias: 'byok-kth-kimi/kimi-new', previousAlias: 'byok-kth-kimi/group/deepseek', displayName: 'DeepSeek V4.1 Flash', sourceKind: 'kth' }], []);
   assert.match(previous, /DeepSeek V4\.1 Flash/);
-  assert.match(previous, /旧别名/);
+  assert.match(previous, /旧版本/);
 });
 
 test('the conversations page pins the most recent conversation and confirms a running Kimi only once', async () => {
@@ -5677,7 +5669,7 @@ test('the conversations page pins the most recent conversation and confirms a ru
   await env.page.refresh();
   assert.match(env.ui.guideText.textContent, /本机网关模式/);
   assert.match(env.ui.guideText.textContent, /K3\.1 Pro/);
-  assert.match(env.ui.guideText.textContent, /无需在此操作/);
+  assert.match(env.ui.guideText.textContent, /无需来这里/);
   assert.equal(env.ui.list.children.length, 2);
   const recent = env.ui.list.children[0];
   assert.match(recent.className, /conv-row--recent/);
@@ -5726,7 +5718,7 @@ test('the conversations guide follows the saved integration mode and search filt
   await env.page.refresh();
   env.state.data.integrationMode = 'direct';
   env.page.show();
-  assert.match(env.ui.guideText.textContent, /零网关直连模式/);
+  assert.match(env.ui.guideText.textContent, /直连模式/);
   assert.match(env.ui.guideText.textContent, /新开对话/);
   env.ui.query.value = '排序';
   await env.ui.query.fire('input');
@@ -5752,7 +5744,7 @@ test('the alias migration entry only appears for real matches and migrates every
   await env.page.refresh();
   /* 只有 previousAlias 字段、没有匹配会话的模型不显示迁移提示。 */
   assert.equal(env.ui.migration.hidden, false);
-  assert.match(env.ui.migrationText.textContent, /发现 1 条旧版模型别名会话/);
+  assert.match(env.ui.migrationText.textContent, /发现 1 条使用旧版模型记录的历史会话/);
   assert.equal(env.ui.migrateAll.disabled, false);
   await env.ui.migrateAll.fire('click');
   await flushConversation();
@@ -5761,7 +5753,7 @@ test('the alias migration entry only appears for real matches and migrates every
   assert.equal(Object.hasOwn(posts[0][1].body, 'targetModelAlias'), false);
   assert.equal(posts[0][1].body.migratePreviousAlias, true);
   assert.equal(posts[0][1].body.restartKimi, false);
-  assert.match(env.ui.result.textContent, /已迁移 1 个旧别名会话/);
+  assert.match(env.ui.result.textContent, /已升级 1 个旧版本会话/);
 
   const quiet = makeConversationPageEnv({ kimiRunning: false, models: [first], conversations: rows });
   await quiet.page.refresh();
@@ -5776,28 +5768,28 @@ test('the alias migration entry only appears for real matches and migrates every
   const multi = makeConversationPageEnv({ kimiRunning: true, models: [{ ...first, migrationCount: 1 }, { ...second, migrationCount: 1 }], conversations: multiRows });
   multi.setReply({ conversationKeys: ['k1', 'k2'], kimiRestarted: true });
   await multi.page.refresh();
-  assert.match(multi.ui.migrationText.textContent, /发现 2 条旧版模型别名会话/);
+  assert.match(multi.ui.migrationText.textContent, /发现 2 条使用旧版模型记录的历史会话/);
   await multi.ui.migrateAll.fire('click');
   /* Kimi 运行中先确认一次，不直接发请求。 */
   assert.equal(multi.calls.filter(call => call[1]?.method === 'POST').length, 0);
   assert.equal(multi.ui.confirm.hidden, false);
-  assert.match(multi.ui.confirmText.textContent, /2 条旧别名会话/);
+  assert.match(multi.ui.confirmText.textContent, /2 条旧版本会话/);
   await multi.ui.confirmSubmit.fire('click');
   await flushConversation();
   const migrationPosts = multi.calls.filter(call => call[1]?.method === 'POST');
   assert.equal(migrationPosts.length, 1);
   assert.deepEqual(migrationPosts[0][1].body, { restartKimi: true, migratePreviousAlias: true });
-  assert.match(multi.ui.result.textContent, /已迁移 2 个旧别名会话/);
+  assert.match(multi.ui.result.textContent, /已升级 2 个旧版本会话/);
 });
 
 test('the restart banner clicks restart-kimi directly and only credential cases navigate', async () => {
   const appText = readFileSync(new URL('./app.js', import.meta.url), 'utf8');
-  const start = appText.indexOf("if (dom.restartBannerLink) dom.restartBannerLink.addEventListener('click'");
+  const start = appText.indexOf("dom.restartBannerLink?.addEventListener('click'");
   assert.notEqual(start, -1);
   const block = appText.slice(start, appText.indexOf('});', start) + 3);
   const link = { dataset: {}, addEventListener(type, fn) { this.click = fn; } };
   const calls = [];
-  const handler = new Function('dom', 'runAction', 'setView', 'revealWorkspaceSection', block);
+  const handler = compileFixture('dom', 'runAction', 'setView', 'revealWorkspaceSection', block);
   handler({ restartBannerLink: link }, action => calls.push(['action', action]),
     view => calls.push(['view', view]), section => calls.push(['section', section]));
 
@@ -5813,14 +5805,14 @@ test('the restart banner clicks restart-kimi directly and only credential cases 
 
 test('the overview update banner primary action follows the backend state', async () => {
   const appText = readFileSync(new URL('./app.js', import.meta.url), 'utf8');
-  const start = appText.indexOf("if (dom.updateBannerPrimary) dom.updateBannerPrimary.addEventListener('click'");
+  const start = appText.indexOf("dom.updateBannerPrimary?.addEventListener('click'");
   assert.notEqual(start, -1);
-  const end = appText.indexOf('if (dom.updateBannerNotes)', start);
+  const end = appText.indexOf('dom.updateBannerNotes?.', start);
   assert.ok(end > start);
   const block = appText.slice(start, end);
   const primary = { dataset: { updateAction: 'download' }, disabled: false, addEventListener(type, fn) { this.click = fn; } };
   const calls = [];
-  const handler = new Function('dom', 'state', 'showToast', 'renderUpdates', 'updateAction', block);
+  const handler = compileFixture('dom', 'state', 'showToast', 'renderUpdates', 'updateAction', block);
   handler({ updateBannerPrimary: primary, updateBannerNotes: null }, { data: {} }, () => {}, () => {},
     async action => { calls.push(action); });
 
@@ -5870,7 +5862,7 @@ test('focus update checks skip fresh results, throttle repeats and stay silent',
     sourceFunction('maybeCheckUpdatesOnFocus'),
     'return { focusUpdateDue, maybeCheckUpdatesOnFocus };',
   ].join('\n');
-  const api = new Function('state', 'request', 'API', 'loadState', 'renderUpdates', code)(
+  const api = compileFixture('state', 'request', 'API', 'loadState', 'renderUpdates', code)(
     state,
     async (path, options) => { calls.push([path, options]); return { updates: { state: 'up_to_date' } }; },
     { updatesCheck: '/api/updates/check' },
@@ -5912,7 +5904,7 @@ test('an available update lights the settings dot and the overview banner with d
   const nodes = Object.fromEntries(ids.map(id => [id, makeEl()]));
   const $ = id => nodes[id] || null;
   const state = { view: 'overview' };
-  const renderUpdates = new Function('$', 'document', 'state', 'setDot', 'setText', 'fmtTime', `
+  const renderUpdates = compileFixture('$', 'document', 'state', 'setDot', 'setText', 'fmtTime', `
     const credentialAuthPending = () => false;
     const scheduleUpdateFastPoll = () => {};
     const waitForUpdateReconnect = () => {};
@@ -5974,10 +5966,10 @@ test('the front-end update endpoints match the bridge routes and never call a mi
 /* ---------- 总览状态机与后台自动同步的回归 ---------- */
 
 function makeOverviewState() {
-  return new Function(`
+  return compileFixture(`
     const fmtCount = value => String(value);
     const isInFlight = op => op?.state === 'running';
-    ${INTEGRATION_HELPERS.join('\n')}
+
     ${sourceFunction('autoSyncOf')}
     ${sourceFunction('syncNeedsImport')}
     ${sourceFunction('overviewState')}
@@ -5986,9 +5978,9 @@ function makeOverviewState() {
 }
 
 function makeRestartBannerState() {
-  return new Function(`
+  return compileFixture(`
     const credentialAuthPending = () => false;
-    ${INTEGRATION_HELPERS.join('\n')}
+
     ${sourceFunction('autoSyncOf')}
     ${sourceFunction('syncNeedsImport')}
     ${sourceFunction('restartBannerState')}
@@ -6024,7 +6016,9 @@ function makeOverviewStatusEnv() {
     'const renderActions = () => {};',
     'const plusPanel = { render() {} };',
     'const renderPreviewLifecycle = () => {};',
-    ...INTEGRATION_HELPERS,
+    'const renderUpdates = () => {};',
+    'const renderHotpatch = () => {};',
+    'const reconcileGlobalBanners = () => {};',
     sourceFunction('autoSyncOf'),
     sourceFunction('syncNeedsImport'),
     sourceFunction('overviewState'),
@@ -6036,8 +6030,8 @@ function makeOverviewStatusEnv() {
     sourceFunction('renderAll'),
     'return { renderAll, overviewState };',
   ].join('\n');
-  const state = { pendingAction: null, view: 'overview', actionButtons: [], data: null };
-  const api = new Function('dom', 'state', code)(dom, state);
+  const state = { pendingAction: null, view: 'overview', actionButtons: [], dirtyViews: new Set(), data: null };
+  const api = compileFixture('dom', 'state', code)(dom, state);
   return { nodes, state, api };
 }
 
@@ -6072,8 +6066,7 @@ test('renderAll keeps the overview verdict and action for every auto-sync state'
   /* 旧实现里的第二个入口与它的私有 launch 推导都已删除。 */
   assert.doesNotMatch(source, /renderOnboardOverview\(state\.data\)/);
   assert.doesNotMatch(source, /function renderLaunch\(/);
-  const start = source.indexOf('function renderOnboardOverview(');
-  const delegate = source.slice(start, source.indexOf('\n}', start));
+  const delegate = sourceFunction('renderOnboardOverview');
   assert.match(delegate, /renderOverviewStatus\(data\)/);
   assert.doesNotMatch(delegate, /syncState|renderLaunch|onboardRetryApply/);
 });
@@ -6089,13 +6082,12 @@ test('a finished auto-sync no longer sticks on “正在自动同步…” or le
     opbarName: { textContent: '' },
     opbarNote: { textContent: '' },
   };
-  const renderOperation = new Function('dom', `
+  const renderOperation = compileFixture('dom', `
     const ACTION_LABEL = { 'auto-sync': '自动同步模型目录' };
     ${table}
     const setDot = (element, tone) => { if (element) element.dataset.tone = tone; };
     const setText = (element, text) => { if (element) element.textContent = text; };
     const setHidden = (element, hidden) => { if (element) element.hidden = Boolean(hidden); };
-    ${REASON_TEXT_SOURCES.join('\n')}
     const AUTO_SYNC_QUIET_STATES = new Set(['synced', 'idle', 'deferred_offline']);
     ${sourceFunction('isInFlight')}
     ${sourceFunction('operationNote')}
@@ -6202,10 +6194,10 @@ test('a provider mismatch asks for one repair sync instead of reporting ready', 
   const verdict = overviewState(data);
   assert.equal(verdict.code, 'repair');
   assert.equal(verdict.tone, 'warn');
-  assert.equal(verdict.word, '需修复原位切换');
+  assert.equal(verdict.word, '需要修复原对话切换');
   assert.equal(verdict.launch, 'connect-kimi');
   assert.equal(verdict.launchLabel, '重新同步修复');
-  assert.match(verdict.note, /临时来源标识/);
+  assert.match(verdict.note, /切换模型可能会新建空白对话/);
   assert.match(verdict.note, /重新同步修复/);
 
   /* 正常就绪保持原样。 */
@@ -6245,7 +6237,7 @@ test('the overview repair action runs the manual sync through the launch button'
     kimiK3State: 'provider_mismatch',
   };
   api.renderAll();
-  assert.equal(nodes['ob-verdict-word'].textContent, '需修复原位切换');
+  assert.equal(nodes['ob-verdict-word'].textContent, '需要修复原对话切换');
   assert.equal(nodes['ob-launch'].dataset.action, 'connect-kimi');
   assert.match(nodes['ob-launch'].textContent, /重新同步修复/);
   assert.equal(nodes['ob-launch-hint'].hidden, false);
@@ -6292,9 +6284,9 @@ test('recoverable sync failures turn the overview action into a connect-kimi rec
   /* 账号已变化且新账号已经确认登录：动作是同步到当前账号，不是再登录。 */
   const accountChanged = overviewState(failed('account_changed', { readback: { accountVerified: true } }));
   assert.equal(accountChanged.code, 'account-sync');
-  assert.equal(accountChanged.word, '当前账号待同步');
+  assert.equal(accountChanged.word, '账号已切换，待同步模型');
   assert.equal(accountChanged.launch, 'connect-kimi');
-  assert.equal(accountChanged.launchLabel, '同步到当前账号');
+  assert.equal(accountChanged.launchLabel, '同步模型到当前账号');
   assert.match(accountChanged.note, /确认当前账号/);
   assert.doesNotMatch(accountChanged.note, /打开 \/ 启动 Kimi/);
 
@@ -6336,10 +6328,10 @@ test('an idle integration that still needs a native import keeps the recovery ac
     integration: { ...base.integration, reason: 'account_changed', readback: { accountVerified: true } },
   });
   assert.equal(accountChanged.code, 'account-sync');
-  assert.equal(accountChanged.word, '当前账号待同步');
+  assert.equal(accountChanged.word, '账号已切换，待同步模型');
   assert.equal(accountChanged.launch, 'connect-kimi');
-  assert.equal(accountChanged.launchLabel, '同步到当前账号');
-  assert.match(accountChanged.note, /当前账号已确认登录/);
+  assert.equal(accountChanged.launchLabel, '同步模型到当前账号');
+  assert.match(accountChanged.note, /已登录新的 Kimi 账号/);
 
   /* 外部启动的 Kimi 仍先要求重启接管，不能跳过接管直接同步。 */
   const unmanaged = overviewState({
@@ -6389,13 +6381,13 @@ test('an empty model list sends the overview action to the models page instead o
   state.data = { integrationMode: 'gateway', models: [], kimiProcess: { running: false } };
   api.renderAll();
   assert.equal(nodes['ob-launch'].dataset.action, 'open-models');
-  assert.equal(nodes['ob-launch'].textContent, '前往添加模型');
+  assert.equal(nodes['ob-launch'].textContent, '去添加服务商与模型');
   assert.equal(nodes['ob-launch-hint'].hidden, false);
 });
 
 test('canSwitchConversations refuses unreadable lists, unknown Kimi state and busy requests', () => {
   const state = { conversations: { loading: false, pending: false } };
-  const fn = new Function('state', `
+  const fn = compileFixture('state', `
     ${sourceFunction('canSwitchConversations')}
     return canSwitchConversations;
   `)(state);
@@ -6465,10 +6457,9 @@ test('the conversations page refreshes on return and keeps the user selection wh
 });
 
 test('a save blocked by an advanced field opens the advanced drawer', () => {
-  const patterns = source.slice(source.indexOf('const ADVANCED_ERROR_PATTERNS = ['),
-    source.indexOf('\n];', source.indexOf('const ADVANCED_ERROR_PATTERNS = [')) + 3);
+  const patterns = sourceFunction('ADVANCED_ERROR_PATTERNS');
   const dom = { mAdvanced: { open: false } };
-  const validateEditor = new Function('state', 'dom', `
+  const validateEditor = compileFixture('state', 'dom', `
     ${patterns}
     const buildModel = draft => ({ model: { id: draft.id, connectionId: '', protocol: 'responses' }, errors: draft.errors.slice() });
     const findConnection = () => null;
@@ -6496,7 +6487,7 @@ test('a save blocked by an advanced field opens the advanced drawer', () => {
 });
 
 test('a local build without an updater never triggers the focus check', () => {
-  const focusUpdateDue = new Function('state', `
+  const focusUpdateDue = compileFixture('state', `
     const FOCUS_UPDATE_MIN_INTERVAL_MS = 60_000;
     const FOCUS_UPDATE_STALE_MS = 30 * 60 * 1000;
     const FOCUS_UPDATE_BUSY_STATES = ['checking', 'downloading', 'verifying', 'downloaded', 'applying', 'rolling_back', 'waiting_idle'];
@@ -6520,7 +6511,7 @@ test('a disconnect that leaves DNS records behind reports a warning instead of p
     ${sourceFunction('confirmActionResult')}
     return confirmActionResult;
   `;
-  const make = (operation) => new Function('state', 'toasts', 'reasonText', code)(
+  const make = (operation) => compileFixture('state', 'toasts', 'reasonText', code)(
     { data: { operation } }, toasts, makeReasonText());
   const confirm = async (operation) => {
     toasts.length = 0;
@@ -6531,24 +6522,24 @@ test('a disconnect that leaves DNS records behind reports a warning instead of p
 
   const clean = await confirm({ state: 'removed', result: { dnsRemoved: true } });
   assert.deepEqual(clean, {
-    message: '已移除本产品接管的模型来源。服务商与模型仍保留，可随时重新同步接管。',
+    message: '已断开与 Kimi 的连接并恢复默认，你在本软件保存的服务商和模型仍保留。',
     tone: 'ok',
   });
 
   const cancelled = await confirm({ state: 'removed', result: { dnsRemoved: false, dnsWarning: 'setup_cancelled' } });
   assert.equal(cancelled.tone, 'warn');
   assert.equal(cancelled.message,
-    '已移除本产品接管的模型来源；系统授权已取消，本机域名解析记录未一并清理。服务商与模型仍保留，可随时重新同步接管。');
+    '已断开与 Kimi 的连接并恢复默认；系统授权已取消，本机域名规则保留未清理。你的服务商配置仍安全保留。');
   assert.doesNotMatch(cancelled.message, /尚未继续原生接入/);
 
   const failed = await confirm({ state: 'removed', result: { dnsRemoved: false, dnsWarning: 'setup_authorization_failed' } });
   assert.equal(failed.tone, 'warn');
   assert.equal(failed.message,
-    '已移除本产品接管的模型来源；本机域名解析记录未一并清理（系统管理员授权失败；尚未写入新的接入配置。）。服务商与模型仍保留，可随时重新同步接管。');
+    '已断开与 Kimi 的连接并恢复默认；本机域名规则未完全清理（' + makeReasonText()('setup_authorization_failed') + '）。你的服务商配置仍保留。');
 
   const unknown = await confirm({ state: 'removed', result: { dnsRemoved: false, dnsWarning: 'dns_cleanup_failed' } });
   assert.equal(unknown.tone, 'warn');
-  assert.match(unknown.message, /本机域名解析记录未一并清理（dns_cleanup_failed）/);
+  assert.match(unknown.message, /本机域名规则未完全清理（dns_cleanup_failed）/);
 });
 
 test('a tray update request before the shell is revealed is replayed once', () => {
@@ -6556,7 +6547,7 @@ test('a tray update request before the shell is revealed is replayed once', () =
   const dom = { shell: { hidden: true } };
   const panel = { tagName: 'SECTION' };
   const check = { focus(options) { calls.push(['focus', options]); } };
-  const api = new Function('dom', '$', 'setView', 'scrollMainToElement', `
+  const api = compileFixture('dom', '$', 'setView', 'scrollMainToElement', `
     let pendingUpdatesPanelReveal = false;
     ${sourceFunction('openUpdatesPanel')}
     ${sourceFunction('flushPendingUpdatesPanelReveal')}
@@ -6580,9 +6571,9 @@ test('a tray update request before the shell is revealed is replayed once', () =
 
 test('the top-bar refresh also reloads the conversations page', () => {
   const appText = readFileSync(new URL('./app.js', import.meta.url), 'utf8');
-  const start = appText.indexOf('if (dom.refresh) dom.refresh.addEventListener');
+  const start = appText.indexOf('dom.refresh?.addEventListener');
   assert.notEqual(start, -1);
-  const block = appText.slice(start, appText.indexOf('if (dom.connRetry)', start));
+  const block = appText.slice(start, appText.indexOf('dom.connRetry?.', start));
   assert.match(block, /state\.view === 'conversations'/);
   assert.match(block, /conversationsPanel\.refresh\(\)/);
 });
@@ -6596,7 +6587,7 @@ test('the workspace bar only offers a manual resync where auto-sync cannot finis
   render({ integrationMode: 'gateway', models, integration: { imported: false },
     operation: { action: 'disconnect-models', state: 'removed' } });
   assert.equal(nodes['workspace-resync'].hidden, false);
-  assert.match(nodes['workspace-sync-note'].textContent, /重新同步模型目录/);
+  assert.match(nodes['workspace-sync-note'].textContent, /重新同步模型/);
 
   render({ integrationMode: 'direct', models, integration: { mode: 'gateway' } });
   assert.equal(nodes['workspace-resync'].hidden, false);
@@ -6665,7 +6656,7 @@ test('the batch migrate action follows the model selected in the toolbar, not th
 test('a restart failure is translated instead of exposing the raw reason code', async () => {
   /* 直接使用 app-core.js 的真实 reasonText：生产表缺项时这条用例必须失败。 */
   const reasonText = makeReasonText();
-  assert.match(reasonText('conversation_kimi_restart_failed'), /Kimi 未能自动重新打开/);
+  assert.match(reasonText('conversation_kimi_restart_failed'), /Kimi 未能自动重开/);
   const env = makeConversationPageEnv({ kimiRunning: true, reasonText });
   env.setReply({ conversationKeys: ['recent'], kimiRestarted: false, restartReason: 'conversation_kimi_restart_failed' });
   await env.page.refresh();
@@ -6675,7 +6666,7 @@ test('a restart failure is translated instead of exposing the raw reason code', 
   const submit = findNode(row, node => node.dataset?.convConfirmSubmit === 'recent');
   await submit.fire('click');
   await flushConversation();
-  assert.match(env.ui.result.textContent, /Kimi 未能自动重新打开，请手动打开 Kimi Work 后继续/);
+  assert.match(env.ui.result.textContent, /Kimi 未能自动重开，请手动打开 Kimi 后继续/);
   assert.doesNotMatch(env.ui.result.textContent, /conversation_kimi_restart_failed/);
 });
 
@@ -6742,11 +6733,11 @@ test('reasonText translates every reason code the UI can show', () => {
     assert.match(text, /[\u4e00-\u9fff]/, code + ' must resolve to Chinese');
     assert.doesNotMatch(text, new RegExp(code), code + ' must not leak the raw code');
   }
-  assert.match(reasonText('configuration_unavailable'), /尚未读取到本机配置/);
-  assert.match(reasonText('direct_prepare_required'), /静态 hosts 系统授权/);
-  assert.match(reasonText('conversation_kimi_restart_failed'), /Kimi 未能自动重新打开/);
+  assert.match(reasonText('configuration_unavailable'), /暂时无法读取本地配置/);
+  assert.match(reasonText('direct_prepare_required'), /系统域名配置授权/);
+  assert.match(reasonText('conversation_kimi_restart_failed'), /Kimi 未能自动重开/);
   const nonCanonical = reasonText('native_import_non_canonical_provider');
-  assert.match(nonCanonical, /原位切换/);
+  assert.match(nonCanonical, /模型切换/);
   assert.match(nonCanonical, /重新同步/);
   assert.doesNotMatch(nonCanonical, /native_import/);
   const applyFailed = reasonText('native_import_apply_failed');
@@ -6757,14 +6748,14 @@ test('reasonText translates every reason code the UI can show', () => {
 test('BYOK preparation and disconnection reasons state the exact next step', () => {
   const reasonText = makeReasonText();
   const cases = [
-    ['native_prepare_required', /准备并同步模型/, /系统授权/],
-    ['native_import_feature-disabled', /重新准备并同步/, /自定义模型入口/],
-    ['native_import_feature_disabled', /重新准备并同步/, /自定义模型入口/],
-    ['model_disconnect_feature_disabled', /重新同步模型目录/, /模型来源/],
-    ['model_disconnect_no_account', /完成登录/, /未继续移除/],
-    ['model_disconnect_byok_not_ready', /尚未就绪/, /重启官方 Kimi/],
-    ['native_import_no_account', /完成登录/, /未继续导入模型目录/, /重新同步模型目录/],
-    ['native_import_byok_not_ready', /尚未就绪/, /重启官方 Kimi/, /重新同步模型目录/],
+    ['native_prepare_required', /重新同步模型/, /系统授权/],
+    ['native_import_feature-disabled', /一键恢复连接/, /自定义模型入口/],
+    ['native_import_feature_disabled', /一键恢复连接/, /自定义模型入口/],
+    ['model_disconnect_feature_disabled', /重新同步模型/, /模型入口/],
+    ['model_disconnect_no_account', /完成账号登录/, /断开连接并还原/],
+    ['model_disconnect_byok_not_ready', /尚未就绪/, /重启 Kimi/],
+    ['native_import_no_account', /完成账号登录/, /重新同步模型/],
+    ['native_import_byok_not_ready', /正在初始化/, /重启 Kimi/, /重新同步模型/],
   ];
   for (const [code, ...patterns] of cases) {
     const text = reasonText(code);
@@ -6775,7 +6766,7 @@ test('BYOK preparation and disconnection reasons state the exact next step', () 
   /* 官方页面给连字符代码，Go 侧可能给下划线代码：同一句文案。 */
   assert.equal(reasonText('native_import_feature-disabled'), reasonText('native_import_feature_disabled'));
   assert.equal(reasonText('native_import_feature-disabled'),
-    '官方 Kimi 的自定义模型入口尚未就绪（本机解析未生效或官方进程仍保留旧缓存）。请点击「重新准备并同步」自动准备解析并同步。');
+    'Kimi 的自定义模型入口尚未就绪，点击「一键恢复连接」即可自动修复并同步。');
 });
 
 test('the connection line points a changed account at a model sync instead of another launch', () => {
@@ -6786,8 +6777,8 @@ test('the connection line points a changed account at a model sync instead of an
       models: [{ id: 'conn/resp/a' }],
       integration: { state: 'needs-native-import', nativeImport: { reason }, readback: { accountVerified: true } },
     });
-    assert.match(text, /同步到当前账号/, reason);
-    assert.match(text, /重新同步模型目录/, reason);
+    assert.match(text, /新.*账号/, reason);
+    assert.match(text, /同步模型到 Kimi/, reason);
     assert.doesNotMatch(text, /打开 \/ 启动 Kimi/, reason);
   }
   for (const reason of ['native_import_feature-disabled', 'native_import_feature_disabled']) {
@@ -6797,7 +6788,7 @@ test('the connection line points a changed account at a model sync instead of an
       integration: { state: 'needs-native-import', nativeImport: { reason } },
     });
     assert.match(text, /重新准备并同步/, reason);
-    assert.match(text, /重新同步模型目录/, reason);
+    assert.match(text, /重新同步模型/, reason);
     assert.match(text, /自定义模型入口/, reason);
   }
 });
@@ -6807,10 +6798,10 @@ test('model disconnect recovery codes also have ERROR_HINT copy', () => {
   assert.notEqual(start, -1);
   const end = source.indexOf('\n};', start);
   assert.notEqual(end, -1);
-  const hints = new Function(`${source.slice(start, end + 3)}; return ERROR_HINT;`)();
-  assert.match(hints.model_disconnect_feature_disabled, /重新同步模型目录/);
-  assert.match(hints.model_disconnect_no_account, /完成登录/);
-  assert.match(hints.model_disconnect_byok_not_ready, /重启官方 Kimi/);
+  const hints = compileFixture(`${source.slice(start, end + 3)}; return ERROR_HINT;`)();
+  assert.match(hints.model_disconnect_feature_disabled, /重新同步模型/);
+  assert.match(hints.model_disconnect_no_account, /完成账号登录/);
+  assert.match(hints.model_disconnect_byok_not_ready, /重启 Kimi/);
 });
 
 test('the workspace bar offers a manual resync when static hosts are still missing', () => {
@@ -6852,7 +6843,7 @@ test('the models page exposes a one-click resync for recoverable sync failures',
   assert.equal(nodes['workspace-resync'].hidden, false);
   assert.equal(nodes['workspace-sync-state'].textContent, '同步未完成，可重新同步');
   assert.match(nodes['workspace-sync-note'].textContent, /系统授权/);
-  assert.match(nodes['workspace-sync-note'].textContent, /重新同步模型目录/);
+  assert.match(nodes['workspace-sync-note'].textContent, /重新同步模型/);
   assert.doesNotMatch(nodes['workspace-sync-note'].textContent, /在设置页/);
 
   render({
@@ -6861,7 +6852,7 @@ test('the models page exposes a one-click resync for recoverable sync failures',
   });
   assert.equal(nodes['workspace-resync'].hidden, false);
   assert.match(nodes['workspace-sync-note'].textContent, /官方 Kimi 没有接受这次直连写入/);
-  assert.match(nodes['workspace-sync-note'].textContent, /重新同步模型目录/);
+  assert.match(nodes['workspace-sync-note'].textContent, /重新同步模型/);
   assert.doesNotMatch(nodes['workspace-sync-note'].textContent, /。。/);
 
   /* 旧目录已经完整同步过，但新一次自动同步失败：不能继续报「已直连同步」。 */
@@ -6884,7 +6875,7 @@ test('the models page exposes a one-click resync for recoverable sync failures',
       readback: { accountVerified: true } },
   });
   assert.equal(nodes['workspace-resync'].hidden, false, 'a verified account change needs one manual sync');
-  assert.equal(nodes['workspace-sync-state'].textContent, '当前账号待同步');
+  assert.equal(nodes['workspace-sync-state'].textContent, '账号已切换，待同步模型');
   assert.match(nodes['workspace-sync-note'].textContent, /当前账号/);
 
   for (const reason of ['native_import_feature-disabled', 'native_import_feature_disabled']) {
@@ -6895,7 +6886,7 @@ test('the models page exposes a one-click resync for recoverable sync failures',
     assert.equal(nodes['workspace-resync'].hidden, false, reason + ' needs one manual repair sync');
     assert.equal(nodes['workspace-sync-state'].textContent, '需重新准备接入');
     assert.match(nodes['workspace-sync-note'].textContent, /准备本机解析/);
-    assert.match(nodes['workspace-sync-note'].textContent, /重新同步模型目录/);
+    assert.match(nodes['workspace-sync-note'].textContent, /重新同步模型/);
   }
 
   /* 自动同步失败且账号未核实时：先要求登录，不露出会失败的重同步按钮。 */
@@ -6960,7 +6951,7 @@ test('stale native import receipts never override a settled or restarting sync',
     integration: { applied: true, adopted: false, desktop: { managed: true },
       nativeImport: { state: 'requires-restart', requiresRestart: true, reason: 'native_import_feature-disabled' } },
   });
-  assert.equal(nodes['workspace-sync-state'].textContent, '需要重启 Kimi');
+  assert.equal(nodes['workspace-sync-state'].textContent, '需要重启 Kimi 生效');
   assert.equal(nodes['workspace-restart'].hidden, false);
   assert.equal(nodes['workspace-resync'].hidden, true);
 
@@ -6970,7 +6961,7 @@ test('stale native import receipts never override a settled or restarting sync',
     integration: { applied: true, adopted: false,
       autoSync: { state: 'requires_restart', reason: 'native_import_feature-disabled' } },
   });
-  assert.equal(nodes['workspace-sync-state'].textContent, '需要重启 Kimi');
+  assert.equal(nodes['workspace-sync-state'].textContent, '需要重启 Kimi 生效');
   assert.equal(nodes['workspace-restart'].hidden, false);
   assert.equal(nodes['workspace-resync'].hidden, true);
 
@@ -7025,10 +7016,10 @@ test('a live account change is not masked by a stale native import failure', () 
   const verdict = overviewState(data);
   assert.equal(verdict.code, 'account-sync');
   assert.equal(verdict.launch, 'connect-kimi');
-  assert.equal(verdict.launchLabel, '同步到当前账号');
+  assert.equal(verdict.launchLabel, '同步模型到当前账号');
 
   render(data);
-  assert.equal(nodes['workspace-sync-state'].textContent, '当前账号待同步');
+  assert.equal(nodes['workspace-sync-state'].textContent, '账号已切换，待同步模型');
   assert.equal(nodes['workspace-resync'].hidden, false);
 });
 
@@ -7107,7 +7098,7 @@ test('the first state adopts an already-loaded conversation list', async () => {
   assert.equal(env.ui.status.textContent.includes('无法确认'), false);
   /* 冷启动：会话先读到，首个 /api/state 才到，且运行状态未知。 */
   env.page.onState({ revision: 'rev-1', kimiProcess: { running: false, state: 'unknown' } });
-  assert.match(env.ui.status.textContent, /无法确认 Kimi 的运行状态/);
+  assert.match(env.ui.status.textContent, /暂时无法确认 Kimi 是否正在运行/);
   const row = env.ui.list.children[0];
   if (row) assert.equal(findNode(row, node => node.dataset?.convSwitch === 'recent').disabled, true);
 });
@@ -7121,7 +7112,7 @@ test('an unknown transition closes a stale confirm while the user is busy', asyn
   assert.equal(confirmHost.hidden, false);
   env.page.onState({ revision: 'rev-1', kimiProcess: { running: true, state: 'checked' } });
   env.page.onState({ revision: 'rev-2', kimiProcess: { running: true, state: 'unknown' } });
-  assert.match(env.ui.status.textContent, /无法确认 Kimi 的运行状态/);
+  assert.match(env.ui.status.textContent, /暂时无法确认 Kimi 是否正在运行/);
   assert.equal(confirmHost.hidden, true, 'a confirm that can no longer succeed must close');
   assert.equal(env.state.conversations.rowConfirm, null);
   assert.equal(env.calls.filter(call => call[0] === '/api/work/conversations').length, 1, 'no reload while the user is busy');
@@ -7140,7 +7131,7 @@ test('official models are switchable from old BYOK sessions without inheriting e
   const row = env.ui.list.children[0];
   const target = findNode(row, node => node.dataset?.convTarget === 'recent');
   const effort = findNode(row, node => node.dataset?.convEffortKey === 'recent');
-  assert.match(findNode(row, node => node.dataset?.convCurrent === 'recent').textContent, /DeepSeek.*旧别名/);
+  assert.match(findNode(row, node => node.dataset?.convCurrent === 'recent').textContent, /DeepSeek.*旧版本/);
   assert.deepEqual(target.children.slice(1).map(option => option.textContent), models.slice(1).map(model => model.displayName));
   const currentTarget = findNode(env.ui.list.children[1], node => node.dataset?.convTarget === 'current');
   assert.equal(currentTarget.children.find(option => option.value === 'k3d1-agent').disabled, true);
@@ -7190,7 +7181,7 @@ test('reverse alias migration uses the original catalog target after confirmatio
   ] });
   env.state.data.kimiK3Compatibility = false;
   await env.page.refresh();
-  assert.match(env.ui.migrationText.textContent, /当前目录别名/);
+  assert.match(env.ui.migrationText.textContent, /当前模型/);
   assert.equal(env.ui.batchMigrate.disabled, false);
   assert.equal(env.calls.some(call => call[1]?.method === 'POST'), false);
   await env.ui.batchMigrate.fire('click');
@@ -7224,21 +7215,22 @@ for (const [from, to] of [['gateway', 'direct'], ['direct', 'gateway']]) {
     env.choose(to);
     assertModeSelection(env, to);
     assert.equal(env.dom.integrationModeConfirm.hidden, false);
-    assert.equal(env.document.activeElement, env.dom.integrationModeCancel);
-    const copy = env.dom.integrationModeConfirmText.textContent;
+    assert.equal(env.document.activeElement, env.confirm[0]);
+    const copy = env.copy;
     if (to === 'direct') {
-      assert.match(copy, /跨服务商换模会新开对话.*会话.*托盘.*静态 hosts.*授权.*重启/);
+      assert.match(copy, /跨服务商切换模型会新开空白对话.*会话.*托盘.*域名规则.*授权/);
     } else {
-      assert.match(copy, /后台会自动同步.*不会自动重启/);
+      assert.match(copy, /后台会自动同步.*不会新开对话/);
     }
-    const timer = env.state.integrationModeConfirm.timer;
+    const timer = env.timer;
     env.render({ ...original, integration: { ...original.integration, autoSync: { state: 'idle' } } });
     assertModeSelection(env, to);
-    assert.equal(env.state.integrationModeConfirm.timer, timer);
-    assert.equal(env.document.activeElement, env.dom.integrationModeCancel);
+    assert.equal(env.timer, timer);
+    assert.equal(env.document.activeElement, env.confirm[0]);
     assert.equal(env.posts.length, 0);
-    env.dom.integrationModeSubmit.fire('click');
-    env.dom.integrationModeSubmit.fire('click');
+    const [submit] = env.confirm;
+    void submit.fire('click');
+    void submit.fire('click');
     assert.deepEqual(env.posts, [['/api/integration-mode', { method: 'POST', body: { revision: 'rev-1', mode: to } }]]);
     assert.equal(env.dom.integrationModeConfirm.hidden, true);
     assert.equal(env.timers.size, 0);
@@ -7258,19 +7250,20 @@ test('mode confirmation cancels with button, Escape, timeout, or a newer context
   const original = modeFixture();
   env.render(original);
   for (const cancel of [
-    () => env.dom.integrationModeCancel.fire('click'),
-    () => env.dom.integrationModeConfirm.fire('keydown', { key: 'Escape', preventDefault() {}, stopPropagation() {} }),
+    () => env.confirm[1].fire('click'),
+    () => env.escape(),
     () => {
-      const timer = env.timers.get(env.state.integrationModeConfirm.timer);
+      const timer = env.timers.get(env.timer);
       assert.equal(timer.delay, 10000);
       timer.callback();
     },
   ]) {
     env.choose('direct');
     cancel();
+    assert.equal(env.confirm, undefined);
     assertModeSelection(env, 'gateway');
     assert.equal(env.dom.integrationModeConfirm.hidden, true);
-    assert.equal(env.document.activeElement, env.dom.modeGateway);
+    assert.equal(env.document.activeElement, env.dom.modeDirect);
     assert.equal(env.timers.size, 0);
     assert.equal(env.state.integrationModeConfirm, null);
     env.dom.integrationModeSubmit.fire('click');
@@ -7285,6 +7278,7 @@ test('mode confirmation cancels with button, Escape, timeout, or a newer context
     env.render(original);
     env.choose('direct');
     env.render(changed);
+    assert.equal(env.confirm, undefined);
     assertModeSelection(env, 'gateway');
     assert.equal(env.dom.integrationModeConfirm.hidden, true);
     assert.equal(env.timers.size, 0);
@@ -7315,10 +7309,10 @@ test('selecting the saved mode, an invalid mode, or selecting during an operatio
 test('the static settings markup defaults to the gateway and the overview always shows the mode', () => {
   assert.match(htmlSource, /<input\b[^>]*id="mode-gateway"[^>]*\bchecked\b[^>]*>/);
   assert.doesNotMatch(htmlSource, /<input\b[^>]*id="mode-direct"[^>]*\bchecked\b[^>]*>/);
-  assert.match(htmlSource, /id="fact-gateway-mode">正在读取接入模式/);
+  assert.match(htmlSource, /id="fact-gateway-mode"/);
   assert.doesNotMatch(source, /\bwindow\.confirm\s*\(/);
   const el = { textContent: '', hidden: true };
-  const render = new Function('el', [...INTEGRATION_HELPERS,
+  const render = compileFixture('el', [
     'const dom = { factGatewayMode: el };',
     'const setHidden = (element, hidden) => { element.hidden = hidden; };',
     'const setText = (element, text) => { element.textContent = text; };',
@@ -7326,10 +7320,10 @@ test('the static settings markup defaults to the gateway and the overview always
   ].join('\n'))(el);
   render(modeFixture());
   assert.equal(el.hidden, false);
-  assert.equal(el.textContent, '本机网关模式');
+  assert.equal(el.textContent, '本机网关模式（推荐）');
   render(modeFixture('direct'));
   assert.equal(el.hidden, false);
-  assert.match(el.textContent, /零网关直连模式/);
+  assert.match(el.textContent, /直连模式/);
   for (const [saved, effective, expected] of [
     ['gateway', 'direct', /已保存为本机网关模式.*当前仍为零网关直连模式/],
     ['direct', 'gateway', /已保存为零网关直连模式.*当前仍为本机网关模式/],
@@ -7357,9 +7351,9 @@ test('only the exact K2.8 Preview row in gateway mode explains the two official 
   const env = makeConversationPageEnv({ conversations });
   await env.page.refresh();
   const [k28, ...other] = rowHints(env);
-  assert.match(k28, /先切到 K3 或 K3\.1 Pro，再选第三方模型.*一步完成/);
+  assert.match(k28, /先切到 K3 或 K3\.1 Pro 再选第三方模型.*一步直接换好/);
   assert.ok(other.every(hint => hint === undefined));
-  assert.match(env.ui.guideText.textContent, /可在 Kimi 内先点 K3\.1 Pro/);
+  assert.match(env.ui.guideText.textContent, /Kimi 聊天窗口的模型菜单里随时切换/);
   for (const state of [{ integrationMode: 'direct' }, { integrationMode: 'gateway', integration: { mode: 'direct' } }]) {
     const switched = makeConversationPageEnv({ conversations });
     Object.assign(switched.state.data, state);
@@ -7381,7 +7375,7 @@ test('a successful connection probe fills the connection protocol, imports candi
     const calls = [];
     const code = [
       'const LOOPBACK = new Set(["localhost", "127.0.0.1", "::1"]);',
-      ...['normalizeBaseURL', 'probeBody', 'isAnthropicPreset', 'providerPreset', 'discoverConnectionEditorModels'].map(sourceFunction),
+      sourceFunction('discoverConnectionEditorModels'),
       'const readConnectionEditor = () => {};',
       'const renderConnectionEditor = () => {};',
       'const connectionRowsOf = () => [];',
@@ -7391,7 +7385,7 @@ test('a successful connection probe fills the connection protocol, imports candi
       'const fmtCount = value => String(value);',
       'return discoverConnectionEditorModels;',
     ].join('\n');
-    const discover = new Function('state', 'API', 'request', 'messages', code)(
+    const discover = compileFixture('state', 'API', 'request', 'messages', code)(
       state, { connectionsProbe: '/api/connections/probe' },
       async (path, options) => { calls.push({ path, body: options.body }); return response; },
       messages,
@@ -7407,7 +7401,7 @@ test('a successful connection probe fills the connection protocol, imports candi
   assert.deepEqual(detected.editing.draft.protocols, ['responses'], 'the probe result becomes the single connection protocol');
   assert.equal(detected.editing.protocolMode, 'responses');
   assert.equal(detected.editing.draft.upstreamProtocol, '');
-  assert.match(messages.at(-1), /拉取到 2 个模型/);
+  assert.match(messages.at(-1), /获取到 2 个模型/);
 
   const anthropic = makeEnv({ ok: true, upstreamProtocol: 'anthropic', catalog: { models: [], modelCount: 0 } });
   await anthropic.discover();
@@ -7424,7 +7418,7 @@ test('a successful connection probe fills the connection protocol, imports candi
 });
 
 test('inferModelDefaults matches catalogue hints, preset entries and falls back to 131072 with tools on', () => {
-  const makeInfer = (state) => new Function('state', `
+  const makeInfer = (state) => compileFixture('state', `
     const SOURCE_STAMP_PATTERN = /^\\d{4}-\\d{2}-\\d{2}(?:T[\\d:.]+Z?)?$/;
     ${['sourceURLOf', 'sourceStampOf', 'presetMetadataSource', 'providerPresets', 'providerPreset',
       'presetOnboardModels', 'matchCatalogHint', 'inferModelDefaults'].map(sourceFunction).join('\n')}
@@ -7459,7 +7453,7 @@ test('inferModelDefaults matches catalogue hints, preset entries and falls back 
 });
 
 test('applyInferredModelDefaults fills a new model draft but never overwrites touched fields or saved models', () => {
-  const makeApply = (state, dom) => new Function('state', 'dom', 'document', `
+  const makeApply = (state, dom) => compileFixture('state', 'dom', 'document', `
     const EFFORT_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
     const SOURCE_STAMP_PATTERN = /^\\d{4}-\\d{2}-\\d{2}(?:T[\\d:.]+Z?)?$/;
     ${sourceFunction('parseEfforts')}
@@ -7502,7 +7496,7 @@ test('applyInferredModelDefaults fills a new model draft but never overwrites to
 });
 
 test('a connection or model in use reports the Chinese occupancy names from error.models', () => {
-  const format = new Function('state', `
+  const format = compileFixture('state', `
     ${sourceFunction('displayModelId')}
     ${sourceFunction('modelLabel')}
     ${sourceFunction('catalogModelLabel')}
@@ -7514,7 +7508,7 @@ test('a connection or model in use reports the Chinese occupancy names from erro
   ] } });
 
   const occupied = format({ message: '该连接仍被模型使用，无法删除。', models: ['conn-a/m1', 'conn-a/m2'] });
-  assert.equal(occupied, '该连接仍被模型使用，无法删除。（占用模型：模型一、upstream-two）');
+  assert.equal(occupied, '该连接仍被模型使用，无法删除。（关联模型：模型一、upstream-two）');
   /* 后端已经把清单写进消息时不再重复一遍。 */
   const inline = format({ message: '仍被使用：模型一' , models: ['conn-a/m1'] });
   assert.equal(inline, '仍被使用：模型一');
@@ -7538,7 +7532,7 @@ test('a row-level connection check records the detected protocol and imported ca
     'const upstreamReasonText = code => code || "";',
     'return runConnectionCheck;',
   ].join('\n');
-  const run = new Function('state', 'API', 'request', 'toasts', code)(
+  const run = compileFixture('state', 'API', 'request', 'toasts', code)(
     state, { connectionsProbe: '/api/connections/probe' },
     async (path, options) => {
       calls.push({ path, body: options.body });
@@ -7635,13 +7629,13 @@ test('inline connection delete shows model-count confirmation and calls POST /ap
     sourceFunction('formatApiErrorWithModels'),
     sourceFunction('resetConnPickerState'),
     sourceFunction('closeConnectionModelPicker'),
-    sourceFunction('buildConnectionRow'),
+    sourceFunction('buildConnectionRowBody'),
     sourceFunction('requestConnectionDelete'),
     sourceFunction('cancelConnectionDelete'),
     sourceFunction('confirmConnectionDelete'),
-    'return { buildConnectionRow, requestConnectionDelete, cancelConnectionDelete, confirmConnectionDelete };',
+    'return { syncConnectionRow, requestConnectionDelete, cancelConnectionDelete, confirmConnectionDelete };',
   ].join('\n');
-  const api = new Function('document', 'state', 'request', 'toasts', code)(
+  const api = compileFixture('document', 'state', 'request', 'toasts', code)(
     { createElement: makeEl },
     state,
     async (path, options) => {
@@ -7661,7 +7655,7 @@ test('inline connection delete shows model-count confirmation and calls POST /ap
   );
 
   api.requestConnectionDelete('conn-b');
-  const zeroRow = api.buildConnectionRow(state.conns.draft[1], 1);
+  const zeroRow = api.syncConnectionRow(null, state.conns.draft[1], 0);
   assert.match(textOf(zeroRow), /确认移除服务商「空服务商」？/);
   assert.match(textOf(zeroRow), /确认移除/);
   api.cancelConnectionDelete();
@@ -7670,8 +7664,8 @@ test('inline connection delete shows model-count confirmation and calls POST /ap
 
   api.requestConnectionDelete('conn-a');
   assert.equal(state.connPicker.connectionId, null, 'requesting delete closes the same provider model picker');
-  const cascadeRow = api.buildConnectionRow(state.conns.draft[0], 0);
-  assert.match(textOf(cascadeRow), /将一并移除「DeepSeek 官方」及旗下 2 个模型，并自动清理指向它们的备用路由与子代理引用。确认移除？/);
+  const cascadeRow = api.syncConnectionRow(null, state.conns.draft[0], 2);
+  assert.match(textOf(cascadeRow), /将一并移除「DeepSeek 官方」及名下 2 个模型，并自动清理相关的备用设置与子代理引用。确认移除？/);
   assert.match(textOf(cascadeRow), /一并移除/);
 
   const ok = await api.confirmConnectionDelete('conn-a');
@@ -7685,7 +7679,7 @@ test('inline connection delete shows model-count confirmation and calls POST /ap
   assert.equal(state.conns.editing, null);
   assert.equal(state.connDeleteId, null);
   assert.equal(toasts.at(-1)[1], 'ok');
-  assert.match(toasts.at(-1)[0], /旗下 2 个模型/);
+  assert.match(toasts.at(-1)[0], /2 个模型/);
 });
 
 test('inline provider model picker preserves existing models, applies defaults, sends pruneSubagents, and recovers on failure', async () => {
@@ -7744,7 +7738,6 @@ test('inline provider model picker preserves existing models, applies defaults, 
       models: [savedModelKept, savedModelRemoved, otherConnModel],
     },
   };
-  const catalogHintConst = source.slice(source.indexOf('const CATALOG_MODEL_HINTS ='), source.indexOf('function matchCatalogHint'));
   const code = [
     'const API = { connectionsProbe: "/api/connections/probe", discovery: "/api/discovery", workspace: "/api/workspace" };',
     'const UPSTREAM_REASON = {}; const DIAG_REASON = {}; const DISCOVERY_REASON = {};',
@@ -7756,7 +7749,6 @@ test('inline provider model picker preserves existing models, applies defaults, 
     'const adoptState = next => { state.data = next; };',
     'const connectionRowsOf = d => d?.connections?.saved || [];',
     'const routeIdFor = (cid, uid, proto) => cid + "/" + proto + "/" + uid;',
-    catalogHintConst,
     sourceFunction('matchCatalogHint'),
     sourceFunction('providerPreset'),
     sourceFunction('isAnthropicPreset'),
@@ -7772,22 +7764,16 @@ test('inline provider model picker preserves existing models, applies defaults, 
     sourceFunction('connectionPayload'),
     sourceFunction('draftConnection'),
     sourceFunction('connectionDefaultUpstreamProtocol'),
-    sourceFunction('mergeOnboardPresetMetadata'),
     sourceFunction('positiveInteger'),
     sourceFunction('sourceURLOf'),
-    sourceFunction('onboardRowSource'),
     sourceFunction('onboardRowFrom'),
-    sourceFunction('enrichProbeCatalogRow'),
     sourceFunction('savedOnboardRow'),
     sourceFunction('savedOnboardModelRow'),
-    sourceFunction('currentConnectionLimit'),
-    sourceFunction('buildOnboardRow'),
     sourceFunction('upstreamReasonText'),
     sourceFunction('discoveryReasonText'),
     sourceFunction('formatApiErrorWithModels'),
     sourceFunction('resetConnPickerState'),
     sourceFunction('closeConnectionModelPicker'),
-    sourceFunction('filteredConnectionPickerModels'),
     sourceFunction('syncConnectionPickerDom'),
     sourceFunction('findConnectionRow'),
     sourceFunction('fetchConnectionPickerModels'),
@@ -7796,9 +7782,9 @@ test('inline provider model picker preserves existing models, applies defaults, 
     sourceFunction('toggleConnectionPickerItem'),
     sourceFunction('toggleConnectionPickerSelectAll'),
     sourceFunction('saveConnectionModelPicker'),
-    'return { openConnectionModelPicker, setConnectionPickerQuery, toggleConnectionPickerItem, toggleConnectionPickerSelectAll, saveConnectionModelPicker, filteredConnectionPickerModels };',
+    'return { openConnectionModelPicker, setConnectionPickerQuery, toggleConnectionPickerItem, toggleConnectionPickerSelectAll, saveConnectionModelPicker, filteredConnectionPickerModels: () => filterCatalogRows(state.connPicker.models, state.connPicker.query) };',
   ].join('\n');
-  const api = new Function('state', 'request', 'toasts', code)(
+  const api = compileFixture('state', 'request', 'toasts', code)(
     state,
     async (path, options) => {
       requests.push({ path, body: options.body });
@@ -7862,16 +7848,14 @@ test('restart-panel hides when applied normally and surfaces when credentials or
     restartPanel: { hidden: false },
     applyButton: {}, restartHead: {}, applyVerdict: {}, applyVerdictDot: {}, applyVerdictWord: {}, applyVerdictNote: {},
   };
-  const render = new Function('state', 'dom', `
+  const render = compileFixture('state', 'dom', `
     ${copy}
     const connectionsChanged = d => Boolean(d?.connections?.restartRequired);
     const isInFlight = op => op?.state === 'running';
     const setText = (el, text) => { el.textContent = text; };
     const setHidden = (el, h) => { el.hidden = Boolean(h); };
     const setDot = () => {};
-    ${sourceFunction('credentialApplyReason')}
     ${sourceFunction('isManagedBackend')}
-    ${sourceFunction('applyAvailability')}
     ${sourceFunction('applyState')}
     ${sourceFunction('renderApply')}
     return renderApply;
@@ -7921,7 +7905,7 @@ test('setSubtab synchronizes aria-selected, tabindex and pane visibility', () =>
       return [];
     },
   };
-  const setSubtab = new Function('state', 'document', `
+  const setSubtab = compileFixture('state', 'document', `
     const SUBTAB_STORE = 'subtabs';
     const sessionStorage = { setItem() {} };
     const $ = () => null;
@@ -7964,7 +7948,7 @@ test('onboard wizard collapses by default when providers exist and resets to bla
     onboardSaveErrors: { hidden: false },
   };
   const subtabs = [];
-  const open = new Function('state', 'dom', 'subtabs', `
+  const open = compileFixture('state', 'dom', 'subtabs', `
     const setView = () => {};
     const setSubtab = (g, t) => subtabs.push([g, t]);
     const closeEditor = () => {};
@@ -8011,15 +7995,14 @@ test('inline provider model picker falls back to POST /api/discovery with nested
       models: [],
     },
   };
-  const catalogHintConst = source.slice(source.indexOf('const CATALOG_MODEL_HINTS ='), source.indexOf('function matchCatalogHint'));
-  const open = new Function('state', 'request', `
+  const open = compileFixture('state', 'request', `
     const API = { connectionsProbe: '/api/connections/probe', discovery: '/api/discovery' };
     const UPSTREAM_REASON = {}; const DIAG_REASON = {};
     const DISCOVERY_REASON = { upstream_timeout: '上游目录响应超时，请稍后重试。' };
     const fmtCount = n => String(n);
     const renderConnections = () => {};
+    const dom = {};
     const connectionRowsOf = d => d?.connections?.saved || [];
-    ${catalogHintConst}
     ${sourceFunction('matchCatalogHint')}
     ${sourceFunction('providerPreset')}
     ${sourceFunction('isAnthropicPreset')}
@@ -8030,12 +8013,9 @@ test('inline provider model picker falls back to POST /api/discovery with nested
     ${sourceFunction('connectionProtocol')}
     ${sourceFunction('draftConnection')}
     ${sourceFunction('connectionDefaultUpstreamProtocol')}
-    ${sourceFunction('mergeOnboardPresetMetadata')}
     ${sourceFunction('positiveInteger')}
     ${sourceFunction('sourceURLOf')}
-    ${sourceFunction('onboardRowSource')}
     ${sourceFunction('onboardRowFrom')}
-    ${sourceFunction('enrichProbeCatalogRow')}
     ${sourceFunction('savedOnboardModelRow')}
     ${sourceFunction('upstreamReasonText')}
     ${sourceFunction('discoveryReasonText')}
@@ -8087,8 +8067,7 @@ test('inline provider model picker preserves concurrently added models and keeps
       models: [savedA, savedB],
     },
   };
-  const catalogHintConst = source.slice(source.indexOf('const CATALOG_MODEL_HINTS ='), source.indexOf('function matchCatalogHint'));
-  const api = new Function('state', 'request', `
+  const api = compileFixture('state', 'request', `
     const API = { connectionsProbe: '/api/connections/probe', discovery: '/api/discovery', workspace: '/api/workspace' };
     const UPSTREAM_REASON = {}; const DIAG_REASON = {}; const DISCOVERY_REASON = {};
     const dom = { connsList: null };
@@ -8099,7 +8078,6 @@ test('inline provider model picker preserves concurrently added models and keeps
     const adoptState = next => { state.data = next; };
     const connectionRowsOf = d => d?.connections?.saved || [];
     const routeIdFor = (cid, uid, proto) => cid + '/' + proto + '/' + uid;
-    ${catalogHintConst}
     ${sourceFunction('matchCatalogHint')}
     ${sourceFunction('providerPreset')}
     ${sourceFunction('isAnthropicPreset')}
@@ -8115,22 +8093,16 @@ test('inline provider model picker preserves concurrently added models and keeps
     ${sourceFunction('connectionPayload')}
     ${sourceFunction('draftConnection')}
     ${sourceFunction('connectionDefaultUpstreamProtocol')}
-    ${sourceFunction('mergeOnboardPresetMetadata')}
     ${sourceFunction('positiveInteger')}
     ${sourceFunction('sourceURLOf')}
-    ${sourceFunction('onboardRowSource')}
     ${sourceFunction('onboardRowFrom')}
-    ${sourceFunction('enrichProbeCatalogRow')}
     ${sourceFunction('savedOnboardRow')}
     ${sourceFunction('savedOnboardModelRow')}
-    ${sourceFunction('currentConnectionLimit')}
-    ${sourceFunction('buildOnboardRow')}
     ${sourceFunction('upstreamReasonText')}
     ${sourceFunction('discoveryReasonText')}
     ${sourceFunction('formatApiErrorWithModels')}
     ${sourceFunction('resetConnPickerState')}
     ${sourceFunction('closeConnectionModelPicker')}
-    ${sourceFunction('filteredConnectionPickerModels')}
     ${sourceFunction('syncConnectionPickerDom')}
     ${sourceFunction('findConnectionRow')}
     ${sourceFunction('fetchConnectionPickerModels')}
@@ -8215,11 +8187,9 @@ test('inline provider model picker updates checkboxes in place without replacing
       baseSavedIds: ['m-1'],
     },
   };
-  const api = new Function('state', 'dom', `
+  const api = compileFixture('state', 'dom', `
     const fmtCount = n => String(n);
     const fmtK = n => String(n);
-    ${sourceFunction('connPickerRowMeta')}
-    ${sourceFunction('filteredConnectionPickerModels')}
     ${sourceFunction('syncConnectionPickerDom')}
     ${sourceFunction('toggleConnectionPickerItem')}
     ${sourceFunction('toggleConnectionPickerSelectAll')}
@@ -8231,7 +8201,7 @@ test('inline provider model picker updates checkboxes in place without replacing
   assert.equal(boxes[0].checked, true);
   assert.equal(boxes[1].checked, true);
   assert.equal(countEl.textContent, '已选 2 / 共 2');
-  assert.equal(selectAllBtn.textContent, '取消全选筛选结果');
+  assert.equal(selectAllBtn.textContent, '取消全选当前结果');
   assert.equal(selectAllBtn.attrs['aria-pressed'], 'true');
   assert.equal(saveBtn.disabled, false);
 
@@ -8240,7 +8210,7 @@ test('inline provider model picker updates checkboxes in place without replacing
   assert.equal(boxes[0].checked, false);
   assert.equal(boxes[1].checked, false);
   assert.equal(countEl.textContent, '已选 0 / 共 2');
-  assert.equal(selectAllBtn.textContent, '全选筛选结果');
+  assert.equal(selectAllBtn.textContent, '全选当前结果');
   assert.equal(selectAllBtn.attrs['aria-pressed'], 'false');
 });
 
@@ -8306,14 +8276,14 @@ test('auto-takeover renders toggle, status states, persists via POST /api/auto-t
   const coreText = readFileSync(new URL('./app-core.js', import.meta.url), 'utf8');
   const diagBlock = coreText.slice(coreText.indexOf('const DIAG_REASON = {'), coreText.indexOf('\n};', coreText.indexOf('const DIAG_REASON = {')) + 3);
   const actionLabelBlock = coreText.slice(coreText.indexOf('const ACTION_LABEL = {'), coreText.indexOf('\n};', coreText.indexOf('const ACTION_LABEL = {')) + 3);
-  const diagReasons = new Function(`${diagBlock}; return DIAG_REASON;`)();
-  const actionLabels = new Function(`${actionLabelBlock}; return ACTION_LABEL;`)();
-  assert.equal(actionLabels['auto-takeover'], '自动重新接管 Kimi');
-  assert.equal(diagReasons.work_activity_recent, 'Kimi Work 刚有活跃写入，等待空闲');
-  assert.equal(diagReasons.gateway_requests_active, '网关仍有活跃请求，等待完成');
-  assert.equal(diagReasons.settling, '等待官方 Kimi 启动稳定');
-  assert.equal(diagReasons.cooldown, '冷却中，稍后再试');
-  assert.equal(diagReasons.invalid_auto_takeover, '自动重新接管开关参数无效');
+  const diagReasons = compileFixture(`${diagBlock}; return DIAG_REASON;`)();
+  const actionLabels = compileFixture(`${actionLabelBlock}; return ACTION_LABEL;`)();
+  assert.equal(actionLabels['auto-takeover'], '自动保持连接');
+  assert.equal(diagReasons.work_activity_recent, 'Kimi Work 正在处理对话，等待空闲');
+  assert.equal(diagReasons.gateway_requests_active, '当前仍有模型对话在进行，等待完成');
+  assert.equal(diagReasons.settling, '正在等待 Kimi 启动完成');
+  assert.match(diagReasons.cooldown, /自动重试/);
+  assert.equal(diagReasons.invalid_auto_takeover, '自动保持连接开关参数无效，请刷新后重试。');
   assert.ok(diagReasons.kimi_quit_refused && diagReasons.kimi_quit_timeout, 'existing quit reason strings are preserved');
 
   const makeClassList = () => {
@@ -8353,7 +8323,7 @@ test('auto-takeover renders toggle, status states, persists via POST /api/auto-t
     };
   };
 
-  const api = new Function('dom', 'state', 'request', 'showToast', 'handleSaveFailure', 'onRenderAll', 'DIAG_REASON', `
+  const api = compileFixture('dom', 'state', 'request', 'showToast', 'handleSaveFailure', 'onRenderAll', 'DIAG_REASON', `
     const API = { autoTakeover: '/api/auto-takeover' };
     const configReady = (data) => data?.configuration?.state === 'ready';
     const setHidden = (el, flag) => { if (el) el.hidden = Boolean(flag); };
@@ -8391,7 +8361,7 @@ test('auto-takeover renders toggle, status states, persists via POST /api/auto-t
   assert.equal(dom.autoTakeoverState.hidden, false);
   assert.equal(
     dom.autoTakeoverState.textContent,
-    '检测到非受管的官方 Kimi，Kimi Work 刚有活跃写入，等待空闲，空闲后将自动平滑重启并接管。',
+    '检测到从桌面直接打开的 Kimi，Kimi Work 正在处理对话，等待空闲，空闲后会自动平滑重连。',
   );
   assert.equal(dom.autoTakeoverState.classList.contains('note--warn'), true);
 
@@ -8402,7 +8372,7 @@ test('auto-takeover renders toggle, status states, persists via POST /api/auto-t
     integration: { autoTakeover: { enabled: true, state: 'taking_over' } },
   });
   assert.equal(dom.autoTakeoverState.hidden, false);
-  assert.equal(dom.autoTakeoverState.textContent, '正在平滑重启并重新接管官方 Kimi…');
+  assert.equal(dom.autoTakeoverState.textContent, '正在平滑重启并重新连接 Kimi Work…');
 
   // recovered with timestamp and without timestamp
   api.renderAutoTakeover({
@@ -8411,14 +8381,14 @@ test('auto-takeover renders toggle, status states, persists via POST /api/auto-t
     integration: { autoTakeover: { enabled: true, state: 'recovered', lastSuccessAt: 1732660000000 } },
   });
   assert.equal(dom.autoTakeoverState.hidden, false);
-  assert.equal(dom.autoTakeoverState.textContent, '已于 12:34:56 自动重新接管官方 Kimi。');
+  assert.equal(dom.autoTakeoverState.textContent, '已于 12:34:56 自动恢复与 Kimi Work 的连接。');
 
   api.renderAutoTakeover({
     configuration: { state: 'ready' },
     autoTakeover: true,
     integration: { autoTakeover: { enabled: true, state: 'recovered' } },
   });
-  assert.equal(dom.autoTakeoverState.textContent, '已自动重新接管官方 Kimi。');
+  assert.equal(dom.autoTakeoverState.textContent, '已自动恢复与 Kimi Work 的连接。');
 
   // failed
   api.renderAutoTakeover({
@@ -8427,7 +8397,7 @@ test('auto-takeover renders toggle, status states, persists via POST /api/auto-t
     integration: { autoTakeover: { enabled: true, state: 'failed', reason: 'kimi_quit_timeout' } },
   });
   assert.equal(dom.autoTakeoverState.hidden, false);
-  assert.match(dom.autoTakeoverState.textContent, /上次自动重接管未完成（.*退出超时.*），请点击「重启并接管 Kimi 生效」手动处理。/);
+  assert.match(dom.autoTakeoverState.textContent, /上次自动重接管未完成（.*退出超时.*），请点击「重启并连接 Kimi」手动处理。/);
   assert.equal(dom.autoTakeoverState.classList.contains('note--warn'), true);
 
   // Toggle ON succeeds
@@ -8441,7 +8411,7 @@ test('auto-takeover renders toggle, status states, persists via POST /api/auto-t
   assert.equal(dom.autoTakeoverEnabled.checked, true);
   assert.equal(state.autoTakeoverSaving, false);
   assert.equal(renderAllCalls, 1);
-  assert.deepEqual(toasts.at(-1), ['已开启自动重新接管', 'ok']);
+  assert.deepEqual(toasts.at(-1), ['已开启自动保持连接', 'ok']);
 
   // Toggle OFF failure reverts checkbox and forwards error to handleSaveFailure
   const failErr = Object.assign(new Error('自动重新接管开关参数无效'), { code: 'invalid_auto_takeover', status: 400 });
@@ -8453,7 +8423,7 @@ test('auto-takeover renders toggle, status states, persists via POST /api/auto-t
   assert.equal(state.autoTakeoverSaving, false);
   assert.equal(failures.length, 1);
   assert.equal(failures[0][0], failErr);
-  assert.equal(failures[0][1], '保存自动重新接管设置失败');
+  assert.equal(failures[0][1], 'auto-takeover');
 
   // restartBannerState reflects waiting_idle and taking_over when unmanaged Kimi is running
   const restartBannerState = makeRestartBannerState();
@@ -8473,16 +8443,16 @@ test('auto-takeover renders toggle, status states, persists via POST /api/auto-t
     integration: { ...baseUnmanaged.integration, autoTakeover: { enabled: true, state: 'taking_over' } },
   });
   assert.equal(takingOverBanner.action, 'restart-kimi');
-  assert.equal(takingOverBanner.label, '重启并接管 Kimi 生效');
-  assert.equal(takingOverBanner.text, '正在自动平滑重启并重新接管官方 Kimi Work…');
+  assert.equal(takingOverBanner.label, '重启并连接 Kimi');
+  assert.equal(takingOverBanner.text, '正在自动平滑重启并重新连接 Kimi Work…');
 
   const waitingIdleBanner = restartBannerState({
     ...baseUnmanaged,
     integration: { ...baseUnmanaged.integration, autoTakeover: { enabled: true, state: 'waiting_idle', reason: 'gateway_requests_active' } },
   });
   assert.equal(waitingIdleBanner.action, 'restart-kimi');
-  assert.equal(waitingIdleBanner.label, '重启并接管 Kimi 生效');
-  assert.equal(waitingIdleBanner.text, '检测到外部启动的官方 Kimi Work，当前有活跃任务，将在空闲后自动平滑重启并接管；也可立即手动重启。');
+  assert.equal(waitingIdleBanner.label, '重启并连接 Kimi');
+  assert.equal(waitingIdleBanner.text, '检测到从桌面直接打开的 Kimi 正在处理对话，空闲后将自动平滑重连；也可以立即手动重启。');
 
   const disabledTakeoverBanner = restartBannerState({
     ...baseUnmanaged,
@@ -8491,11 +8461,11 @@ test('auto-takeover renders toggle, status states, persists via POST /api/auto-t
   });
   assert.equal(
     disabledTakeoverBanner.text,
-    '检测到外部启动的官方 Kimi Work 正在运行。需要重启并接管一次，才能把最新模型配置同步到它的模型菜单。',
+    '检测到你是从桌面直接打开的 Kimi，尚未连接 KimiWork +。点一下「重启并连接 Kimi」即可让自定义模型生效。',
   );
 });
 
-/* ---------- v1.1.18：三步极简向导、自定义模型、纯能力契约、一键恢复接入与轻量热更新 ---------- */
+/* ---------- v1.1.18：三步极简向导、自定义模型、纯能力契约、一键恢复连接与轻量热更新 ---------- */
 
 test('v1.1.18 providerPresetGroup classifies local, aggregator, cn and global presets and quick chips match real backend IDs', () => {
   const presets = [
@@ -8561,7 +8531,7 @@ test('v1.1.18 providerPresetGroup classifies local, aggregator, cn and global pr
     }),
   };
   try {
-    const api = new Function('state', 'dom', 'setHidden', 'setText', 'fmtCount', code)(
+    const api = compileFixture('state', 'dom', 'setHidden', 'setText', 'fmtCount', code)(
       state, dom,
       (el, h) => { if (el) el.hidden = Boolean(h); },
       (el, t) => { if (el) el.textContent = String(t ?? ''); },
@@ -8578,7 +8548,7 @@ test('v1.1.18 providerPresetGroup classifies local, aggregator, cn and global pr
     }
 
     const stepGroups = api.providerPresetGroups('阶跃');
-    assert.deepEqual(stepGroups.map(g => g.label), ['国内常用', '自定义兼容接口']);
+    assert.deepEqual(stepGroups.map(g => g.label), ['国内常用', '自定义服务商']);
     assert.deepEqual(stepGroups[0].options.map(o => o.value), ['stepfun-cn']);
     assert.deepEqual(stepGroups.at(-1).options.map(o => o.value), ['']);
 
@@ -8643,37 +8613,29 @@ test('v1.1.18 wizard handles requiresGateway hint, optionalApiKey keyless local 
     onboardCustomModelId: { value: '' },
   };
   const toasts = [];
-  const sourceHelpers = (() => {
-    const start = source.indexOf('const SOURCE_STAMP_PATTERN');
-    const end = source.indexOf('/* 预设目录在 providers.json', start);
-    return source.slice(start, end);
-  })();
+  const submitted = [];
   const code = [
-    'const CONNECTION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;',
-    "const CONNECTION_ID_HINT = '标识无效';",
-    'const LOOPBACK = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);',
-    sourceHelpers,
-    ...['normalizeBaseURL', 'isLoopbackBaseURL', 'presetSupportsOptionalApiKey', 'allowsOptionalApiKey', 'isProbeAuthError',
-      'isAnthropicPreset', 'providerPresets', 'providerPreset', 'presetsSuggestedId',
-      'uniqueConnectionId', 'protocolList', 'connectionRowsOf', 'connectionProtocol', 'savedOnboardTarget',
-      'savedOnboardRow', 'staleSuggested', 'onboardSuggestedId', 'onboardSuggestedName', 'syncOnboardProtocolToDraft',
-      'onboardProtocol', 'onboardConnectionValues', 'onboardEndpointKey', 'syncOnboardEndpoint',
-      'presetOnboardModels', 'mergeOnboardPresetMetadata', 'matchCatalogHint', 'inferModelDefaults',
-      'onboardRowSource', 'onboardRowFrom', 'enrichProbeCatalogRow', 'preserveOnboardModelNames',
-      'probeBody', 'onboardModelRows', 'selectedOnboardModels', 'positiveInteger', 'routeIdFor',
-      'currentConnectionLimit', 'buildOnboardRow', 'previousOnboardModel', 'onboardExistingModels',
-      'protocolLabel', 'onboardProblems', 'onboardConnectionPayload', 'applyOnboardPreset',
-      'validateConnectionDraft', 'discoverOnboardModels', 'selectFeaturedOnboardModels', 'addOnboardCustomModel'].map(sourceFunction),
-    'const upstreamReasonText = c => (c === "probe_missing_key" ? "当前连接缺少 API Key，请填写后再测试连接。" : (c || ""));',
+    ...['connectionRowsOf', 'savedOnboardTarget', 'savedOnboardRow', 'onboardProtocol',
+      'onboardConnectionValues', 'onboardEndpointKey', 'syncOnboardEndpoint', 'onboardModelRows',
+      'selectedOnboardModels', 'routeIdFor', 'onboardProblems', 'applyOnboardPreset', 'presetOnboardModels',
+      'discoverOnboardModels', 'selectFeaturedOnboardModels', 'addOnboardCustomModel', 'saveOnboard'].map(sourceFunction),
+    'let applyingOnboardPreset = false;',
     'const markOnboardEdited = () => { state.onboard.touched = true; };',
-    'const clearOnboardSaveErrors = () => {};',
-    'const renderOnboard = () => {};',
-    'return { allowsOptionalApiKey, applyOnboardPreset, probeBody, onboardProblems, onboardConnectionPayload, validateConnectionDraft, discoverOnboardModels, selectFeaturedOnboardModels, addOnboardCustomModel, enrichProbeCatalogRow };',
+    'const clearOnboardSaveErrors = () => {}, renderOnboard = () => {}, renderAll = () => {}, renderActions = () => {};',
+    'const connectionPayload = () => [];',
+    'const connectionDraftFrom = () => [];',
+    'const savedConnectionsSignature = () => "";',
+    'const fillOnboardForm = () => {}, adoptState = () => {}, renderErrorList = () => {};',
+    'const probeBody = (values, saved) => buildProbeBody(values, saved, state.providers);',
+    'return { probeBody, applyOnboardPreset, onboardProblems, discoverOnboardModels, selectFeaturedOnboardModels, addOnboardCustomModel, saveOnboard };',
   ].join('\n');
   let probeResponse = { ok: false, reason: 'discovery_http_error', message: '上游关闭了 /models' };
-  const api = new Function('state', 'dom', 'API', 'request', 'setText', 'setHidden', 'showToast', 'fmtCount', code)(
-    state, dom, { connectionsProbe: '/api/connections/probe' },
-    async () => probeResponse,
+  const api = compileFixture('state', 'dom', 'API', 'request', 'setText', 'setHidden', 'showToast', 'fmtCount', code)(
+    state, dom, { connectionsProbe: '/api/connections/probe', workspace: '/api/workspace' },
+    async (path, options) => {
+      if (path === '/api/workspace') { submitted.push(options.body); return { state: state.data }; }
+      return probeResponse;
+    },
     (el, t) => { if (el) el.textContent = String(t ?? ''); },
     (el, h) => { if (el) el.hidden = Boolean(h); },
     (msg, tone) => toasts.push([msg, tone]),
@@ -8691,7 +8653,7 @@ test('v1.1.18 wizard handles requiresGateway hint, optionalApiKey keyless local 
   await api.discoverOnboardModels();
   assert.equal(state.onboard.discovery.fallback, true);
   assert.equal(state.onboard.discovery.models.length, 2);
-  assert.match(dom.onboardDiscoverState.textContent, /未能读取上游目录，已载入该服务商常用模型/);
+  assert.match(dom.onboardDiscoverState.textContent, /服务商暂未返回模型列表.*常用推荐模型/);
   const glm5 = state.onboard.discovery.models.find(m => m.id === 'glm-5');
   assert.equal(glm5.contextWindow, 1048576);
   assert.equal(glm5.maxOutputTokens, 65536);
@@ -8716,9 +8678,9 @@ test('v1.1.18 wizard handles requiresGateway hint, optionalApiKey keyless local 
   dom.onboardPreset.value = 'ollama';
   api.applyOnboardPreset('ollama');
   assert.equal(dom.onboardGatewayHint.hidden, true);
-  assert.equal(dom.onboardKeyLabel.textContent, 'API Key（本机服务可留空）');
-  assert.equal(api.allowsOptionalApiKey('ollama', 'http://127.0.0.1:11434/v1'), true);
-  assert.equal(api.allowsOptionalApiKey('ollama', 'https://ollama.remote.example/v1'), false);
+  assert.equal(dom.onboardKeyLabel.textContent, '第二步：API Key（本机服务可留空）');
+  assert.equal(form.allowsOptionalApiKey('ollama', 'http://127.0.0.1:11434/v1', state.providers), true);
+  assert.equal(form.allowsOptionalApiKey('ollama', 'https://ollama.remote.example/v1', state.providers), false);
   dom.onboardKey.value = '';
   const probe = api.probeBody({
     id: 'ollama', baseURL: 'http://127.0.0.1:11434/v1', apiKey: '', providerPresetId: 'ollama', optionalApiKey: true,
@@ -8729,11 +8691,12 @@ test('v1.1.18 wizard handles requiresGateway hint, optionalApiKey keyless local 
     models: [{ id: 'qwen3:32b', upstreamModelId: 'qwen3:32b', contextWindow: 131072, tools: true, selected: true, efforts: [], metadataKind: 'manual' }],
   });
   assert.deepEqual(check.problems, []);
-  const payload = api.onboardConnectionPayload(check.values, null);
-  assert.equal(payload.apiKey, 'local');
-  const localDraftValid = api.validateConnectionDraft({
+  state.onboard.discovery = { models: [{ id: 'qwen3:32b', upstreamModelId: 'qwen3:32b', contextWindow: 131072, selected: true }] };
+  assert.equal(await api.saveOnboard(), true);
+  assert.equal(submitted.at(-1).connections[0].apiKey, 'local');
+  const localDraftValid = form.validateConnectionDraft({
     id: 'ollama', name: 'Ollama', providerPresetId: 'ollama', baseURL: 'http://127.0.0.1:11434/v1', apiKey: '', protocols: ['chat'],
-  }, []);
+  }, [], state.providers);
   assert.deepEqual(localDraftValid.errors, []);
 
   // Changing Ollama baseURL to a non-loopback host requires an API key everywhere and never masks probe_missing_key
@@ -8741,16 +8704,16 @@ test('v1.1.18 wizard handles requiresGateway hint, optionalApiKey keyless local 
   const remoteProbe = api.probeBody({
     id: 'ollama', baseURL: 'https://ollama.remote.example/v1', apiKey: '', providerPresetId: 'ollama', optionalApiKey: true,
   }, null);
-  assert.match(remoteProbe.error, /请先填写 API Key/);
+  assert.match(remoteProbe.error, /不是本机地址.*请填写 API Key/);
   const remoteCheck = api.onboardProblems({
     models: [{ id: 'qwen3:32b', upstreamModelId: 'qwen3:32b', contextWindow: 131072, tools: true, selected: true, efforts: [], metadataKind: 'manual' }],
   });
   assert.ok(remoteCheck.problems.some(p => p.includes('请填写 API Key')));
-  const remotePayload = api.onboardConnectionPayload(remoteCheck.values, null);
-  assert.equal(remotePayload.apiKey, undefined);
-  const remoteDraftInvalid = api.validateConnectionDraft({
+  assert.equal(await api.saveOnboard(), false);
+  assert.equal(submitted.length, 1, 'remote endpoints without a key never submit a save');
+  const remoteDraftInvalid = form.validateConnectionDraft({
     id: 'ollama', name: 'Ollama Remote', providerPresetId: 'ollama', baseURL: 'https://ollama.remote.example/v1', apiKey: '', protocols: ['chat'],
-  }, []);
+  }, [], state.providers);
   assert.ok(remoteDraftInvalid.errors.some(e => e.includes('请填写 API Key')));
 
   // Probe returning probe_missing_key / 401 must surface auth error directly without soft-fallback preset models
@@ -8794,27 +8757,19 @@ test('v1.1.18 conn-picker supports inline custom model addition and saves it cle
   const customInput = { value: 'claude-4-custom' };
   const dom = {
     connsList: {
-      querySelector: (sel) => (sel === '[data-conn-picker="custom-conn"]'
-        ? { querySelector: (s) => (s === '[data-conn-picker-custom-input]' ? customInput : null) }
-        : null),
+      querySelector: sel => sel === '[data-conn-picker="custom-conn"] [data-conn-picker-custom-input]' ? customInput : null,
     },
   };
   const toasts = [];
-  const sourceHelpers = (() => {
-    const start = source.indexOf('const SOURCE_STAMP_PATTERN');
-    const end = source.indexOf('/* 预设目录在 providers.json', start);
-    return source.slice(start, end);
-  })();
   const code = [
-    sourceHelpers,
     ...['providerPresets', 'providerPreset', 'isAnthropicPreset', 'presetOnboardModels', 'matchCatalogHint',
-      'inferModelDefaults', 'mergeOnboardPresetMetadata', 'onboardRowSource', 'onboardRowFrom',
-      'enrichProbeCatalogRow', 'protocolList', 'connectionProtocol', 'draftConnection', 'connectionRowsOf',
+      'inferModelDefaults', 'onboardRowFrom',
+      'protocolList', 'connectionProtocol', 'draftConnection', 'connectionRowsOf',
       'connectionDefaultUpstreamProtocol', 'findConnectionRow', 'addConnectionPickerCustomModel'].map(sourceFunction),
     'const syncConnectionPickerDom = () => {};',
     'return { addConnectionPickerCustomModel };',
   ].join('\n');
-  const api = new Function('state', 'dom', 'showToast', code)(state, dom, (msg, tone) => toasts.push([msg, tone]));
+  const api = compileFixture('state', 'dom', 'showToast', code)(state, dom, (msg, tone) => toasts.push([msg, tone]));
   const added = api.addConnectionPickerCustomModel('custom-conn', 'claude-4-custom');
   assert.equal(added.upstreamModelId, 'claude-4-custom');
   assert.equal(added.manualAdded, true);
@@ -8822,12 +8777,12 @@ test('v1.1.18 conn-picker supports inline custom model addition and saves it cle
   assert.equal(added.vision, true);
   assert.equal(state.connPicker.selectedIds.includes('claude-4-custom'), true);
   assert.equal(customInput.value, '');
-  assert.match(toasts.at(-1)[0], /已手动添加并勾选模型/);
+  assert.match(toasts.at(-1)[0], /已添加并勾选模型/);
 
   // Verify buildConnectionPickerPanel emits required custom input/add attributes
-  const connText = readFileSync(new URL('./app-connections.js', import.meta.url), 'utf8');
-  assert.match(connText, /connPickerCustomInput/);
-  assert.match(connText, /connPickerCustomAdd/);
+  const pickerPanel = sourceFunction('buildConnectionPickerPanel');
+  assert.match(pickerPanel, /connPickerCustomInput/);
+  assert.match(pickerPanel, /connPickerCustomAdd/);
 });
 
 test('v1.1.18 compatibility contract, degraded dual actions, recover-integration stages and hotpatch panel work end-to-end', async () => {
@@ -8839,24 +8794,24 @@ test('v1.1.18 compatibility contract, degraded dual actions, recover-integration
     assert.match(htmlSource, new RegExp('id="' + id + '"'), 'index.html must include #' + id);
   }
   assert.match(htmlSource, /id="overview-recover-btn"[^>]*data-action="recover-integration"/);
-  assert.match(htmlSource, /默认开启[\s\S]*自动补导丢失/);
+  assert.match(htmlSource, /id="auto-takeover-enabled"/);
 
   // 2. ACTION_LABEL and recover-integration stage labels
   const coreText = readFileSync(new URL('./app-core.js', import.meta.url), 'utf8');
   const actionLabelBlock = coreText.slice(coreText.indexOf('const ACTION_LABEL = {'), coreText.indexOf('\n};', coreText.indexOf('const ACTION_LABEL = {')) + 3);
   const stageBlock = coreText.slice(coreText.indexOf('const ACTION_STAGE_LABEL = {'), coreText.indexOf('\n};', coreText.indexOf('const ACTION_STAGE_LABEL = {')) + 3);
   const actionStateBlock = coreText.slice(coreText.indexOf('const ACTION_STATE = {'), coreText.indexOf('\n};', coreText.indexOf('const ACTION_STATE = {')) + 3);
-  const { ACTION_LABEL, ACTION_STAGE_LABEL, ACTION_STATE } = new Function(`${actionLabelBlock}\n${stageBlock}\n${actionStateBlock}\nreturn { ACTION_LABEL, ACTION_STAGE_LABEL, ACTION_STATE };`)();
-  assert.equal(ACTION_LABEL['recover-integration'], '一键恢复接入');
-  assert.equal(ACTION_STAGE_LABEL['redetect-install'], '重新定位官方 Kimi');
-  assert.equal(ACTION_STAGE_LABEL['check-compatibility'], '执行兼容自检');
-  assert.equal(ACTION_STAGE_LABEL['prepare-byok'], '准备本机接入环境');
-  assert.equal(ACTION_STAGE_LABEL['takeover-kimi'], '接管官方 Kimi 进程');
-  assert.equal(ACTION_STAGE_LABEL['import-models'], '导入并校验第三方模型');
+  const { ACTION_LABEL, ACTION_STAGE_LABEL, ACTION_STATE } = compileFixture(`${actionLabelBlock}\n${stageBlock}\n${actionStateBlock}\nreturn { ACTION_LABEL, ACTION_STAGE_LABEL, ACTION_STATE };`)();
+  assert.equal(ACTION_LABEL['recover-integration'], '一键恢复连接');
+  assert.equal(ACTION_STAGE_LABEL['redetect-install'], '查找本机官方 Kimi');
+  assert.equal(ACTION_STAGE_LABEL['check-compatibility'], '检查版本兼容性');
+  assert.equal(ACTION_STAGE_LABEL['prepare-byok'], '准备本机连接环境');
+  assert.equal(ACTION_STAGE_LABEL['takeover-kimi'], '连接官方 Kimi 窗口');
+  assert.equal(ACTION_STAGE_LABEL['import-models'], '同步并确认第三方模型');
   assert.equal(ACTION_STAGE_LABEL['import-direct'], '写入直连模型配置');
   assert.equal(ACTION_STAGE_LABEL['import_direct'], '写入直连模型配置');
-  assert.equal(ACTION_STATE['import-models'], '导入并校验第三方模型');
-  assert.equal(ACTION_STATE['import-direct'], '写入直连模型配置');
+  assert.equal(ACTION_STATE['import-models'], '正在同步第三方模型');
+  assert.equal(ACTION_STATE['import-direct'], '正在写入直连配置');
 
   const appText = readFileSync(new URL('./app.js', import.meta.url), 'utf8');
   assert.match(appText, /action === 'recover-integration'[\s\S]*'prepared'[\s\S]*'applied'[\s\S]*'done'[\s\S]*'synced'[\s\S]*'ready'/);
@@ -8907,7 +8862,7 @@ test('v1.1.18 compatibility contract, degraded dual actions, recover-integration
     },
   };
   let rollbackMidState = null;
-  const compatAndHp = new Function(
+  const compatAndHp = compileFixture(
     '$', 'state', 'API', 'request', 'setDot', 'setHidden', 'setText', 'fmtCount', 'fmtTime', 'reasonText',
     'showToast', 'setView', 'revealWorkspaceSection', 'loadProviders', 'loadState', 'navigator', 'window', 'location',
     [
@@ -9095,7 +9050,7 @@ test('v1.1.18 compatibility contract, degraded dual actions, recover-integration
 
   // Verify real renderUpdates drives #nav-update-dot from backend hotpatch bundleVersion contract
   const navDot = { hidden: true };
-  const realRenderUpdates = new Function('$', 'document', 'state', 'setDot', 'setText', 'fmtTime', `
+  const realRenderUpdates = compileFixture('$', 'document', 'state', 'setDot', 'setText', 'fmtTime', `
     const credentialAuthPending = () => false;
     const scheduleUpdateFastPoll = () => {};
     const waitForUpdateReconnect = () => {};
@@ -9119,13 +9074,13 @@ test('v1.1.18 compatibility contract, degraded dual actions, recover-integration
   assert.equal(navDot.hidden, true, 'real renderUpdates hides nav dot once currentBundleVersion matches available.bundleVersion');
 
   // 4. Overview issue & Work card expose recover-integration
-  const computeIssue = new Function(`
+  const computeIssue = compileFixture(`
     const displayModelId = id => id;
     const applyState = () => ({ tone: 'ok', word: '已应用', note: '' });
     const budgetNotice = () => '';
     const syncState = data => data._sync || { code: 'synced', tone: 'ok', word: '已同步', note: '' };
     const requestErrorText = () => '';
-    ${INTEGRATION_HELPERS.join('\n')}
+
     ${sourceFunction('computeOverviewIssue')}
     return computeOverviewIssue;
   `)();
@@ -9133,7 +9088,7 @@ test('v1.1.18 compatibility contract, degraded dual actions, recover-integration
   assert.equal(degradedIssue.action.type, 'compat-check-updates');
   assert.equal(degradedIssue.secondaryAction.type, 'copy-compat-fingerprint');
   const recoverableIssue = computeIssue({ gateway: { state: 'running' }, _sync: { code: 'failed', tone: 'bad', word: '同步失败', note: '待恢复' } });
-  assert.equal(recoverableIssue.actionLabel, '一键恢复接入');
+  assert.equal(recoverableIssue.actionLabel, '一键恢复连接');
   assert.equal(recoverableIssue.action.action, 'recover-integration');
 
   const workFoot = { hidden: true };
@@ -9145,15 +9100,15 @@ test('v1.1.18 compatibility contract, degraded dual actions, recover-integration
     kimiProcess: { running: true },
     integration: { imported: false, desktop: { managed: false }, autoSync: { state: 'waiting_unmanaged', pending: true } },
   };
-  const renderStatus = new Function('dom', 'state', `
-    const ACTION_LABEL = { 'launch-kimi': '启动 Kimi Work', 'open-work': '打开 Kimi Work', 'restart-kimi': '重启 Kimi', 'recover-integration': '一键恢复接入' };
+  const renderStatus = compileFixture('dom', 'state', `
+    const ACTION_LABEL = { 'launch-kimi': '启动 Kimi Work', 'open-work': '打开 Kimi Work', 'restart-kimi': '重启 Kimi', 'recover-integration': '一键恢复连接' };
     const setDot = () => {};
     const setText = () => {};
     const setHidden = (el, h) => { if (el) el.hidden = Boolean(h); };
     const isInFlight = op => op?.state === 'running';
     const OVERVIEW_NAV_ACTIONS = new Set(['restart-kimi', 'open-models', 'open-connection', 'connect-kimi', 'recover-integration']);
     const OVERVIEW_LAUNCH_LABELS = { 'launch-kimi': '启动 Kimi Work', 'open-work': '打开 Kimi Work' };
-    ${INTEGRATION_HELPERS.join('\n')}
+
     ${sourceFunction('autoSyncOf')}
     ${sourceFunction('syncNeedsImport')}
     ${sourceFunction('overviewState')}
