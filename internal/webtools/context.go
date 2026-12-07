@@ -15,7 +15,3 @@ func contextBackground() Context { return context.Background() }
 func contextWithTimeout(parent Context, timeout time.Duration) (Context, context.CancelFunc) {
 	return context.WithTimeout(parent, timeout)
 }
-
-func contextWithCancel(parent Context) (Context, context.CancelFunc) {
-	return context.WithCancel(parent)
-}

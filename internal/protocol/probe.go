@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode/utf16"
 )
 
 type ProbeRequest struct {
@@ -435,10 +434,10 @@ func ParseCatalogModels(rows []any, allowed []string, translates bool) []map[str
 				efforts = append(efforts, catalogObject(level)["effort"])
 			}
 		}
-		if es := catalogUniqueStrings(efforts, 32, 16, catalogEffortPattern.MatchString); len(es) != 0 && model["reasoning"] != false {
+		if es := UniqueCatalogStrings(efforts, 32, 16, catalogEffortPattern.MatchString); len(es) != 0 && model["reasoning"] != false {
 			model["reasoningEfforts"] = es
 		}
-		aliases := catalogUniqueStrings(catalogRows(row["aliases"]), 16, 8, func(s string) bool { return s != "" && s != id && catalogText(s, 200) == s })
+		aliases := UniqueCatalogStrings(catalogRows(row["aliases"]), 16, 8, func(s string) bool { return s != "" && s != id && catalogText(s, 200) == s })
 		if len(aliases) > 0 {
 			model["aliases"] = aliases
 		}
@@ -604,7 +603,7 @@ func CatalogProtocols(row map[string]any, allowed []string, translates bool) []a
 }
 func catalogText(v any, max int) string {
 	s := strings.TrimSpace(catalogString(v))
-	if len(utf16.Encode([]rune(s))) > max {
+	if UTF16Len(s) > max {
 		return ""
 	}
 	for _, r := range s {
@@ -614,7 +613,9 @@ func catalogText(v any, max int) string {
 	}
 	return s
 }
-func catalogUniqueStrings(values []any, scan, limit int, valid func(string) bool) []any {
+
+// UniqueCatalogStrings returns the first distinct matching strings in the scan window.
+func UniqueCatalogStrings(values []any, scan, limit int, valid func(string) bool) []any {
 	out := []any{}
 	seen := map[string]bool{}
 	for _, v := range values[:min(len(values), scan)] {

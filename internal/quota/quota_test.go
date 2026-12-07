@@ -37,6 +37,7 @@ type call struct {
 }
 
 type recorder struct {
+	mu    sync.Mutex
 	calls []call
 	reply func(call call) (int, string)
 }
@@ -52,7 +53,9 @@ func (r *recorder) client() *http.Client {
 			body, _ = io.ReadAll(request.Body)
 		}
 		entry := call{URL: request.URL.String(), Method: request.Method, Headers: headers, Body: string(body)}
+		r.mu.Lock()
 		r.calls = append(r.calls, entry)
+		r.mu.Unlock()
 		status, payload := 200, "{}"
 		if r.reply != nil {
 			status, payload = r.reply(entry)
@@ -1549,4 +1552,113 @@ func TestAccountsFetchTimeoutClassifiedAsTimeout(t *testing.T) {
 			t.Fatalf("expected timeout on body read, got %+v", report.Results)
 		}
 	})
+}
+
+func TestPanelPresetUpsertIdempotenceAndDecoration(t *testing.T) {
+	dir := t.TempDir()
+	transport := &recorder{reply: func(call call) (int, string) { return 200, deepSeekBalance() }}
+	a := quota.New(quota.Options{StateDir: dir, Credentials: func(string) string { return deepSeekKey }, HTTPClient: transport.client()})
+	ctx, connections := context.Background(), panelConnections()
+	input := map[string]any{"action": "upsert", "source": map[string]any{"adapter": "deepseek", "sourceId": "preset", "sourceName": "DeepSeek", "auth": map[string]any{"connectionId": "conn-b"}}}
+	if _, err := a.PanelAction(ctx, quota.PanelPathSources, input, connections); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "quota-sources.json")
+	before, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.PanelAction(ctx, quota.PanelPathSources, input, connections); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(path)
+	if err != nil || !os.SameFile(before, after) || before.ModTime() != after.ModTime() {
+		t.Fatalf("unchanged source rewrote %s: %v", path, err)
+	}
+	a.Refresh(ctx, nil, true)
+	state := a.PanelState(connections)
+	sources := state["sources"].([]map[string]any)
+	records := state["records"].([]map[string]any)
+	encoded, err := json.Marshal(state)
+	if len(sources) != 1 || sources[0]["credentialSet"] != false || len(records) == 0 || err != nil {
+		t.Fatalf("panel state %s: %v", encoded, err)
+	}
+	var panel struct {
+		Records []struct {
+			Parts       []quota.Part `json:"parts"`
+			OfficialURL string       `json:"officialUrl"`
+		} `json:"records"`
+	}
+	if err := json.Unmarshal(encoded, &panel); err != nil || len(panel.Records[0].Parts) == 0 || panel.Records[0].OfficialURL == "" {
+		t.Fatalf("panel decoration %s: %v", encoded, err)
+	}
+}
+
+func TestPanelCustomInputMatrix(t *testing.T) {
+	ctx, connections := context.Background(), panelConnections()
+	makeSource := func() map[string]any {
+		return map[string]any{"adapter": "custom", "sourceId": "custom-balance", "sourceName": "Custom", "kind": "coding_plan", "unit": "tokens", "endpoint": "https://vendor.example.test/balance", "auth": map[string]any{"connectionId": "conn-a", "type": "bearer"}, "valuePath": "data.remaining", "usedPath": "data.used", "limitPath": "data.limit", "resetAtPath": "data.reset", "windowLabel": "5h"}
+	}
+	upsert := func(a *quota.Accounts, source map[string]any) error {
+		_, err := a.PanelAction(ctx, quota.PanelPathSources, map[string]any{"action": "upsert", "source": source}, connections)
+		return err
+	}
+	for _, mode := range []string{"bearer", "x-api-key"} {
+		t.Run(mode, func(t *testing.T) {
+			tr := &recorder{reply: func(call call) (int, string) {
+				return 200, `{"data":{"remaining":9,"used":1,"limit":10,"reset":1794196800000}}`
+			}}
+			a := manager(t, quota.Options{Credentials: func(string) string { return "test-key" }, HTTPClient: tr.client()})
+			source := makeSource()
+			source["auth"].(map[string]any)["type"] = mode
+			if err := upsert(a, source); err != nil {
+				t.Fatal(err)
+			}
+			a.Refresh(ctx, nil, true)
+			state := a.State()
+			if len(tr.calls) != 1 || len(state.Records) != 1 {
+				t.Fatalf("calls %v, records %+v", tr.calls, state.Records)
+			}
+			row := state.Records[0]
+			if row.Used == nil || *row.Used != 1 || row.Limit == nil || *row.Limit != 10 || row.ResetAt == nil || row.WindowLabel == nil || *row.WindowLabel != "5h" {
+				t.Fatalf("custom fields %+v", row)
+			}
+		})
+	}
+	for _, test := range []struct {
+		name, code string
+		change     func(map[string]any)
+	}{
+		{"bad kind", "invalid_quota_source", func(s map[string]any) { s["kind"] = "bad" }},
+		{"bad auth type", "invalid_quota_source", func(s map[string]any) { s["auth"].(map[string]any)["type"] = "basic" }},
+		{"inference endpoint", "inference_endpoint", func(s map[string]any) { s["endpoint"] = "https://vendor.example.test/v1/chat/completions" }},
+		{"unknown connection", "quota_credential_connection_unavailable", func(s map[string]any) { s["auth"].(map[string]any)["connectionId"] = "unknown" }},
+		{"duplicate id", "duplicate_source", nil},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			a := quota.New(quota.Options{})
+			source := makeSource()
+			if test.change == nil {
+				if err := upsert(a, source); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				test.change(source)
+			}
+			if err := upsert(a, source); err == nil || err.Error() != test.code {
+				t.Fatalf("error %v, want %q", err, test.code)
+			}
+		})
+	}
+	tooMany := make([]any, 21)
+	for i := range tooMany {
+		tooMany[i] = "valid"
+	}
+	for _, ids := range [][]any{tooMany, {"Not Valid!"}} {
+		a := quota.New(quota.Options{})
+		_, err := a.PanelAction(ctx, quota.PanelPathRefresh, map[string]any{"sourceIds": ids}, connections)
+		if err == nil || err.Error() != "invalid_quota_refresh" {
+			t.Fatalf("refresh %v: %v", ids, err)
+		}
+	}
 }

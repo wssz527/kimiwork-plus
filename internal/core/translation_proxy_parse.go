@@ -7,10 +7,15 @@ import (
 	"strings"
 )
 
+func proxyLoopbackHost(host string) bool {
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	return host == "localhost" || strings.HasSuffix(host, ".localhost") || net.ParseIP(host).IsLoopback()
+}
+
 func parseWindowsProxyConfig(proxyServer, proxyOverride string, reqURL *url.URL) (*url.URL, error) {
 	scheme := strings.ToLower(reqURL.Scheme)
 	host := strings.ToLower(reqURL.Hostname())
-	if host == "localhost" || net.ParseIP(host).IsLoopback() {
+	if proxyLoopbackHost(host) {
 		return nil, nil
 	}
 	port := reqURL.Port()
@@ -32,6 +37,12 @@ func parseWindowsProxyConfig(proxyServer, proxyOverride string, reqURL *url.URL)
 				return nil, nil
 			}
 			continue
+		}
+		if wire, remainder, hasWire := strings.Cut(pattern, "://"); hasWire {
+			if wire != scheme {
+				continue
+			}
+			pattern = remainder
 		}
 		value := host
 		if _, _, err := net.SplitHostPort(pattern); err == nil && port != "" {

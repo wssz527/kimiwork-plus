@@ -158,7 +158,9 @@ func ConnectionProtocol(c map[string]any) string {
 	return protocols[0]
 }
 
-func Validate(d Document) error {
+func Validate(d Document) error { return validate(d, false) }
+
+func validate(d Document, normalize bool) error {
 	connections := map[string]map[string]any{}
 	envs := map[string]bool{}
 	if raw, exists := d["integrationMode"]; exists && raw != nil {
@@ -192,11 +194,15 @@ func Validate(d Document) error {
 		if e != nil {
 			return e
 		}
-		c["baseURL"] = base
+		if normalize {
+			c["baseURL"] = base
+		}
 		env := String(c["apiKeyEnv"])
 		if env == "" {
 			env = KeyEnv(id)
-			c["apiKeyEnv"] = env
+			if normalize {
+				c["apiKeyEnv"] = env
+			}
 		}
 		if !envPattern.MatchString(env) || envs[env] {
 			return errors.New("invalid_connections")
@@ -302,14 +308,18 @@ func MergeBudget(d Document, input any) error {
 		delete(d, "budget")
 		return nil
 	}
-	if object, ok := input.(map[string]any); ok && len(object) > 0 {
-		for key := range object {
-			if !budgetFields[key] {
-				return errors.New("invalid_budget")
-			}
+	switch input.(type) {
+	case Document, map[string]any:
+	default:
+		return errors.New("invalid_budget")
+	}
+	object := Object(input)
+	for key := range object {
+		if !budgetFields[key] {
+			return errors.New("invalid_budget")
 		}
 	}
-	normalized, err := NormalizeBudget(input)
+	normalized, err := NormalizeBudget(object)
 	if err != nil {
 		return err
 	}
@@ -552,6 +562,8 @@ func DeleteConnection(d Document, id string, cascade bool) (ConnectionRemoval, e
 	return result, nil
 }
 
+var connectionMergeFields = map[string]bool{"id": true, "name": true, "providerPresetId": true, "baseURL": true, "apiKeyEnv": true, "protocols": true}
+
 func MergeConnections(d Document, input []any) (map[string]*string, error) {
 	out := make([]any, 0, len(input))
 	keys := map[string]*string{}
@@ -565,12 +577,14 @@ func MergeConnections(d Document, input []any) (map[string]*string, error) {
 		old := Object(v)
 		existing[String(old["id"])] = old
 	}
-	allowed := map[string]bool{"id": true, "name": true, "providerPresetId": true, "baseURL": true, "apiKeyEnv": true, "protocols": true}
 	for _, v := range input {
 		row := Object(v)
+		if row == nil || ids[String(row["id"])] {
+			return nil, errors.New("invalid_connections")
+		}
 		c := map[string]any{}
 		for k, v := range row {
-			if allowed[k] {
+			if connectionMergeFields[k] {
 				c[k] = v
 			} else if k != "apiKey" {
 				return nil, errors.New("invalid_connections")
@@ -615,13 +629,9 @@ func MergeConnections(d Document, input []any) (map[string]*string, error) {
 			env = KeyEnv(id)
 			c["apiKeyEnv"] = env
 		}
-		for _, previous := range Rows(d["connections"]) {
-			old := Object(previous)
-			if old["id"] == id && old["apiKeyEnv"] == env {
-				if ref, exists := old["apiKeyRef"]; exists {
-					c["apiKeyRef"] = ref
-				}
-				break
+		if old := existing[id]; old != nil && old["apiKeyEnv"] == env {
+			if ref, exists := old["apiKeyRef"]; exists {
+				c["apiKeyRef"] = ref
 			}
 		}
 		if v, ok := row["apiKey"]; ok {

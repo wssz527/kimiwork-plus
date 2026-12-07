@@ -217,19 +217,17 @@ var modelCatalogHints = []ModelCatalogHint{
 }
 
 func modelCatalogHint(row map[string]any) *ModelCatalogHint {
-	hints := activeProviderCatalog().hints
+	catalog := activeProviderCatalog()
 	for _, value := range []any{row["upstreamModelId"], row["id"]} {
 		id := strings.ToLower(strings.TrimSpace(String(value)))
 		if slash := strings.LastIndexByte(id, '/'); slash >= 0 {
 			id = id[slash+1:]
 		}
-		for i := range hints {
-			for _, pattern := range hints[i].Patterns {
-				prefix, wildcard := strings.CutSuffix(pattern, "*")
-				if id == pattern || (wildcard && strings.HasPrefix(id, prefix)) {
-					return &hints[i]
-				}
-			}
+		if i, ok := catalog.exactHints[id]; ok {
+			return &catalog.hints[i]
+		}
+		if i := catalog.prefixMatch(id); i >= 0 {
+			return &catalog.hints[i]
 		}
 	}
 	return nil

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptrace"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync/atomic"
@@ -26,7 +27,9 @@ type RequestOptions struct {
 	// upstream is served from that conversion path; every other row keeps the
 	// OpenAI wire it always had. A failover attempt passes a copy whose
 	// `UpstreamProtocol` is the candidate's own, so one model can span two wires.
-	Model *Model
+	Model           *Model
+	PromptCacheKey  string
+	sessionDocument *Document
 }
 
 // UpstreamResponse is a reply this process has to forward byte for byte.
@@ -82,12 +85,11 @@ func ValidateBaseURL(value string) (string, error) {
 }
 
 func loopbackHost(host string) bool {
-	switch strings.ToLower(host) {
-	case "127.0.0.1", "::1", "localhost":
+	if strings.EqualFold(host, "localhost") {
 		return true
-	default:
-		return false
 	}
+	address, err := netip.ParseAddr(host)
+	return err == nil && address.Unmap().IsLoopback()
 }
 
 func IsLoopbackBaseURL(base string) bool {
@@ -128,6 +130,14 @@ type HTTPBackend struct {
 	now func() int64
 }
 
+var defaultBackendClient = func() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 128
+	transport.MaxIdleConnsPerHost = 32
+	transport.IdleConnTimeout = 90 * time.Second
+	return &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}()
+
 // NewBackend builds a backend from a validated catalog and endpoint table.
 // `key` is the map key for the legacy block: the empty string.
 func NewBackend(endpoints []Endpoint, models []Model) (*HTTPBackend, error) {
@@ -166,12 +176,7 @@ func NewBackend(endpoints []Endpoint, models []Model) (*HTTPBackend, error) {
 		table[copied.ID] = &copied
 	}
 	return &HTTPBackend{endpoints: table, models: models, sessionHeaders: sessionHeaders,
-		client: &http.Client{
-			// A redirect would replay the Authorization header at a host that
-			// answered 302, so it is refused instead of followed.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
-		now: func() int64 { return time.Now().Unix() }}, nil
+		client: defaultBackendClient, now: func() int64 { return time.Now().Unix() }}, nil
 }
 
 // Models returns the catalog this backend serves.
@@ -287,53 +292,86 @@ func (b *HTTPBackend) requestHeaders(request *http.Request, endpoint *Endpoint, 
 		request.Header.Set("User-Agent", endpoint.UserAgent)
 	}
 	if endpoint.SessionHeader != "" {
-		request.Header.Set(endpoint.SessionHeader, upstreamSessionID(endpoint, request.Header, payload))
+		request.Header.Set(endpoint.SessionHeader, upstreamSessionID(endpoint, request.Header, payload, options))
 	}
 }
 
-func upstreamSessionID(endpoint *Endpoint, headers http.Header, payload []byte) string {
-	for _, name := range []string{endpoint.SessionHeader, "x-session-id", "session_id"} {
+func upstreamSessionID(endpoint *Endpoint, headers http.Header, payload []byte, options RequestOptions) string {
+	for _, name := range [...]string{endpoint.SessionHeader, "x-session-id", "session_id"} {
 		if value := strings.TrimSpace(headers.Get(name)); value != "" {
 			return value
 		}
 	}
-	var decoded map[string]any
-	_ = json.Unmarshal(payload, &decoded)
-	cacheKey, _ := decoded["prompt_cache_key"].(string)
-	if key := strings.TrimSpace(cacheKey); key != "" && strings.IndexFunc(key, func(r rune) bool { return r < 32 || r == 127 }) < 0 {
+	opening := ""
+	if key := validSessionKey(options.PromptCacheKey); key != "" {
 		return key
 	}
-	opening := strings.Join(strings.Fields(sessionOpening(decoded)), " ")
+	doc := options.sessionDocument
+	if doc == nil {
+		doc, _ = ParseDocument(payload)
+	}
+	if doc != nil {
+		key, _ := rawString(doc.values["prompt_cache_key"])
+		if key := validSessionKey(key); key != "" {
+			return key
+		}
+		opening = strings.Join(strings.Fields(sessionOpening(doc)), " ")
+	}
 	sum := sha256.Sum256([]byte(endpoint.ID + "\x00" + opening))
 	return "ses_kwp_" + hex.EncodeToString(sum[:8])
 }
 
-func sessionOpening(payload map[string]any) string {
-	rows, _ := payload["messages"].([]any)
-	if rows == nil {
-		if text, ok := payload["input"].(string); ok {
+func validSessionKey(value string) string {
+	key := strings.TrimSpace(value)
+	if strings.IndexFunc(key, func(r rune) bool { return r < 32 || r == 127 }) >= 0 {
+		return ""
+	}
+	return key
+}
+
+func sessionOpening(payload *Document) string {
+	rows := bytes.TrimSpace(payload.values["messages"])
+	if len(rows) == 0 || rows[0] != '[' {
+		input := payload.values["input"]
+		if text, ok := rawString(input); ok && !bytes.Equal(bytes.TrimSpace(input), []byte("null")) {
 			return text
 		}
-		rows, _ = payload["input"].([]any)
+		rows = input
 	}
+	scanner := json.NewDecoder(bytes.NewReader(rows))
 	var system string
-	for _, row := range rows {
-		message, _ := row.(map[string]any)
-		role, _ := message["role"].(string)
-		if role == "user" {
-			if text := strings.Join(responsesTextParts(message["content"]), " "); strings.TrimSpace(text) != "" {
-				return text
+	if start, err := scanner.Token(); err == nil && start == json.Delim('[') {
+		for scanner.More() {
+			var raw json.RawMessage
+			if scanner.Decode(&raw) != nil {
+				break
 			}
-			break
-		}
-		if role == "system" && system == "" && !isManagedMessage(message) {
-			system = strings.TrimSpace(strings.Join(responsesTextParts(message["content"]), " "))
+			var message map[string]json.RawMessage
+			if json.Unmarshal(raw, &message) != nil {
+				continue
+			}
+			role, _ := rawString(message["role"])
+			if role != "user" && (role != "system" || system != "") {
+				continue
+			}
+			var content any
+			_ = json.Unmarshal(message["content"], &content)
+			text := strings.Join(responsesTextParts(content), " ")
+			if role == "user" {
+				if strings.TrimSpace(text) != "" {
+					return text
+				}
+				break
+			}
+			if !isManagedMessage(map[string]any{"role": role, "content": content}) {
+				system = strings.TrimSpace(text)
+			}
 		}
 	}
 	if system != "" {
 		return system
 	}
-	instructions, _ := payload["instructions"].(string)
+	instructions, _ := rawString(payload.values["instructions"])
 	return instructions
 }
 
@@ -559,35 +597,36 @@ type streamTranslator interface {
 type translatedBody struct {
 	upstream   io.ReadCloser
 	translator streamTranslator
-	buf        []byte
 	pending    []byte
+	terminal   error
 	finished   bool
 }
 
 func (t *translatedBody) Read(p []byte) (int, error) {
-	if len(t.buf) == 0 {
-		t.buf = make([]byte, 32*1024)
+	if len(p) == 0 {
+		return 0, nil
+	}
+	var buffer *[32 * 1024]byte
+	if len(t.pending) == 0 && !t.finished {
+		buffer = streamBuffers.Get().(*[32 * 1024]byte)
+		defer streamBuffers.Put(buffer)
 	}
 	for len(t.pending) == 0 {
 		if t.finished {
 			return 0, io.EOF
 		}
-		n, err := t.upstream.Read(t.buf)
-		if n > 0 {
-			t.pending = append(t.pending, t.translator.Push(t.buf[:n])...)
-			continue
-		}
-		if err == io.EOF {
+		if err := t.terminal; err != nil {
 			t.finished = true
-			t.pending = append(t.pending, t.translator.End()...)
-			if len(t.pending) == 0 {
-				return 0, io.EOF
+			if err != io.EOF {
+				return 0, err
 			}
+			t.pending = t.translator.End()
 			continue
 		}
-		if err != nil {
-			t.finished = true
-			return 0, err
+		n, err := t.upstream.Read(buffer[:])
+		t.terminal = err
+		if n > 0 {
+			t.pending = t.translator.Push(buffer[:n])
 		}
 	}
 	n := copy(p, t.pending)
@@ -598,7 +637,4 @@ func (t *translatedBody) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func (t *translatedBody) Close() error {
-	t.finished = true
-	return t.upstream.Close()
-}
+func (t *translatedBody) Close() error { return t.upstream.Close() }

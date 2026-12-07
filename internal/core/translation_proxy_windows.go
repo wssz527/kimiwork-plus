@@ -10,6 +10,9 @@ import (
 )
 
 func translationProxy(req *http.Request) (*url.URL, error) {
+	if proxyLoopbackHost(req.URL.Hostname()) {
+		return nil, nil
+	}
 	if proxy, err := http.ProxyFromEnvironment(req); proxy != nil || err != nil {
 		return proxy, err
 	}

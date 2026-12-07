@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"strings"
-	"unicode/utf8"
 )
 
 // StreamTranslator rewrites an Anthropic SSE stream into the event names Kimi's
@@ -23,10 +22,7 @@ import (
 type StreamTranslator struct {
 	route       string
 	maxBuffered int
-	buffer      string
-	eventName   string
-	eventData   []string
-	partial     []byte
+	events      sseEvents
 	messageID   string
 	model       string
 	usage       map[string]any
@@ -44,9 +40,9 @@ type streamBlock struct {
 	source      map[string]any
 	index       int
 	id          string
-	text        string
-	arguments   string
-	thinking    string
+	text        strings.Builder
+	arguments   strings.Builder
+	thinking    strings.Builder
 	signature   string
 	done        bool
 	toolIndex   int
@@ -76,137 +72,20 @@ func (t *StreamTranslator) Outcome() Outcome {
 // Closed reports whether a terminal event has been emitted.
 func (t *StreamTranslator) Closed() bool { return t != nil && t.closed }
 
-// Push feeds one upstream chunk and returns the bytes to forward.
+// Push feeds one upstream chunk and returns bytes to forward.
 func (t *StreamTranslator) Push(chunk []byte) []byte {
 	if t == nil || t.closed {
 		return nil
 	}
-	text := string(t.decode(chunk))
-	t.buffer += text
-	if len(t.buffer) > t.maxBuffered {
-		out := t.fail("upstream_event_too_large", "upstream_sse_event_too_large")
-		t.buffer = ""
-		return out
-	}
-	var out bytes.Buffer
-	for {
-		line, ok := takeSSELine(&t.buffer)
-		if !ok {
-			break
-		}
-		if text := t.line(line); len(text) > 0 {
-			out.Write(text)
-		}
-		if t.closed {
-			t.buffer = ""
-			break
-		}
-	}
-	return out.Bytes()
+	return t.events.translate(chunk, false, t.maxBuffered, t.Closed, t.event, t.fail)
 }
 
-// takeSSELine removes one complete line from an SSE buffer. A trailing CR might
-// be the first half of a CRLF that has not arrived yet; waiting for the next
-// chunk keeps the line intact.
-func takeSSELine(buffer *string) (string, bool) {
-	value := *buffer
-	index := strings.IndexAny(value, "\r\n")
-	if index < 0 {
-		return "", false
-	}
-	if value[index] == '\r' && index == len(value)-1 {
-		return "", false
-	}
-	line := value[:index]
-	width := 1
-	if value[index] == '\r' && index+1 < len(value) && value[index+1] == '\n' {
-		width = 2
-	}
-	*buffer = value[index+width:]
-	return line, true
-}
-
-func (t *StreamTranslator) decode(chunk []byte) []byte {
-	return decodeSSEChunk(&t.partial, chunk)
-}
-
-// decodeSSEChunk decodes a chunk while holding back an incomplete trailing rune,
-// so a multi-byte character split across two chunks is decoded once, not twice.
-func decodeSSEChunk(partial *[]byte, chunk []byte) []byte {
-	if len(chunk) == 0 {
-		return nil
-	}
-	buf := append(*partial, chunk...)
-	*partial = nil
-	if utf8.Valid(buf) {
-		return buf
-	}
-	cut := len(buf)
-	for i := 0; i < utf8.UTFMax && i < len(buf); i++ {
-		start := len(buf) - 1 - i
-		if utf8.RuneStart(buf[start]) {
-			if !utf8.FullRune(buf[start:]) {
-				cut = start
-			}
-			break
-		}
-	}
-	*partial = append([]byte(nil), buf[cut:]...)
-	return buf[:cut]
-}
-
-// End flushes whatever the stream left behind. A stream that never announced a
-// terminal state is reported as incomplete, which is the honest answer: the
-// answer may be cut off.
+// End flushes the final event and marks a stream without a terminal event incomplete.
 func (t *StreamTranslator) End() []byte {
 	if t == nil || t.closed {
 		return nil
 	}
-	tail := t.decode(nil)
-	t.buffer += string(tail)
-	var out bytes.Buffer
-	if strings.HasSuffix(t.buffer, "\r") {
-		t.buffer = t.buffer[:len(t.buffer)-1]
-	}
-	if t.buffer != "" {
-		out.Write(t.line(t.buffer))
-	}
-	t.buffer = ""
-	if !t.closed {
-		out.Write(t.line(""))
-	}
-	if !t.closed {
-		out.Write(t.fail("incomplete_stream", "upstream_message_stop_missing"))
-	}
-	return out.Bytes()
-}
-
-func (t *StreamTranslator) line(line string) []byte {
-	if line != "" {
-		switch {
-		case strings.HasPrefix(line, "event:"):
-			t.eventName = strings.TrimSpace(line[len("event:"):])
-		case strings.HasPrefix(line, "data:"):
-			t.eventData = append(t.eventData, strings.TrimSpace(line[len("data:"):]))
-		}
-		return nil
-	}
-	raw := strings.Join(t.eventData, "\n")
-	event := t.eventName
-	t.eventName = ""
-	t.eventData = nil
-	if raw == "" || raw == "[DONE]" {
-		return nil
-	}
-	var value map[string]any
-	if json.Unmarshal([]byte(raw), &value) != nil {
-		return t.fail("invalid_upstream_event", "upstream_sse_json_invalid")
-	}
-	typ, _ := value["type"].(string)
-	if typ == "" {
-		typ = event
-	}
-	return t.event(typ, value)
+	return t.events.translate(nil, true, t.maxBuffered, t.Closed, t.event, t.fail)
 }
 
 func (t *StreamTranslator) event(typ string, value map[string]any) []byte {
@@ -308,7 +187,7 @@ func (t *StreamTranslator) blockStart(value map[string]any) []byte {
 		t.toolCount++
 		block.outputIndex = len(t.output)
 		if input, ok := source["input"].(map[string]any); ok && len(input) > 0 {
-			block.arguments = rawJSON(input)
+			replaceStreamText(&block.arguments, rawJSON(input))
 		}
 		callID, _ := source["id"].(string)
 		if callID == "" {
@@ -316,20 +195,22 @@ func (t *StreamTranslator) blockStart(value map[string]any) []byte {
 		}
 		name, _ := source["name"].(string)
 		block.item = map[string]any{"id": id, "type": "function_call", "call_id": callID,
-			"name": name, "arguments": block.arguments, "status": "in_progress"}
+			"name": name, "arguments": block.arguments.String(), "status": "in_progress"}
 		t.output = append(t.output, block)
 	case "text":
 		block.outputIndex = len(t.output)
-		block.text, _ = source["text"].(string)
+		text, _ := source["text"].(string)
+		block.text.WriteString(text)
 		block.item = map[string]any{"id": id, "type": "message", "role": "assistant", "status": "in_progress",
-			"content": []any{map[string]any{"type": "output_text", "text": block.text}}}
+			"content": []any{map[string]any{"type": "output_text", "text": block.text.String()}}}
 		t.output = append(t.output, block)
 	case "thinking":
 		block.outputIndex = len(t.output)
-		block.thinking, _ = source["thinking"].(string)
+		thinking, _ := source["thinking"].(string)
+		block.thinking.WriteString(thinking)
 		block.signature, _ = source["signature"].(string)
 		block.item = map[string]any{"id": id, "type": "reasoning",
-			"summary": []any{map[string]any{"type": "summary_text", "text": block.thinking}}}
+			"summary": []any{map[string]any{"type": "summary_text", "text": block.thinking.String()}}}
 		t.output = append(t.output, block)
 	}
 	if _, exists := t.blocks[index]; !exists {
@@ -340,7 +221,7 @@ func (t *StreamTranslator) blockStart(value map[string]any) []byte {
 		if kind == "tool_use" {
 			name, _ := source["name"].(string)
 			return chatDelta(map[string]any{"tool_calls": []any{map[string]any{"index": block.toolIndex,
-				"id": id, "type": "function", "function": map[string]any{"name": name, "arguments": block.arguments}}}})
+				"id": id, "type": "function", "function": map[string]any{"name": name, "arguments": block.arguments.String()}}}})
 		}
 		return nil
 	}
@@ -351,7 +232,7 @@ func (t *StreamTranslator) blockStart(value map[string]any) []byte {
 	if kind == "text" {
 		return append(added, t.sse("response.content_part.added", map[string]any{"item_id": id,
 			"output_index": block.outputIndex, "content_index": 0,
-			"part": map[string]any{"type": "output_text", "text": block.text}})...)
+			"part": map[string]any{"type": "output_text", "text": block.text.String()}})...)
 	}
 	return added
 }
@@ -384,12 +265,10 @@ func (t *StreamTranslator) delta(value map[string]any) []byte {
 		if !ok || block.source["type"] != "text" {
 			return nil
 		}
-		block.text += text
-		if block.item != nil {
-			block.item["content"] = []any{map[string]any{"type": "output_text", "text": block.text}}
-		}
+		block.text.WriteString(text)
+
 		if t.route == ProtocolChat {
-			return chatDelta(map[string]any{"content": text})
+			return chatDeltaPacket{Choices: [1]chatDeltaChoice{{Delta: chatDeltaFields{Content: &text}}}}.frame()
 		}
 		return t.sse("response.output_text.delta", map[string]any{"item_id": block.id,
 			"output_index": block.outputIndex, "content_index": 0, "delta": text})
@@ -398,11 +277,9 @@ func (t *StreamTranslator) delta(value map[string]any) []byte {
 		if !ok || block.source["type"] != "tool_use" {
 			return nil
 		}
-		block.arguments += partial
-		block.item["arguments"] = block.arguments
+		block.arguments.WriteString(partial)
 		if t.route == ProtocolChat {
-			return chatDelta(map[string]any{"tool_calls": []any{map[string]any{"index": block.toolIndex,
-				"function": map[string]any{"arguments": partial}}}})
+			return chatDeltaPacket{Choices: [1]chatDeltaChoice{{Delta: argumentsDeltaFields(block.toolIndex, partial)}}}.frame()
 		}
 		return t.sse("response.function_call_arguments.delta", map[string]any{"item_id": block.id,
 			"output_index": block.outputIndex, "delta": partial})
@@ -411,12 +288,10 @@ func (t *StreamTranslator) delta(value map[string]any) []byte {
 		if !ok || block.source["type"] != "thinking" {
 			return nil
 		}
-		block.thinking += thinking
-		if block.item != nil {
-			block.item["summary"] = []any{map[string]any{"type": "summary_text", "text": block.thinking}}
-		}
+		block.thinking.WriteString(thinking)
+
 		if t.route == ProtocolChat {
-			return chatDelta(map[string]any{"reasoning_content": thinking})
+			return chatDeltaPacket{Choices: [1]chatDeltaChoice{{Delta: chatDeltaFields{Reasoning: &thinking}}}}.frame()
 		}
 		return t.sse("response.reasoning_summary_text.delta", map[string]any{"item_id": block.id,
 			"output_index": block.outputIndex, "summary_index": 0, "delta": thinking})
@@ -466,8 +341,8 @@ func (t *StreamTranslator) blockStop(value map[string]any) []byte {
 	block.done = true
 	var chatOut []byte
 	if kind, _ := block.source["type"].(string); kind == "tool_use" {
-		if block.arguments == "" {
-			block.arguments = "{}"
+		if block.arguments.Len() == 0 {
+			replaceStreamText(&block.arguments, "{}")
 			if block.item != nil {
 				block.item["arguments"] = "{}"
 			}
@@ -477,28 +352,29 @@ func (t *StreamTranslator) blockStop(value map[string]any) []byte {
 			}
 		}
 		var parsed any
-		if json.Unmarshal([]byte(block.arguments), &parsed) != nil {
+		if json.Unmarshal([]byte(block.arguments.String()), &parsed) != nil {
 			return t.fail("invalid_tool_arguments", "upstream_tool_json_incomplete")
 		}
 	}
 	if t.route == ProtocolChat || block.item == nil {
 		return chatOut
 	}
+	block.updateOutput()
 	block.item["status"] = "completed"
 	var out bytes.Buffer
 	switch block.source["type"] {
 	case "text":
 		out.Write(t.sse("response.output_text.done", map[string]any{"item_id": block.id,
-			"output_index": block.outputIndex, "content_index": 0, "text": block.text}))
+			"output_index": block.outputIndex, "content_index": 0, "text": block.text.String()}))
 		out.Write(t.sse("response.content_part.done", map[string]any{"item_id": block.id,
 			"output_index": block.outputIndex, "content_index": 0,
-			"part": map[string]any{"type": "output_text", "text": block.text}}))
+			"part": map[string]any{"type": "output_text", "text": block.text.String()}}))
 	case "tool_use":
 		out.Write(t.sse("response.function_call_arguments.done", map[string]any{"item_id": block.id,
-			"output_index": block.outputIndex, "arguments": block.arguments}))
+			"output_index": block.outputIndex, "arguments": block.arguments.String()}))
 	case "thinking":
 		out.Write(t.sse("response.reasoning_summary_text.done", map[string]any{"item_id": block.id,
-			"output_index": block.outputIndex, "summary_index": 0, "text": block.thinking}))
+			"output_index": block.outputIndex, "summary_index": 0, "text": block.thinking.String()}))
 	}
 	out.Write(t.sse("response.output_item.done", map[string]any{"output_index": block.outputIndex, "item": block.item}))
 	return out.Bytes()
@@ -546,9 +422,23 @@ func (t *StreamTranslator) complete() []byte {
 	return t.sse(event, map[string]any{"response": t.response(status, nil)})
 }
 
+func (block *streamBlock) updateOutput() {
+	switch block.source["type"] {
+	case "text":
+		block.item["content"] = []any{map[string]any{"type": "output_text", "text": block.text.String()}}
+	case "tool_use":
+		block.item["arguments"] = block.arguments.String()
+	case "thinking":
+		block.item["summary"] = []any{map[string]any{"type": "summary_text", "text": block.thinking.String()}}
+	}
+}
+
 func (t *StreamTranslator) response(status string, failure map[string]any) map[string]any {
 	output := make([]any, 0, len(t.output))
 	for _, block := range t.output {
+		if status == "failed" && block.item["status"] != "completed" {
+			block.updateOutput()
+		}
 		output = append(output, block.item)
 	}
 	out := map[string]any{"id": t.messageID, "object": "response", "model": t.model, "status": status, "output": output}

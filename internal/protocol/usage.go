@@ -5,9 +5,7 @@ import (
 	"encoding/json"
 	"math"
 	"regexp"
-	"strconv"
 	"strings"
-	"unicode/utf8"
 )
 
 // The bounds the legacy scanner used. They exist for different reasons and must
@@ -68,106 +66,105 @@ func ScannerFor(contentType string) ScanKind {
 // UsageScanner reads usage out of a reply without buffering the whole body and
 // without altering a single forwarded byte.
 type UsageScanner struct {
-	kind      ScanKind
-	remainder string
-	body      []byte
-	seen      int
-	skipping  bool
-	usage     *Usage
-	outcome   Outcome
-	// partial holds an incomplete UTF-8 tail so a multi-byte character split
-	// across two chunks is decoded once, not twice.
-	partial []byte
+	kind    ScanKind
+	lines   sseReader
+	body    []byte
+	seen    int
+	usage   *Usage
+	outcome Outcome
 }
 
 // NewUsageScanner returns a scanner for one reply body.
-func NewUsageScanner(kind ScanKind) *UsageScanner {
-	return &UsageScanner{kind: kind}
-}
+func NewUsageScanner(kind ScanKind) *UsageScanner { return &UsageScanner{kind: kind} }
 
 // Push feeds one chunk of the reply.
 func (s *UsageScanner) Push(chunk []byte) {
 	if s == nil {
 		return
 	}
-	if s.kind == ScanNone || (s.kind == ScanJSON && s.seen > UsageScanLimit) {
-		return
-	}
-	value := s.decode(chunk)
-	if s.kind == ScanJSON {
-		s.seen += len(chunk)
-		if s.seen > UsageScanLimit {
+	switch s.kind {
+	case ScanJSON:
+		if len(chunk) > UsageScanLimit-s.seen {
+			s.seen = UsageScanLimit + 1
 			s.body = nil
 			return
 		}
-		s.body = append(s.body, value...)
-		return
+		s.seen += len(chunk)
+		s.body = append(s.body, chunk...)
+	case ScanSSE:
+		s.lines.push(chunk, UsageLineLimit+len("data: "), s.line)
 	}
-	s.lines(s.remainder + string(value))
 }
 
-func (s *UsageScanner) decode(chunk []byte) []byte {
-	buf := append(s.partial, chunk...)
-	s.partial = nil
-	if utf8.Valid(buf) {
-		return buf
-	}
-	// Keep at most one incomplete trailing rune for the next chunk.
-	cut := len(buf)
-	for i := 0; i < utf8.UTFMax && i < len(buf); i++ {
-		if utf8.RuneStart(buf[len(buf)-1-i]) {
-			if !utf8.FullRune(buf[len(buf)-1-i:]) {
-				cut = len(buf) - 1 - i
-			}
-			break
+func hasUsageEvidence(data []byte) bool {
+	for i := 0; i+1 < len(data); i++ {
+		if data[i] == '\\' && data[i+1] == 'u' {
+			return true
 		}
-	}
-	s.partial = append([]byte(nil), buf[cut:]...)
-	return buf[:cut]
-}
-
-func (s *UsageScanner) lines(value string) {
-	parts := strings.Split(value, "\n")
-	s.remainder = parts[len(parts)-1]
-	for _, part := range parts[:len(parts)-1] {
-		if s.skipping {
-			s.skipping = false
+		if data[i] != '"' {
 			continue
 		}
-		s.line(part)
+		tail := data[i+1:]
+		switch tail[0] {
+		case 'u':
+			if bytes.HasPrefix(tail, []byte(`usage"`)) {
+				return true
+			}
+		case 'e':
+			if bytes.HasPrefix(tail, []byte(`error"`)) {
+				return true
+			}
+		case 'r':
+			if bytes.HasPrefix(tail, []byte(`response"`)) {
+				return true
+			}
+		case 's':
+			if bytes.HasPrefix(tail, []byte(`status"`)) || bytes.HasPrefix(tail, []byte(`stop_reason"`)) {
+				return true
+			}
+		case 't':
+			if bytes.HasPrefix(tail, []byte(`type"`)) {
+				return true
+			}
+		case 'i':
+			if bytes.HasPrefix(tail, []byte(`incomplete_details"`)) {
+				return true
+			}
+		case 'f':
+			if rest, found := bytes.CutPrefix(tail, []byte(`finish_reason"`)); found {
+				rest = bytes.TrimLeft(rest, " \t\r\n")
+				if len(rest) == 0 || rest[0] != ':' || !bytes.HasPrefix(bytes.TrimLeft(rest[1:], " \t\r\n"), []byte("null")) {
+					return true
+				}
+			}
+		}
 	}
-	if len(s.remainder) > UsageLineLimit {
-		s.remainder = ""
-		s.skipping = true
-	}
+	return false
 }
 
-func (s *UsageScanner) line(raw string) {
-	line := strings.TrimSpace(raw)
-	if !strings.HasPrefix(line, "data:") {
-		return
+func (s *UsageScanner) line(raw []byte, oversized bool) bool {
+	line := bytes.TrimSpace(raw)
+	if oversized || !bytes.HasPrefix(line, []byte("data:")) {
+		return true
 	}
-	data := strings.TrimSpace(line[5:])
-	if data == "" {
-		return
-	}
-	if data == "[DONE]" {
+	data := bytes.TrimSpace(line[5:])
+	if bytes.Equal(data, []byte("[DONE]")) {
 		if s.outcome == "" {
 			s.outcome = OutcomeCompleted
 		}
-		return
+		return true
 	}
-	if len(data) > UsageLineLimit {
-		return
+	if len(data) > UsageLineLimit || !hasUsageEvidence(data) {
+		return true
 	}
 	var payload map[string]json.RawMessage
-	if json.Unmarshal([]byte(data), &payload) != nil {
-		return
+	if json.Unmarshal(data, &payload) == nil {
+		if usage := usageFromJSON(payload); usage != nil {
+			s.usage = usage
+		}
+		s.classify(payload)
 	}
-	if usage := usageFromJSON(payload); usage != nil {
-		s.usage = usage
-	}
-	s.classify(payload)
+	return true
 }
 
 // classify records what the event said about the request's outcome. A failure
@@ -246,13 +243,8 @@ func (s *UsageScanner) Finish() *Usage {
 	if s == nil {
 		return nil
 	}
-	tail := append(append([]byte(nil), s.partial...), s.decode(nil)...)
-	s.partial = nil
 	switch s.kind {
 	case ScanJSON:
-		if s.seen <= UsageScanLimit && len(tail) > 0 {
-			s.body = append(s.body, tail...)
-		}
 		var payload map[string]json.RawMessage
 		if json.Unmarshal(s.body, &payload) == nil {
 			if usage := usageFromJSON(payload); usage != nil {
@@ -274,14 +266,9 @@ func (s *UsageScanner) Finish() *Usage {
 			}
 		}
 	case ScanSSE:
-		value := s.remainder + string(tail)
-		if value != "" && !s.skipping {
-			s.line(value)
-		}
+		s.lines.end(s.line)
 	}
 	s.body = nil
-	s.remainder = ""
-	s.skipping = false
 	return s.usage
 }
 
@@ -298,24 +285,11 @@ func intPtr(value int64) *int64 { return &value }
 
 // countOf mirrors `Number.isSafeInteger(value) && value >= 0`.
 func countOf(raw json.RawMessage) *int64 {
-	if len(raw) == 0 {
+	n, ok := parseStrictJSONInt64(raw)
+	if !ok || n < 0 {
 		return nil
 	}
-	d := json.NewDecoder(bytes.NewReader(raw))
-	d.UseNumber()
-	var v any
-	if d.Decode(&v) != nil {
-		return nil
-	}
-	number, ok := v.(json.Number)
-	if !ok {
-		return nil
-	}
-	f, err := strconv.ParseFloat(number.String(), 64)
-	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f < 0 || f > maxSafeInt {
-		return nil
-	}
-	return intPtr(int64(f))
+	return intPtr(n)
 }
 
 // cacheCreated reads Anthropic's cache creation, which is either the flat

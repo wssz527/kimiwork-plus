@@ -838,3 +838,48 @@ func TestLedgerCompactTrimsOldestRecordsBelowMaxFileBytes(t *testing.T) {
 		t.Fatalf("append immediately after compaction unexpectedly rewrote the file (sizes: %d -> %d)", prevStat.Size(), statNext.Size())
 	}
 }
+
+func TestPersistedUsagePrioritiesAndQueryFilters(t *testing.T) {
+	l := open(t, workspace(t))
+	at := "2026-11-06T02:00:00.000Z"
+	gateway := mustRecord(t, l, ledger.Entry{OperationID: "shared", Source: "gateway", At: at, InputTokens: num(999), Account: str("work-account"), Usage: map[string]any{"prompt_tokens": 10}})
+	mustRecord(t, l, ledger.Entry{OperationID: "shared", Source: "panel", At: at, Account: str("personal-account")})
+	if gateway.Record["inputTokens"] != int64(999) {
+		t.Fatalf("explicit token count lost: %v", gateway.Record)
+	}
+	account, _ := gateway.Record["account"].(string)
+	if !strings.HasPrefix(account, "id_") {
+		t.Fatalf("unmasked account %q", account)
+	}
+	now := int64(1794196800000)
+	for _, test := range []struct {
+		name      string
+		query     ledger.Query
+		err       error
+		total     int
+		truncated bool
+	}{
+		{"truncated", ledger.Query{Limit: 1}, nil, 2, true},
+		{"invalid preset", ledger.Query{Preset: "9x"}, ledger.ErrInvalidRangePreset, 0, false},
+		{"negative limit", ledger.Query{Limit: -5}, ledger.ErrInvalidLimit, 0, false},
+		{"masked account", ledger.Query{Filters: map[string]string{"account": account}}, nil, 1, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			q := test.query
+			if q.Preset == "" {
+				q.Preset = "30d"
+			}
+			q.Now, q.TimeZone = &now, "UTC"
+			r, err := l.Query(q)
+			if err != test.err {
+				t.Fatalf("error %v, want %v", err, test.err)
+			}
+			if err == nil && (r.RecordsTotal != test.total || len(r.Records) != 1 || r.RecordsTruncated != test.truncated || strings.Join(r.Coverage.Sources, ",") != "gateway,panel") {
+				t.Fatalf("query result %+v", r)
+			}
+			if test.name == "masked account" && r.Records[0]["account"] != account {
+				t.Fatalf("wrong account: %v", r.Records[0])
+			}
+		})
+	}
+}

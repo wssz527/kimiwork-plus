@@ -2,8 +2,10 @@ package ledger
 
 import (
 	"encoding/json"
+	"math"
 	"regexp"
 	"sort"
+	"strconv"
 	"time"
 	_ "time/tzdata"
 )
@@ -24,7 +26,7 @@ type usageCounts struct {
 func countOf(value any) *int64 {
 	switch item := value.(type) {
 	case float64:
-		if item < 0 || item != float64(int64(item)) || item > 1<<53-1 {
+		if item < 0 || !safeFloatMillis(item) {
 			return nil
 		}
 		return int64Ptr(int64(item))
@@ -172,6 +174,11 @@ func ResolveTimeZone(value string) (*time.Location, error) {
 	return location, nil
 }
 
+func safeFloatMillis(value float64) bool {
+	const maxSafeInteger = 1<<53 - 1
+	return value >= -maxSafeInteger && value <= maxSafeInteger && math.Trunc(value) == value
+}
+
 // BoundaryMillis turns a boundary value into an instant. A date without a time
 // names a local calendar day, and the end of a range includes that whole day; a
 // timestamp is taken as the instant it names.
@@ -182,7 +189,7 @@ func BoundaryMillis(value any, zone *time.Location, edge string) (int64, bool) {
 	case int:
 		return int64(item), true
 	case float64:
-		if item != float64(int64(item)) {
+		if !safeFloatMillis(item) {
 			return 0, false
 		}
 		return int64(item), true
@@ -191,11 +198,15 @@ func BoundaryMillis(value any, zone *time.Location, edge string) (int64, bool) {
 		return parsed, err == nil
 	case string:
 		if match := datePattern.FindStringSubmatch(item); match != nil {
-			year, month, day := atoi(match[1]), atoi(match[2]), atoi(match[3])
+			date, err := time.Parse("2006-01-02", item)
+			if err != nil {
+				return 0, false
+			}
+			year, month, day := date.Date()
 			if edge == "end" {
 				day++
 			}
-			return zonedTimeToUTC(year, month, day, 0, zone), true
+			return zonedTimeToUTC(year, int(month), day, 0, zone), true
 		}
 		parsed, err := time.Parse(time.RFC3339Nano, item)
 		if err != nil {
@@ -208,17 +219,6 @@ func BoundaryMillis(value any, zone *time.Location, edge string) (int64, bool) {
 
 var datePattern = regexp.MustCompile(`^(\d{4})-(\d{2})-(\d{2})$`)
 
-func atoi(value string) int {
-	result := 0
-	for _, r := range value {
-		if r < '0' || r > '9' {
-			return 0
-		}
-		result = result*10 + int(r-'0')
-	}
-	return result
-}
-
 // zonedTimeToUTC returns the instant at which the zone shows
 // `year-month-day hour:00`. Day and month numbers may overflow, which is how
 // "the next local day" is expressed.
@@ -228,26 +228,8 @@ func zonedTimeToUTC(year, month, day, hour int, zone *time.Location) int64 {
 
 func localParts(ms int64, zone *time.Location) time.Time { return time.UnixMilli(ms).In(zone) }
 
-func pad(value, width int) string {
-	digits := []byte{}
-	if value == 0 {
-		digits = []byte{'0'}
-	}
-	for value > 0 {
-		digits = append([]byte{byte('0' + value%10)}, digits...)
-		value /= 10
-	}
-	for len(digits) < width {
-		digits = append([]byte{'0'}, digits...)
-	}
-	return string(digits)
-}
-
-// localLabel is the wall-clock label a bucket shows, e.g. 2026-11-09T00:00.
 func localLabel(ms int64, zone *time.Location) string {
-	parts := localParts(ms, zone)
-	return pad(parts.Year(), 4) + "-" + pad(int(parts.Month()), 2) + "-" + pad(parts.Day(), 2) +
-		"T" + pad(parts.Hour(), 2) + ":" + pad(parts.Minute(), 2)
+	return localParts(ms, zone).Format("2006-01-02T15:04")
 }
 
 // nextBoundary steps to the next bucket. An hour is an hour everywhere, so
@@ -286,7 +268,7 @@ func rangeOf(preset string, from, to any, zone *time.Location, now int64) (timeR
 		if !ok || toMS <= fromMS {
 			return timeRange{}, ErrInvalidRange
 		}
-		span := toMS - fromMS
+		span := uint64(toMS) - uint64(fromMS)
 		// The unit follows the length of the range: an hour-by-hour chart over a
 		// month is unreadable, a daily chart over a day is empty.
 		unit := "month"
@@ -300,6 +282,9 @@ func rangeOf(preset string, from, to any, zone *time.Location, now int64) (timeR
 		}
 		return timeRange{preset: "custom", unit: unit, zone: zone, fromMS: fromMS, toMS: toMS}, nil
 	}
+	if now < -8640000000000000 || now > 8640000000000000 {
+		return timeRange{}, ErrInvalidNow
+	}
 	parts := localParts(now, zone)
 	dayStart := zonedTimeToUTC(parts.Year(), int(parts.Month()), parts.Day(), 0, zone)
 	dayEnd := zonedTimeToUTC(parts.Year(), int(parts.Month()), parts.Day()+1, 0, zone)
@@ -310,7 +295,7 @@ func rangeOf(preset string, from, to any, zone *time.Location, now int64) (timeR
 	if match == nil {
 		return timeRange{}, ErrInvalidRangePreset
 	}
-	days := atoi(match[1])
+	days, _ := strconv.Atoi(match[1])
 	if days < 1 || days > 400 {
 		return timeRange{}, ErrInvalidRangePreset
 	}
@@ -328,7 +313,14 @@ func bucketStarts(r timeRange) ([]int64, error) {
 		if len(starts) > maxBuckets {
 			return nil, ErrRangeTooLarge
 		}
-		cursor = nextBoundary(cursor, r.unit, r.zone)
+		if r.unit == "hour" && uint64(r.toMS)-uint64(cursor) <= 3600000 {
+			break
+		}
+		next := nextBoundary(cursor, r.unit, r.zone)
+		if next <= cursor {
+			return nil, ErrInvalidRange
+		}
+		cursor = next
 	}
 	return starts, nil
 }
@@ -490,72 +482,56 @@ func (l *Ledger) Query(q Query) (QueryResult, error) {
 	if err != nil {
 		return QueryResult{}, err
 	}
-	l.mu.Lock()
-	all := make([]*Record, len(l.records))
-	for i, record := range l.records {
-		all[i] = record.clone()
+	if len(starts) == 0 {
+		return QueryResult{}, ErrInvalidRange
 	}
-	state := l.stateLocked()
-	skipped := l.skippedLines
-	maxRecords := l.maxRecords
-	maxAgeDays := l.maxAgeDays
-	l.mu.Unlock()
-
-	inRange := make([]*Record, 0, len(all))
-	for _, record := range all {
-		ms := record.atMillis()
-		if ms >= rng.fromMS && ms < rng.toMS {
-			inRange = append(inRange, record)
-		}
-	}
-	filters := Filters{
-		Connections:   tally(inRange, func(r *Record) string { return deref(r.ConnectionID) }),
-		Providers:     tally(inRange, func(r *Record) string { return deref(r.ProviderID) }),
-		Models:        modelOptions(inRange),
-		Conversations: tally(inRange, func(r *Record) string { return deref(r.ConversationID) }),
-		Accounts:      tally(inRange, func(r *Record) string { return deref(r.Account) }),
-	}
-	filtered := make([]*Record, 0, len(inRange))
-	for _, record := range inRange {
-		if matches(record, accepted) {
-			filtered = append(filtered, record)
-		}
-	}
-	buckets := make([]Bucket, 0, len(starts))
+	buckets := make([]Bucket, len(starts))
+	bucketTotals := make([]totals, len(starts))
 	for i, start := range starts {
 		end := rng.toMS
 		if i+1 < len(starts) {
 			end = starts[i+1]
 		}
-		buckets = append(buckets, emptyBucket(start, end, zone))
+		buckets[i] = emptyBucket(start, end, zone)
 	}
-	cursor := 0
-	for _, record := range filtered {
-		ms := record.atMillis()
-		for cursor+1 < len(starts) && ms >= starts[cursor+1] {
+	options := queryOptions{connections: map[string]int{}, providers: map[string]int{}, conversations: map[string]int{}, accounts: map[string]int{}, models: map[string]*modelTally{}}
+	summary := newSummary()
+	l.mu.RLock()
+	first, last := l.sinceIndex(rng.fromMS), l.sinceIndex(rng.toMS)
+	// Retain only the newest requested rows while aggregating in time order.
+	capacity := last - first
+	if !unlimited {
+		capacity = min(capacity, limit)
+	}
+	matched := make([]*Record, capacity)
+	count, cursor := 0, 0
+	for _, record := range l.records[first:last] {
+		options.add(record)
+		if !matches(record, accepted) {
+			continue
+		}
+		for cursor+1 < len(starts) && record.AtMillis() >= starts[cursor+1] {
 			cursor++
 		}
-		addToBucket(&buckets[cursor], record)
+		bucketTotals[cursor].add(record)
+		summary.add(record)
+		matched[count%capacity] = record
+		count++
 	}
-	newest := make([]*Record, 0, len(filtered))
-	for i := len(filtered) - 1; i >= 0; i-- {
-		newest = append(newest, filtered[i])
+	rows := make([]map[string]any, 0, min(count, capacity))
+	for i := count - 1; i >= max(0, count-capacity); i-- {
+		rows = append(rows, matched[i%capacity].Public())
 	}
-	truncated := false
-	if !unlimited && len(newest) > limit {
-		newest = newest[:limit]
-		truncated = true
-	}
-	rows := make([]map[string]any, 0, len(newest))
-	for _, record := range newest {
-		rows = append(rows, record.Public())
+	coverage := l.coverageLocked(last - first)
+	l.mu.RUnlock()
+	for i := range buckets {
+		bucketTotals[i].apply(&buckets[i])
 	}
 	return QueryResult{SchemaVersion: SchemaVersion,
 		Range: RangeInfo{Preset: rng.preset, Unit: rng.unit, TimeZone: zone.String(),
 			From: isoOf(rng.fromMS), To: isoOf(rng.toMS), BucketCount: len(buckets)},
-		Summary: summarize(filtered), Buckets: buckets, Records: rows,
-		RecordsTotal: len(filtered), RecordsTruncated: truncated, Filters: filters,
-		Coverage: coverage(all, len(inRange), state, skipped, maxRecords, maxAgeDays)}, nil
+		Summary: summary.result(), Buckets: buckets, Records: rows,
+		RecordsTotal: count, RecordsTruncated: count > capacity, Filters: options.result(), Coverage: coverage}, nil
 }
 
 func deref(value *string) string {
@@ -618,201 +594,199 @@ func emptyBucket(start, end int64, zone *time.Location) Bucket {
 		UTCOffsetMinutes: int(offset)}
 }
 
-func addToBucket(bucket *Bucket, record *Record) {
-	bucket.Requests++
+type amount[T int64 | float64] struct {
+	value T
+	known bool
+}
+
+func (a *amount[T]) add(value *T) {
+	if value != nil {
+		a.value += *value
+		a.known = true
+	}
+}
+
+func (a amount[T]) pointer() *T {
+	if !a.known {
+		return nil
+	}
+	return &a.value
+}
+
+type totals struct {
+	input, output, total, read, write amount[int64]
+	cost                              amount[float64]
+	requests, withUsage, errors       int
+}
+
+func (t *totals) add(record *Record) {
+	t.requests++
 	if record.DataSource == "upstream_usage" {
-		bucket.RequestsWithUsage++
+		t.withUsage++
 	}
 	if record.Status == "failed" || record.Status == "cancelled" {
-		bucket.Errors++
+		t.errors++
 	}
-	bucket.InputTokens = addCount(bucket.InputTokens, record.InputTokens)
-	bucket.OutputTokens = addCount(bucket.OutputTokens, record.OutputTokens)
-	bucket.TotalTokens = addCount(bucket.TotalTokens, record.TotalTokens)
-	bucket.CacheReadTokens = addCount(bucket.CacheReadTokens, record.CacheReadTokens)
-	bucket.CacheWriteTokens = addCount(bucket.CacheWriteTokens, record.CacheWriteTokens)
-	if record.EstimatedCost != nil {
-		value := 0.0
-		if bucket.EstimatedCost != nil {
-			value = *bucket.EstimatedCost
-		}
-		value += *record.EstimatedCost
-		bucket.EstimatedCost = &value
+	t.input.add(record.InputTokens)
+	t.output.add(record.OutputTokens)
+	t.total.add(record.TotalTokens)
+	t.read.add(record.CacheReadTokens)
+	t.write.add(record.CacheWriteTokens)
+	t.cost.add(record.EstimatedCost)
+}
+
+func (t totals) apply(bucket *Bucket) {
+	bucket.Requests, bucket.RequestsWithUsage, bucket.Errors = t.requests, t.withUsage, t.errors
+	bucket.InputTokens, bucket.OutputTokens, bucket.TotalTokens = t.input.pointer(), t.output.pointer(), t.total.pointer()
+	bucket.CacheReadTokens, bucket.CacheWriteTokens = t.read.pointer(), t.write.pointer()
+	if !math.IsInf(t.cost.value, 0) {
+		bucket.EstimatedCost = t.cost.pointer()
 	}
 }
 
-func addCount(into, value *int64) *int64 {
-	if value == nil {
-		return into
-	}
-	total := *value
-	if into != nil {
-		total += *into
-	}
-	return int64Ptr(total)
+type summaryTotals struct {
+	totals
+	summary                 Summary
+	latency, latencySamples int64
+	priceSources            map[string]bool
 }
 
-func summarize(records []*Record) Summary {
-	summary := Summary{Requests: len(records), ByStatus: map[string]int{},
-		PriceSources: []string{}, DataSources: map[string]int{"upstream_usage": 0, "request_only": 0}}
+func newSummary() summaryTotals {
+	summary := Summary{ByStatus: map[string]int{}, DataSources: map[string]int{"upstream_usage": 0, "request_only": 0}}
 	for _, status := range statuses {
 		summary.ByStatus[status] = 0
 	}
-	var latency int64
-	var latencySamples int64
-	priceSources := map[string]bool{}
-	var cost float64
-	costed := 0
-	for _, record := range records {
-		if _, ok := summary.ByStatus[record.Status]; ok {
-			summary.ByStatus[record.Status]++
-		}
-		if record.DataSource == "upstream_usage" {
-			summary.RequestsWithUsage++
-		}
-		summary.DataSources[record.DataSource]++
-		if record.Status == "failed" || record.Status == "cancelled" {
-			summary.Errors++
-		}
-		summary.InputTokens = addCount(summary.InputTokens, record.InputTokens)
-		summary.OutputTokens = addCount(summary.OutputTokens, record.OutputTokens)
-		summary.TotalTokens = addCount(summary.TotalTokens, record.TotalTokens)
-		summary.CacheReadTokens = addCount(summary.CacheReadTokens, record.CacheReadTokens)
-		summary.CacheWriteTokens = addCount(summary.CacheWriteTokens, record.CacheWriteTokens)
-		if record.LatencyMS != nil {
-			latency += *record.LatencyMS
-			latencySamples++
-		}
-		if record.EstimatedCost != nil {
-			cost += *record.EstimatedCost
-			costed++
-			if record.PriceSource != nil {
-				priceSources[*record.PriceSource] = true
-			}
-		}
-	}
-	if latencySamples > 0 {
-		value := latency / latencySamples
-		summary.AverageLatencyMS = &value
-	}
-	for source := range priceSources {
-		summary.PriceSources = append(summary.PriceSources, source)
-	}
-	sort.Strings(summary.PriceSources)
-	// A sum of estimates from different price tables is not an estimate of
-	// anything, so a mixed history reports no total rather than a misleading one.
-	if costed > 0 && len(priceSources) <= 1 {
-		rounded := float64(int64(cost*1e6+0.5)) / 1e6
-		summary.EstimatedCost = &rounded
-	}
-	return summary
+	return summaryTotals{summary: summary, priceSources: make(map[string]bool)}
 }
 
-func tally(records []*Record, pick func(*Record) string) []Option {
-	counts := map[string]int{}
-	for _, record := range records {
-		value := pick(record)
-		if value == "" {
-			continue
-		}
-		counts[value]++
+func (s *summaryTotals) add(record *Record) {
+	s.totals.add(record)
+	s.summary.ByStatus[record.Status]++
+	s.summary.DataSources[record.DataSource]++
+	if record.LatencyMS != nil {
+		s.latency += *record.LatencyMS
+		s.latencySamples++
 	}
-	out := make([]Option, 0, len(counts))
+	if record.EstimatedCost != nil && record.PriceSource != nil {
+		s.priceSources[*record.PriceSource] = true
+	}
+}
+
+func (s *summaryTotals) result() Summary {
+	result := s.summary
+	result.Requests, result.RequestsWithUsage, result.Errors = s.requests, s.withUsage, s.errors
+	result.InputTokens, result.OutputTokens, result.TotalTokens = s.input.pointer(), s.output.pointer(), s.total.pointer()
+	result.CacheReadTokens, result.CacheWriteTokens = s.read.pointer(), s.write.pointer()
+	if s.latencySamples > 0 {
+		result.AverageLatencyMS = int64Ptr(s.latency / s.latencySamples)
+	}
+	result.PriceSources = sortedKeys(s.priceSources)
+	if s.cost.known && len(s.priceSources) <= 1 && !math.IsInf(s.cost.value, 0) {
+		rounded := s.cost.value
+		if rounded < (1<<53)/1e6 {
+			rounded = math.Round(rounded*1e6) / 1e6
+		}
+		result.EstimatedCost = &rounded
+	}
+	return result
+}
+
+type modelTally struct {
+	count   int
+	aliases map[string]bool
+}
+
+type queryOptions struct {
+	connections, providers, conversations, accounts map[string]int
+	models                                          map[string]*modelTally
+}
+
+func addOption(counts map[string]int, value *string) {
+	if key := deref(value); key != "" {
+		counts[key]++
+	}
+}
+
+func (o *queryOptions) add(record *Record) {
+	addOption(o.connections, record.ConnectionID)
+	addOption(o.providers, record.ProviderID)
+	addOption(o.conversations, record.ConversationID)
+	addOption(o.accounts, record.Account)
+	value, alias := deref(record.ModelID), deref(record.ModelAlias)
+	if value == "" {
+		value = alias
+	}
+	if value == "" {
+		return
+	}
+	current := o.models[value]
+	if current == nil {
+		current = &modelTally{}
+		o.models[value] = current
+	}
+	current.count++
+	if alias != "" && alias != value {
+		if current.aliases == nil {
+			current.aliases = make(map[string]bool)
+		}
+		current.aliases[alias] = true
+	}
+}
+
+func sortedKeys[V any](values map[string]V) []string {
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func (o *queryOptions) result() Filters {
+	models := make([]ModelOption, 0, len(o.models))
+	for value, model := range o.models {
+		models = append(models, ModelOption{Value: value, Count: model.count, Aliases: sortedKeys(model.aliases)})
+	}
+	sort.Slice(models, func(i, j int) bool {
+		if models[i].Count != models[j].Count {
+			return models[i].Count > models[j].Count
+		}
+		return models[i].Value < models[j].Value
+	})
+	return Filters{Connections: optionList(o.connections), Providers: optionList(o.providers), Models: models,
+		Conversations: optionList(o.conversations), Accounts: optionList(o.accounts)}
+}
+
+func optionList(counts map[string]int) []Option {
+	options := make([]Option, 0, len(counts))
 	for value, count := range counts {
-		out = append(out, Option{Value: value, Count: count})
+		options = append(options, Option{Value: value, Count: count})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Count != out[j].Count {
-			return out[i].Count > out[j].Count
+	sort.Slice(options, func(i, j int) bool {
+		if options[i].Count != options[j].Count {
+			return options[i].Count > options[j].Count
 		}
-		return out[i].Value < out[j].Value
+		return options[i].Value < options[j].Value
 	})
-	return out
+	return options
 }
 
-// modelOptions keys the list by the model the upstream really served and keeps
-// the Kimi-facing alias, so either identifier can be used to filter.
-func modelOptions(records []*Record) []ModelOption {
-	type entry struct {
-		count   int
-		aliases map[string]bool
+func (l *Ledger) coverageLocked(recordsInRange int) Coverage {
+	cov := Coverage{Scope: "gateway_observed", Sources: sortedKeys(l.sourceCounts), PriceSources: sortedKeys(l.priceSourceCounts),
+		RecordsInLedger: len(l.records), RecordsInRange: recordsInRange,
+		Retention: map[string]int{"maxRecords": l.maxRecords, "maxAgeDays": l.maxAgeDays},
+		State:     l.stateLocked(), SkippedLines: l.skippedLines}
+	if len(l.records) > 0 {
+		first, last := l.records[0].At, l.records[len(l.records)-1].At
+		cov.RecordingSince, cov.LastRecordAt = &first, &last
 	}
-	entries := map[string]*entry{}
-	order := []string{}
-	for _, record := range records {
-		value := deref(record.ModelID)
-		if value == "" {
-			value = deref(record.ModelAlias)
-		}
-		if value == "" {
-			continue
-		}
-		current, ok := entries[value]
-		if !ok {
-			current = &entry{aliases: map[string]bool{}}
-			entries[value] = current
-			order = append(order, value)
-		}
-		current.count++
-		if alias := deref(record.ModelAlias); alias != "" && alias != value {
-			current.aliases[alias] = true
-		}
-	}
-	out := make([]ModelOption, 0, len(order))
-	for _, value := range order {
-		current := entries[value]
-		aliases := []string{}
-		for alias := range current.aliases {
-			aliases = append(aliases, alias)
-		}
-		sort.Strings(aliases)
-		out = append(out, ModelOption{Value: value, Count: current.count, Aliases: aliases})
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Count != out[j].Count {
-			return out[i].Count > out[j].Count
-		}
-		return out[i].Value < out[j].Value
-	})
-	return out
-}
-
-func coverage(all []*Record, recordsInRange int, state string, skipped int, maxRecords int, maxAgeDays int) Coverage {
-	cov := Coverage{Scope: "gateway_observed", Sources: []string{}, PriceSources: []string{},
-		RecordsInLedger: len(all), RecordsInRange: recordsInRange,
-		Retention: map[string]int{"maxRecords": maxRecords, "maxAgeDays": maxAgeDays},
-		State:     state, SkippedLines: skipped}
-	sources := map[string]bool{}
-	priced := map[string]bool{}
-	for _, record := range all {
-		sources[record.Source] = true
-		if record.PriceSource != nil {
-			priced[*record.PriceSource] = true
-		}
-	}
-	for source := range sources {
-		cov.Sources = append(cov.Sources, source)
-	}
-	sort.Strings(cov.Sources)
-	if len(all) > 0 {
-		first := all[0].At
-		last := all[len(all)-1].At
-		cov.RecordingSince = &first
-		cov.LastRecordAt = &last
-	}
-	for source := range priced {
-		cov.PriceSources = append(cov.PriceSources, source)
-	}
-	sort.Strings(cov.PriceSources)
-	// Cost is an estimate against a named price table or nothing at all; a
-	// history with no reliable price says so instead of implying a zero bill.
-	switch {
-	case len(priced) == 1:
-		cov.Pricing = "estimated"
-	case len(priced) > 1:
-		cov.Pricing = "mixed_price_sources"
-	default:
+	switch len(cov.PriceSources) {
+	case 0:
 		cov.Pricing = "not_provided"
+	case 1:
+		cov.Pricing = "estimated"
+	default:
+		cov.Pricing = "mixed_price_sources"
 	}
 	return cov
 }

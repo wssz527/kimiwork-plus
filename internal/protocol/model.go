@@ -7,8 +7,10 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"reflect"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Error codes this package reports. They are the bare identifiers the legacy
@@ -168,9 +170,9 @@ func (m Model) candidateKey(candidate Candidate) string {
 	return connection + "\x00" + candidate.UpstreamID + "\x00" + protocol
 }
 
-// jsLen is the JavaScript string length (UTF-16 code units), which is what the
+// UTF16Len is the JavaScript string length (UTF-16 code units), which is what the
 // legacy bounds were written against.
-func jsLen(s string) int {
+func UTF16Len(s string) int {
 	n := 0
 	for _, r := range s {
 		if r > 0xffff {
@@ -202,40 +204,25 @@ func textOf(raw json.RawMessage) string {
 	if json.Unmarshal(raw, &s) != nil {
 		return ""
 	}
-	if jsLen(s) > maxTextChars || hasControl(s) {
+	if UTF16Len(s) > maxTextChars || hasControl(s) {
 		return ""
 	}
 	return s
 }
 
-func jsonNumber(raw json.RawMessage) (float64, bool) {
-	if len(raw) == 0 {
+func parseStrictJSONInt64(raw []byte) (int64, bool) {
+	raw = bytes.Trim(raw, " \t\r\n")
+	if len(raw) == 0 || (raw[0] != '-' && (raw[0] < '0' || raw[0] > '9')) || !json.Valid(raw) {
 		return 0, false
 	}
-	d := json.NewDecoder(bytes.NewReader(raw))
-	d.UseNumber()
-	var v any
-	if d.Decode(&v) != nil {
+	if n, err := strconv.ParseInt(string(raw), 10, 64); err == nil {
+		return n, n >= -maxSafeInt && n <= maxSafeInt
+	}
+	n, err := strconv.ParseFloat(string(raw), 64)
+	if err != nil || n < -maxSafeInt || n > maxSafeInt || n != math.Trunc(n) {
 		return 0, false
 	}
-	n, ok := v.(json.Number)
-	if !ok {
-		return 0, false
-	}
-	f, err := strconv.ParseFloat(n.String(), 64)
-	if err != nil {
-		return 0, false
-	}
-	return f, true
-}
-
-// positive mirrors `Number.isSafeInteger(value) && value > 0`.
-func positive(raw json.RawMessage) (int64, bool) {
-	f, ok := jsonNumber(raw)
-	if !ok || math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || math.Abs(f) > maxSafeInt || f <= 0 {
-		return 0, false
-	}
-	return int64(f), true
+	return int64(n), true
 }
 
 func present(raw json.RawMessage) bool { return len(raw) > 0 }
@@ -249,31 +236,6 @@ func rawString(raw json.RawMessage) (string, bool) {
 		return "", false
 	}
 	return s, true
-}
-
-func rawBool(raw json.RawMessage) (bool, bool) {
-	if len(raw) == 0 {
-		return false, false
-	}
-	var b bool
-	if json.Unmarshal(raw, &b) != nil {
-		return false, false
-	}
-	return b, true
-}
-
-func rawStrings(raw json.RawMessage) ([]string, bool) {
-	if len(raw) == 0 {
-		return nil, false
-	}
-	var out []string
-	if json.Unmarshal(raw, &out) != nil {
-		return nil, false
-	}
-	if out == nil {
-		out = []string{}
-	}
-	return out, true
 }
 
 func rawObject(raw json.RawMessage) (map[string]json.RawMessage, bool) {
@@ -345,15 +307,135 @@ func IsKimiCompatibleModelID(id string) bool {
 
 // ValidateModelsAny accepts rows that already went through a JSON decode.
 func ValidateModelsAny(rows []any) ([]Model, error) {
-	raw := make([]json.RawMessage, 0, len(rows))
-	for _, row := range rows {
-		b, err := json.Marshal(row)
-		if err != nil {
-			return nil, ErrInvalidModels
+	out := make([]Model, 0, len(rows))
+	seen := make(map[string]struct{}, len(rows))
+	for _, value := range rows {
+		row, ok := asModelObject(value)
+		if !ok || !plainModelJSON(value, 0) {
+			b, err := json.Marshal(value)
+			if err != nil {
+				return nil, ErrInvalidModels
+			}
+			row, ok = decodeModelObject(b)
+			if !ok {
+				return nil, ErrInvalidModels
+			}
 		}
-		raw = append(raw, b)
+		model, err := validateModelRow(row, seen)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, model)
 	}
-	return ValidateModels(raw)
+	return out, nil
+}
+
+var modelObjectType = reflect.TypeFor[map[string]any]()
+
+func asModelObject(value any) (map[string]any, bool) {
+	if row, ok := value.(map[string]any); ok {
+		return row, row != nil
+	}
+	reflected := reflect.ValueOf(value)
+	if reflected.IsValid() && reflected.Kind() == reflect.Map && reflected.Type().ConvertibleTo(modelObjectType) {
+		row := reflected.Convert(modelObjectType).Interface().(map[string]any)
+		return row, row != nil
+	}
+	return nil, false
+}
+
+// The ordinary configuration path already holds decoded JSON. Values with
+// their own JSON encoding still use that encoding, as do non-JSON Go types.
+func plainModelJSON(value any, depth int) bool {
+	if depth > 64 {
+		return false
+	}
+	if _, custom := value.(json.Marshaler); custom {
+		return false
+	}
+	switch item := value.(type) {
+	case nil, bool, int, int64:
+		return true
+	case string:
+		return utf8.ValidString(item)
+	case float64:
+		return !math.IsInf(item, 0) && !math.IsNaN(item)
+	case []string:
+		for _, text := range item {
+			if !utf8.ValidString(text) {
+				return false
+			}
+		}
+		return true
+	case []any:
+		for _, entry := range item {
+			if !plainModelJSON(entry, depth+1) {
+				return false
+			}
+		}
+		return true
+	}
+	row, ok := asModelObject(value)
+	if !ok {
+		return false
+	}
+	for key, entry := range row {
+		if !utf8.ValidString(key) || !plainModelJSON(entry, depth+1) {
+			return false
+		}
+	}
+	return true
+}
+
+func decodeModelObject(raw []byte) (map[string]any, bool) {
+	var row map[string]any
+	if !json.Valid(raw) {
+		return nil, false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	err := decoder.Decode(&row)
+	return row, err == nil && row != nil
+}
+
+func modelText(value any) string {
+	text, _ := value.(string)
+	if UTF16Len(text) > maxTextChars || hasControl(text) {
+		return ""
+	}
+	return strings.ToValidUTF8(text, "\uFFFD")
+}
+
+func modelCount(value any) (int64, bool) {
+	if raw, ok := value.(json.Number); ok {
+		count, ok := parseStrictJSONInt64([]byte(raw))
+		return count, ok && count > 0
+	}
+	n, ok := numberOf(value)
+	if !ok || n <= 0 || n > maxSafeInt || n != math.Trunc(n) {
+		return 0, false
+	}
+	return int64(n), true
+}
+
+func modelStrings(value any) ([]string, bool) {
+	switch rows := value.(type) {
+	case nil:
+		return []string{}, true
+	case []string:
+		return append([]string{}, rows...), true
+	case []any:
+		out := make([]string, 0, len(rows))
+		for _, item := range rows {
+			text, ok := item.(string)
+			if !ok && item != nil {
+				return nil, false
+			}
+			out = append(out, text)
+		}
+		return out, true
+	}
+	return nil, false
 }
 
 var metadataFields = map[string]bool{"kind": true, "url": true, "checkedAt": true}
@@ -418,7 +500,7 @@ func ValidateModels(rows []json.RawMessage) ([]Model, error) {
 	out := make([]Model, 0, len(rows))
 	seen := make(map[string]struct{}, len(rows))
 	for _, raw := range rows {
-		row, ok := rawObject(raw)
+		row, ok := decodeModelObject(raw)
 		if !ok {
 			return nil, ErrInvalidModels
 		}
@@ -431,8 +513,8 @@ func ValidateModels(rows []json.RawMessage) ([]Model, error) {
 	return out, nil
 }
 
-func validateModelRow(row map[string]json.RawMessage, seen map[string]struct{}) (Model, error) {
-	id := textOf(row["id"])
+func validateModelRow(row map[string]any, seen map[string]struct{}) (Model, error) {
+	id := modelText(row["id"])
 	if id == "" {
 		return Model{}, ErrInvalidModels
 	}
@@ -440,42 +522,42 @@ func validateModelRow(row map[string]json.RawMessage, seen map[string]struct{}) 
 		return Model{}, ErrInvalidModels
 	}
 	seen[id] = struct{}{}
-	protocol, ok := rawString(row["protocol"])
+	protocol, ok := row["protocol"].(string)
 	if !ok || (protocol != ProtocolChat && protocol != ProtocolResponses) {
 		return Model{}, ErrInvalidModels
 	}
 	if ModelFamily(id) != protocol {
 		return Model{}, ErrProtocolConflict
 	}
-	window, ok := positive(row["contextWindow"])
+	window, ok := modelCount(row["contextWindow"])
 	if !ok {
 		return Model{}, ErrInvalidModels
 	}
 	model := Model{ID: id, Protocol: protocol, ContextWindow: window}
 
-	if present(row["maxOutputTokens"]) {
-		v, ok := positive(row["maxOutputTokens"])
+	if _, exists := row["maxOutputTokens"]; exists {
+		v, ok := modelCount(row["maxOutputTokens"])
 		if !ok {
 			return Model{}, ErrInvalidModels
 		}
 		model.MaxOutputTokens = &v
 	}
-	if present(row["tools"]) {
-		v, ok := rawBool(row["tools"])
-		if !ok {
+	if _, exists := row["tools"]; exists {
+		v, ok := row["tools"].(bool)
+		if !ok && row["tools"] != nil {
 			return Model{}, ErrInvalidModels
 		}
 		model.Tools = &v
 	}
-	if present(row["reasoning"]) {
-		v, ok := rawBool(row["reasoning"])
-		if !ok {
+	if _, exists := row["reasoning"]; exists {
+		v, ok := row["reasoning"].(bool)
+		if !ok && row["reasoning"] != nil {
 			return Model{}, ErrInvalidModels
 		}
 		model.Reasoning = &v
 	}
-	if present(row["inputModalities"]) {
-		values, ok := rawStrings(row["inputModalities"])
+	if _, exists := row["inputModalities"]; exists {
+		values, ok := modelStrings(row["inputModalities"])
 		if !ok {
 			return Model{}, ErrInvalidModels
 		}
@@ -487,24 +569,24 @@ func validateModelRow(row map[string]json.RawMessage, seen map[string]struct{}) 
 		values = dedupe(values)
 		model.InputModalities = &values
 	}
-	if present(row["reasoningEfforts"]) {
-		values, ok := rawStrings(row["reasoningEfforts"])
+	if _, exists := row["reasoningEfforts"]; exists {
+		values, ok := modelStrings(row["reasoningEfforts"])
 		if !ok {
 			return Model{}, ErrInvalidModels
 		}
 		for _, value := range values {
 			// A level is a short, control-free token; anything else would be
 			// echoed into a UI that cannot render it.
-			if value == "" || jsLen(value) > 64 || hasControl(value) {
+			if value == "" || UTF16Len(value) > 64 || hasControl(value) {
 				return Model{}, ErrInvalidModels
 			}
 		}
 		values = dedupe(values)
 		model.ReasoningEfforts = &values
 	}
-	if present(row["defaultEffort"]) {
-		effort, ok := rawString(row["defaultEffort"])
-		if !ok || jsLen(effort) > 64 {
+	if _, exists := row["defaultEffort"]; exists {
+		effort, ok := row["defaultEffort"].(string)
+		if !ok || UTF16Len(effort) > 64 {
 			return Model{}, ErrInvalidModels
 		}
 		allowed := false
@@ -521,8 +603,8 @@ func validateModelRow(row map[string]json.RawMessage, seen map[string]struct{}) 
 		}
 		model.DefaultEffort = &effort
 	}
-	if present(row["contextLimit"]) {
-		limit, ok := positive(row["contextLimit"])
+	if _, exists := row["contextLimit"]; exists {
+		limit, ok := modelCount(row["contextLimit"])
 		if !ok {
 			return Model{}, ErrInvalidModels
 		}
@@ -531,8 +613,8 @@ func validateModelRow(row map[string]json.RawMessage, seen map[string]struct{}) 
 		}
 		model.ContextLimit = &limit
 	}
-	if present(row["metadataSource"]) {
-		source, ok := rawObject(row["metadataSource"])
+	if _, exists := row["metadataSource"]; exists {
+		source, ok := asModelObject(row["metadataSource"])
 		if !ok {
 			return Model{}, ErrInvalidModels
 		}
@@ -541,20 +623,20 @@ func validateModelRow(row map[string]json.RawMessage, seen map[string]struct{}) 
 				return Model{}, ErrInvalidModels
 			}
 		}
-		kind, _ := rawString(source["kind"])
+		kind, _ := source["kind"].(string)
 		if !metadataKinds[kind] {
 			return Model{}, ErrInvalidModels
 		}
 		meta := MetadataSource{Kind: kind}
-		if present(source["url"]) {
-			url := textOf(source["url"])
+		if _, exists := source["url"]; exists {
+			url := modelText(source["url"])
 			if url == "" {
 				return Model{}, ErrInvalidModels
 			}
 			meta.URL = &url
 		}
-		if present(source["checkedAt"]) {
-			stamp, _ := rawString(source["checkedAt"])
+		if _, exists := source["checkedAt"]; exists {
+			stamp, _ := source["checkedAt"].(string)
 			if !checkedAtPattern(stamp) {
 				return Model{}, ErrInvalidModels
 			}
@@ -562,38 +644,38 @@ func validateModelRow(row map[string]json.RawMessage, seen map[string]struct{}) 
 		}
 		model.MetadataSource = &meta
 	}
-	if present(row["connectionId"]) {
-		value, ok := rawString(row["connectionId"])
+	if _, exists := row["connectionId"]; exists {
+		value, ok := row["connectionId"].(string)
 		if !ok || !connectionIDPattern(value) {
 			return Model{}, ErrInvalidModels
 		}
 		model.ConnectionID = &value
 	}
-	if present(row["upstreamModelId"]) {
-		value := textOf(row["upstreamModelId"])
+	if _, exists := row["upstreamModelId"]; exists {
+		value := modelText(row["upstreamModelId"])
 		if value == "" {
 			return Model{}, ErrInvalidModels
 		}
 		model.UpstreamModelID = &value
 	}
-	if present(row["upstreamProtocol"]) {
-		value, _ := rawString(row["upstreamProtocol"])
+	if _, exists := row["upstreamProtocol"]; exists {
+		value, _ := row["upstreamProtocol"].(string)
 		if value != ProtocolAnthropic {
 			return Model{}, ErrInvalidModels
 		}
 		model.UpstreamProtocol = &value
 	}
-	if present(row["failover"]) {
+	if _, exists := row["failover"]; exists {
 		standbys, err := validateFailover(row["failover"], model.ConnectionID)
 		if err != nil {
 			return Model{}, err
 		}
 		model.Failover = standbys
 	}
-	if present(row["pricing"]) {
-		var rawPrice any
-		if json.Unmarshal(row["pricing"], &rawPrice) != nil {
-			return Model{}, ErrInvalidPrice
+	if _, exists := row["pricing"]; exists {
+		rawPrice := row["pricing"]
+		if object, ok := asModelObject(rawPrice); ok {
+			rawPrice = object
 		}
 		price, err := ParseModelPrice(rawPrice)
 		if err != nil {
@@ -601,7 +683,7 @@ func validateModelRow(row map[string]json.RawMessage, seen map[string]struct{}) 
 		}
 		model.Pricing = price
 	}
-	if name := textOf(row["name"]); name != "" {
+	if name := modelText(row["name"]); name != "" {
 		model.Name = &name
 	}
 	return model, nil
@@ -611,10 +693,13 @@ func validateModelRow(row map[string]json.RawMessage, seen map[string]struct{}) 
 // standby that repeats the primary connection is dropped rather than refused:
 // it is the shape an older UI would produce after a model was moved to another
 // connection, and it adds no authority the row does not already have.
-func validateFailover(raw json.RawMessage, primary *string) ([]ModelFailover, error) {
-	var rows []json.RawMessage
-	if json.Unmarshal(raw, &rows) != nil {
-		return nil, ErrInvalidModels
+func validateFailover(raw any, primary *string) ([]ModelFailover, error) {
+	rows, ok := raw.([]any)
+	if !ok && raw != nil {
+		encoded, err := json.Marshal(raw)
+		if err != nil || json.Unmarshal(encoded, &rows) != nil {
+			return nil, ErrInvalidModels
+		}
 	}
 	if len(rows) > maxFailoverCandidates {
 		return nil, ErrInvalidModels
@@ -625,7 +710,7 @@ func validateFailover(raw json.RawMessage, primary *string) ([]ModelFailover, er
 		primaryKey = *primary
 	}
 	for _, item := range rows {
-		row, ok := rawObject(item)
+		row, ok := asModelObject(item)
 		if !ok {
 			return nil, ErrInvalidModels
 		}
@@ -636,7 +721,7 @@ func validateFailover(raw json.RawMessage, primary *string) ([]ModelFailover, er
 				return nil, ErrInvalidModels
 			}
 		}
-		connection, ok := rawString(row["connectionId"])
+		connection, ok := row["connectionId"].(string)
 		if !ok || !connectionIDPattern(connection) {
 			return nil, ErrInvalidModels
 		}
@@ -644,15 +729,15 @@ func validateFailover(raw json.RawMessage, primary *string) ([]ModelFailover, er
 			continue
 		}
 		standby := ModelFailover{ConnectionID: connection}
-		if present(row["upstreamModelId"]) {
-			value := textOf(row["upstreamModelId"])
+		if _, exists := row["upstreamModelId"]; exists {
+			value := modelText(row["upstreamModelId"])
 			if value == "" {
 				return nil, ErrInvalidModels
 			}
 			standby.UpstreamModelID = &value
 		}
-		if present(row["upstreamProtocol"]) {
-			value, _ := rawString(row["upstreamProtocol"])
+		if _, exists := row["upstreamProtocol"]; exists {
+			value, _ := row["upstreamProtocol"].(string)
 			switch value {
 			case ProtocolAnthropic, ProtocolOpenAI, ProtocolChat, ProtocolResponses:
 			default:

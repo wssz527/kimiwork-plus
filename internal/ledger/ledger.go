@@ -26,6 +26,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -42,14 +44,6 @@ var statuses = []string{"started", "completed", "incomplete", "failed", "cancell
 
 var statusSet = map[string]bool{"started": true, "completed": true, "incomplete": true,
 	"failed": true, "cancelled": true}
-
-var tokenFields = []string{"inputTokens", "outputTokens", "totalTokens", "cacheReadTokens", "cacheWriteTokens"}
-
-var identityFields = []string{"providerId", "connectionId", "modelId", "modelAlias", "account", "apiKeyId",
-	"conversationId"}
-
-var mergeFields = append(append([]string{}, tokenFields...), append(identityFields,
-	"protocol", "upstreamProtocol", "latencyMs", "httpStatus", "errorCode", "priceSource", "estimatedCost")...)
 
 // Published is the shape of one record, in the order the panel renders it.
 var Published = []string{"providerId", "connectionId", "modelId", "modelAlias", "account", "apiKeyId",
@@ -148,133 +142,74 @@ type Record struct {
 	ErrorCode        *string  `json:"errorCode"`
 	PriceSource      *string  `json:"priceSource"`
 	EstimatedCost    *float64 `json:"estimatedCost"`
+	atMS             int64
+	atCached         bool
 }
 
 func (r *Record) clone() *Record {
 	copied := *r
+	copied.ProviderID = copyPointer(r.ProviderID)
+	copied.ConnectionID = copyPointer(r.ConnectionID)
+	copied.ModelID = copyPointer(r.ModelID)
+	copied.ModelAlias = copyPointer(r.ModelAlias)
+	copied.Account = copyPointer(r.Account)
+	copied.APIKeyID = copyPointer(r.APIKeyID)
+	copied.ConversationID = copyPointer(r.ConversationID)
+	copied.Protocol = copyPointer(r.Protocol)
+	copied.UpstreamProtocol = copyPointer(r.UpstreamProtocol)
+	copied.InputTokens = copyPointer(r.InputTokens)
+	copied.OutputTokens = copyPointer(r.OutputTokens)
+	copied.TotalTokens = copyPointer(r.TotalTokens)
+	copied.CacheReadTokens = copyPointer(r.CacheReadTokens)
+	copied.CacheWriteTokens = copyPointer(r.CacheWriteTokens)
+	copied.LatencyMS = copyPointer(r.LatencyMS)
+	copied.HTTPStatus = copyPointer(r.HTTPStatus)
+	copied.ErrorCode = copyPointer(r.ErrorCode)
+	copied.PriceSource = copyPointer(r.PriceSource)
+	copied.EstimatedCost = copyPointer(r.EstimatedCost)
 	return &copied
 }
 
-func (r *Record) field(name string) any {
-	switch name {
-	case "providerId":
-		return r.ProviderID
-	case "connectionId":
-		return r.ConnectionID
-	case "modelId":
-		return r.ModelID
-	case "modelAlias":
-		return r.ModelAlias
-	case "account":
-		return r.Account
-	case "apiKeyId":
-		return r.APIKeyID
-	case "conversationId":
-		return r.ConversationID
-	case "protocol":
-		return r.Protocol
-	case "upstreamProtocol":
-		return r.UpstreamProtocol
-	case "inputTokens":
-		return r.InputTokens
-	case "outputTokens":
-		return r.OutputTokens
-	case "totalTokens":
-		return r.TotalTokens
-	case "cacheReadTokens":
-		return r.CacheReadTokens
-	case "cacheWriteTokens":
-		return r.CacheWriteTokens
-	case "latencyMs":
-		return r.LatencyMS
-	case "httpStatus":
-		return r.HTTPStatus
-	case "errorCode":
-		return r.ErrorCode
-	case "priceSource":
-		return r.PriceSource
-	case "estimatedCost":
-		return r.EstimatedCost
+func copyPointer[T any](value *T) *T {
+	if value == nil {
+		return nil
 	}
-	return nil
+	copied := *value
+	return &copied
 }
 
-func (r *Record) setField(name string, value any) {
-	switch name {
-	case "providerId":
-		r.ProviderID, _ = value.(*string)
-	case "connectionId":
-		r.ConnectionID, _ = value.(*string)
-	case "modelId":
-		r.ModelID, _ = value.(*string)
-	case "modelAlias":
-		r.ModelAlias, _ = value.(*string)
-	case "account":
-		r.Account, _ = value.(*string)
-	case "apiKeyId":
-		r.APIKeyID, _ = value.(*string)
-	case "conversationId":
-		r.ConversationID, _ = value.(*string)
-	case "protocol":
-		r.Protocol, _ = value.(*string)
-	case "upstreamProtocol":
-		r.UpstreamProtocol, _ = value.(*string)
-	case "inputTokens":
-		r.InputTokens, _ = value.(*int64)
-	case "outputTokens":
-		r.OutputTokens, _ = value.(*int64)
-	case "totalTokens":
-		r.TotalTokens, _ = value.(*int64)
-	case "cacheReadTokens":
-		r.CacheReadTokens, _ = value.(*int64)
-	case "cacheWriteTokens":
-		r.CacheWriteTokens, _ = value.(*int64)
-	case "latencyMs":
-		r.LatencyMS, _ = value.(*int64)
-	case "httpStatus":
-		r.HTTPStatus, _ = value.(*int64)
-	case "errorCode":
-		r.ErrorCode, _ = value.(*string)
-	case "priceSource":
-		r.PriceSource, _ = value.(*string)
-	case "estimatedCost":
-		r.EstimatedCost, _ = value.(*float64)
+func publicValue[T any](value *T) any {
+	if value == nil {
+		return nil
 	}
+	return *value
 }
 
-// Public renders the published shape: every field present, unknown as null.
-// Pointer fields are dereferenced here so the map is ready to be serialised —
-// a caller handing this to encoding/json would otherwise get a pointer's
-// address, which is neither the value nor a null.
+// Public renders all published fields and uses null for unknown values.
 func (r *Record) Public() map[string]any {
-	out := map[string]any{"operationId": r.OperationID, "source": r.Source, "at": r.At,
-		"status": r.Status, "dataSource": r.DataSource}
-	for _, field := range Published {
-		out[field] = derefValue(r.field(field))
+	return map[string]any{
+		"operationId": r.OperationID, "source": r.Source, "at": r.At,
+		"status": r.Status, "dataSource": r.DataSource,
+		"providerId":       publicValue(r.ProviderID),
+		"connectionId":     publicValue(r.ConnectionID),
+		"modelId":          publicValue(r.ModelID),
+		"modelAlias":       publicValue(r.ModelAlias),
+		"account":          publicValue(r.Account),
+		"apiKeyId":         publicValue(r.APIKeyID),
+		"conversationId":   publicValue(r.ConversationID),
+		"protocol":         publicValue(r.Protocol),
+		"upstreamProtocol": publicValue(r.UpstreamProtocol),
+		"inputTokens":      publicValue(r.InputTokens),
+		"outputTokens":     publicValue(r.OutputTokens),
+		"totalTokens":      publicValue(r.TotalTokens),
+		"cacheReadTokens":  publicValue(r.CacheReadTokens),
+		"cacheWriteTokens": publicValue(r.CacheWriteTokens),
+		"latencyMs":        publicValue(r.LatencyMS),
+		"httpStatus":       publicValue(r.HTTPStatus),
+		"errorCode":        publicValue(r.ErrorCode),
+		"priceSource":      publicValue(r.PriceSource),
+		"estimatedCost":    publicValue(r.EstimatedCost),
 	}
-	return out
-}
-
-// derefValue turns a typed pointer into the value or nil.
-func derefValue(value any) any {
-	switch item := value.(type) {
-	case *string:
-		if item == nil {
-			return nil
-		}
-		return *item
-	case *int64:
-		if item == nil {
-			return nil
-		}
-		return *item
-	case *float64:
-		if item == nil {
-			return nil
-		}
-		return *item
-	}
-	return value
 }
 
 // Entry is what a caller hands over. It is deliberately a separate type: a
@@ -332,22 +267,25 @@ type Status struct {
 
 // Ledger is one durable history.
 type Ledger struct {
-	mu           sync.Mutex
-	file         string
-	maxRecords   int
-	maxAgeDays   int
-	compactEvery int
-	maxFileBytes int64
-	now          func() int64
-	records      []*Record
-	index        map[string]*Record
-	appended     int
-	bytes        int64
-	lines        int
-	skippedLines int
-	readFailed   bool
-	writeIssue   string
-	lastWriteAt  *string
+	mu                sync.RWMutex
+	generation        uint64
+	sourceCounts      map[string]int
+	priceSourceCounts map[string]int
+	file              string
+	maxRecords        int
+	maxAgeDays        int
+	compactEvery      int
+	maxFileBytes      int64
+	now               func() int64
+	records           []*Record
+	index             map[string]*Record
+	appended          int
+	bytes             int64
+	lines             int
+	skippedLines      int
+	readFailed        bool
+	writeIssue        string
+	lastWriteAt       *string
 }
 
 // New loads the history from disk. A missing file is the normal first run, not
@@ -359,15 +297,15 @@ func New(options Options) (*Ledger, error) {
 	}
 	ledger := &Ledger{file: resolved.File, maxRecords: resolved.MaxRecords, maxAgeDays: resolved.MaxAgeDays,
 		compactEvery: resolved.CompactEvery, maxFileBytes: resolved.MaxFileBytes, now: resolved.Now,
-		index: map[string]*Record{}}
+		index: map[string]*Record{}, sourceCounts: make(map[string]int), priceSourceCounts: make(map[string]int)}
 	ledger.load()
 	return ledger, nil
 }
 
 // State reports the health of the file in one word.
 func (l *Ledger) State() string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	l.mu.RLock()
+	defer l.mu.RUnlock()
 	return l.stateLocked()
 }
 
@@ -390,8 +328,8 @@ func (l *Ledger) stateLocked() string {
 
 // Status is the diagnostic view.
 func (l *Ledger) Status() Status {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	l.mu.RLock()
+	defer l.mu.RUnlock()
 	var last *string
 	if l.lastWriteAt != nil {
 		copied := *l.lastWriteAt
@@ -404,13 +342,34 @@ func (l *Ledger) Status() Status {
 
 // Records returns a copy of the history, oldest first.
 func (l *Ledger) Records() []*Record {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	l.mu.RLock()
+	defer l.mu.RUnlock()
 	out := make([]*Record, len(l.records))
 	for i, record := range l.records {
 		out[i] = record.clone()
 	}
 	return out
+}
+
+// Generation advances when records or their published fields change.
+func (l *Ledger) Generation() uint64 {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.generation
+}
+
+func (l *Ledger) sinceIndex(sinceMS int64) int {
+	return sort.Search(len(l.records), func(i int) bool { return l.records[i].AtMillis() >= sinceMS })
+}
+
+// VisitSince delivers detached records at or after sinceMS, oldest first.
+// The callback runs with the history read-locked and must not call the ledger.
+func (l *Ledger) VisitSince(sinceMS int64, fn func(*Record)) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	for _, record := range l.records[l.sinceIndex(sinceMS):] {
+		fn(record.clone())
+	}
 }
 
 // --- persistence -----------------------------------------------------------
@@ -429,12 +388,35 @@ func (l *Ledger) load() {
 	}
 	// A file far larger than this ledger ever writes is not this ledger's
 	// document. Reading it to find that out would be the damage.
-	if stat.Size() > l.maxFileBytes*4 {
+	limit := int64(math.MaxInt64 - 1)
+	if l.maxFileBytes <= limit/4 {
+		limit = l.maxFileBytes * 4
+	}
+	if stat.Size() > limit {
 		l.readFailed = true
 		return
 	}
-	raw, err := os.ReadFile(l.file)
+	file, err := os.Open(l.file)
 	if err != nil {
+		l.readFailed = true
+		return
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil || !os.SameFile(stat, opened) || opened.Size() > limit {
+		l.readFailed = true
+		return
+	}
+	var data bytes.Buffer
+	data.Grow(int(min(opened.Size(), 32<<20)) + bytes.MinRead)
+	_, err = data.ReadFrom(io.LimitReader(file, limit+1))
+	raw := data.Bytes()
+	if err != nil || int64(len(raw)) > limit {
+		l.readFailed = true
+		return
+	}
+	// Close the input before a possible atomic compaction on Windows.
+	if file.Close() != nil {
 		l.readFailed = true
 		return
 	}
@@ -478,17 +460,11 @@ func (l *Ledger) load() {
 
 func (l *Ledger) normalizeJSON(raw []byte) (*Record, error) {
 	var entry Entry
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&entry); err != nil {
-		// Unknown fields are expected in a file written by a newer build; they
-		// are ignored rather than rejecting the whole line.
-		entry = Entry{}
-		if json.Unmarshal(raw, &entry) != nil {
-			return nil, ErrInvalidEntry
-		}
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '{' || json.Unmarshal(raw, &entry) != nil {
+		return nil, ErrInvalidEntry
 	}
-	return l.normalize(entry)
+	return l.normalizeEntry(entry, true)
 }
 
 // Normalize turns one entry into a record, applying the whitelist and the
@@ -501,7 +477,9 @@ func (l *Ledger) Normalize(entry Entry) (map[string]any, error) {
 	return record.Public(), nil
 }
 
-func (l *Ledger) normalize(entry Entry) (*Record, error) {
+func (l *Ledger) normalize(entry Entry) (*Record, error) { return l.normalizeEntry(entry, false) }
+
+func (l *Ledger) normalizeEntry(entry Entry, owned bool) (*Record, error) {
 	operationID := identifier(entry.OperationID)
 	if operationID == "" {
 		return nil, ErrInvalidOperationID
@@ -518,7 +496,7 @@ func (l *Ledger) normalize(entry Entry) (*Record, error) {
 		at = l.now()
 	}
 	atMS, ok := parseInstant(at)
-	if !ok || atMS < 0 {
+	if !ok || atMS < 0 || atMS > 253402300799999 {
 		return nil, ErrInvalidAt
 	}
 	status := entry.Status
@@ -528,8 +506,12 @@ func (l *Ledger) normalize(entry Entry) (*Record, error) {
 	if !statusSet[status] {
 		return nil, ErrInvalidStatus
 	}
-	record := &Record{OperationID: operationID, Source: source,
-		At: time.UnixMilli(atMS).UTC().Format("2006-01-02T15:04:05.000Z"), Status: status}
+	const format = "2006-01-02T15:04:05.000Z"
+	stamp, isString := at.(string)
+	if !isString || len(stamp) != len(format) || stamp[19] != '.' || stamp[23] != 'Z' {
+		stamp = time.UnixMilli(atMS).UTC().Format(format)
+	}
+	record := &Record{OperationID: operationID, Source: source, At: stamp, Status: status, atMS: atMS, atCached: true}
 	assign := func(target **string, raw *string, redact bool) {
 		if raw == nil {
 			return
@@ -546,8 +528,11 @@ func (l *Ledger) normalize(entry Entry) (*Record, error) {
 		if value == "" {
 			return
 		}
-		copied := value
-		*target = &copied
+		if owned && value == *raw {
+			*target = raw
+			return
+		}
+		*target = &value
 	}
 	assign(&record.ProviderID, entry.ProviderID, false)
 	assign(&record.ConnectionID, entry.ConnectionID, false)
@@ -572,6 +557,9 @@ func (l *Ledger) normalize(entry Entry) (*Record, error) {
 			value := *explicit
 			if value < 0 {
 				return nil
+			}
+			if owned {
+				return explicit
 			}
 			return &value
 		}
@@ -603,18 +591,15 @@ func (l *Ledger) normalize(entry Entry) (*Record, error) {
 			record.PriceSource = &value
 		}
 	}
-	if entry.EstimatedCost != nil && *entry.EstimatedCost >= 0 {
+	if entry.EstimatedCost != nil && *entry.EstimatedCost >= 0 && !math.IsInf(*entry.EstimatedCost, 0) {
 		value := *entry.EstimatedCost
 		record.EstimatedCost = &value
 	}
 	// Where the numbers came from is derived from the numbers themselves: a
 	// record with no token count is a counted request, not a zero-token one.
 	record.DataSource = "request_only"
-	for _, field := range tokenFields {
-		if !isNilPointer(record.field(field)) {
-			record.DataSource = "upstream_usage"
-			break
-		}
+	if record.InputTokens != nil || record.OutputTokens != nil || record.TotalTokens != nil || record.CacheReadTokens != nil || record.CacheWriteTokens != nil {
+		record.DataSource = "upstream_usage"
 	}
 	return record, nil
 }
@@ -626,7 +611,7 @@ func parseInstant(value any) (int64, bool) {
 	case int:
 		return int64(item), true
 	case float64:
-		if item != float64(int64(item)) {
+		if !safeFloatMillis(item) {
 			return 0, false
 		}
 		return int64(item), true
@@ -637,12 +622,8 @@ func parseInstant(value any) (int64, bool) {
 		}
 		return parsed, true
 	case string:
-		for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05.000Z"} {
-			if parsed, err := time.Parse(layout, item); err == nil {
-				return parsed.UnixMilli(), true
-			}
-		}
-		return 0, false
+		parsed, err := time.Parse(time.RFC3339Nano, item)
+		return parsed.UnixMilli(), err == nil
 	}
 	return 0, false
 }
@@ -651,43 +632,68 @@ func keyOf(record *Record) string { return record.Source + ":" + record.Operatio
 
 func (l *Ledger) insert(record *Record) *Record {
 	key := keyOf(record)
-	if existing, ok := l.index[key]; ok {
-		mergeEntry(existing, record)
+	if existing := l.index[key]; existing != nil {
+		l.merge(existing, record)
 		return existing
 	}
-	at := record.atMillis()
-	// Records are kept in time order so a retention cut is a prefix trim.
-	position := sort.Search(len(l.records), func(i int) bool { return l.records[i].atMillis() > at })
-	l.records = append(l.records, nil)
-	copy(l.records[position+1:], l.records[position:])
-	l.records[position] = record
+	at, size := record.AtMillis(), len(l.records)
+	if size == 0 || at >= l.records[size-1].AtMillis() {
+		l.records = append(l.records, record)
+	} else {
+		position := sort.Search(size, func(i int) bool { return l.records[i].AtMillis() > at })
+		l.records = append(l.records, nil)
+		copy(l.records[position+1:], l.records[position:])
+		l.records[position] = record
+	}
 	l.index[key] = record
+	l.sourceCounts[record.Source]++
+	if record.PriceSource != nil {
+		l.priceSourceCounts[*record.PriceSource]++
+	}
+	l.generation++
 	return record
 }
 
-func (r *Record) atMillis() int64 {
-	parsed, err := time.Parse("2006-01-02T15:04:05.000Z", r.At)
-	if err != nil {
-		return 0
+// AtMillis returns the record's timestamp in Unix milliseconds.
+func (r *Record) AtMillis() int64 {
+	if r.atCached {
+		return r.atMS
 	}
-	return parsed.UnixMilli()
+	ms, _ := parseInstant(r.At)
+	return ms
 }
 
-// mergeEntry fills what is still unknown and never adds. A terminal status
-// replaces `started`; between two terminal deliveries the first wins, because a
-// duplicate receipt cannot retroactively make a completed request failed.
-func mergeEntry(into, from *Record) bool {
+func fillMissing[T any](into **T, from *T) bool {
+	if *into != nil || from == nil {
+		return false
+	}
+	*into = from
+	return true
+}
+
+// merge adds missing evidence and allows a started receipt to become terminal.
+func (l *Ledger) merge(into, from *Record) bool {
 	changed := false
-	for _, field := range mergeFields {
-		current := into.field(field)
-		if current != nil && !isNilPointer(current) {
-			continue
-		}
-		incoming := from.field(field)
-		if incoming == nil || isNilPointer(incoming) {
-			continue
-		}
-		into.setField(field, incoming)
+	changed = fillMissing(&into.ProviderID, from.ProviderID) || changed
+	changed = fillMissing(&into.ConnectionID, from.ConnectionID) || changed
+	changed = fillMissing(&into.ModelID, from.ModelID) || changed
+	changed = fillMissing(&into.ModelAlias, from.ModelAlias) || changed
+	changed = fillMissing(&into.Account, from.Account) || changed
+	changed = fillMissing(&into.APIKeyID, from.APIKeyID) || changed
+	changed = fillMissing(&into.ConversationID, from.ConversationID) || changed
+	changed = fillMissing(&into.Protocol, from.Protocol) || changed
+	changed = fillMissing(&into.UpstreamProtocol, from.UpstreamProtocol) || changed
+	changed = fillMissing(&into.InputTokens, from.InputTokens) || changed
+	changed = fillMissing(&into.OutputTokens, from.OutputTokens) || changed
+	changed = fillMissing(&into.TotalTokens, from.TotalTokens) || changed
+	changed = fillMissing(&into.CacheReadTokens, from.CacheReadTokens) || changed
+	changed = fillMissing(&into.CacheWriteTokens, from.CacheWriteTokens) || changed
+	changed = fillMissing(&into.LatencyMS, from.LatencyMS) || changed
+	changed = fillMissing(&into.HTTPStatus, from.HTTPStatus) || changed
+	changed = fillMissing(&into.ErrorCode, from.ErrorCode) || changed
+	changed = fillMissing(&into.EstimatedCost, from.EstimatedCost) || changed
+	if fillMissing(&into.PriceSource, from.PriceSource) {
+		l.priceSourceCounts[*into.PriceSource]++
 		changed = true
 	}
 	if into.Status == "started" && from.Status != "started" {
@@ -698,19 +704,18 @@ func mergeEntry(into, from *Record) bool {
 		into.DataSource = "upstream_usage"
 		changed = true
 	}
+	if changed {
+		l.generation++
+	}
 	return changed
 }
 
-func isNilPointer(value any) bool {
-	switch item := value.(type) {
-	case *string:
-		return item == nil
-	case *int64:
-		return item == nil
-	case *float64:
-		return item == nil
+func removeCount(counts map[string]int, key string) {
+	if counts[key] <= 1 {
+		delete(counts, key)
+		return
 	}
-	return value == nil
+	counts[key]--
 }
 
 func (l *Ledger) dropOldest(count int) {
@@ -721,10 +726,16 @@ func (l *Ledger) dropOldest(count int) {
 		count = len(l.records)
 	}
 	for i := 0; i < count; i++ {
-		delete(l.index, keyOf(l.records[i]))
+		record := l.records[i]
+		delete(l.index, keyOf(record))
+		removeCount(l.sourceCounts, record.Source)
+		if record.PriceSource != nil {
+			removeCount(l.priceSourceCounts, *record.PriceSource)
+		}
 		l.records[i] = nil
 	}
 	l.records = l.records[count:]
+	l.generation++
 	if len(l.records) == 0 {
 		l.records = nil
 		return
@@ -739,7 +750,7 @@ func (l *Ledger) dropOldest(count int) {
 func (l *Ledger) prune() int {
 	cutoff := l.now() - int64(l.maxAgeDays)*dayMillis
 	drop := 0
-	for drop < len(l.records) && l.records[drop].atMillis() < cutoff {
+	for drop < len(l.records) && l.records[drop].AtMillis() < cutoff {
 		drop++
 	}
 	if len(l.records)-drop > l.maxRecords {
@@ -889,7 +900,7 @@ func (l *Ledger) compact() {
 	}
 	drop := 0
 	if totalBytes >= l.maxFileBytes {
-		targetBytes := l.maxFileBytes * 3 / 4
+		targetBytes := l.maxFileBytes/4*3 + l.maxFileBytes%4*3/4
 		for drop < len(encoded) && (totalBytes >= l.maxFileBytes || (totalBytes > targetBytes && len(encoded)-drop > 1)) {
 			totalBytes -= int64(len(encoded[drop]) + 1)
 			drop++
@@ -908,6 +919,9 @@ func (l *Ledger) compact() {
 		return
 	}
 	_, writeErr := file.Write(body.Bytes())
+	if writeErr == nil {
+		writeErr = file.Sync()
+	}
 	closeErr := file.Close()
 	if writeErr != nil || closeErr != nil {
 		_ = os.Remove(temporary)
@@ -952,7 +966,7 @@ func (l *Ledger) Record(entry Entry) Result {
 	}
 	key := keyOf(record)
 	if existing, ok := l.index[key]; ok {
-		if !mergeEntry(existing, record) {
+		if !l.merge(existing, record) {
 			return Result{OK: true, Key: key, Duplicate: true, Changed: false, Record: existing.Public()}
 		}
 		l.append(existing)
@@ -993,20 +1007,11 @@ func (l *Ledger) Clear(before any, timeZone string) ClearResult {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	kept := make([]*Record, 0, len(l.records))
-	index := make(map[string]*Record, len(l.records))
-	for _, record := range l.records {
-		// No boundary means "everything", which is what an explicit clear with
-		// no `before` asks for.
-		if cutoff == nil || record.atMillis() < *cutoff {
-			continue
-		}
-		kept = append(kept, record)
-		index[keyOf(record)] = record
+	removed := len(l.records)
+	if cutoff != nil {
+		removed = l.sinceIndex(*cutoff)
 	}
-	removed := len(l.records) - len(kept)
-	l.records = kept
-	l.index = index
+	l.dropOldest(removed)
 	l.compact()
 	return ClearResult{OK: l.writeIssue == "", Removed: removed, State: l.stateLocked()}
 }

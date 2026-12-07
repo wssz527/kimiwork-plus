@@ -20,10 +20,6 @@ func NormalizeBudget(value any) (map[string]any, error) {
 	return policy.Document(), nil
 }
 
-func ModelPrices(rows []any) (map[string]protocol.ModelPrice, error) {
-	return modelPrices(rows, "")
-}
-
 func modelPrices(rows []any, currency string) (map[string]protocol.ModelPrice, error) {
 	out := map[string]protocol.ModelPrice{}
 	for _, value := range rows {

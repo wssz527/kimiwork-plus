@@ -1,11 +1,12 @@
 package quota
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"io"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -133,22 +134,23 @@ type RefreshReport struct {
 // Accounts owns the stored source list, the last reading per source, and
 // nothing else.
 type Accounts struct {
-	mu          sync.Mutex
-	stateDir    string
-	credentials CredentialResolver
-	client      *http.Client
-	now         func() int64
-	freshnessMS int64
-	throttleMS  int64
-	timeoutMS   int64
-	sourcesFile string
-	cacheFile   string
-	sources        []Source
-	sourcesCorrupt bool
-	readings       map[string]*Reading
-	refreshedAt    *int64
-	cache          CacheState
-	refreshMu      sync.Mutex
+	mu               sync.Mutex
+	stateDir         string
+	credentials      CredentialResolver
+	client           *http.Client
+	now              func() int64
+	freshnessMS      int64
+	throttleMS       int64
+	timeoutMS        int64
+	sourcesFile      string
+	cacheFile        string
+	sources          []Source
+	sourcesCorrupt   bool
+	readings         map[string]*Reading
+	refreshedAt      *int64
+	cache            CacheState
+	refreshMu        sync.Mutex
+	sourceGeneration uint64
 }
 
 // New loads the stored sources and readings.
@@ -254,48 +256,8 @@ func (a *Accounts) writeJSON(file string, value any) {
 	if file == "" {
 		return
 	}
-	fail := func() { a.setCacheError("store_unavailable") }
-	directory := filepath.Dir(file)
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		fail()
-		return
-	}
-	dirStat, err := os.Lstat(directory)
-	if err != nil || dirStat.Mode()&os.ModeSymlink != 0 || !dirStat.IsDir() {
-		fail()
-		return
-	}
-	if stat, err := os.Lstat(file); err == nil {
-		if stat.Mode()&os.ModeSymlink != 0 || !stat.Mode().IsRegular() {
-			fail()
-			return
-		}
-	} else if !os.IsNotExist(err) {
-		fail()
-		return
-	}
-	encoded, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
-		fail()
-		return
-	}
-	encoded = append(encoded, '\n')
-	temporary := file + "." + randomToken() + ".tmp"
-	handle, err := os.OpenFile(temporary, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		fail()
-		return
-	}
-	_, writeErr := handle.Write(encoded)
-	closeErr := handle.Close()
-	if writeErr != nil || closeErr != nil {
-		_ = os.Remove(temporary)
-		fail()
-		return
-	}
-	if err := os.Rename(temporary, file); err != nil {
-		_ = os.Remove(temporary)
-		fail()
+	if err := writePrivateJSON(file, value); err != nil {
+		a.setCacheError("store_unavailable")
 		return
 	}
 	stamp := a.now()
@@ -358,6 +320,8 @@ func (a *Accounts) load(seed []map[string]any) {
 			continue
 		}
 		seen[source.SourceID] = true
+		a.sourceGeneration++
+		source.generation = a.sourceGeneration
 		a.sources = append(a.sources, source)
 	}
 	cached, present, _ := a.readJSON(a.cacheFile)
@@ -471,7 +435,7 @@ func amountOrNil(value any) (*float64, bool) {
 func numberPtr(value any) (*int64, bool) {
 	switch item := value.(type) {
 	case float64:
-		if item != float64(int64(item)) {
+		if !(item >= -(1<<53-1) && item <= 1<<53-1 && math.Trunc(item) == item) {
 			return nil, false
 		}
 		result := int64(item)
@@ -531,30 +495,22 @@ func (a *Accounts) saveSources() {
 	if !a.quarantineCorruptSources() {
 		return
 	}
-	rows := make([]any, 0, len(a.sources))
+	rows := make([]SourceView, 0, len(a.sources))
 	for _, source := range a.sources {
-		view := Describe(source)
-		encoded, _ := json.Marshal(view)
-		var decoded map[string]any
-		_ = json.Unmarshal(encoded, &decoded)
-		rows = append(rows, decoded)
+		rows = append(rows, Describe(source))
 	}
-	a.writeJSON(a.sourcesFile, map[string]any{"schemaVersion": 1, "sources": rows})
+	a.writeJSON(a.sourcesFile, struct {
+		SchemaVersion int          `json:"schemaVersion"`
+		Sources       []SourceView `json:"sources"`
+	}{1, rows})
 }
 
 func (a *Accounts) saveCache() {
 	if a.cacheFile == "" {
 		return
 	}
-	sources := map[string]any{}
-	for sourceID, reading := range a.readings {
-		sources[sourceID] = map[string]any{"lastAttemptAt": reading.LastAttemptAt,
-			"lastAttemptOk": reading.LastAttemptOK, "errorReason": reading.ErrorReason,
-			"lastSuccessAt": reading.LastSuccessAt, "available": reading.Available,
-			"parts": reading.Parts, "records": reading.Records}
-	}
 	a.writeJSON(a.cacheFile, map[string]any{"schemaVersion": 1, "refreshedAt": a.refreshedAt,
-		"sources": sources})
+		"sources": a.readings})
 }
 
 // --- source management -----------------------------------------------------
@@ -588,6 +544,8 @@ func (a *Accounts) AddSource(input map[string]any) (SourceView, error) {
 	if len(a.sources) >= maxSources {
 		return SourceView{}, sourceError("too_many_sources", "Too many sources.")
 	}
+	a.sourceGeneration++
+	source.generation = a.sourceGeneration
 	a.sources = append(a.sources, source)
 	a.saveSources()
 	return Describe(source), nil
@@ -693,52 +651,14 @@ func targetOf(source Source, secret string) (*httpTarget, string) {
 }
 
 func (a *Accounts) fetch(ctx context.Context, target *httpTarget) (any, string, *int) {
-	if a.client == nil {
-		return nil, "network_error", nil
-	}
-	request, err := http.NewRequestWithContext(ctx, target.method, target.url, strings.NewReader(string(target.body)))
+	request, err := http.NewRequestWithContext(ctx, target.method, target.url, bytes.NewReader(target.body))
 	if err != nil {
 		return nil, "network_error", nil
 	}
 	for name, value := range target.headers {
 		request.Header.Set(name, value)
 	}
-	reply, err := a.client.Do(request)
-	if err != nil {
-		if isTimeoutError(ctx, err) {
-			return nil, "timeout", nil
-		}
-		return nil, "network_error", nil
-	}
-	defer func() { _ = reply.Body.Close() }()
-	if reply.StatusCode < 200 || reply.StatusCode >= 300 {
-		// The body is read only to drain it; nothing from it is kept or shown.
-		_, _ = io.Copy(io.Discard, io.LimitReader(reply.Body, maxErrorBodyBytes))
-		status := reply.StatusCode
-		switch {
-		case status == 401 || status == 403:
-			return nil, "auth_rejected", &status
-		case status == 429:
-			return nil, "rate_limited", &status
-		default:
-			return nil, "upstream_error", &status
-		}
-	}
-	raw, err := io.ReadAll(io.LimitReader(reply.Body, maxResponseBytes+1))
-	if err != nil {
-		if isTimeoutError(ctx, err) {
-			return nil, "timeout", nil
-		}
-		return nil, "network_error", nil
-	}
-	if len(raw) > maxResponseBytes {
-		return nil, "response_too_large", nil
-	}
-	var document any
-	if json.Unmarshal(raw, &document) != nil {
-		return nil, "invalid_response", nil
-	}
-	return document, "", nil
+	return doJSONRequest(a.client, request, "network_error")
 }
 
 func (a *Accounts) parse(source Source, document any) (Parsed, string) {
@@ -855,22 +775,15 @@ func cloneReading(r *Reading) *Reading {
 	return &copied
 }
 
-func (a *Accounts) hasSourceLocked(sourceID string) bool {
-	for _, source := range a.sources {
-		if source.SourceID == sourceID {
-			return true
-		}
-	}
-	return false
-}
-
-func (a *Accounts) storeReading(sourceID string, reading *Reading) {
+func (a *Accounts) storeReading(source Source, reading *Reading) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if !a.hasSourceLocked(sourceID) {
-		return
+	for _, current := range a.sources {
+		if current.generation == source.generation {
+			a.readings[source.SourceID] = reading
+			return
+		}
 	}
-	a.readings[sourceID] = reading
 }
 
 func (a *Accounts) refreshOne(ctx context.Context, source Source, force bool) RefreshResult {
@@ -879,7 +792,7 @@ func (a *Accounts) refreshOne(ctx context.Context, source Source, force bool) Re
 	a.mu.Unlock()
 	attemptedAt := a.now()
 	if !source.Supported {
-		a.storeReading(source.SourceID, &Reading{LastAttemptAt: &attemptedAt,
+		a.storeReading(source, &Reading{LastAttemptAt: &attemptedAt,
 			ErrorReason: optString("unsupported_source"), Parts: []Part{}, Records: []Record{}})
 		return RefreshResult{SourceID: source.SourceID, Status: "unsupported",
 			ErrorReason: optString("unsupported_source")}
@@ -898,7 +811,7 @@ func (a *Accounts) refreshOne(ctx context.Context, source Source, force bool) Re
 			reading.Parts = previous.Parts
 			reading.Records = previous.Records
 		}
-		a.storeReading(source.SourceID, reading)
+		a.storeReading(source, reading)
 		return RefreshResult{SourceID: source.SourceID, Status: "not_configured",
 			ErrorReason: optString("credential_missing")}
 	}
@@ -932,7 +845,7 @@ func (a *Accounts) refreshOne(ctx context.Context, source Source, force bool) Re
 			PeriodStart: record.PeriodStart, ResetAt: record.ResetAt})
 	}
 	successAt := attemptedAt
-	a.storeReading(source.SourceID, &Reading{LastAttemptAt: &attemptedAt, LastAttemptOK: true,
+	a.storeReading(source, &Reading{LastAttemptAt: &attemptedAt, LastAttemptOK: true,
 		LastSuccessAt: &successAt, Available: parsed.Available, Parts: parsed.Parts, Records: records})
 	return RefreshResult{SourceID: source.SourceID, Status: "ok"}
 }
@@ -946,7 +859,7 @@ func (a *Accounts) failSource(source Source, attemptedAt int64, previous *Readin
 		reading.Parts = previous.Parts
 		reading.Records = previous.Records
 	}
-	a.storeReading(source.SourceID, reading)
+	a.storeReading(source, reading)
 	// A failed read keeps what was last read. It is never written as 0 and never
 	// as "no limit".
 	result := RefreshResult{SourceID: source.SourceID, ErrorReason: optString(code), HTTPStatus: status}
@@ -994,9 +907,20 @@ func (a *Accounts) Refresh(ctx context.Context, sourceIDs []string, force bool) 
 			}
 		}
 	}
-	results := []RefreshResult{}
-	for _, source := range selected {
-		results = append(results, a.refreshOne(ctx, source, force))
+	results := make([]RefreshResult, len(selected), len(selected)+len(unknown))
+	if len(selected) == 1 {
+		results[0] = a.refreshOne(ctx, selected[0], force)
+	} else if len(selected) > 1 {
+		workers := min(len(selected), 4)
+		var work sync.WaitGroup
+		for first := 0; first < workers; first++ {
+			work.Go(func() {
+				for index := first; index < len(selected); index += workers {
+					results[index] = a.refreshOne(ctx, selected[index], force)
+				}
+			})
+		}
+		work.Wait()
 	}
 	for _, id := range unknown {
 		results = append(results, RefreshResult{SourceID: id, Status: "unknown",
@@ -1071,15 +995,26 @@ func (a *Accounts) maskedRef(source Source, secret string) string {
 // State is masked cards plus cache state. Pure: no request, no write, no timer.
 func (a *Accounts) State() State {
 	a.mu.Lock()
-	defer a.mu.Unlock()
-	state := State{SchemaVersion: 1, Cards: []Card{}, Records: []RecordView{}, Sources: []SourceView{},
-		Presets: Presets(), RefreshedAt: optISO(a.refreshedAt), FreshnessMS: a.freshnessMS,
-		Cache: a.cache, Combining: "never"}
-	for _, source := range a.sources {
-		reading := a.readings[source.SourceID]
+	sources := append([]Source(nil), a.sources...)
+	readings := make([]*Reading, len(sources))
+	for i, source := range sources {
+		readings[i] = a.readings[source.SourceID]
+	}
+	refreshedAt, cache := a.refreshedAt, a.cache
+	a.mu.Unlock()
+	state := State{SchemaVersion: 1, Cards: make([]Card, 0, len(sources)), Records: make([]RecordView, 0, len(sources)), Sources: make([]SourceView, 0, len(sources)),
+		Presets: Presets(), RefreshedAt: optISO(refreshedAt), FreshnessMS: a.freshnessMS, Cache: cache, Combining: "never"}
+	resolved := make(map[string]string, len(sources))
+	for i, source := range sources {
+		reading := readings[i]
 		secret := ""
 		if source.Supported {
-			secret = a.resolve(source.CredentialRef)
+			var found bool
+			secret, found = resolved[source.CredentialRef]
+			if !found {
+				secret = a.resolve(source.CredentialRef)
+				resolved[source.CredentialRef] = secret
+			}
 		}
 		status, stale, staleReason := a.statusOf(source, reading, secret != "")
 		masked := a.maskedRef(source, secret)
@@ -1193,13 +1128,13 @@ func (a *Accounts) PanelState(connections []ConnectionView) map[string]any {
 		} else if card.OfficialPage != nil {
 			officialURL = *card.OfficialPage
 		}
-		encoded, err := json.Marshal(record)
-		if err != nil {
-			continue
-		}
-		var row map[string]any
-		if json.Unmarshal(encoded, &row) != nil {
-			continue
+		row := map[string]any{
+			"sourceId": record.SourceID, "providerId": record.ProviderID, "accountRefMasked": record.AccountRefMasked,
+			"billingIdentity": record.BillingIdentity, "kind": record.Kind, "windowLabel": optionalValue(record.WindowLabel),
+			"unit": optionalValue(record.Unit), "limit": optionalValue(record.Limit), "used": optionalValue(record.Used),
+			"remaining": optionalValue(record.Remaining), "periodStart": optionalValue(record.PeriodStart), "resetAt": optionalValue(record.ResetAt),
+			"observedAt": optionalValue(record.ObservedAt), "lastSuccessfulAt": optionalValue(record.LastSuccessfulAt),
+			"stale": record.Stale, "status": record.Status, "errorReason": optionalValue(record.ErrorReason), "sourceName": record.SourceName,
 		}
 		row["parts"] = card.Parts
 		row["officialUrl"] = nilIfEmpty(officialURL)
@@ -1209,13 +1144,36 @@ func (a *Accounts) PanelState(connections []ConnectionView) map[string]any {
 	sources := make([]map[string]any, 0, len(state.Sources))
 	for _, source := range state.Sources {
 		card := bySource[source.SourceID]
-		encoded, err := json.Marshal(source)
-		if err != nil {
-			continue
+		notes := make([]any, len(source.Notes))
+		for i, note := range source.Notes {
+			notes[i] = note
 		}
-		var row map[string]any
-		if json.Unmarshal(encoded, &row) != nil {
-			continue
+		row := map[string]any{
+			"sourceId": source.SourceID, "adapter": source.Adapter, "providerId": source.ProviderID, "sourceName": source.SourceName,
+			"kind": source.Kind, "unit": optionalValue(source.Unit), "supported": source.Supported, "credentialRef": source.CredentialRef,
+			"accountLabel": optionalValue(source.AccountLabel), "officialPage": optionalValue(source.OfficialPage), "consoleUrl": optionalValue(source.ConsoleURL),
+			"notes": notes,
+		}
+		if source.Endpoint != "" {
+			row["endpoint"] = source.Endpoint
+		}
+		if source.Method != "" {
+			row["method"] = source.Method
+		}
+		if source.Host != "" {
+			row["host"] = source.Host
+		}
+		if len(source.Auth) != 0 {
+			row["auth"] = panelStringMap(source.Auth)
+		}
+		if len(source.Fields) != 0 {
+			row["fields"] = panelStringMap(source.Fields)
+		}
+		if len(source.Body) != 0 {
+			row["body"] = source.Body
+		}
+		if source.WindowLabel != nil {
+			row["windowLabel"] = *source.WindowLabel
 		}
 		// A source borrowing a connection is configured exactly when that
 		// connection has a key; any other source is configured unless its own
@@ -1243,6 +1201,21 @@ func (a *Accounts) PanelState(connections []ConnectionView) map[string]any {
 		"records": records, "sources": sources, "presets": state.Presets,
 		"refreshedAt": state.RefreshedAt, "freshnessMs": state.FreshnessMS,
 		"cache": state.Cache, "combining": state.Combining, "connections": connections}
+}
+
+func optionalValue[T any](value *T) any {
+	if value == nil {
+		return nil
+	}
+	return *value
+}
+
+func panelStringMap(values map[string]string) map[string]any {
+	out := make(map[string]any, len(values))
+	for key, value := range values {
+		out[key] = value
+	}
+	return out
 }
 
 func nilIfEmpty(value string) any {

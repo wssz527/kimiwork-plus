@@ -1,11 +1,31 @@
 package protocol
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 )
 
+func historyCanContainThinking(payload []byte) bool {
+	if bytes.Contains(payload, []byte(`\u`)) {
+		return true
+	}
+	for {
+		quote := bytes.IndexByte(payload, '"')
+		if quote < 0 {
+			return false
+		}
+		payload = payload[quote+1:]
+		if bytes.HasPrefix(payload, []byte("reasoning")) || bytes.HasPrefix(payload, []byte("thinking")) || bytes.HasPrefix(payload, []byte("redacted_thinking")) {
+			return true
+		}
+	}
+}
+
 func cleanOpenAIHistory(payload []byte, route string) []byte {
+	if !historyCanContainThinking(payload) {
+		return payload
+	}
 	field := "messages"
 	if route == ProtocolResponses {
 		field = "input"
@@ -24,6 +44,13 @@ func cleanOpenAIHistory(payload []byte, route string) []byte {
 	start := len(rows)
 	for i := len(rows) - 1; i >= 0; i-- {
 		row := rows[i]
+		// An ordinary user row still sets the boundary for earlier reasoning.
+		candidate := historyCanContainThinking(row)
+		if !candidate && !bytes.Contains(row, []byte(`"user"`)) {
+			start--
+			rows[start] = row
+			continue
+		}
 		if item, err := Object(row); err == nil {
 			if route == ProtocolResponses && isForeignResponsesThinking(item) {
 				changed = true
@@ -34,6 +61,9 @@ func cleanOpenAIHistory(payload []byte, route string) []byte {
 			case "user":
 				cleanReasoning = true
 			case "assistant":
+				if !candidate {
+					break
+				}
 				if edited, keep := cleanOpenAIAssistant(item, route, cleanReasoning); edited {
 					changed = true
 					if !keep {
@@ -49,9 +79,24 @@ func cleanOpenAIHistory(payload []byte, route string) []byte {
 	if !changed {
 		return payload
 	}
-	cleaned, _ := json.Marshal(rows[start:])
-	document.SetRaw(field, cleaned)
+	document.SetRaw(field, historyRows(rows[start:]))
 	return document.Bytes()
+}
+
+func historyRows(rows []json.RawMessage) []byte {
+	size := len(rows) + 2
+	for _, row := range rows {
+		size += len(row)
+	}
+	out := make([]byte, 0, size)
+	out = append(out, '[')
+	for i, row := range rows {
+		if i != 0 {
+			out = append(out, ',')
+		}
+		out = append(out, row...)
+	}
+	return append(out, ']')
 }
 
 func isForeignResponsesThinking(item *Document) bool {
@@ -111,7 +156,7 @@ func cleanOpenAIAssistant(item *Document, route string, cleanReasoning bool) (ed
 			kept = append(kept, part)
 		}
 		if removedParts && len(kept) > 0 {
-			content, _ = json.Marshal(kept)
+			content = historyRows(kept)
 			item.SetRaw("content", content)
 			return true, true
 		}

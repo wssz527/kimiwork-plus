@@ -15,7 +15,9 @@ import (
 	"sync"
 	"time"
 	"unicode"
-	"unicode/utf16"
+	"unicode/utf8"
+
+	"github.com/wssz527/kimiwork-plus/internal/protocol"
 )
 
 type TranslationConfig struct {
@@ -43,14 +45,35 @@ func TranslationSettings(v any) (TranslationConfig, error) {
 		if obj == nil {
 			return c, errors.New("invalid_translation_config")
 		}
-		for k := range obj {
-			if !strings.Contains(" enabled provider targetLanguage view customEndpoint customModel apiKeyEnv apiKeyRef ", " "+k+" ") {
+		stringFields := map[string]*string{
+			"provider": &c.Provider, "targetLanguage": &c.TargetLanguage,
+			"view": &c.View, "customEndpoint": &c.CustomEndpoint,
+			"customModel": &c.CustomModel, "apiKeyEnv": &c.APIKeyEnv, "apiKeyRef": &c.APIKeyRef,
+		}
+		for key, value := range obj {
+			if key == "enabled" {
+				if value == nil {
+					continue
+				}
+				enabled, ok := value.(bool)
+				if !ok {
+					return c, errors.New("invalid_translation_config")
+				}
+				c.Enabled = enabled
+				continue
+			}
+			field := stringFields[key]
+			if field == nil {
 				return c, errors.New("invalid_translation_config")
 			}
-		}
-		b, _ := json.Marshal(v)
-		if json.Unmarshal(b, &c) != nil {
-			return c, errors.New("invalid_translation_config")
+			if value == nil {
+				continue
+			}
+			text, ok := value.(string)
+			if !ok {
+				return c, errors.New("invalid_translation_config")
+			}
+			*field = text
 		}
 	}
 	if c.APIKeyEnv == "" {
@@ -94,14 +117,22 @@ func TranslationSettings(v any) (TranslationConfig, error) {
 	}
 	return c, nil
 }
-func reservedEnv(name string) bool {
-	for _, s := range strings.Fields("PATH HOME TMPDIR TMP TEMP APPDATA LOCALAPPDATA PROGRAMFILES USERPROFILE SHELL PWD OLDPWD LANG LC_ALL TERM KIMI_API_KEY KIMI_SHARE_DIR") {
-		if name == s {
-			return true
-		}
+
+var reservedEnvNames = func() map[string]bool {
+	names := make(map[string]bool)
+	for _, name := range strings.Fields("PATH HOME TMPDIR TMP TEMP APPDATA LOCALAPPDATA PROGRAMFILES USERPROFILE SHELL PWD OLDPWD LANG LC_ALL TERM KIMI_API_KEY KIMI_SHARE_DIR") {
+		names[name] = true
 	}
-	for _, p := range []string{"DAIMON_", "ELECTRON_", "NODE_", "DYLD_", "LD_", "KIMI_DAIMON_", "KIMI_CODE_"} {
-		if strings.HasPrefix(name, p) {
+	return names
+}()
+
+func reservedEnv(name string) bool {
+	name = strings.ToUpper(strings.TrimSpace(name))
+	if reservedEnvNames[name] {
+		return true
+	}
+	for _, prefix := range [...]string{"DAIMON_", "ELECTRON_", "NODE_", "DYLD_", "LD_", "KIMI_DAIMON_", "KIMI_CODE_"} {
+		if strings.HasPrefix(name, prefix) {
 			return true
 		}
 	}
@@ -118,19 +149,47 @@ type translationPlan struct {
 }
 
 var protectedPatterns = []*regexp.Regexp{regexp.MustCompile("(?s)```.*?(?:```|$)"), regexp.MustCompile("(?s)~~~.*?(?:~~~|$)"), regexp.MustCompile("``[^\\n]*?``"), regexp.MustCompile("`[^`\\n]*`"), regexp.MustCompile("https?://[^\\s<>\"'`]+")}
-var spanTokens = regexp.MustCompile("[ \\t]+|\\r\\n|\\r|\\n|[^ \\t\\r\\n]+")
 
-func utfLen(s string) int { return len(utf16.Encode([]rune(s))) }
+func takeSpanToken(span string) (string, string) {
+	end := 1
+	switch span[0] {
+	case '\r':
+		if len(span) > 1 && span[1] == '\n' {
+			end++
+		}
+	case '\n':
+	case ' ', '\t':
+		for end < len(span) && (span[end] == ' ' || span[end] == '\t') {
+			end++
+		}
+	default:
+		for end < len(span) {
+			c := span[end]
+			if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+				break
+			}
+			end++
+		}
+	}
+	return span[:end], span[end:]
+}
+
+func utfLen(s string) int { return protocol.UTF16Len(s) }
+
+const maxProtectedRanges = 4096
+
 func makeTranslationPlan(text string, protected []string) translationPlan {
+	if !utf8.ValidString(text) {
+		return translationPlan{pieces: []translationPiece{{keep: text, unit: -1}}}
+	}
 	ranges := [][2]int{}
 	for _, p := range protectedPatterns {
-		for _, m := range p.FindAllStringIndex(text, -1) {
+		for _, m := range p.FindAllStringIndex(text, maxProtectedRanges+1) {
 			end := m[1]
 			if strings.HasPrefix(text[m[0]:], "http") {
 				for end > m[0] {
 					value := text[m[0]:end]
-					runes := []rune(value)
-					last := runes[len(runes)-1]
+					last, width := utf8.DecodeLastRuneInString(value)
 					if last == ')' {
 						if strings.Count(value, ")") <= strings.Count(value, "(") {
 							break
@@ -138,17 +197,20 @@ func makeTranslationPlan(text string, protected []string) translationPlan {
 					} else if !strings.ContainsRune(".,;:!?，。；：！？、”’\"']} ", last) {
 						break
 					}
-					end -= len(string(last))
+					end -= width
 				}
 			}
 			if end > m[0] {
+				if len(ranges) == maxProtectedRanges {
+					return translationPlan{pieces: []translationPiece{{keep: text, unit: -1}}}
+				}
 				ranges = append(ranges, [2]int{m[0], end})
 			}
 		}
 	}
 	candidates := []string{}
 	for _, s := range protected {
-		if s == "" || utfLen(s) > 120000 {
+		if s == "" || utfLen(s) > 120000 || !utf8.ValidString(s) {
 			continue
 		}
 		candidates = append(candidates, s)
@@ -166,6 +228,9 @@ func makeTranslationPlan(text string, protected []string) translationPlan {
 				break
 			}
 			start := from + i
+			if len(ranges) == maxProtectedRanges {
+				return translationPlan{pieces: []translationPiece{{keep: text, unit: -1}}}
+			}
 			ranges = append(ranges, [2]int{start, start + len(s)})
 			from = start + len(s)
 		}
@@ -176,7 +241,7 @@ func makeTranslationPlan(text string, protected []string) translationPlan {
 		}
 		return ranges[i][1] < ranges[j][1]
 	})
-	merged := [][2]int{}
+	merged := ranges[:0]
 	for _, r := range ranges {
 		if len(merged) > 0 && r[0] <= merged[len(merged)-1][1] {
 			merged[len(merged)-1][1] = max(merged[len(merged)-1][1], r[1])
@@ -185,24 +250,29 @@ func makeTranslationPlan(text string, protected []string) translationPlan {
 		}
 	}
 	plan := translationPlan{}
-	unit, gap := "", ""
+	var unit strings.Builder
+	gap := ""
+	unitLen := 0
 	keep := func(s string) {
 		if s != "" {
 			plan.pieces = append(plan.pieces, translationPiece{keep: s, unit: -1})
 		}
 	}
 	flush := func() {
-		if unit != "" {
+		if unitLen != 0 {
 			plan.pieces = append(plan.pieces, translationPiece{unit: len(plan.units)})
-			plan.units = append(plan.units, unit)
-			unit = ""
+			plan.units = append(plan.units, unit.String())
+			unit.Reset()
+			unitLen = 0
 		}
 	}
 	release := func() { keep(gap); gap = "" }
 	appendSpan := func(span string) {
-		for _, token := range spanTokens.FindAllString(span, -1) {
-			if strings.Trim(token, " \t") == "" {
-				if unit != "" && gap == "" && token == " " {
+		for span != "" {
+			var token string
+			token, span = takeSpanToken(span)
+			if token[0] == ' ' || token[0] == '\t' {
+				if unitLen != 0 && gap == "" && token == " " {
 					gap = " "
 				} else {
 					flush()
@@ -224,17 +294,19 @@ func makeTranslationPlan(text string, protected []string) translationPlan {
 				keep(token)
 				continue
 			}
-			if unit != "" && utfLen(unit+gap+token) <= 1200 {
-				unit += gap + token
+			tokenLen := utfLen(token)
+			if unitLen != 0 && unitLen+len(gap)+tokenLen <= 1200 {
+				unit.WriteString(gap)
+				unit.WriteString(token)
+				unitLen += len(gap) + tokenLen
 				gap = ""
 				continue
 			}
 			flush()
 			release()
-			rest := []rune(token)
-			for utfLen(string(rest)) > 1200 {
-				cut, size, last := 0, 0, 0
-				for i, r := range rest {
+			for tokenLen > 1200 {
+				cut, size, count, last, lastSize, lastCount := 0, 0, 0, 0, 0, 0
+				for offset, r := range token {
 					n := 1
 					if r > 0xffff {
 						n = 2
@@ -242,20 +314,24 @@ func makeTranslationPlan(text string, protected []string) translationPlan {
 					if size+n > 1200 {
 						break
 					}
+					_, width := utf8.DecodeRuneInString(token[offset:])
 					size += n
-					cut = i + 1
+					count++
+					cut = offset + width
 					if strings.ContainsRune("。.！!？?；;，,：:、）)】]", r) {
-						last = cut
+						last, lastSize, lastCount = cut, size, count
 					}
 				}
-				if last >= cut/2 {
-					cut = last
+				if lastCount >= count/2 {
+					cut, size = last, lastSize
 				}
-				unit = string(rest[:cut])
+				unit.WriteString(token[:cut])
+				unitLen = size
 				flush()
-				rest = rest[cut:]
+				token, tokenLen = token[cut:], tokenLen-size
 			}
-			unit = string(rest)
+			unit.WriteString(token)
+			unitLen = tokenLen
 		}
 	}
 	cursor := 0
@@ -289,6 +365,8 @@ func (t Translator) timeout(custom bool) time.Duration {
 	return timeout
 }
 
+var translationLimits = map[string][3]int{"bing": {8, 2400, 3}, "google": {1, 1200, 4}, "custom": {10, 2800, 2}}
+
 func (t Translator) Translate(ctx context.Context, text string, c TranslationConfig, key string, protected []string) (string, error) {
 	if utfLen(text) > 120000 {
 		return "", errors.New("translation_text_too_large")
@@ -303,7 +381,7 @@ func (t Translator) Translate(ctx context.Context, text string, c TranslationCon
 	if len(plan.units) > 3000 {
 		return "", errors.New("translation_text_too_large")
 	}
-	limits := map[string][3]int{"bing": {8, 2400, 3}, "google": {1, 1200, 4}, "custom": {10, 2800, 2}}[c.Provider]
+	limits := translationLimits[c.Provider]
 	if limits[0] == 0 {
 		return "", errors.New("translation_invalid_config")
 	}
@@ -311,13 +389,14 @@ func (t Translator) Translate(ctx context.Context, text string, c TranslationCon
 	batch := []int{}
 	size := 0
 	for i, s := range plan.units {
-		if len(batch) > 0 && (len(batch) >= limits[0] || size+utfLen(s) > limits[1]) {
+		units := utfLen(s)
+		if len(batch) > 0 && (len(batch) >= limits[0] || size+units > limits[1]) {
 			batches = append(batches, batch)
 			batch = nil
 			size = 0
 		}
 		batch = append(batch, i)
-		size += utfLen(s)
+		size += units
 	}
 	if len(batch) > 0 {
 		batches = append(batches, batch)
@@ -385,10 +464,10 @@ func (t Translator) Translate(ctx context.Context, text string, c TranslationCon
 	return out.String(), nil
 }
 
-var defaultTranslationTransport = func() *http.Transport {
+var defaultTranslationClient = func() *http.Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = translationProxy
-	return transport
+	return &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }()
 
 func (t Translator) request(ctx context.Context, endpoint, contentType, key string, body []byte, custom bool) (any, error) {
@@ -405,10 +484,7 @@ func (t Translator) request(ctx context.Context, endpoint, contentType, key stri
 	}
 	client := t.Client
 	if client == nil {
-		client = &http.Client{
-			Transport:     defaultTranslationTransport,
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		}
+		client = defaultTranslationClient
 	}
 	res, e := client.Do(req)
 	if e != nil {

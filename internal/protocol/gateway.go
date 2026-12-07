@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -243,11 +244,18 @@ type inflightEntry struct{}
 type Gateway struct {
 	config      Config
 	catalog     catalogIndex
+	modelsJSON  []byte
+	nativeJSON  atomic.Pointer[nativeCatalogSnapshot]
 	inflight    map[*inflightEntry]struct{}
 	mu          sync.Mutex
 	metrics     Metrics
 	lastCatalog *CatalogAttempt
 	handler     http.Handler
+}
+
+type nativeCatalogSnapshot struct {
+	base string
+	body []byte
 }
 
 // catalogIndex resolves a request's model name to a catalog row without hashing
@@ -333,9 +341,10 @@ func NewGateway(config Config) (*Gateway, error) {
 		config.Now = time.Now
 	}
 	g := &Gateway{config: config, inflight: map[*inflightEntry]struct{}{},
-		metrics: Metrics{StartedAt: config.Now().UnixMilli(), Recent: []*Record{}}}
+		metrics: Metrics{StartedAt: config.Now().UnixMilli(), Recent: make([]*Record, 0, 20)}}
 	if config.Backend != nil {
 		g.catalog = newCatalogIndex(config.Backend.Models())
+		g.modelsJSON = OpenAIModels(config.Backend.Models())
 	}
 	g.handler = http.HandlerFunc(g.serveHTTP)
 	return g, nil
@@ -347,6 +356,8 @@ type trackedWriter struct {
 	http.ResponseWriter
 	wrote bool
 }
+
+func (t *trackedWriter) Unwrap() http.ResponseWriter { return t.ResponseWriter }
 
 func (t *trackedWriter) WriteHeader(status int) {
 	t.wrote = true
@@ -438,7 +449,7 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			admission.release()
 		}
 	}()
-	usageContext = g.forwardWithAdmission(w, r, record, &admission)
+	usageContext = g.forward(w, r, record, &admission)
 }
 
 // budgetAdmission is what the gate handed this request: the price table it was
@@ -481,10 +492,13 @@ func (g *Gateway) finish(record *Record, r *http.Request, operationID string, w 
 		if record.Status >= 400 || record.Outcome == string(OutcomeFailed) {
 			g.metrics.Failures++
 		}
-		g.metrics.Recent = append([]*Record{record}, g.metrics.Recent...)
-		if len(g.metrics.Recent) > 20 {
-			g.metrics.Recent = g.metrics.Recent[:20]
+		recent := g.metrics.Recent
+		if len(recent) < 20 {
+			recent = append(recent, nil)
 		}
+		copy(recent[1:], recent[:len(recent)-1])
+		recent[0] = record
+		g.metrics.Recent = recent
 		g.mu.Unlock()
 	}
 	if operationID != "" {
@@ -610,13 +624,6 @@ func isCatalogRoute(method, path string) bool {
 	return method == http.MethodGet && (path == "/v1/models" || path == "/v1/models/api.json")
 }
 
-// forwardWithAdmission is the whole request path plus the budget admission the
-// request took, which the caller settles and releases.
-func (g *Gateway) forwardWithAdmission(w http.ResponseWriter, r *http.Request, record *Record,
-	admission *budgetAdmission) *UsageContext {
-	return g.forward(w, r, record, admission)
-}
-
 // forward is the whole request path. It returns the usage context the resolver
 // produced, if any, so the deferred ledger write can carry it. When the budget
 // gate admits the request, *admission receives the table it was admitted under
@@ -668,30 +675,31 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, record *Record
 		g.mu.Unlock()
 	}()
 
-	models, err := g.Catalog(ctx)
-	if err != nil {
-		if record != nil {
-			record.Status = http.StatusServiceUnavailable
-			record.Error = "catalog_unavailable"
-			record.Side = SideLocal
-		}
-		writeError(w, http.StatusServiceUnavailable, "catalog_unavailable")
+	if ctx.Err() != nil {
+		refuse(http.StatusServiceUnavailable, "catalog_unavailable")
 		return nil
 	}
+	models := g.config.Backend.models
 	if catalog {
-		var body []byte
+		body := g.modelsJSON
 		if r.URL.Path == "/v1/models/api.json" {
 			local, ok := r.Context().Value(http.LocalAddrContextKey).(*net.TCPAddr)
 			if !ok || !local.IP.IsLoopback() {
 				refuse(http.StatusServiceUnavailable, "catalog_unavailable")
 				return nil
 			}
-			body = NativeCatalog(models, "http://"+local.String()+"/v1")
-			if g.config.KimiK3Compatibility {
-				body = NativeCatalogCompatible(models, "http://"+local.String()+"/v1")
+			base := "http://" + local.String() + "/v1"
+			snapshot := g.nativeJSON.Load()
+			if snapshot == nil || snapshot.base != base {
+				snapshot = &nativeCatalogSnapshot{base: base}
+				if g.config.KimiK3Compatibility {
+					snapshot.body = NativeCatalogCompatible(models, base)
+				} else {
+					snapshot.body = NativeCatalog(models, base)
+				}
+				g.nativeJSON.Store(snapshot)
 			}
-		} else {
-			body = OpenAIModels(models)
+			body = snapshot.body
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
@@ -853,7 +861,7 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, record *Record
 		}
 		// A request that lost every candidate is reported as that outcome, not as
 		// the last candidate's own error, so the panel can say what happened.
-		if record != nil && chosen.tried > 1 {
+		if record != nil && chosen.tried > 1 && record.Error != "request_cancelled" && !errors.Is(failure, context.Canceled) {
 			record.Error = "all_connections_failed"
 		}
 		return usageContext
@@ -894,7 +902,9 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, record *Record
 	if upstream.Status < 200 || upstream.Status >= 300 {
 		failureScan = &ErrorTypeScan{}
 	}
-	buffer := make([]byte, 32*1024)
+	storage := streamBuffers.Get().(*[32 * 1024]byte)
+	defer streamBuffers.Put(storage)
+	buffer := storage[:]
 	for {
 		n, readErr := upstream.Body.Read(buffer)
 		if n > 0 {
@@ -1137,7 +1147,7 @@ func writeError(w http.ResponseWriter, status int, code string) {
 // line and the caller would see an empty 200 instead of the rejection.
 func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool, error) {
 	if declared := r.ContentLength; declared > BodyLimit {
-		drain(r)
+		drain(w, r)
 		return nil, true, errors.New("request_too_large")
 	}
 	limited := io.LimitReader(r.Body, BodyLimit+1)
@@ -1146,22 +1156,25 @@ func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool, error) {
 		return nil, false, err
 	}
 	if len(body) > BodyLimit {
-		drain(r)
+		drain(w, r)
 		return nil, true, errors.New("request_too_large")
 	}
 	return body, false, nil
 }
 
-func drain(r *http.Request) {
-	done := make(chan struct{})
-	go func() {
-		_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 64*1024*1024))
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(drainTimeout):
+func drain(w http.ResponseWriter, r *http.Request) {
+	controller := http.NewResponseController(w)
+	if err := controller.SetReadDeadline(time.Now().Add(drainTimeout)); err != nil {
+		w.Header().Set("Connection", "close")
+		return
 	}
+	const maxDrainBytes = 64 * 1024 * 1024
+	n, err := io.Copy(io.Discard, io.LimitReader(r.Body, maxDrainBytes))
+	if err != nil || n == maxDrainBytes {
+		w.Header().Set("Connection", "close")
+		return
+	}
+	_ = controller.SetReadDeadline(time.Time{})
 }
 
 func newUUID() string {

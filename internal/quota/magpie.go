@@ -2,8 +2,6 @@ package quota
 
 import (
 	"context"
-	"encoding/json"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -281,42 +279,19 @@ func (m *Magpie) Refresh(ctx context.Context) (*MagpieSnapshot, error) {
 		request.Header.Set("Authorization", "Bearer "+key)
 		request.Header.Set("x-api-key", key)
 	}
-	reply, err := m.client.Do(request)
-	if err != nil {
-		if isTimeoutError(ctx, err) {
-			return m.fail(base, "timeout", nil)
+	document, code, status := doJSONRequest(m.client, request, "magpie_unreachable")
+	if code != "" {
+		if status != nil {
+			switch {
+			case code == "auth_rejected":
+				code = "magpie_key_rejected"
+			case *status == 404:
+				code = "magpie_endpoint_unavailable"
+			case code == "upstream_error":
+				code = "magpie_error"
+			}
 		}
-		// The most likely failure here is that Magpie is not running.
-		return m.fail(base, "magpie_unreachable", nil)
-	}
-	defer func() { _ = reply.Body.Close() }()
-	if reply.StatusCode < 200 || reply.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(reply.Body, maxErrorBodyBytes))
-		status := reply.StatusCode
-		switch {
-		case status == 401 || status == 403:
-			return m.fail(base, "magpie_key_rejected", &status)
-		case status == 404:
-			return m.fail(base, "magpie_endpoint_unavailable", &status)
-		case status == 429:
-			return m.fail(base, "rate_limited", &status)
-		default:
-			return m.fail(base, "magpie_error", &status)
-		}
-	}
-	raw, err := io.ReadAll(io.LimitReader(reply.Body, maxResponseBytes+1))
-	if err != nil {
-		if isTimeoutError(ctx, err) {
-			return m.fail(base, "timeout", nil)
-		}
-		return m.fail(base, "network_error", nil)
-	}
-	if len(raw) > maxResponseBytes {
-		return m.fail(base, "response_too_large", nil)
-	}
-	var document any
-	if json.Unmarshal(raw, &document) != nil {
-		return m.fail(base, "invalid_response", nil)
+		return m.fail(base, code, status)
 	}
 	snapshot, code := ParseMagpieQuotas(document)
 	if code != "" {
@@ -484,6 +459,8 @@ func parseMagpieWindow(window map[string]any) (MagpieWindow, string) {
 	return result, ""
 }
 
+var currencyBySymbol = map[string]string{"$": "USD", "¥": "CNY", "€": "EUR", "£": "GBP"}
+
 // parseMagpieBalance reads Magpie's formatted balance. The currency is the symbol
 // the string carries; an unrecognised symbol leaves the amount unset rather than
 // guessing which currency it is.
@@ -494,7 +471,7 @@ func parseMagpieBalance(text string) (string, *float64) {
 	}
 	currency := ""
 	rest := trimmed
-	for symbol, code := range map[string]string{"$": "USD", "¥": "CNY", "€": "EUR", "£": "GBP"} {
+	for symbol, code := range currencyBySymbol {
 		if strings.HasPrefix(trimmed, symbol) {
 			currency = code
 			rest = strings.TrimSpace(strings.TrimPrefix(trimmed, symbol))

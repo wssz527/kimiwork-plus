@@ -905,3 +905,46 @@ func TestProbeReportsExactStepRegardlessOfErrorCode(t *testing.T) {
 		}
 	})
 }
+
+func TestServiceURLValidationMatrix(t *testing.T) {
+	for _, test := range []struct {
+		raw string
+		ok  bool
+	}{
+		{"https://api.tavily.com/search", true}, {"http://127.0.0.1:8080/search", true}, {"http://localhost:3000/fetch", true},
+		{"http://vendor.example.test/search", false}, {"https://user:pw@vendor.test/x", false},
+		{"https://vendor.test/x?a=1", false}, {"https://vendor.test/x#f", false}, {"ftp://vendor.test/x", false},
+		{"not a url", false}, {"", false},
+	} {
+		t.Run(test.raw, func(t *testing.T) {
+			got, ok := webtools.NormalizeServiceURL(test.raw)
+			if ok != test.ok || (ok && got != test.raw) || (!ok && got != "") {
+				t.Fatalf("normalization = %q, %t", got, ok)
+			}
+		})
+	}
+}
+
+func TestUnicodeSnippetAndFetchTrailingSlash(t *testing.T) {
+	const sample = "这是一段很长的中文摘要内容"
+	long := strings.Repeat("中", webtools.MaxSnippetChars+1)
+	fake := newVendor(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/extract") {
+			_, _ = io.WriteString(w, `{"results":[{"url":"https://example.test/page/","raw_content":"matched"}]}`)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"results": []any{
+			map[string]any{"title": "中文标题", "url": "https://example.test/page", "content": sample},
+			map[string]any{"title": "长摘要", "url": "https://example.test/long", "content": long},
+		}})
+	})
+	answer, err := webtools.Search(context.Background(), webtools.SearchRequest{TextQuery: "摘要"}, options(fake.server.URL+"/search"))
+	if err != nil || len(answer.SearchResults) != 2 || answer.SearchResults[0].Snippet != sample || answer.SearchResults[1].Snippet != strings.Repeat("中", webtools.MaxSnippetChars)+"..." {
+		t.Fatalf("search: %+v, %v", answer, err)
+	}
+	body, err := webtools.Fetch(context.Background(), webtools.FetchRequest{URL: "https://example.test/page"}, options(fake.server.URL+"/extract"))
+	if err != nil || body != "matched" {
+		t.Fatalf("fetch: %q, %v", body, err)
+	}
+}
