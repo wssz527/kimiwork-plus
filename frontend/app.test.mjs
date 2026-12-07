@@ -4374,7 +4374,7 @@ test('subagent role assignment syncs deduplicated pool rows, preserves drafts ac
   assert.equal(posted[0].body.model, 'ds/chat');
   assert.deepEqual(posted[0].body.roles, { plan: 'ds/chat', coder: 'glm/flash' });
   assert.equal(posted[0].body.models.every(row => !Object.hasOwn(row, 'autoRole')), true);
-  assert.match(toasts[0][0], /config\.toml/);
+  assert.match(toasts[0][0], /已写入 Kimi 本地配置/);
 
   // Discard resets cached drafts.
   api.setMode('inherit');
@@ -5038,7 +5038,7 @@ test('app.js enforces single visibilitychange listener, external adoptState on m
   assert.equal(appText.includes('finally { updDownload.disabled = false; }'), false);
   assert.match(htmlSource, /联网搜索[^<]*PPT[^<]*Kimi[^<]*官方[^<]*额度/);
   assert.match(htmlSource, /id="quickstart-step-3-action"[^>]*>配置子代理<\/button>/);
-  assert.match(workText, /子代理角色分配已写入 config\.toml，新建会话后生效/);
+  assert.match(workText, /子代理角色分配已写入 Kimi 本地配置，新建会话后生效/);
   assert.equal(htmlSource.includes('连接与工具'), false);
   assert.equal(source.includes('MCP_NAME_PATTERN'), false);
   assert.equal(source.includes('dom.legacyPanel'), false);

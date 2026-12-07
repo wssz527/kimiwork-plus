@@ -1229,6 +1229,35 @@ func (s *Service) Commit(provider string) error {
 	return nil
 }
 
+func probeFailureMessage(code string) string {
+	switch code {
+	case "web_key_missing", "web_adapter_key_missing":
+		return "请先填写 Tavily API Key，再测试联网搜索。"
+	case "web_adapter_auth_failed":
+		return "Tavily API Key 无效或没有权限，请核对后重试。"
+	case "web_adapter_rate_limited":
+		return "Tavily 请求过于频繁或额度不足，请稍后重试。"
+	case "web_adapter_timeout":
+		return "连接 Tavily 超时，请检查网络或代理后重试。"
+	case "web_adapter_network_error":
+		return "暂时无法连接 Tavily，请检查网络或代理后重试。"
+	case "web_adapter_empty_results":
+		return "Tavily 搜索未返回结果，请稍后重试。"
+	case "web_adapter_extract_failed":
+		return "搜索成功，但读取网页正文未完成，请稍后重试。"
+	case "web_adapter_invalid_request":
+		return "测试请求参数无效，请检查搜索服务配置。"
+	case "web_adapter_endpoint_invalid":
+		return "搜索服务地址格式不正确，请核对后重试。"
+	case "web_adapter_response_too_large", "web_adapter_invalid_response", "web_adapter_upstream_error":
+		return "Tavily 服务返回异常，请稍后重试。"
+	case "web_adapter_aborted":
+		return "测试已取消。"
+	default:
+		return "联网搜索测试未完成，请检查网络与 API Key 后重试。"
+	}
+}
+
 // Probe tests the configured vendor account with the fixed sample. Only the
 // `tavily` provider is tested: the official service is untouched, and a custom
 // native endpoint can only be verified inside a real Kimi session.
@@ -1249,7 +1278,7 @@ func (s *Service) Probe(provider, apiKey string) map[string]any {
 		if err != nil {
 			return map[string]any{"search": map[string]any{"state": "failed"},
 				"fetch": map[string]any{"state": "not-run"},
-				"code":  "web_key_missing", "message": "无法开始适配测试：web_key_missing。"}
+				"code":  "web_key_missing", "message": probeFailureMessage("web_key_missing")}
 		}
 		key = value
 	}
@@ -1273,10 +1302,10 @@ func (s *Service) Probe(provider, apiKey string) map[string]any {
 		"fetch":  map[string]any{"state": fetchState, "pageChars": result.PageChars},
 	}
 	if result.OK {
-		answer["message"] = "本机 Tavily 搜索与正文读取均返回了原生契约结果；尚未证明当前 Kimi 会话已重新加载。"
+		answer["message"] = "本机 Tavily 搜索与正文读取测试均已通过；新开 Kimi 会话后生效。"
 	} else {
 		answer["code"] = result.Code
-		answer["message"] = "本机适配测试未完成：" + result.Code + "。"
+		answer["message"] = probeFailureMessage(result.Code)
 	}
 	return answer
 }

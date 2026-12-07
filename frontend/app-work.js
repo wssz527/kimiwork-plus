@@ -492,8 +492,8 @@ async function saveSubagentTarget() {
     showToast(state.draft.mode === 'inherit'
       ? (conflicted ? '已保存为跟随主模型，但配置文件存在冲突未覆盖，请查看下方状态。' : '已保存为跟随主模型并同步到 Kimi Work 配置。')
       : state.draft.mode === 'pool'
-        ? (written ? '子代理角色分配已写入 config.toml，新建会话后生效。' : '模型池已保存，生效进度请查看当前状态。')
-        : (written ? '固定子代理模型已保存并写入 config.toml，新建会话后生效。' : '目标已保存，生效进度请查看当前状态。'), conflicted ? 'warn' : 'ok');
+        ? (written ? '子代理角色分配已写入 Kimi 本地配置，新建会话后生效。' : '模型池已保存，生效进度请查看当前状态。')
+        : (written ? '固定子代理模型已保存并写入 Kimi 本地配置，新建会话后生效。' : '目标已保存，生效进度请查看当前状态。'), conflicted ? 'warn' : 'ok');
   } catch (error) {
     if (!current()) return;
     state.subagentSaving = false;

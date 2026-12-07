@@ -96,7 +96,9 @@ function mountLegacy() {
   summaryRole.textContent = '角色默认模型说明';
   const body = document.createElement('div');
   body.className = 'growth-disclosure__body';
-  body.innerHTML = '<p>当前 Kimi Work 中，plan / coder / explore 等子代理角色暂不提供单独的模型硬锁字段；上方「按角色分配」保存时会自动生成标准 <code>[secondary_model]</code> 模型池并写入对应角色用途说明，由主模型按角色选用，已有会话继续保留原模型。</p>';
+  const note = document.createElement('p');
+  note.textContent = '当前 Kimi Work 中，规划、编程、探索等子代理角色暂不提供单独的模型硬锁开关；上方「按角色分配」保存时会自动生成标准备选模型池并写入对应角色用途说明，由主模型按角色选用，已有会话继续保留原模型。';
+  body.append(note);
   roles.append(summaryRole, body);
   diagnostics.append(roles);
 }

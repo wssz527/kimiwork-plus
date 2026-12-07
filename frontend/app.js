@@ -454,7 +454,7 @@ function editingBusy() {
   const active = typeof document !== 'undefined' ? document.activeElement : null;
   const connEditing = Boolean(state.conns && state.conns.editing && active
     && ((dom.connEditor && typeof dom.connEditor.contains === 'function' && dom.connEditor.contains(active))
-      || ['ce-name', 'ce-id', 'ce-base', 'ce-key', 'ce-keyenv'].includes(active.id)));
+      || ['ce-name', 'ce-id', 'ce-base', 'ce-key'].includes(active.id)));
   const connPickerActive = Boolean(state.connPicker && state.connPicker.connectionId
     && (state.connPicker.loading || state.connPicker.saving
       || (active && active.dataset && ('connPickerQuery' in active.dataset || 'connPickerItem' in active.dataset || 'connPickerCustomInput' in active.dataset))));
@@ -468,19 +468,22 @@ function editingBusy() {
 
 function handleSSEEvent(frame) {
   if (!frame) return;
-  if (frame.event === 'usage') {
-    if (state.view === 'overview' && (typeof document === 'undefined' || !document.hidden)) {
+  const payload = frame.data && typeof frame.data === 'object' ? frame.data : null;
+  if (frame.event === 'state' && payload) {
+    const topics = Array.isArray(payload.topics) ? payload.topics : [];
+    if (payload.reloadUI === true && !state.hotpatchBusy) {
+      if (typeof window !== 'undefined' && window.location && typeof window.location.reload === 'function') {
+        showToast('界面资源已更新，正在刷新页面…', 'ok');
+        window.setTimeout(() => window.location.reload(), 250);
+        return;
+      }
+    }
+    if (topics.includes('hotpatch') && !state.hotpatchBusy) {
+      void loadProviders({ force: true });
+    }
+    if (topics.includes('usage') && state.view === 'overview' && (typeof document === 'undefined' || !document.hidden)) {
       void refreshOverviewToday({ force: true });
     }
-    return;
-  }
-  if (frame.event === 'operation' && frame.data && typeof frame.data === 'object' && frame.data.operation && state.data) {
-    const op = frame.data.operation;
-    state.data = { ...state.data, operation: op };
-    renderOperation(state.data);
-    renderActions(state.data);
-    stateSync.setBusyMode(isBusySyncNeeded(state.data));
-    settlePending(state.data);
   }
 }
 
@@ -1387,7 +1390,7 @@ function bindEvents() {
   dom.connEditorApply?.addEventListener('click', saveConnections);
   dom.connEditorTest?.addEventListener('click', () => { void discoverConnectionEditorModels(); });
   dom.cePreset?.addEventListener('change', () => { if (state.conns.editing) applyProviderPreset(dom.cePreset.value); });
-  [dom.ceName, dom.ceId, dom.ceBase, dom.ceKey, dom.ceKeyEnv].forEach((field) => {
+  [dom.ceName, dom.ceId, dom.ceBase, dom.ceKey].forEach((field) => {
     field?.addEventListener('input', () => {
       if (!state.conns.editing) return;
       if (field === dom.ceKey) state.conns.editing.keyEdited = true;

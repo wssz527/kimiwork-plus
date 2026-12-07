@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/wssz527/kimiwork-plus/internal/core"
 	"github.com/wssz527/kimiwork-plus/internal/hotpatch"
@@ -189,5 +190,69 @@ func TestInvalidHotpatchOverridesReturnErrorAndRollBack(t *testing.T) {
 				t.Fatalf("invalid bundle %s remained active", current)
 			}
 		})
+	}
+}
+
+func TestApplyHotpatchFailedRollbackDoesNotBroadcastReloadUI(t *testing.T) {
+	t.Cleanup(func() { _ = SyncHotpatchOverrides(nil) })
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := map[string]string{
+		"frontend/index.html":     "<html><body>bad</body></html>",
+		"compat/compat-rules.json": `{"extraAgentApiSymbols":12}`,
+	}
+	archive, manifest := buildSignedHotpatchArchive(t, priv, "2026.12.8.1", files, []string{"frontend", "compat"})
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/bundle.tar.gz" {
+			_, _ = w.Write(archive)
+			return
+		}
+		_, _ = w.Write([]byte(manifest))
+	}))
+	defer feed.Close()
+
+	store, err := core.Open(t.TempDir() + "/state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := &Service{Store: store}
+	t.Cleanup(func() { _ = svc.Close(context.Background()) })
+
+	manager, err := hotpatch.NewManager(hotpatch.Options{
+		StateDir:       t.TempDir(),
+		CurrentVersion: "1.1.18",
+		FeedURL:        feed.URL + "/manifest.json",
+		HTTPClient:     feed.Client(),
+		PublicKey:      pub,
+		OnApplied:      svc.HotpatchApplied,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.Hotpatch = manager
+
+	ch, _, ok := svc.events.subscribe(svc)
+	if !ok {
+		t.Fatal("failed to subscribe to events")
+	}
+	defer svc.events.unsubscribe(ch)
+
+	if _, err := manager.Check(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := applyHotpatch(t.Context(), manager); !errors.Is(err, errHotpatchCompatRules) {
+		t.Fatalf("apply returned %v, want %v", err, errHotpatchCompatRules)
+	}
+	if got := manager.Status().CurrentBundleVersion; got != "" {
+		t.Fatalf("expected rollback to built-in default, got %q", got)
+	}
+	select {
+	case ev := <-ch:
+		if ev.ReloadUI != nil && *ev.ReloadUI {
+			t.Fatalf("failed hotpatch rollback spuriously broadcast reloadUI=true: %+v", ev)
+		}
+	case <-time.After(250 * time.Millisecond):
 	}
 }

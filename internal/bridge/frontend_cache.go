@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/wssz527/kimiwork-plus/frontend"
+	"github.com/wssz527/kimiwork-plus/internal/hotpatch"
 )
 
 type frontendAsset struct {
@@ -17,9 +18,23 @@ type frontendAsset struct {
 }
 
 type frontendCache struct {
-	mu      sync.Mutex
-	version string
-	assets  map[string]frontendAsset
+	mu                sync.Mutex
+	version           string
+	assets            map[string]frontendAsset
+	publishedFrontend string
+	publishedSet      bool
+	failedApplyBundle string
+}
+
+func activeFrontendBundle(patches *hotpatch.Manager) string {
+	if patches == nil {
+		return ""
+	}
+	st := patches.Status()
+	if st.CurrentBundleVersion != "" && slices.Contains(st.ActiveComponents, "frontend") {
+		return st.CurrentBundleVersion
+	}
+	return ""
 }
 
 func (s *Service) frontendAsset(name string) (frontendAsset, bool) {
@@ -30,6 +45,10 @@ func (s *Service) frontendAsset(name string) (frontendAsset, bool) {
 	if s.Hotpatch != nil {
 		if bundle := s.Hotpatch.Status().CurrentBundleVersion; bundle != "" {
 			version = bundle
+		}
+		if !c.publishedSet {
+			c.publishedFrontend = activeFrontendBundle(s.Hotpatch)
+			c.publishedSet = true
 		}
 	}
 	if c.assets == nil || c.version != version {
@@ -60,9 +79,35 @@ func (s *Service) HotpatchApplied(components []string) {
 	s.frontendCache.assets = nil
 	s.frontendCache.mu.Unlock()
 	if err := SyncHotpatchOverrides(s.Hotpatch); err != nil {
+		if s.Hotpatch != nil {
+			failed := s.Hotpatch.Status().CurrentBundleVersion
+			s.frontendCache.mu.Lock()
+			s.frontendCache.failedApplyBundle = failed
+			s.frontendCache.mu.Unlock()
+		}
 		log.Print(err)
 		return
 	}
 	reload := slices.Contains(components, "frontend")
+	if s.Hotpatch != nil {
+		st := s.Hotpatch.Status()
+		current := ""
+		if st.CurrentBundleVersion != "" && slices.Contains(st.ActiveComponents, "frontend") {
+			current = st.CurrentBundleVersion
+		}
+		s.frontendCache.mu.Lock()
+		wasFailedRollback := s.frontendCache.failedApplyBundle != "" &&
+			!st.CanRollback &&
+			st.CurrentBundleVersion != s.frontendCache.failedApplyBundle
+		s.frontendCache.failedApplyBundle = ""
+		if s.frontendCache.publishedSet {
+			reload = reload && current != s.frontendCache.publishedFrontend
+		} else if wasFailedRollback {
+			reload = false
+		}
+		s.frontendCache.publishedFrontend = current
+		s.frontendCache.publishedSet = true
+		s.frontendCache.mu.Unlock()
+	}
 	s.invalidateState(&reload, "hotpatch")
 }

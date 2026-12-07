@@ -434,3 +434,42 @@ test('all IDs of the twelve quick chips resolve to authoritative provider preset
     for (const id of chip.ids) assert.ok(ids.has(id), `${chip.label} points to missing preset ${id}`);
   }
 });
+
+test('app.js handleSSEEvent consumes backend state topics (hotpatch, usage) and reloadUI', () => {
+  const calls = [];
+  const state = { view: 'overview', hotpatchBusy: false };
+  const timers = [];
+  const windowStub = {
+    location: { reload: () => calls.push('reload') },
+    setTimeout: (fn) => { timers.push(fn); },
+  };
+  const handleSSEEvent = new Function('state', 'window', 'document', 'showToast', 'loadProviders', 'refreshOverviewToday', `
+    ${productionDeclarations('./app.js', ['handleSSEEvent'])}
+    return handleSSEEvent;
+  `)(
+    state,
+    windowStub,
+    { hidden: false },
+    (msg, tone) => calls.push(['toast', msg, tone]),
+    (opts) => calls.push(['providers', opts]),
+    (opts) => calls.push(['today', opts]),
+  );
+
+  handleSSEEvent({ event: 'state', data: { topics: ['usage'] } });
+  assert.deepEqual(calls.at(-1), ['today', { force: true }]);
+
+  handleSSEEvent({ event: 'state', data: { topics: ['hotpatch'], reloadUI: false } });
+  assert.deepEqual(calls.at(-1), ['providers', { force: true }]);
+
+  state.hotpatchBusy = true;
+  calls.length = 0;
+  handleSSEEvent({ event: 'state', data: { topics: ['hotpatch'], reloadUI: true } });
+  assert.deepEqual(calls, []);
+  assert.equal(timers.length, 0);
+
+  state.hotpatchBusy = false;
+  handleSSEEvent({ event: 'state', data: { topics: ['hotpatch'], reloadUI: true } });
+  assert.equal(timers.length, 1);
+  timers[0]();
+  assert.ok(calls.includes('reload'));
+});

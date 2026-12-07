@@ -42,17 +42,19 @@ func (s *Service) serviceController() (platform.Controller, error) {
 }
 
 type serviceStatusCache struct {
-	mu         sync.Mutex
-	wg         sync.WaitGroup
-	ctx        context.Context
-	cancel     context.CancelFunc
-	doc        core.Document
-	at         time.Time
-	generation uint64
-	refreshing bool
-	closed     bool
-	manager    uintptr
-	controller uintptr
+	mu           sync.Mutex
+	wg           sync.WaitGroup
+	ctx          context.Context
+	cancel       context.CancelFunc
+	doc          core.Document
+	at           time.Time
+	generation   uint64
+	refreshing   bool
+	closed       bool
+	manager      uintptr
+	controller   uintptr
+	managerFn    func(platform.ManagerOptions) (platform.Manager, error)
+	controllerFn func(platform.ControllerOptions) (platform.Controller, error)
 }
 
 func (c *serviceStatusCache) contextLocked() context.Context {
@@ -101,6 +103,7 @@ func (s *Service) serviceStatus() core.Document {
 	if cache.manager != mp || cache.controller != cp {
 		cache.doc, doc = nil, nil
 		cache.manager, cache.controller = mp, cp
+		cache.managerFn, cache.controllerFn = manager, controller
 		cache.generation++
 	}
 	ttl := s.serviceStatusTTL
@@ -110,6 +113,7 @@ func (s *Service) serviceStatus() core.Document {
 	if !cache.closed && !refreshing && (doc == nil || time.Since(at) >= ttl) {
 		generation := cache.generation
 		ctx := cache.contextLocked()
+		cache.managerFn, cache.controllerFn = manager, controller
 		cache.refreshing = true
 		if doc == nil {
 			cache.mu.Unlock()
@@ -140,12 +144,14 @@ func (s *Service) invalidateServiceStatus() {
 	cache.mu.Lock()
 	cache.generation++
 	cache.at = time.Time{}
+	cache.manager = reflect.ValueOf(manager).Pointer()
+	cache.controller = reflect.ValueOf(controller).Pointer()
+	cache.managerFn = manager
+	cache.controllerFn = controller
 	if cache.closed || cache.refreshing {
 		cache.mu.Unlock()
 		return
 	}
-	cache.manager = reflect.ValueOf(manager).Pointer()
-	cache.controller = reflect.ValueOf(controller).Pointer()
 	cache.refreshing = true
 	generation := cache.generation
 	ctx := cache.contextLocked()
@@ -159,20 +165,36 @@ func (s *Service) invalidateServiceStatus() {
 
 func (s *Service) refreshServiceStatus(parentCtx context.Context, generation uint64, manager func(platform.ManagerOptions) (platform.Manager, error),
 	controller func(platform.ControllerOptions) (platform.Controller, error)) core.Document {
-	doc := s.probeServiceStatus(parentCtx, manager, controller)
 	cache := &s.serviceCache
-	cache.mu.Lock()
-	cache.refreshing = false
-	changed := false
-	if !cache.closed && cache.generation == generation {
-		changed = !reflect.DeepEqual(cache.doc, doc)
+	for {
+		doc := s.probeServiceStatus(parentCtx, manager, controller)
+		cache.mu.Lock()
+		if cache.closed {
+			cache.refreshing = false
+			cache.mu.Unlock()
+			return doc
+		}
+		if cache.generation != generation {
+			generation = cache.generation
+			parentCtx = cache.contextLocked()
+			if cache.managerFn != nil {
+				manager = cache.managerFn
+			}
+			if cache.controllerFn != nil {
+				controller = cache.controllerFn
+			}
+			cache.mu.Unlock()
+			continue
+		}
+		changed := !reflect.DeepEqual(cache.doc, doc)
 		cache.doc, cache.at = doc, time.Now()
+		cache.refreshing = false
+		cache.mu.Unlock()
+		if changed {
+			s.InvalidateState("service")
+		}
+		return doc
 	}
-	cache.mu.Unlock()
-	if changed {
-		s.InvalidateState("service")
-	}
-	return doc
 }
 
 func (s *Service) probeServiceStatus(parentCtx context.Context, openManager func(platform.ManagerOptions) (platform.Manager, error),
