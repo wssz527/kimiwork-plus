@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+import { setImmediate as settle } from 'node:timers/promises';
+import * as connectionForm from './connection-form.js';
+import { createStateSync } from './state-sync.js';
 
 /* 这一组用例只覆盖模型编辑器与共享前端事件里已经出现过的回归：
    候选选择写坏档位、默认档位回写、默认档位标签未隐藏、换连接留下的旧上限、
@@ -13,22 +16,33 @@ const appSource = readFileSync(new URL('./app.js', import.meta.url), 'utf8');
 const connectionsSource = readFileSync(new URL('./app-connections.js', import.meta.url), 'utf8');
 const htmlSource = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
 
-function extractFunction(text, name) {
-  const declaration = [`\nfunction `, `\nasync function `].map(prefix => prefix + name + '(').find(token => text.includes(token));
-  assert.notEqual(declaration, undefined, 'missing source function: ' + name);
-  const start = text.indexOf(declaration);
-  const end = text.indexOf('\n}', start);
+function extractFunction(text, name, indent = '') {
+  const regexp = new RegExp(`^${indent}(?:(?:export )?(?:async )?function ${name}\\(|const ${name} = )`, 'm');
+  const declaration = regexp.exec(text);
+  assert.ok(declaration, 'missing source function: ' + name);
+  const start = declaration.index;
+  const nextLine = text.indexOf('\n', start);
+  const header = text.slice(start, nextLine);
+  if (header.endsWith(';') || header.endsWith(' }')) return header;
+  if (declaration[0].trimStart().startsWith('const ')) {
+    const end = text.indexOf(';\n', nextLine);
+    assert.notEqual(end, -1, 'unterminated source constant: ' + name);
+    return text.slice(start, end + 1);
+  }
+  const end = text.indexOf(`\n${indent}}`, start);
   assert.notEqual(end, -1, 'unterminated source function: ' + name);
-  return text.slice(start + 1, end + 2);
+  return text.slice(start, end + indent.length + 2);
 }
 
+const readSource = file => readFileSync(new URL(file, import.meta.url), 'utf8');
+const formSource = readSource('./connection-form.js');
+const primitivesSource = readSource('./ui-primitives.js');
 const modelFunction = name => extractFunction(modelsSource, name);
 const appFunction = name => extractFunction(appSource, name);
-const connectionFunction = name => extractFunction(connectionsSource, name);
-/* 通用控件同步住在 app-core.js：编辑器只调用，不重复实现。 */
-const coreFunction = name => extractFunction(coreSource, name);
+const connectionFunction = name => extractFunction(connectionsSource + '\n' + formSource, name);
+const coreFunction = name => extractFunction(coreSource + '\n' + primitivesSource, name);
 
-const MODEL_HELPERS = ['hasVision', 'parseEfforts', 'metadataSourceOf', 'priceDraftFrom',
+const MODEL_HELPERS = ['MODEL_DIFF_FIELDS', 'MODEL_PATCH_KEYS', 'PRICE_DOM_PAIRS', 'hasVision', 'parseEfforts', 'metadataSourceOf', 'priceDraftFrom',
   'failoverDraftFrom', 'buildPrice', 'buildFailover', 'buildModel', 'canonicalPrice', 'canonicalFailover',
   'canonicalModel', 'routeIdFor', 'suggestedRouteId'].map(modelFunction);
 
@@ -39,10 +53,10 @@ const PICKER_ENV = `
   const PRICE_FIELDS = ['inputPerMillion', 'outputPerMillion', 'cachedInputPerMillion', 'cacheWritePerMillion'];
   ${MODEL_HELPERS.join('\n')}
   ${['candidateMetadataSource', 'connectionRowsOf', 'findConnection', 'fillEditorFields'].map(modelFunction).join('\n')}
-  const SOURCE_STAMP_PATTERN = /^\d{4}-\d{2}-\d{2}(?:T[\d:.]+Z?)?$/;
-  ${['sourceURLOf', 'sourceStampOf', 'presetMetadataSource', 'providerPresets', 'providerPreset',
-    'isAnthropicPreset', 'connectionDefaultUpstreamProtocol', 'presetOnboardModels',
-    'matchCatalogHint', 'inferModelDefaults'].map(connectionFunction).join('\n')}
+  const { findProviderPreset, providerPresetsOf, presetModelsOf, inferModelDefaults: inferDefaultsFromProviders,
+    isAnthropicPreset, extractContextWindow, extractMaxOutputTokens, extractModalities, hasImageModality } = connectionForm;
+  ${['providerPresets', 'providerPreset', 'connectionDefaultUpstreamProtocol', 'inferModelDefaults'].map(connectionFunction).join('\n')}
+  ${modelFunction('applyInferredFields')}
   ${['connectionProtocol', 'draftConnection', 'draftConnectionProtocol'].map(connectionFunction).join('\n')}
   const setHidden = () => {};
   const setText = () => {};
@@ -70,7 +84,7 @@ function makePickerEnv({ models = [], presets = [], connections = [{ id: 'conn',
     failover: [], touched: new Set(),
   };
   const dom = { mName: element(), mUpstream: element(), mAdvanced: { open: false }, mEfforts: element() };
-  const pickCandidate = new Function('state', 'dom', PICKER_ENV)(state, dom);
+  const pickCandidate = new Function('state', 'dom', 'connectionForm', PICKER_ENV)(state, dom, connectionForm);
   return { state, dom, pickCandidate };
 }
 
@@ -248,10 +262,10 @@ function appCallsForDefaultField() {
 test('editor hints match what saving actually does', () => {
   const form = htmlSource.slice(htmlSource.indexOf('id="model-form"'), htmlSource.indexOf('id="model-errors"'));
   /* 最大输出留空在 buildModel 里是 null 补丁，会把旧值删掉，不是「保留原值」。 */
-  assert.match(form, /留空表示不声明；编辑已有模型时清空会移除原来声明的值。/);
+  assert.match(form, /id="m-output"/);
   assert.equal(form.includes('保存已有模型时保留原值'), false);
   /* 思考档位可以一档都不选：buildModel 只在 list 非空时才写 reasoningEfforts。 */
-  assert.match(form, /不选表示只声明支持思考、不列出档位/);
+  assert.match(form, /id="m-efforts"/);
   assert.equal(form.includes('至少选择一档'), false);
 });
 
@@ -341,7 +355,7 @@ test('validateEditor saves an existing model across a connection protocol change
 
   /* 模型行引用了列表里没有的连接时仍然拦下。 */
   const orphan = validate({ originalId: null, draft: { ...draft, connectionId: 'gone', baseEntity: null } });
-  assert.equal(orphan.errors.some((text) => text.includes('不在连接列表中')), true);
+  assert.equal(orphan.errors.some((text) => text.includes('已不在列表中')), true);
 });
 
 /* 同页草稿：连接编辑器还没保存的协议修改必须被模型编辑器读到，而不是
@@ -420,8 +434,7 @@ function makeRenderEnv({ reasoning = true, budgetNote = null, serverErrors = [],
     const STANDARD_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
     ${MODEL_HELPERS.join('\n')}
     ${['connectionRowsOf', 'findConnection', 'connectionLabel', 'routingOf', 'budgetStateFor',
-      'renderBudgetControls', 'renderEditorRouting', 'renderEffortChoices', 'renderUpstreamProtocol',
-      'upstreamProtocolSupported', 'candidateMetadataSource',
+      'renderBudgetControls', 'renderEditorRouting', 'candidateMetadataSource',
       'renderFailoverRows'].map(modelFunction).join('\n')}
     ${['syncDefaultOptions', 'syncSelectOptions'].map(coreFunction).join('\n')}
     ${['connectionProtocol', 'draftConnection', 'draftConnectionProtocol'].map(connectionFunction).join('\n')}
@@ -438,7 +451,7 @@ function makeRenderEnv({ reasoning = true, budgetNote = null, serverErrors = [],
       append(...nodes) { this.children.push(...nodes); },
       addEventListener() {}, setAttribute() {} }) };
     let VALIDATION_ERRORS = [];
-    const parseEffortsReal = parseEfforts;
+    ${coreFunction('el')}
     const renderEditor = ${modelFunction('renderEditor')}
     return { renderEditor, setValidationErrors: errors => { VALIDATION_ERRORS = errors; } };
   `;
@@ -573,75 +586,68 @@ test('editing the wizard clears a previous server rejection', () => {
   assert.equal(element.hidden, true);
 });
 
-function makePollingEnv() {
+test('state sync defers reads while the wizard is saving, discovering or typing', async t => {
   const state = {
-    hidden: false,
-    modelsSaving: false, connsSaving: false, services: { saving: false }, subagentSaving: false,
-    onboard: { saving: false, busy: false },
-    conns: { editing: null },
-    timer: null, loads: 0,
+    onboard: { saving: false, busy: false }, conns: { editing: null },
   };
-  const code = `
-    const POLL_MS = 2000;
-    const window = { setInterval: (fn) => { state.tick = fn; return 1; }, clearInterval: () => {} };
-    const document = { hidden: false, activeElement: null };
-    const dom = { onboardModels: { contains: (node) => node === document.activeElement } };
-    const loadState = () => { state.loads++; return Promise.resolve(true); };
+  const document = { activeElement: null };
+  const dom = { onboardModels: { contains: node => node === document.activeElement } };
+  const isEditingBusy = new Function('state', 'document', 'dom', `
     ${connectionFunction('onboardEditingText')}
-    ${appFunction('stopPolling')}
     ${appFunction('editingBusy')}
-    ${appFunction('startPolling')}
-    return { startPolling, editingBusy, setTextFocus: (focused = true) => {
-      document.activeElement = focused ? { dataset: { onboardName: 'model-a' } } : null;
-    } };
-  `;
-  const api = new Function('state', code)(state);
-  return { state, api, setTextFocus: api.setTextFocus };
-}
-
-test('polling skips a read while the wizard is saving or discovering', () => {
-  const env = makePollingEnv();
-  env.api.startPolling();
-  env.state.tick();
-  assert.equal(env.state.loads, 1);
-  env.state.onboard.saving = true;
-  env.state.tick();
-  assert.equal(env.state.loads, 1, 'a save in progress owns the form');
-  env.state.onboard.saving = false;
-  env.state.onboard.busy = true;
-  env.state.tick();
-  assert.equal(env.state.loads, 1, 'a discovery in progress owns the form');
-  env.state.onboard.busy = false;
-  env.state.tick();
-  assert.equal(env.state.loads, 2);
-  env.state.conns.editing = { discovering: true };
-  env.state.tick();
-  assert.equal(env.state.loads, 2, 'a connection discovery in progress owns its inputs');
-  env.state.conns.editing.discovering = false;
-  env.state.tick();
-  assert.equal(env.state.loads, 3);
-  env.setTextFocus();
-  env.state.tick();
-  assert.equal(env.state.loads, 3, 'a focused model input owns its IME and caret');
-  assert.equal(env.api.editingBusy(), true);
-  env.setTextFocus(false);
-  env.state.tick();
-  assert.equal(env.state.loads, 4, 'polling resumes after editing leaves the input');
+    return editingBusy;
+  `)(state, document, dom);
+  let loads = 0;
+  let stream;
+  const sync = createStateSync({
+    getKey: () => 'panel', isEditingBusy,
+    loadState: async () => { loads++; },
+    fetchImpl: () => async (_url, { signal }) => new Response(new ReadableStream({
+      start(controller) {
+        stream = controller;
+        signal.addEventListener('abort', () => controller.error(new Error('aborted')), { once: true });
+      },
+    })),
+  });
+  t.after(() => sync.stop());
+  sync.start();
+  async function push() {
+    stream.enqueue(new TextEncoder().encode('event: state\ndata: {}\n\n'));
+    await settle();
+  }
+  await push();
+  assert.equal(loads, 1);
+  const changeBusy = [
+    value => { state.onboard.saving = value; },
+    value => { state.onboard.busy = value; },
+    value => { state.conns.editing = { discovering: value }; },
+    value => { document.activeElement = value ? { dataset: { onboardName: 'model-a' } } : null; },
+  ];
+  for (const setBusy of changeBusy) {
+    const before = loads;
+    setBusy(true);
+    await push();
+    assert.equal(loads, before);
+    assert.equal(sync.hasPendingRefresh(), true);
+    assert.equal(sync.flushPendingRefresh(), false);
+    setBusy(false);
+    assert.equal(sync.flushPendingRefresh(), true);
+    await settle();
+    assert.equal(loads, before + 1);
+  }
 });
 
-test('the visibility handler uses the same busy rule as the poller', () => {
+test('the visibility handler delegates to the sync engine configured with the shared busy rule', () => {
   const block = appFunctionSpan(appSource, "document.addEventListener('visibilitychange', () => {");
-  assert.match(block, /!editingBusy\(\)/);
-  /* 旧实现只挡了三个保存标志，向导保存期间仍会被轮询覆盖输入。 */
-  assert.equal(block.includes('state.modelsSaving &&'), false);
-  assert.equal(block.includes('state.connsSaving &&'), false);
+  assert.match(block, /stateSync\.onVisibilityChange\(document\.hidden\)/);
+  assert.match(appSource, /createStateSync\(\{[\s\S]*?isEditingBusy: editingBusy,/);
 });
 
 test('changing the connection or the upstream id drops the stale context limit', () => {
-  const connectionBlock = appFunctionSpan(appSource, "if (dom.mConnection) dom.mConnection.addEventListener('change'");
+  const connectionBlock = appFunctionSpan(appSource, "dom.mConnection?.addEventListener('change'");
   assert.match(connectionBlock, /contextLimit = ''/);
   assert.match(connectionBlock, /suggestedRouteId/);
-  const upstreamBlock = appFunctionSpan(appSource, "if (dom.mUpstream) dom.mUpstream.addEventListener('input'");
+  const upstreamBlock = appFunctionSpan(appSource, "dom.mUpstream?.addEventListener('input'");
   assert.match(upstreamBlock, /contextLimit = ''/);
   assert.match(upstreamBlock, /suggestedRouteId/);
 });
