@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/wssz527/kimiwork-plus/internal/platform"
 )
 
 // The native bridge is the private HTTP endpoint the managed Kimi host exposes
@@ -673,13 +675,8 @@ func safeReason(err error) string {
 		return NativeContractChanged
 	}
 	message := err.Error()
-	if len(message) > 80 || message == "" || message[0] < 'a' || message[0] > 'z' {
+	if !platform.ValidReasonCode(message, 1, 80) {
 		return "native_bridge_failed"
-	}
-	for _, r := range message {
-		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '_') {
-			return "native_bridge_failed"
-		}
 	}
 	return message
 }

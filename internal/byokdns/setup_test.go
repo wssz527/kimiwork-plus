@@ -239,8 +239,8 @@ func TestProbeInvalidateRejectsInflightCacheWrite(t *testing.T) {
 	close(release)
 	select {
 	case result := <-first:
-		if result.Passed {
-			t.Fatal("public fixture unexpectedly passed")
+		if !result.Passed || result.Address != "10.1.2.3" {
+			t.Fatalf("initiating call returned a stale result: %+v", result)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("first lookup did not finish")

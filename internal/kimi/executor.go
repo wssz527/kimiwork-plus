@@ -12,7 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -88,6 +88,8 @@ type Outcome struct {
 	Result   map[string]any `json:"result,omitempty"`
 	Error    string         `json:"error,omitempty"`
 	TimedOut bool           `json:"timedOut,omitempty"`
+	Contract *Outcome       `json:"contract,omitempty"`
+	Launch   *Outcome       `json:"launch,omitempty"`
 }
 
 // ErrProbeTimeout reports that the child exceeded its budget.
@@ -129,7 +131,7 @@ func RunJob(ctx context.Context, job Job, config ExecutorConfig) (Outcome, error
 	done := make(chan error, 1)
 	go func() { done <- command.Wait() }()
 
-	stopWatch := watchResidentSet(command.Process.Pid, config.maxRSS(), cancel)
+	stopWatch := watchResidentSet(command.Process, config.maxRSS())
 	waitErr := <-done
 	killedForMemory := stopWatch()
 
@@ -197,12 +199,11 @@ func tail(value string) string {
 // watchResidentSet polls the child's resident set and cancels the context when
 // it passes the budget. It returns a function that stops the watcher and
 // reports whether the kill was for memory rather than time.
-func watchResidentSet(pid int, limit int64, cancel context.CancelFunc) func() bool {
-	if limit <= 0 || pid <= 0 {
+func watchResidentSet(process *os.Process, limit int64) func() bool {
+	if limit <= 0 || process.Pid <= 0 {
 		return func() bool { return false }
 	}
-	var once sync.Once
-	killed := false
+	var killed atomic.Bool
 	stop := make(chan struct{})
 	finished := make(chan struct{})
 	go func() {
@@ -214,10 +215,9 @@ func watchResidentSet(pid int, limit int64, cancel context.CancelFunc) func() bo
 			case <-stop:
 				return
 			case <-ticker.C:
-				rss, ok := residentBytes(pid)
-				if ok && rss > limit {
-					once.Do(func() { killed = true })
-					cancel()
+				rss, ok := residentBytes(process.Pid)
+				if ok && rss > limit && process.Kill() == nil {
+					killed.Store(true)
 					return
 				}
 			}
@@ -226,7 +226,7 @@ func watchResidentSet(pid int, limit int64, cancel context.CancelFunc) func() bo
 	return func() bool {
 		close(stop)
 		<-finished
-		return killed
+		return killed.Load()
 	}
 }
 
@@ -235,15 +235,7 @@ func watchResidentSet(pid int, limit int64, cancel context.CancelFunc) func() bo
 func residentBytes(pid int) (int64, bool) {
 	switch runtime.GOOS {
 	case "darwin":
-		out, err := exec.Command("ps", "-o", "rss=", "-p", strconv.Itoa(pid)).Output()
-		if err != nil {
-			return 0, false
-		}
-		kilobytes, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
-		if err != nil {
-			return 0, false
-		}
-		return kilobytes * 1024, true
+		return residentBytesDarwin(pid)
 	case "linux":
 		data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "statm"))
 		if err != nil {

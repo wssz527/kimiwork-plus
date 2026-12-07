@@ -51,18 +51,43 @@ type CompatRulesOverride struct {
 	RulesVersion         string            `json:"rulesVersion,omitempty"`
 }
 
-var compatRulesOverride atomic.Pointer[CompatRulesOverride]
+type compatRulesState struct {
+	rules  *CompatRulesOverride
+	epoch  uint64
+	digest string
+}
+
+var compatRulesOverride atomic.Pointer[compatRulesState]
+var defaultCompatRules = compatRulesState{digest: sha256Hex("null")}
+
+func currentCompatRules() *compatRulesState {
+	if rules := compatRulesOverride.Load(); rules != nil {
+		return rules
+	}
+	return &defaultCompatRules
+}
 
 func SetCompatRulesOverride(rules *CompatRulesOverride) {
-	if rules == nil {
-		compatRulesOverride.Store(nil)
-		return
+	var copied *CompatRulesOverride
+	if rules != nil {
+		copied = &CompatRulesOverride{
+			ExtraAgentAPISymbols: slices.Clone(rules.ExtraAgentAPISymbols),
+			ExtraClawAPISymbols:  slices.Clone(rules.ExtraClawAPISymbols),
+			KnownIssues:          maps.Clone(rules.KnownIssues), RulesVersion: rules.RulesVersion,
+		}
 	}
-	copy := *rules
-	copy.ExtraAgentAPISymbols = slices.Clone(rules.ExtraAgentAPISymbols)
-	copy.ExtraClawAPISymbols = slices.Clone(rules.ExtraClawAPISymbols)
-	copy.KnownIssues = maps.Clone(rules.KnownIssues)
-	compatRulesOverride.Store(&copy)
+	encoded, _ := json.Marshal(copied)
+	digest := sha256Hex(string(encoded))
+	for {
+		prior := compatRulesOverride.Load()
+		epoch := uint64(1)
+		if prior != nil {
+			epoch = prior.epoch + 1
+		}
+		if compatRulesOverride.CompareAndSwap(prior, &compatRulesState{rules: copied, epoch: epoch, digest: digest}) {
+			return
+		}
+	}
 }
 
 func IsVerifiedOfficialVersion(version string) bool {
@@ -142,6 +167,7 @@ type CompatibilityGuards struct {
 
 // CompatibilityOptions configures one read-only compatibility self-check.
 type CompatibilityOptions struct {
+	StateDir     string
 	Installation Installation
 	WorkHome     string
 	Models       []Model
@@ -158,6 +184,7 @@ type CompatibilityOptions struct {
 // OfficialObservation records the last observed official Kimi fingerprint on
 // disk so restarts and background updates detect version or kernel shifts.
 type OfficialObservation struct {
+	stateDir        string
 	OfficialVersion string `json:"officialVersion,omitempty"`
 	KernelVersion   string `json:"kernelVersion,omitempty"`
 	KernelCommit    string `json:"kernelCommit,omitempty"`
@@ -188,11 +215,12 @@ func ReadOfficialFingerprint(installation Installation, workHome string) Officia
 		OfficialVersion: installation.Version,
 	}
 	if installation.Archive != "" {
-		if info, err := os.Stat(installation.Archive); err == nil {
+		info, err := os.Stat(installation.Archive)
+		if err == nil {
 			fp.ArchiveModTime = info.ModTime().UnixNano()
 			fp.ArchiveSize = info.Size()
 		}
-		if version := InstalledVersion(installation.Archive); version != "" {
+		if version := installedVersionWithInfo(installation.Archive, info, err); version != "" {
 			fp.OfficialVersion = version
 		}
 		fp.KernelVersion, fp.KernelCommit = readKernelMetadata(installation.Archive)
@@ -211,7 +239,10 @@ func readKernelMetadata(archive string) (version, commit string) {
 	if archive == "" {
 		return "", ""
 	}
-	bundleManifest := filepath.Join(filepath.Dir(archive), "resources", "daimon-bundle", "bundle.json")
+	return cachedKernelMetadata(filepath.Join(filepath.Dir(archive), "resources", "daimon-bundle", "bundle.json"))
+}
+
+func loadKernelMetadata(bundleManifest string) (version, commit string) {
 	data, err := readCapabilityFile(bundleManifest, 64<<10)
 	if err != nil {
 		return "", ""
@@ -241,17 +272,18 @@ func readKernelMetadata(archive string) (version, commit string) {
 func CheckCompatibility(ctx context.Context, opts CompatibilityOptions) (CompatibilityReport, ContractResult) {
 	archive := opts.Installation.Archive
 	var contract ContractResult
+	var apiCheck AccountAPICompatCheck
 	if opts.Contract != nil {
 		contract = *opts.Contract
+		apiCheck = InspectPreloadAPIs(firstNonEmpty(archive, contract.Archive))
 	} else {
-		contract = Inspect(ctx, ProbeOptions{
-			Archive:     archive,
-			Models:      opts.Models,
-			Platform:    opts.Platform,
-			Env:         opts.Env,
-			Executor:    opts.Executor,
-			SkipProcess: opts.SkipProcess,
-		})
+		stateDir := opts.StateDir
+		if stateDir == "" && opts.Previous != nil {
+			stateDir = opts.Previous.stateDir
+		}
+		probe := inspectStatic(ctx, ProbeOptions{Archive: archive, StateDir: stateDir, Models: opts.Models,
+			Platform: opts.Platform, Env: opts.Env, Executor: opts.Executor, SkipProcess: opts.SkipProcess}, true, true)
+		contract, apiCheck = probe.Contract, probe.Preload
 	}
 	if archive == "" {
 		archive = contract.Archive
@@ -272,7 +304,6 @@ func CheckCompatibility(ctx context.Context, opts CompatibilityOptions) (Compati
 	}
 
 	catalogCheck := buildCatalogCheck(contract)
-	apiCheck := InspectPreloadAPIs(archive)
 	if opts.LiveAPIs != nil && opts.LiveAPIs.Source == "live" {
 		apiCheck = mergeLiveAPICheck(apiCheck, *opts.LiveAPIs)
 	}
@@ -481,13 +512,14 @@ func buildCatalogCheck(contract ContractResult) CatalogCompatCheck {
 // InspectPreloadAPIs performs a strictly read-only check of the preload scripts
 // packaged inside app.asar to verify that account and model bridge APIs exist.
 func InspectPreloadAPIs(archive string) AccountAPICompatCheck {
-	if archive == "" {
-		return AccountAPICompatCheck{Status: CheckStatusUnavailable, Source: "none", Reason: "archive_missing"}
+	return cachedPreloadAPIs(archive)
+}
+
+func inspectPreloadArchive(archive *asarArchive, rules *CompatRulesOverride) AccountAPICompatCheck {
+	if archive == nil {
+		return AccountAPICompatCheck{Status: CheckStatusFail, Source: "preload", Reason: "preload_entries_missing"}
 	}
-	if _, err := os.Stat(archive); err != nil {
-		return AccountAPICompatCheck{Status: CheckStatusUnavailable, Source: "none", Reason: "archive_missing"}
-	}
-	entries, err := ListAsarEntries(archive, "out/preload")
+	entries, err := archive.ListEntries("out/preload")
 	if err != nil || len(entries) == 0 {
 		return AccountAPICompatCheck{Status: CheckStatusFail, Source: "preload", Reason: "preload_entries_missing"}
 	}
@@ -509,8 +541,8 @@ func InspectPreloadAPIs(archive string) AccountAPICompatCheck {
 		default:
 			continue
 		}
-		content, err := ReadAsarEntry(archive, entry)
-		if err != nil || len(content) > maxPreloadInspectBytes {
+		content, err := archive.readEntryLimit(entry, maxPreloadInspectBytes)
+		if err != nil {
 			continue
 		}
 		target.WriteString(content)
@@ -526,7 +558,7 @@ func InspectPreloadAPIs(archive string) AccountAPICompatCheck {
 
 	hasAgentAPI := hasPreloadAPIAlias(agent, []string{"kimiAgentAPI"})
 	hasClawAPI := hasPreloadAPIAlias(claw, []string{"clawBridgeAPI"})
-	if rules := compatRulesOverride.Load(); rules != nil {
+	if rules != nil {
 		hasAgentAPI = hasAgentAPI || hasPreloadAPIAlias(agent, rules.ExtraAgentAPISymbols)
 		hasClawAPI = hasClawAPI || hasPreloadAPIAlias(claw, rules.ExtraClawAPISymbols)
 	}
@@ -627,7 +659,7 @@ func InspectStoreFormat(workHome string) StoreFormatCompatCheck {
 	if workHome == "" {
 		return StoreFormatCompatCheck{Status: CheckStatusAbsent, Format: StoreFormatAbsent, Reason: "work_home_unresolved"}
 	}
-	store, errCode := readJSONFile(filepath.Join(workHome, NativeWorkStore), maxStoreBytes)
+	store, errCode := readJSONSnapshot(filepath.Join(workHome, NativeWorkStore), maxStoreBytes)
 	if errCode == "absent" {
 		return StoreFormatCompatCheck{Status: CheckStatusAbsent, Format: StoreFormatAbsent, Reason: "store_not_created"}
 	}
@@ -657,6 +689,7 @@ func LoadOfficialObservation(stateDir string) *OfficialObservation {
 	if json.Unmarshal(data, &obs) != nil {
 		return nil
 	}
+	obs.stateDir = stateDir
 	return &obs
 }
 
@@ -691,10 +724,10 @@ func SaveOfficialObservation(stateDir string, report CompatibilityReport) error 
 // observation, not evidence that the build lacks them. Reporting it as evidence
 // would block model sync for the lifetime of that process.
 func (c *Controller) ProbeAccountAPIsLive(ctx context.Context) (*AccountAPICompatCheck, bool) {
-	if !accountSessionMu.TryLock() {
+	if !c.accountSessionMu.TryLock() {
 		return nil, false
 	}
-	defer accountSessionMu.Unlock()
+	defer c.accountSessionMu.Unlock()
 	surface, err := c.accountSurface()
 	if err != nil {
 		return nil, false
@@ -761,24 +794,24 @@ func (c *Controller) ProbeAccountAPIsLive(ctx context.Context) (*AccountAPICompa
 const (
 	liveAccountAPIProbeExpression = `(function(){
 const api = globalThis.kimiAgentAPI;
-const claw = globalThis.clawBridgeAPI;
+const claw = globalThis.clawBridgeAPI;` + jsClawModelImportCheck + `
 const sources = api?.byokSources ?? claw?.byokSources;
 return {
   mounted: Boolean(api),
   getUserProfile: typeof api?.getUserProfile === "function",
   getByokProfile: typeof api?.getByokProfile === "function",
   byokSourcesList: typeof sources?.list === "function",
-  modelImportApi: typeof claw?.importByokModels === "function" || (typeof claw?.byokSources?.list === "function" && typeof claw?.byokSources?.preview === "function" && typeof claw?.byokSources?.save === "function")
+  modelImportApi: canImportModels(claw)
 };
 })()`
 
 	liveClawAPIProbeExpression = `(function(){
-const api = globalThis.clawBridgeAPI;
+const api = globalThis.clawBridgeAPI;` + jsClawModelImportCheck + `
 const sources = api?.byokSources;
 return {
   mounted: Boolean(api),
   byokSourcesList: typeof sources?.list === "function",
-  modelImportApi: typeof api?.importByokModels === "function" || (typeof sources?.list === "function" && typeof sources?.preview === "function" && typeof sources?.save === "function")
+  modelImportApi: canImportModels(api)
 };
 })()`
 )

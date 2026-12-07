@@ -3,7 +3,9 @@ package kimi
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"os"
 	"strconv"
 	"strings"
 )
@@ -355,3 +357,95 @@ func (p configPaths) guardConfig() string {
 }
 
 const nativeConfigMaxBytes = 8 << 20
+
+type jsonFileState struct {
+	kind  string
+	raw   []byte
+	value json.RawMessage
+}
+
+func readJSONState(path string, limit int64) jsonFileState {
+	info, err := lstatPath(path)
+	if err != nil {
+		return jsonFileState{kind: "absent"}
+	}
+	if info.isSymlink || !info.isFile || info.size > limit {
+		return jsonFileState{kind: "unsafe"}
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return jsonFileState{kind: "unsafe"}
+	}
+	if !json.Valid(raw) {
+		return jsonFileState{kind: "corrupt"}
+	}
+	return jsonFileState{kind: "valid", raw: raw, value: raw}
+}
+
+func readTOMLReceipt[T any](path string, valid func(T) bool) (*T, jsonFileState) {
+	state := readJSONState(path, 1<<20)
+	if state.kind != "valid" {
+		return nil, state
+	}
+	var value T
+	if json.Unmarshal(state.raw, &value) != nil || !valid(value) {
+		return nil, jsonFileState{kind: "corrupt"}
+	}
+	return &value, state
+}
+
+func writeTOMLReceipt(dir, file string, value any, failure string) string {
+	encoded, err := json.Marshal(value)
+	if err != nil || os.MkdirAll(dir, 0o700) != nil {
+		return failure
+	}
+	if info, err := lstatPath(dir); err != nil || info.isSymlink || !info.isDir {
+		return failure
+	}
+	if err := writePrivateFile(file, append(encoded, '\n'), 0o600); err != nil {
+		return failure
+	}
+	return ""
+}
+
+func commitTOML(path, previous, next string, skipUnchanged bool) string {
+	current, err := os.ReadFile(path)
+	if err != nil {
+		if isNotExist(err) {
+			return "config_missing"
+		}
+		return "config_unavailable"
+	}
+	if string(current) != previous {
+		return "concurrent_modification"
+	}
+	if skipUnchanged && previous == next {
+		return ""
+	}
+	mode := os.FileMode(0o600)
+	if info, err := lstatPath(path); err == nil {
+		mode = info.mode
+	}
+	if err := writePrivateFile(path, []byte(next), mode); err != nil {
+		return "write_failed"
+	}
+	return ""
+}
+
+// Marker lines and receipt names for the native TOML writers. They are protocol
+// constants: an installed block is recognised by these exact bytes, so changing
+// one would strand every earlier installation behind a conflict.
+const (
+	subagentBlockBegin = "# BEGIN KIMI WORK GATEWAY SUBAGENTS"
+	subagentBlockEnd   = "# END KIMI WORK GATEWAY SUBAGENTS"
+	subagentReceipt    = "native-subagent-config-receipt.json"
+
+	contextBlockBegin = "# BEGIN KIMI WORK GATEWAY CONTEXT POLICY"
+	contextBlockEnd   = "# END KIMI WORK GATEWAY CONTEXT POLICY"
+	contextReceipt    = "native-context-policy-receipt.json"
+
+	servicesReceipt = "native-services-config-receipt.json"
+	servicesIntent  = "native-search-services-intent.json"
+
+	markerWord = "KIMI WORK GATEWAY SUBAGENTS"
+)

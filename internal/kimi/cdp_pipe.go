@@ -2,11 +2,13 @@ package kimi
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -75,27 +77,6 @@ type Pipe struct {
 
 type call struct {
 	resolve chan Result
-
-	// timer is written by Send after the request is on the wire and read by the
-	// reader goroutine when the response arrives, so both sides go through
-	// setTimer/stopTimer.
-	timerMu sync.Mutex
-	timer   *time.Timer
-}
-
-func (c *call) setTimer(timer *time.Timer) {
-	c.timerMu.Lock()
-	c.timer = timer
-	c.timerMu.Unlock()
-}
-
-func (c *call) stopTimer() {
-	c.timerMu.Lock()
-	if c.timer != nil {
-		c.timer.Stop()
-		c.timer = nil
-	}
-	c.timerMu.Unlock()
 }
 
 // Result is a CDP response body.
@@ -162,19 +143,50 @@ func (p *Pipe) readLoop() {
 	defer close(p.events)
 	reader := bufio.NewReaderSize(p.readable, 64<<10)
 	for {
-		// Frames are NUL-terminated. ReadString returns the terminator, so a
-		// missing one at EOF is a truncated frame, not a message.
-		frame, err := reader.ReadString(0)
-		if len(frame) > MaxFrameBytes {
-			p.dispose(ErrMessageTooLarge.Error())
-			return
-		}
-		if trimmed := frame; len(trimmed) > 0 && trimmed[len(trimmed)-1] == 0 {
-			p.dispatch(trimmed[:len(trimmed)-1])
-		}
+		frame, err := readCDPFrame(reader)
 		if err != nil {
-			p.dispose(ErrPipeClosed.Error())
+			reason := ErrPipeClosed
+			if errors.Is(err, ErrMessageTooLarge) {
+				reason = ErrMessageTooLarge
+			}
+			p.dispose(reason.Error())
 			return
+		}
+		p.dispatch(string(frame))
+	}
+
+}
+
+func readCDPFrame(reader *bufio.Reader) ([]byte, error) {
+	var frame bytes.Buffer
+	for {
+		remaining := MaxFrameBytes - frame.Len()
+		if remaining < reader.Size() {
+			for range remaining {
+				value, err := reader.ReadByte()
+				if err != nil {
+					return nil, err
+				}
+				if value == 0 {
+					return frame.Bytes(), nil
+				}
+				frame.WriteByte(value)
+			}
+			return nil, ErrMessageTooLarge
+		}
+		chunk, err := reader.ReadSlice(0)
+		switch err {
+		case bufio.ErrBufferFull:
+			frame.Write(chunk)
+		case nil:
+			payload := chunk[:len(chunk)-1]
+			if frame.Len() == 0 {
+				return payload, nil
+			}
+			frame.Write(payload)
+			return frame.Bytes(), nil
+		default:
+			return nil, err
 		}
 	}
 }
@@ -201,7 +213,6 @@ func (p *Pipe) dispatch(payload string) {
 		}
 		p.mu.Unlock()
 		if ok {
-			waiter.stopTimer()
 			waiter.resolve <- Result{Result: message.Result, Error: message.Error, SessionID: message.SessionID}
 		}
 		return
@@ -276,7 +287,6 @@ func (p *Pipe) Send(ctx context.Context, method string, params map[string]any, s
 
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
-	waiter.setTimer(timer)
 	select {
 	case result, open := <-waiter.resolve:
 		if !open {
@@ -332,15 +342,24 @@ func (p *Pipe) dispose(reason string) {
 		p.pending = map[int]*call{}
 		p.mu.Unlock()
 		for _, waiter := range pending {
-			waiter.stopTimer()
 			close(waiter.resolve)
 		}
 		close(p.done)
 		if p.readable != nil {
 			_ = p.readable.Close()
 		}
-		if p.writable != nil {
+		switch p.writable.(type) {
+		case *os.File, *io.PipeWriter:
+			// These stream types support concurrent Close, which unblocks a pending Write.
 			_ = p.writable.Close()
+			p.writeMu.Lock()
+			p.writeMu.Unlock()
+		default:
+			p.writeMu.Lock()
+			if p.writable != nil {
+				_ = p.writable.Close()
+			}
+			p.writeMu.Unlock()
 		}
 	})
 }

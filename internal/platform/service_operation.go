@@ -580,13 +580,8 @@ func reasonOf(err error) string {
 	if index := strings.IndexAny(code, ": "); index > 0 {
 		code = code[:index]
 	}
-	if code == "" || len(code) > 100 || code[0] < 'a' || code[0] > 'z' {
+	if !ValidReasonCode(code, 1, 100) {
 		return "service_operation_failed"
-	}
-	for _, character := range code {
-		if (character < 'a' || character > 'z') && (character < '0' || character > '9') && character != '_' {
-			return "service_operation_failed"
-		}
 	}
 	return code
 }

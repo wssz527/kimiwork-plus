@@ -152,6 +152,7 @@ type MCPTestResult struct {
 
 // MCPManager runs the CRUD surface against one transport.
 type MCPManager struct {
+	writeMu     sync.Mutex
 	mu          sync.Mutex
 	transport   MCPTransport
 	timeout     time.Duration
@@ -191,8 +192,19 @@ func (m *MCPManager) call(ctx context.Context, timeout time.Duration) ([]MCPServ
 	return m.transport.ListServers(bounded)
 }
 
+func (m *MCPManager) isClosed() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.closed
+}
+
 // Add creates one server.
 func (m *MCPManager) Add(ctx context.Context, server MCPServer) MCPStatus {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	if m.isClosed() {
+		return mcpFailure("closed", "native_mcp_manager_closed")
+	}
 	checked, field, ok := validateMCPServer(server, false)
 	if !ok {
 		return mcpFailure("invalid", "native_mcp_invalid_input", field)
@@ -221,6 +233,11 @@ func (m *MCPManager) Add(ctx context.Context, server MCPServer) MCPStatus {
 
 // Update merges a patch into the stored server.
 func (m *MCPManager) Update(ctx context.Context, name string, patch MCPServer) MCPStatus {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	if m.isClosed() {
+		return mcpFailure("closed", "native_mcp_manager_closed")
+	}
 	if !validMCPName(name) {
 		return mcpFailure("invalid", "native_mcp_invalid_input", "name")
 	}
@@ -255,6 +272,11 @@ func (m *MCPManager) Update(ctx context.Context, name string, patch MCPServer) M
 // Remove deletes one server. Removing an absent server succeeds: the caller
 // asked for it to be gone, and it is.
 func (m *MCPManager) Remove(ctx context.Context, name string) MCPStatus {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	if m.isClosed() {
+		return mcpFailure("closed", "native_mcp_manager_closed")
+	}
 	if !validMCPName(name) {
 		return mcpFailure("invalid", "native_mcp_invalid_input", "name")
 	}
@@ -343,6 +365,8 @@ func (m *MCPManager) Test(ctx context.Context, name, cwd string) MCPStatus {
 
 // Close releases the transport.
 func (m *MCPManager) Close(ctx context.Context) MCPStatus {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()

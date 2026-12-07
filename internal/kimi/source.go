@@ -233,9 +233,10 @@ func (e errorString) Error() string { return string(e) }
 // one pass per round rather than a name list.
 func aliases(text, decoderName string) map[string]bool {
 	set := map[string]bool{decoderName: true, "_0x59c770": true}
+	pairs := reAliasPair.FindAllStringSubmatch(text, -1)
 	for round := 0; round < maxAliasRounds; round++ {
 		grew := false
-		for _, match := range reAliasPair.FindAllStringSubmatch(text, -1) {
+		for _, match := range pairs {
 			if set[match[2]] && !set[match[1]] {
 				set[match[1]] = true
 				grew = true

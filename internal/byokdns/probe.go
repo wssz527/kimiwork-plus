@@ -113,6 +113,12 @@ func (p *Probe) DNS(ctx context.Context) ProbeResult {
 
 		select {
 		case <-flight.done:
+			p.mu.Lock()
+			stale := p.epoch != flight.epoch
+			p.mu.Unlock()
+			if stale {
+				continue
+			}
 			return flight.result
 		case <-ctx.Done():
 			return ProbeResult{Error: "dns_unavailable"}

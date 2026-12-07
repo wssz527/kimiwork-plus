@@ -2,7 +2,6 @@ package kimi
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -58,6 +57,8 @@ type ProbeOptions struct {
 	// not exist, so the caller learns `unavailable` rather than a silent
 	// fallback to another installation.
 	Archive string
+	// StateDir enables persistence of verified static probes in a private state directory.
+	StateDir string
 	// Models overrides the sample catalog. A non-nil empty slice is a real
 	// catalog with no models and is refused as such.
 	Models []Model
@@ -110,54 +111,7 @@ func ArchiveCandidates(platform string, env map[string]string) []string {
 
 // Inspect runs one contract probe against the selected archive.
 func Inspect(ctx context.Context, options ProbeOptions) ContractResult {
-	archive := options.Archive
-	if archive == "" {
-		archive = firstExisting(ArchiveCandidates(options.platform(), options.env()))
-	}
-	models := options.Models
-	scope := "configured-models"
-	if models == nil {
-		models = SampleModels()
-		scope = "sample-models"
-	}
-	validated, err := ValidateModels(models)
-	base := ContractResult{Archive: archive, Scope: scope, ModelCount: len(validated)}
-	if err != nil {
-		return withState(base, StateUnverified, "models_invalid")
-	}
-	// An empty catalog is not a probe: the parser would accept it by returning
-	// nothing, which says nothing about whether the configured models import.
-	if len(validated) == 0 {
-		return withState(base, StateUnverified, "models_empty")
-	}
-	if archive == "" {
-		return withState(base, StateUnavailable, "unsupported_platform")
-	}
-	if _, err := os.Stat(archive); err != nil {
-		return withState(base, StateUnavailable, "archive_missing")
-	}
-	text, err := ReadAsarEntry(archive, EntryPath)
-	if err != nil {
-		return withState(base, StateUnavailable, "archive_unreadable")
-	}
-
-	base.Version = InstalledVersion(archive)
-	base.SHA256, _ = HashFile(archive)
-	base.Contracts = RuntimeContracts(text)
-
-	catalog, err := json.Marshal(Catalog(validated))
-	if err != nil {
-		return withState(base, StateUnverified, "models_invalid")
-	}
-	outcome, err := executeJob(ctx, Job{Kind: "contract", Source: text, Catalog: catalog}, options)
-	if err != nil {
-		return withState(base, StateUnverified, reasonForExecution(err))
-	}
-	if outcome.Error != "" {
-		base.Parser = stringField(outcome.Result, "parser")
-		return withState(base, StateUnverified, outcome.Error)
-	}
-	return verdict(base, outcome.Result, validated)
+	return inspectStatic(ctx, options, true, false).Contract
 }
 
 // verdict turns the worker's report into the contract state. It refuses to
@@ -229,25 +183,7 @@ type LaunchResult struct {
 
 // InspectLaunchContract probes the bundle-override reader of an archive.
 func InspectLaunchContract(ctx context.Context, options ProbeOptions) LaunchResult {
-	archive := options.Archive
-	if archive == "" {
-		archive = firstExisting(ArchiveCandidates(options.platform(), options.env()))
-	}
-	if archive == "" {
-		return LaunchResult{State: StateUnavailable, Reason: "bundle_override_archive_unavailable"}
-	}
-	text, err := ReadAsarEntry(archive, EntryPath)
-	if err != nil {
-		return LaunchResult{State: StateUnavailable, Reason: "bundle_override_archive_unavailable"}
-	}
-	outcome, err := executeJob(ctx, Job{Kind: "launch", Source: text}, options)
-	if err != nil {
-		return LaunchResult{State: StateUnverified, Reason: "bundle_override_probe_failed"}
-	}
-	if outcome.Error != "" {
-		return LaunchResult{State: StateUnverified, Reason: "bundle_override_probe_failed"}
-	}
-	return LaunchResult{State: stringField(outcome.Result, "state"), Reason: stringField(outcome.Result, "reason")}
+	return inspectStatic(ctx, options, false, true).Launch
 }
 
 func executeJob(ctx context.Context, job Job, options ProbeOptions) (Outcome, error) {

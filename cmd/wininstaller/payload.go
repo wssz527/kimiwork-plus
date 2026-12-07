@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,9 +11,9 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/wssz527/kimiwork-plus/assets/icon"
+	"github.com/wssz527/kimiwork-plus/internal/platform"
 )
 
 const (
@@ -91,6 +92,11 @@ func extractPayload(exePath, destDir string) (installerMeta, []string, error) {
 		return installerMeta{}, nil, err
 	}
 	cleanRoot := filepath.Clean(destDir)
+	root, err := openInstallRoot(cleanRoot)
+	if err != nil {
+		return installerMeta{}, nil, err
+	}
+	defer root.Close()
 
 	var meta installerMeta
 	var total int64
@@ -112,20 +118,24 @@ func extractPayload(exePath, destDir string) (installerMeta, []string, error) {
 			}
 			continue
 		}
-		if entry.Mode()&os.ModeSymlink != 0 {
-			return installerMeta{}, nil, fmt.Errorf("symlinks not allowed in payload: %s", entry.Name)
+		if !entry.Mode().IsRegular() && !entry.FileInfo().IsDir() {
+			return installerMeta{}, nil, fmt.Errorf("unsupported file type in payload: %s", entry.Name)
 		}
 		target, err := safePayloadJoin(cleanRoot, entry.Name)
 		if err != nil {
 			return installerMeta{}, nil, err
 		}
+		relative, err := filepath.Rel(cleanRoot, target)
+		if err != nil {
+			return installerMeta{}, nil, err
+		}
 		if entry.FileInfo().IsDir() {
-			if err := os.MkdirAll(target, 0o755); err != nil {
+			if err := root.MkdirAll(relative, 0o755); err != nil {
 				return installerMeta{}, nil, err
 			}
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		if err := root.MkdirAll(filepath.Dir(relative), 0o755); err != nil {
 			return installerMeta{}, nil, err
 		}
 
@@ -133,7 +143,7 @@ func extractPayload(exePath, destDir string) (installerMeta, []string, error) {
 		if err != nil {
 			return installerMeta{}, nil, err
 		}
-		n, writeErr := writePayloadEntryAtomic(target, rc, maxPayloadBytes-total)
+		n, writeErr := writePayloadEntryAtomic(root, relative, rc, maxPayloadBytes-total, false)
 		_ = rc.Close()
 		if writeErr != nil {
 			return installerMeta{}, nil, writeErr
@@ -151,80 +161,102 @@ func extractPayload(exePath, destDir string) (installerMeta, []string, error) {
 	return meta, extracted, nil
 }
 
-func safePayloadJoin(root, name string) (string, error) {
-	if name == "" || strings.HasPrefix(name, "/") || strings.HasPrefix(name, `\`) || strings.Contains(name, ":") {
-		return "", fmt.Errorf("invalid payload path: %s", name)
+func openInstallRoot(path string) (*os.Root, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
 	}
-	joined := filepath.Clean(filepath.Join(root, filepath.FromSlash(name)))
-	rel, err := filepath.Rel(root, joined)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("payload path escapes target directory: %s", name)
+	if info.Mode().Type() != os.ModeDir {
+		return nil, errors.New("invalid install directory")
 	}
-	return joined, nil
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := root.Stat(".")
+	if err != nil || !os.SameFile(info, opened) {
+		_ = root.Close()
+		return nil, errors.New("install directory changed while opening")
+	}
+	return root, nil
 }
 
-func writePayloadEntryAtomic(target string, r io.Reader, remaining int64) (int64, error) {
+func safePayloadJoin(root, name string) (string, error) {
+	if name == "" || strings.ContainsAny(name, "\\:*?\"<>|") {
+		return "", fmt.Errorf("invalid payload path: %s", name)
+	}
+	name = strings.TrimSuffix(name, "/")
+	for component := range strings.SplitSeq(name, "/") {
+		if component == "" || strings.HasSuffix(component, ".") || strings.HasSuffix(component, " ") ||
+			strings.ContainsFunc(component, func(r rune) bool { return r < 0x20 }) || reservedWindowsDevice(component) {
+			return "", fmt.Errorf("invalid payload path: %s", name)
+		}
+	}
+	return filepath.Join(root, filepath.FromSlash(name)), nil
+}
+
+func reservedWindowsDevice(component string) bool {
+	stem, _, _ := strings.Cut(component, ".")
+	stem = strings.ToUpper(strings.TrimRight(stem, " "))
+	switch stem {
+	case "CON", "NUL", "PRN", "AUX", "CONIN$", "CONOUT$":
+		return true
+	}
+	if strings.HasPrefix(stem, "COM") || strings.HasPrefix(stem, "LPT") {
+		switch stem[3:] {
+		case "1", "2", "3", "4", "5", "6", "7", "8", "9", "¹", "²", "³":
+			return true
+		}
+	}
+	return false
+}
+
+func writePayloadEntryAtomic(root *os.Root, target string, r io.Reader, remaining int64, requireFull bool) (int64, error) {
 	if remaining < 0 {
 		return 0, errors.New("payload exceeds size limit")
 	}
-	tmp := fmt.Sprintf("%s.install.%d.tmp", target, time.Now().UnixNano())
-	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
+	tmp := filepath.Join(filepath.Dir(target), ".install-"+rand.Text()+".tmp")
+	out, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o755)
 	if err != nil {
 		return 0, err
 	}
-	n, copyErr := io.Copy(out, io.LimitReader(r, remaining+1))
-	syncErr := out.Sync()
-	closeErr := out.Close()
-	if copyErr != nil || syncErr != nil || closeErr != nil {
-		_ = os.Remove(tmp)
-		if copyErr != nil {
-			return 0, copyErr
+	defer root.Remove(tmp)
+	n, err := io.Copy(out, io.LimitReader(r, remaining+1))
+	if err == nil {
+		if n > remaining {
+			err = errors.New("payload exceeds size limit")
 		}
-		if syncErr != nil {
-			return 0, syncErr
+		if requireFull && n < remaining {
+			err = io.ErrUnexpectedEOF
 		}
-		return 0, closeErr
 	}
-	if n > remaining {
-		_ = os.Remove(tmp)
-		return 0, errors.New("payload exceeds size limit")
+	if err == nil {
+		err = out.Sync()
 	}
-	if err := replaceTargetWithAside(target, tmp); err != nil {
-		_ = os.Remove(tmp)
+	if err = errors.Join(err, out.Close()); err != nil {
 		return 0, err
 	}
-	return n, nil
+	return n, replaceTargetWithAside(root, target, tmp)
 }
 
-func replaceTargetWithAside(target, staged string) error {
-	sweepStaleAsides(target)
-	if err := os.Rename(staged, target); err == nil {
+func replaceTargetWithAside(root *os.Root, target, staged string) error {
+	platform.SweepFileAsides(root, target)
+	if err := root.Rename(staged, target); err == nil {
 		return nil
 	}
-	if err := os.Remove(target); err == nil {
-		return os.Rename(staged, target)
+	info, err := root.Lstat(target)
+	if err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("replace locked file %s", filepath.Base(target))
 	}
-	aside := fmt.Sprintf("%s.old.%d", target, time.Now().UnixNano())
-	if err := os.Rename(target, aside); err != nil {
+	aside := target + ".old." + rand.Text()
+	if err := root.Rename(target, aside); err != nil {
 		return fmt.Errorf("replace locked file %s: %w", filepath.Base(target), err)
 	}
-	if err := os.Rename(staged, target); err != nil {
-		_ = os.Rename(aside, target)
-		return err
+	if err := root.Rename(staged, target); err != nil {
+		return errors.Join(err, root.Rename(aside, target))
 	}
-	_ = os.Remove(aside)
+	_ = root.Remove(aside)
 	return nil
-}
-
-func sweepStaleAsides(target string) {
-	pattern := target + ".old.*"
-	matches, err := filepath.Glob(pattern)
-	if err != nil {
-		return
-	}
-	for _, match := range matches {
-		_ = os.Remove(match)
-	}
 }
 
 func copyUninstallerStub(exePath, destPath string, stubSize int64) error {
@@ -241,29 +273,13 @@ func copyUninstallerStub(exePath, destPath string, stubSize int64) error {
 	if stubSize > 0 && stubSize <= info.Size() {
 		copyBytes = stubSize
 	}
-	tmp := fmt.Sprintf("%s.install.%d.tmp", destPath, time.Now().UnixNano())
-	out, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o755)
+	root, err := openInstallRoot(filepath.Dir(destPath))
 	if err != nil {
 		return err
 	}
-	_, copyErr := io.CopyN(out, in, copyBytes)
-	syncErr := out.Sync()
-	closeErr := out.Close()
-	if copyErr != nil || syncErr != nil || closeErr != nil {
-		_ = os.Remove(tmp)
-		if copyErr != nil {
-			return copyErr
-		}
-		if syncErr != nil {
-			return syncErr
-		}
-		return closeErr
-	}
-	if err := replaceTargetWithAside(destPath, tmp); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	defer root.Close()
+	_, err = writePayloadEntryAtomic(root, filepath.Base(destPath), io.LimitReader(in, copyBytes), copyBytes, true)
+	return err
 }
 
 func verifyPEIcon(path string) error {
@@ -281,10 +297,6 @@ func verifyPEIcon(path string) error {
 	return nil
 }
 
-func psQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
-}
-
 func normalizeWindowsDir(dir string) string {
 	cleaned := strings.ReplaceAll(strings.TrimSpace(dir), "/", `\`)
 	cleaned = strings.TrimRight(cleaned, `\`)
@@ -294,23 +306,10 @@ func normalizeWindowsDir(dir string) string {
 	return cleaned
 }
 
-func normalizeWindowsDirPrefix(dir string) string {
-	cleaned := normalizeWindowsDir(dir)
-	if cleaned == "" {
-		return ""
-	}
-	if !strings.HasSuffix(cleaned, `\`) {
-		cleaned += `\`
-	}
-	return cleaned
-}
+func normalizeWindowsDirPrefix(dir string) string { return platform.WindowsDirectoryPrefix(dir) }
 
 func buildStopDesktopScript(installDir string) string {
-	prefix := normalizeWindowsDirPrefix(installDir)
-	if prefix == "" {
-		return ""
-	}
-	return fmt.Sprintf(`$dir = %s; Get-Process -Name 'KimiWorkPlus','gateway-daemon' -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -and $_.Path.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false } } | Stop-Process -Force -ErrorAction SilentlyContinue`, psQuote(prefix))
+	return platform.WindowsStopProcessScript(installDir, "KimiWorkPlus", "gateway-daemon")
 }
 
 func buildSelfDeleteScript(installDir string) string {
@@ -322,6 +321,6 @@ func buildSelfDeleteScript(installDir string) string {
 	uninstallExe := prefix + "uninstall.exe"
 	return fmt.Sprintf(
 		`$dir = %s; $exe = %s; for ($i = 0; $i -lt 20; $i++) { Start-Sleep -Milliseconds 300; if (Test-Path -LiteralPath $exe) { Remove-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue }; if (-not (Test-Path -LiteralPath $exe)) { break } }; try { if ((Test-Path -LiteralPath $dir) -and ((Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop | Measure-Object).Count -eq 0)) { Remove-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue } } catch {}`,
-		psQuote(cleanDir), psQuote(uninstallExe),
+		platform.PowerShellLiteral(cleanDir), platform.PowerShellLiteral(uninstallExe),
 	)
 }

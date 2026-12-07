@@ -3,9 +3,7 @@ package kimi
 import (
 	"context"
 	"os/exec"
-	"path/filepath"
 	"runtime"
-	"strings"
 	"time"
 )
 
@@ -58,12 +56,8 @@ func DetectState(ctx context.Context, options ProbeOptions) NativeState {
 	// The contract probe only reads the archive. It is attached here because
 	// the panel shows compatibility next to the running state, and a separate
 	// call would let the two answers disagree.
-	contract := Inspect(ctx, ProbeOptions{Archive: installation.Archive, Platform: platform,
-		Env: options.env(), Executor: options.Executor})
-	state.Contract = &contract
-	launch := InspectLaunchContract(ctx, ProbeOptions{Archive: installation.Archive, Platform: platform,
-		Env: options.env(), Executor: options.Executor})
-	state.Launch = &launch
+	combined := inspectStatic(ctx, ProbeOptions{Archive: installation.Archive, StateDir: options.StateDir, Executor: options.Executor}, true, true)
+	state.Contract, state.Launch = &combined.Contract, &combined.Launch
 	return state
 }
 
@@ -78,35 +72,6 @@ func processPIDs(ctx context.Context, application string) (pids []int, known boo
 		return windowsPIDs(ctx, application)
 	}
 	return nil, false, "unsupported_platform"
-}
-
-func darwinPIDs(ctx context.Context, application string) ([]int, bool, string) {
-	command := execCommandContext(ctx, "ps", "-ww", "-axo", "pid=,comm=")
-	command.Env = append(command.Environ(), "LC_ALL=C")
-	out, err := command.Output()
-	if err != nil {
-		return nil, false, "process_query_failed"
-	}
-	var pids []int
-	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) < 2 {
-			continue
-		}
-		pid, err := parseSmallInt(fields[0])
-		if err != nil {
-			continue
-		}
-		executable := strings.Join(fields[1:], " ")
-		if samePath(filepath.Clean(executable), filepath.Clean(application), "darwin") {
-			pids = append(pids, pid)
-		}
-	}
-	return pids, true, ""
 }
 
 // windowsPIDs asks the platform for processes by name and then compares the full

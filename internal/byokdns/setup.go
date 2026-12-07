@@ -310,27 +310,24 @@ func RevealFlag(file string) error {
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return errors.New("invalid_setup_flag")
 	}
-	temporary, err := os.CreateTemp(parent, ".byok-availability-")
-	if err != nil {
-		return errors.New("invalid_setup_flag")
-	}
-	name := temporary.Name()
-	defer os.Remove(name)
-	if err := temporary.Chmod(0o600); err != nil {
-		temporary.Close()
-		return errors.New("invalid_setup_flag")
-	}
-	encoder := json.NewEncoder(temporary)
-	encoder.SetIndent("", "  ")
-	if err := encoder.Encode(value); err != nil {
-		temporary.Close()
-		return errors.New("invalid_setup_flag")
-	}
-	if err := temporary.Close(); err != nil {
-		return errors.New("invalid_setup_flag")
-	}
-	if err := os.Rename(name, file); err != nil {
+	encoded, err := json.MarshalIndent(value, "", "  ")
+	if err != nil || writeFileAtomic(file, append(encoded, '\n')) != nil {
 		return errors.New("invalid_setup_flag")
 	}
 	return nil
+}
+
+func writeFileAtomic(path string, data []byte) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	if _, err = file.Write(data); err == nil {
+		err = file.Sync()
+	}
+	if err = errors.Join(err, file.Close()); err != nil {
+		return err
+	}
+	return os.Rename(file.Name(), path)
 }

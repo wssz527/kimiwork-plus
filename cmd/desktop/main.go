@@ -187,24 +187,21 @@ func (c *windowNavController) RequestOpenUpdates() {
 }
 
 func windowDiagnosticMessage(goos, status string) string {
-	terminated := status == "web_content_process_terminated"
+	if status == "web_content_process_terminated" {
+		return "应用界面意外关闭，请从菜单栏导出诊断信息后重新打开应用。"
+	}
 	switch goos {
 	case "windows":
-		if terminated {
-			return "系统页面进程已终止，页面脚本无法提供诊断。请从托盘菜单导出窗口诊断，确认当前 Windows 用户目录和 WebView2 运行时可用后重新打开应用；不要反复刷新。"
-		}
 		return "窗口已创建。如果内容没有显示，请确认当前 Windows 用户目录和 WebView2 运行时可用，并从托盘重新打开窗口。"
 	case "darwin":
-		if terminated {
-			return "系统页面进程已终止，页面脚本无法提供诊断。请从原生菜单导出窗口诊断，保持 macOS 用户目录可用后重新打开应用；不要反复刷新。"
-		}
 		return "窗口已创建。如果内容没有显示，请保持 macOS 用户目录可用，并从托盘重新打开窗口。"
 	default:
-		if terminated {
-			return "系统页面进程已终止，页面脚本无法提供诊断。请从托盘菜单导出窗口诊断，确认当前用户目录可用后重新打开应用；不要反复刷新。"
-		}
 		return "窗口已创建。如果内容没有显示，请确认当前用户目录可用，并从托盘重新打开窗口。"
 	}
+}
+
+func sameEndpointFile(a, b os.FileInfo) bool {
+	return a != nil && b != nil && a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && os.SameFile(a, b)
 }
 
 func main() {
@@ -263,22 +260,32 @@ func main() {
 	)
 	attachWindowAppearance(app, window, nav.OnNavigationFinished)
 	var epMu sync.Mutex
-	currentEndpoint := func() bridge.Endpoint {
-		epMu.Lock()
-		defer epMu.Unlock()
-		return ep
-	}
+	endpointPath := filepath.Join(*dir, "desktop-endpoint.json")
+	var appliedEndpointInfo os.FileInfo
 	syncEndpoint := func() (bridge.Endpoint, bool) {
+		info, err := os.Lstat(endpointPath)
+		if err != nil || !info.Mode().IsRegular() {
+			return bridge.Endpoint{}, false
+		}
+		epMu.Lock()
+		unchanged := sameEndpointFile(info, appliedEndpointInfo)
+		observed := ep
+		epMu.Unlock()
+		if unchanged {
+			return bridge.Endpoint{}, false
+		}
 		latest, err := bridge.ReadEndpoint(*dir)
-		if err != nil {
+		if err != nil || latest != observed && !bridge.Healthy(latest) {
 			return bridge.Endpoint{}, false
 		}
-		observed := currentEndpoint()
-		if latest == observed || !bridge.Healthy(latest) {
-			return bridge.Endpoint{}, false
+		if latest != observed {
+			confirmed, err := bridge.ReadEndpoint(*dir)
+			if err != nil || confirmed != latest {
+				return bridge.Endpoint{}, false
+			}
 		}
-		confirmed, err := bridge.ReadEndpoint(*dir)
-		if err != nil || confirmed != latest {
+		currentInfo, err := os.Lstat(endpointPath)
+		if err != nil || !sameEndpointFile(info, currentInfo) {
 			return bridge.Endpoint{}, false
 		}
 		epMu.Lock()
@@ -286,8 +293,9 @@ func main() {
 		if ep != observed {
 			return bridge.Endpoint{}, false
 		}
-		ep = confirmed
-		return confirmed, true
+		appliedEndpointInfo = currentInfo
+		ep = latest
+		return latest, latest != observed
 	}
 	applyEndpoint := func(next bridge.Endpoint) {
 		application.InvokeAsync(func() {

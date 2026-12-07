@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-func buildTestAsar(t *testing.T, files map[string]string) string {
+func buildTestAsar(t testing.TB, files map[string]string) string {
 	t.Helper()
 	type fileEntry struct {
 		path string

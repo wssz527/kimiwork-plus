@@ -66,7 +66,7 @@ func (c *Controller) snapshotAccountModels(home string) (accountModelsSnapshot, 
 	if err != nil {
 		return accountModelsSnapshot{}, accountModelsInvalid
 	}
-	intent, err := native.readIntent()
+	intent, err := readIntentSnapshot(native.stateDir)
 	if err != nil || intent == nil || !intent.Active {
 		return accountModelsSnapshot{}, accountModelsInactive
 	}

@@ -99,13 +99,12 @@ func (a *cdpActions) closeDisconnectIfOpened(ctx context.Context, opened bool, r
 
 func disconnectModelsExpression(directSourceID string) string {
 	return `(async(directSourceID)=>{
-const sources=globalThis.clawBridgeAPI?.byokSources;
+` + jsClawSources + jsByokReadSnapshot + jsByokGatewayOwnership + jsByokOtherPending + jsByokApplyPending + `
 if(!sources||typeof sources.list!=="function"||typeof sources.disconnect!=="function"){
   return {ok:false,code:"unsupported"};
 }
 const inactive=source=>source?.quarantined===true||source?.status==="disconnected";
 const settledApplyState=state=>state==null||state==="idle"||state==="applied"||state==="ready";
-const loopback=value=>/^http:\/\/(?:127\.0\.0\.1|\[::1\]):\d+\/v1(?:\/models\/api\.json)?\/?$/i.test(String(value??""));
 const managedGateway=source=>{
   if(!source||(source.id!=="byok-kth"&&source.kind!=="kth"))return false;
   const registry=typeof source.registryUrl==="string"?source.registryUrl:"";
@@ -116,14 +115,13 @@ const managedGateway=source=>{
 const managedDirect=source=>source?.kind==="custom"&&
   ((directSourceID&&source.id===directSourceID)||source.displayName==="KimiWork + 直连");
 const managed=source=>!inactive(source)&&(managedGateway(source)||managedDirect(source));
-const otherForeignPending=snapshot=>snapshot.sources.some(source=>!managed(source)&&
-  Array.isArray(source.models)&&source.models.some(model=>model?.status==="pending"));
+const otherForeignPending=snapshot=>hasOtherPending(snapshot,managed,false);
 const read=async()=>{
-  const reply=await sources.list();
-  if(reply&&typeof reply==="object"&&reply.ok===false){
-    return {code:(typeof reply.reasonCode==="string"&&reply.reasonCode)?reply.reasonCode:"failed"};
+  const reply=await readByokSnapshot(sources);
+  if(reply.reasonCode){
+    return {code:reply.reasonCode};
   }
-  const snapshot=reply?.ok===true?reply.value:null;
+  const snapshot=reply.list;
   if(!snapshot||!Array.isArray(snapshot.sources)||typeof snapshot.scopeToken!=="string"||
     (snapshot.accountRevision!==null&&typeof snapshot.accountRevision!=="string"))return {code:"contract-changed"};
   return {snapshot:snapshot};
@@ -165,7 +163,7 @@ for(const id of ids){
     if(latest.accountRevision!==reply.value.accountRevision){
       return {ok:false,code:"byok-source-stale",sources:disconnected};
     }
-    const applied=await sources.applyPending(reply.value.accountRevision);
+    const applied=await applyByokPending(sources.applyPending(reply.value.accountRevision));
     if(applied?.ok!==true)return {ok:false,code:applied?.reasonCode||"apply-failed",sources:disconnected};
     if(applied.value&&applied.value.status!==undefined&&applied.value.status!==null&&typeof applied.value.status!=="string"){
       return {ok:false,code:"contract-changed",sources:disconnected};
@@ -187,7 +185,7 @@ if(verified.scopeToken!==initialScope)return {ok:false,code:"account-changed",so
 if(verified.sources.some(managed))return {ok:false,code:"not-verified",sources:disconnected};
 if(lastStatus===""&&!settledApplyState(verified.applyState)&&!otherForeignPending(verified)&&
   typeof sources.applyPending==="function"&&typeof verified.accountRevision==="string"&&verified.accountRevision){
-  const applied=await sources.applyPending(verified.accountRevision);
+  const applied=await applyByokPending(sources.applyPending(verified.accountRevision));
   if(applied?.ok!==true)return {ok:false,code:applied?.reasonCode||"apply-failed",sources:disconnected};
   if(applied.value&&applied.value.status!==undefined&&applied.value.status!==null&&typeof applied.value.status!=="string"){
     return {ok:false,code:"contract-changed",sources:disconnected};

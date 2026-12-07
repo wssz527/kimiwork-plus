@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/wssz527/kimiwork-plus/internal/platform"
 )
 
 const (
@@ -96,10 +98,8 @@ func (m *Manager) fetch(ctx context.Context, raw string, limit int64, stallTimeo
 	if resp.ContentLength > limit {
 		return nil, errors.New("hotpatch response exceeds size limit")
 	}
-	var body io.Reader = resp.Body
-	if stallTimeout > 0 {
-		body = stalledReader{body, stallTimeout, cancel}
-	}
+	body := platform.NewStallReader(resp.Body, stallTimeout, cancel)
+	defer body.Close()
 	data, err := io.ReadAll(io.LimitReader(body, limit+1))
 	if err != nil {
 		return nil, err
@@ -108,18 +108,6 @@ func (m *Manager) fetch(ctx context.Context, raw string, limit int64, stallTimeo
 		return nil, errors.New("hotpatch response exceeds size limit")
 	}
 	return data, nil
-}
-
-type stalledReader struct {
-	body    io.Reader
-	timeout time.Duration
-	cancel  context.CancelFunc
-}
-
-func (r stalledReader) Read(p []byte) (int, error) {
-	timer := time.AfterFunc(r.timeout, r.cancel)
-	defer timer.Stop()
-	return r.body.Read(p)
 }
 
 func parseHTTPURL(raw string) (*url.URL, error) {

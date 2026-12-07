@@ -24,7 +24,7 @@ func validateProfileDirectory(path string) error {
 	if err != nil {
 		return errors.New("existing_login_profile_invalid")
 	}
-	if info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+	if isPlainProfileDirectory(info) {
 		return nil
 	}
 	return validateProfileDirectoryPlatform(clean, info)

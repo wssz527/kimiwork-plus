@@ -125,12 +125,12 @@ func (a *cdpActions) accountStopRuntimeWatch(ctx context.Context, page accountPa
 // accountRuntimeWatchExpression installs the listener and starts a fresh
 // observation. ok:false means the page lacks the official entry points, which is
 // a build this probe cannot run on rather than a transient failure.
-const accountRuntimeWatchExpression = `(function(){
+const accountRuntimeWatchExpression = `(function(){` + jsDisposeAccountProbe + `
 try{
 var api=globalThis.kimiAgentAPI;
 if(!api||typeof api.onEvent!=="function"||typeof api.getStatus!=="function")return {ok:false,reason:"unsupported"};
 var previous=globalThis.` + accountRuntimeProbeGlobal + `;
-if(previous&&typeof previous.dispose==="function"){try{previous.dispose();}catch(error){}}
+disposeAccountProbe(previous);
 globalThis.` + accountRuntimeProbeGlobal + `=null;
 var probe={state:"",readyAfterNotReady:false,verified:false,record:null,dispose:null};
 probe.record=function(status){
@@ -206,10 +206,10 @@ func accountRuntimeReadyExpression(requireTransition bool) string {
 
 // accountRuntimeStopExpression removes the listener and the global. It answers
 // true when nothing is left, including when nothing was installed.
-const accountRuntimeStopExpression = `(function(){
+const accountRuntimeStopExpression = `(function(){` + jsDisposeAccountProbe + `
 try{
 var probe=globalThis.` + accountRuntimeProbeGlobal + `;
-if(probe&&typeof probe.dispose==="function"){try{probe.dispose();}catch(error){}}
+disposeAccountProbe(probe);
 globalThis.` + accountRuntimeProbeGlobal + `=null;
 return true;
 }catch(error){return false;}

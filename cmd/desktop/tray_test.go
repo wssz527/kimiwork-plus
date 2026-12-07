@@ -103,7 +103,7 @@ func TestTrayReadableModelNameHidesUnlistedCompatibleDigests(t *testing.T) {
 		"byok-kth-resp/kimi-k3-kwp-" + digest,
 		"byok-123e4567-e89b-12d3-a456-426614174000/kimi-k3-kwp-" + digest,
 	} {
-		if got := trayReadableModelName(alias, nil); got != "网关模型（目录未列出）" {
+		if got := trayReadableModelName(alias, nil); got != "自定义模型（未在当前列表）" {
 			t.Fatalf("trayReadableModelName(%q) = %q", alias, got)
 		}
 	}
@@ -323,7 +323,7 @@ func TestTrayConversationsMenuDegradesUnknownStateAndBusyRebind(t *testing.T) {
 	if busy.ItemAt(3) != nil {
 		t.Fatal("busy rebind must not expose a second conversation entry")
 	}
-	view.confirmRebind(kimi.WorkConversation{ConversationKey: "k"}, kimi.ConversationModel{Alias: "byok-kth-kimi/a"}, "A", false)
+	view.confirmRebind(kimi.WorkConversation{ConversationKey: "k"}, kimi.ConversationModel{Alias: "byok-kth-kimi/a"}, "A")
 	if !view.rebind.Load() {
 		t.Fatal("confirmRebind must not start a second rebind while one is running")
 	}
@@ -519,6 +519,10 @@ func TestTrayRebindSendsSelection(t *testing.T) {
 	var got kimi.ConversationRebindRequest
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/work/conversations" {
+			w.Write([]byte(`{"application":"running","kimiRunning":true}`))
+			return
+		}
 		if r.Method != http.MethodPost || r.URL.Path != "/api/work/conversations/rebind" {
 			t.Errorf("unexpected rebind request %s %s", r.Method, r.URL.Path)
 		}
@@ -534,7 +538,8 @@ func TestTrayRebindSendsSelection(t *testing.T) {
 	defer server.Close()
 
 	view := &trayConversationsView{client: accountTrayClient{dir: trayTestStateDir(t, server.URL, key), client: server.Client()}}
-	view.runRebind(trayRebindTarget{key: "k", alias: "byok-kth-kimi/a", effort: "high", restart: true})
+	view.confirmRestart = func(target trayRebindTarget) bool { return target.restart }
+	view.runRebind(trayRebindTarget{key: "k", alias: "byok-kth-kimi/a", effort: "high", restart: false})
 	if got.ConversationKeys == nil || len(got.ConversationKeys) != 1 || got.ConversationKeys[0] != "k" ||
 		got.TargetModelAlias != "byok-kth-kimi/a" || got.ThinkingLevel != "high" || !got.RestartKimi {
 		t.Fatalf("unexpected rebind request: %+v", got)
@@ -551,13 +556,17 @@ func TestTrayRebindWithoutRunningKimi(t *testing.T) {
 	key := strings.Repeat("g", 64)
 	var got kimi.ConversationRebindRequest
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			w.Write([]byte(`{"application":"not_running"}`))
+			return
+		}
 		json.NewDecoder(r.Body).Decode(&got)
 		w.Write([]byte(`{"conversationKeys":["k"]}`))
 	}))
 	defer server.Close()
 	view := &trayConversationsView{client: accountTrayClient{dir: trayTestStateDir(t, server.URL, key), client: server.Client()}}
-	view.runRebind(trayRebindTarget{key: "k", alias: "byok-kth-kimi/a", restart: false})
-	if got.RestartKimi {
+	view.runRebind(trayRebindTarget{key: "k", alias: "byok-kth-kimi/a", restart: true})
+	if got.RestartKimi || len(got.ConversationKeys) != 1 {
 		t.Fatalf("rebind must not restart a stopped Kimi: %+v", got)
 	}
 }
@@ -566,7 +575,7 @@ func TestTrayRebindFailureMessages(t *testing.T) {
 	for _, tc := range []struct{ code, want string }{
 		{"conversation_kimi_restart_required", "关闭并重开"},
 		{"conversation_kimi_stop_failed", "未能关闭 Kimi"},
-		{"conversation_rollback_failed", "回滚"},
+		{"conversation_rollback_failed", "未能完全恢复原设置"},
 		{"invalid_conversation_thinking_level", "思考档位"},
 		{"invalid_conversation_target_model", "已不在可切换列表"},
 		{"account_service_unavailable", "本机后台暂不可用"},
@@ -574,11 +583,11 @@ func TestTrayRebindFailureMessages(t *testing.T) {
 		{"conversation_kimi_state_unknown", "无法确认 Kimi 运行状态"},
 	} {
 		message := trayRebindFailureMessage(errors.New(tc.code))
-		if !strings.Contains(message, tc.want) || !strings.Contains(message, "会话页面") {
+		if !strings.Contains(message, tc.want) || !strings.Contains(message, "「会话」页") {
 			t.Fatalf("%s: failure message = %q", tc.code, message)
 		}
 	}
-	if message := trayRebindFailureMessage(nil); !strings.Contains(message, "会话页面") {
+	if message := trayRebindFailureMessage(nil); !strings.Contains(message, "「会话」页") {
 		t.Fatalf("nil failure message = %q", message)
 	}
 }

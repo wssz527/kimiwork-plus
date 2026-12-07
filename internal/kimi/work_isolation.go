@@ -186,25 +186,7 @@ func readStoragePointer(path string) ([]byte, os.FileMode, bool, error) {
 }
 
 func atomicStoragePointer(path string, raw []byte, mode os.FileMode) error {
-	file, err := os.CreateTemp(filepath.Dir(path), ".work-storage-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(file.Name())
-	if err = file.Chmod(mode); err == nil {
-		_, err = file.Write(raw)
-	}
-	if err == nil {
-		err = file.Sync()
-	}
-	closeErr := file.Close()
-	if err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(file.Name(), path)
+	return writePrivateFile(path, raw, mode)
 }
 
 func storagePathsDisjoint(first, second string) bool {

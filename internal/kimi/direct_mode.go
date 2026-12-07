@@ -262,7 +262,7 @@ func directImportExpression(request DirectImportRequest, cleanupScopeToken strin
 	}
 	return `(async(raw,cleanupScopeToken)=>{
 const request=JSON.parse(raw);
-const sources=globalThis.clawBridgeAPI?.byokSources;
+` + jsClawSources + jsByokGatewayOwnership + jsByokOtherPending + `
 if(!sources||typeof sources.list!=="function"||typeof sources.preview!=="function"||typeof sources.save!=="function"||typeof sources.disconnect!=="function"){
   return {ok:false,code:"direct-mode-unsupported"};
 }
@@ -272,15 +272,14 @@ const normalizeURL=(value,protocol)=>{
   if(protocol==="anthropic")text=text.replace(/\/v1$/,"");
   return text.toLowerCase();
 };
-const isLoopback=value=>/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+\//i.test(String(value??""));
 let listCode="";
 const readSnapshot=async()=>{
-  const reply=await sources.list();
-  if(reply&&typeof reply==="object"&&reply.ok===false){
-    listCode=(typeof reply.reasonCode==="string"&&reply.reasonCode)?reply.reasonCode:"failed";
+  const reply=await readByokSnapshot(sources);
+  if(reply.reasonCode){
+    listCode=reply.reasonCode;
     return null;
   }
-  const snapshot=reply?.ok===true?reply.value:null;
+  const snapshot=reply.list;
   if(!snapshot||!Array.isArray(snapshot.sources)||typeof snapshot.scopeToken!=="string"){
     listCode="contract-changed";
     return null;
@@ -300,12 +299,11 @@ const ownGateway=source=>{
   const registry=typeof source.registryUrl==="string"?source.registryUrl:"";
   if(registry){
     // Port drift leaves older loopback providers inside our managed registry.
-    return gatewayAddress(registry)===expectedGateway&&addresses.every(isLoopback);
+    return gatewayAddress(registry)===expectedGateway&&addresses.every(loopback);
   }
   return addresses.length>0&&addresses.every(value=>
-    isLoopback(value)&&gatewayAddress(value)===expectedGateway);
+    loopback(value)&&gatewayAddress(value)===expectedGateway);
 };
-const gatewayAddress=value=>String(value??"").trim().replace(/\/models\/api\.json\/?$/i,"").replace(/\/+$/,"").toLowerCase();
 const expectedGateway=request.disconnectGateway?gatewayAddress(request.disconnectGatewayUrl):"";
 const hadManagedGateway=ownGateway(snapshot.sources.find(source=>source.id==="byok-kth"||source.kind==="kth"));
 const wantedProviders=Array.isArray(request.providers)?request.providers:[];
@@ -342,12 +340,7 @@ const draftModels=wantedModels.map(model=>{
   return entry;
 });
 const draft={kind:"custom",displayName:request.displayName||"` + DirectDisplayName + `",providers:draftProviders,models:draftModels};
-const hasOtherPending=(current,sourceID)=>current.sources.some(source=>{
-  if(source.id===sourceID)return false;
-  if(Array.isArray(source.models))return source.models.some(model=>model.status==="pending");
-  return current.applyState!==undefined&&!["applied","idle","ready"].includes(current.applyState);
-});
-let allowApply=!hasOtherPending(snapshot,existing?.id);
+let allowApply=!hasOtherPending(snapshot,source=>source?.id===existing?.id,true);
 const importDraft=async(current,existing,allowApply)=>{
   const previewRequest={accountRevision:current.accountRevision,sourceRevision:existing?.revision??null,draft:draft};
   if(existing)previewRequest.sourceId=existing.id;
@@ -363,7 +356,7 @@ const importDraft=async(current,existing,allowApply)=>{
   if(status==="pending"&&allowApply&&typeof sources.applyPending==="function"){
     const latest=await readSnapshot();
     if(!latest||latest.scopeToken!==current.scopeToken||latest.accountRevision!==saved.value.accountRevision)return {error:listCode||"byok-source-stale"};
-    const applied=await sources.applyPending(saved.value.accountRevision);
+    const applied=await applyByokPending(sources.applyPending(saved.value.accountRevision));
     if(!applied?.ok)return {error:applied?.reasonCode||"import-failed"};
     status=applied.value?.status;
   }
@@ -418,7 +411,7 @@ const cleanupGateway=async()=>{
   // Nothing of this installation's gateway is left to remove: an inactive or
   // foreign one is not this cleanup's business.
   if(!ownGateway(gateway))return {settled:true};
-  const cleanupOtherPending=hasOtherPending(current,gateway.id);
+  const cleanupOtherPending=hasOtherPending(current,source=>source?.id===gateway.id,true);
   const reply=await sources.disconnect({sourceId:gateway.id,accountRevision:current.accountRevision,sourceRevision:gateway.revision??null});
   if(reply?.ok===true)gatewayDisconnected=true;
   return await settleDisconnect(reply,current,cleanupOtherPending);
@@ -432,7 +425,7 @@ if(request.disconnectGateway&&routeCleanupPending&&status==="applied"){
   const direct=current.sources.find(source=>source.id===saved.sourceId&&source.kind==="custom");
   const directModels=Array.isArray(direct?.models)?direct.models:[];
   const directPending=directModels.some(model=>model.status==="pending");
-  const foreignPending=hasOtherPending(current,saved.sourceId);
+  const foreignPending=hasOtherPending(current,source=>source?.id===saved.sourceId,true);
   // A background catalog refresh can race the first disconnect. Re-save only
   // our exact manual draft when no other source has a pending confirmation.
   const ids=officialProviderIDs(direct);
@@ -477,6 +470,16 @@ type directAccount struct {
 	sources []map[string]any
 }
 
+func directAccountForScope(store map[string]any, scope string) directAccount {
+	if scope == "" {
+		account, _ := selectDirectAccount(directAccountCandidates(store), "", nil)
+		return account
+	}
+	accounts, _ := store["accounts"].(map[string]any)
+	account, _ := accounts[scope].(map[string]any)
+	return directAccount{key: scope, account: account, sources: objectRows(account, "sources")}
+}
+
 func directAccountCandidates(store map[string]any) []directAccount {
 	accounts, ok := store["accounts"].(map[string]any)
 	if !ok {
@@ -516,16 +519,12 @@ func DirectGatewayRemains(kimiDir, accountScope, gatewayURL string) bool {
 	if !isLoopbackGateway(wanted) {
 		return false
 	}
-	store, kind := readJSONFile(filepath.Join(kimiDir, NativeWorkStore), maxStoreBytes)
+	store, kind := readJSONSnapshot(filepath.Join(kimiDir, NativeWorkStore), maxStoreBytes)
 	if kind != "" {
 		return false
 	}
-	scopeDigest := ""
-	if accountScope != "" {
-		scopeDigest = sha256Hex(accountScope)
-	}
-	account, ambiguous := selectDirectAccount(directAccountCandidates(store), scopeDigest, nil)
-	if ambiguous || account.account == nil {
+	account := directAccountForScope(store, accountScope)
+	if account.account == nil {
 		return false
 	}
 	for _, source := range account.sources {
@@ -620,16 +619,12 @@ func directSourceOf(sources []map[string]any, sourceID string) (map[string]any, 
 // account. The id recorded by an earlier intent is preferred; the managed display
 // name recovers cleanup after a gateway reconcile has replaced that intent.
 func DirectSourceRemains(kimiDir, accountScope, preferredSourceID string) string {
-	store, kind := readJSONFile(filepath.Join(kimiDir, NativeWorkStore), maxStoreBytes)
+	store, kind := readJSONSnapshot(filepath.Join(kimiDir, NativeWorkStore), maxStoreBytes)
 	if kind != "" {
 		return ""
 	}
-	scopeDigest := ""
-	if accountScope != "" {
-		scopeDigest = sha256Hex(accountScope)
-	}
-	account, ambiguous := selectDirectAccount(directAccountCandidates(store), scopeDigest, nil)
-	if ambiguous || account.account == nil {
+	account := directAccountForScope(store, accountScope)
+	if account.account == nil {
 		return ""
 	}
 	return directSourceRemainsInAccount(account.account, preferredSourceID)

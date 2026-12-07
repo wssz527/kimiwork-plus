@@ -4,8 +4,6 @@ package main
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -14,7 +12,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unicode/utf16"
 	"unsafe"
 
 	"github.com/wssz527/kimiwork-plus/internal/platform"
@@ -333,9 +330,9 @@ func runUninstall(opt options) error {
 	for _, name := range []string{"KimiWorkPlus.exe", "gateway-daemon.exe", "LICENSE", "THIRD_PARTY_NOTICES.txt"} {
 		p := filepath.Join(installDir, name)
 		_ = os.Remove(p)
-		sweepStaleAsides(p)
+		sweepInstallAsides(p)
 	}
-	sweepStaleAsides(filepath.Join(installDir, "uninstall.exe"))
+	sweepInstallAsides(filepath.Join(installDir, "uninstall.exe"))
 	_ = os.RemoveAll(filepath.Join(installDir, ".rollback"))
 
 	scheduleSelfDelete(installDir)
@@ -379,19 +376,7 @@ func stopExistingDaemons() {
 }
 
 func runPowerShellHidden(script string) ([]byte, error) {
-	u16 := utf16.Encode([]rune(script))
-	raw := make([]byte, len(u16)*2)
-	for i, code := range u16 {
-		binary.LittleEndian.PutUint16(raw[i*2:], code)
-	}
-	encoded := base64.StdEncoding.EncodeToString(raw)
-	psExe := "powershell.exe"
-	if root := os.Getenv("SystemRoot"); root != "" {
-		psExe = filepath.Join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-	}
-	cmd := exec.Command(psExe, "-NoProfile", "-NonInteractive", "-InputFormat", "None", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
-	return cmd.CombinedOutput()
+	return platform.WindowsPowerShellCommand(script).CombinedOutput()
 }
 
 func stopDesktopInDir(installDir string) {
@@ -412,7 +397,7 @@ func createStartMenuShortcut(targetExe, workDir string) error {
 		return err
 	}
 	ps := fmt.Sprintf(`$s = (New-Object -ComObject WScript.Shell).CreateShortcut(%s); $s.TargetPath = %s; $s.WorkingDirectory = %s; $s.IconLocation = %s; $s.Description = 'KimiWork +'; $s.Save()`,
-		psQuote(scPath), psQuote(targetExe), psQuote(workDir), psQuote(targetExe+",0"))
+		platform.PowerShellLiteral(scPath), platform.PowerShellLiteral(targetExe), platform.PowerShellLiteral(workDir), platform.PowerShellLiteral(targetExe+",0"))
 	out, err := runPowerShellHidden(ps)
 	if err != nil {
 		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
@@ -528,20 +513,11 @@ func scheduleSelfDelete(installDir string) {
 	if script == "" {
 		return
 	}
-	u16 := utf16.Encode([]rune(script))
-	raw := make([]byte, len(u16)*2)
-	for i, code := range u16 {
-		binary.LittleEndian.PutUint16(raw[i*2:], code)
-	}
-	encoded := base64.StdEncoding.EncodeToString(raw)
-	psExe := "powershell.exe"
-	if root := os.Getenv("SystemRoot"); root != "" {
-		psExe = filepath.Join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-	}
-	cmd := exec.Command(psExe, "-NoProfile", "-NonInteractive", "-InputFormat", "None", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded)
+	cmd := platform.WindowsPowerShellCommand(script)
 	cmd.Dir = os.TempDir()
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
-	_ = cmd.Start()
+	if cmd.Start() == nil {
+		_ = cmd.Process.Release()
+	}
 }
 
 func messageBox(title, body string, flags uint32) int {
@@ -554,4 +530,13 @@ func messageBox(title, body string, flags uint32) int {
 		uintptr(flags),
 	)
 	return int(r1)
+}
+
+func sweepInstallAsides(path string) {
+	root, err := os.OpenRoot(filepath.Dir(path))
+	if err != nil {
+		return
+	}
+	defer root.Close()
+	platform.SweepFileAsides(root, filepath.Base(path))
 }
