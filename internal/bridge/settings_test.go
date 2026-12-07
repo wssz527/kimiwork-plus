@@ -188,7 +188,7 @@ func TestAutoTakeoverHTTPSetting(t *testing.T) {
 		t.Fatalf("missing revision: %d %v", status, result["error"])
 	}
 	status, result = fixture.call(t, http.MethodPost, path, core.Document{"revision": fixture.revision(t), "enabled": "true"})
-	if err := core.Object(result["error"]); status != http.StatusBadRequest || err["code"] != "invalid_auto_takeover" || err["message"] != "自动重新接管开关参数无效。" {
+	if err := core.Object(result["error"]); status != http.StatusBadRequest || err["code"] != "invalid_auto_takeover" || err["message"] != "自动重新连接开关参数无效。" {
 		t.Fatalf("invalid value: %d %v", status, err)
 	}
 	for _, enabled := range []bool{true, false} {
