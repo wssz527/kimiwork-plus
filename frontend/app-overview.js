@@ -219,7 +219,7 @@ function renderOverviewStatus(data) {
   const hasModels = Array.isArray(data?.models) && data.models.length > 0;
   const blocked = data?.compatibility?.guards?.modelSyncWriteBlocked === true;
   const recoverable = hasModels && !blocked && (
-    ['attention', 'failed', 'feature-disabled', 'prepare', 'repair', 'account-sync', 'restored', 'authorization'].includes(info.code)
+    ['takeover', 'attention', 'failed', 'feature-disabled', 'prepare', 'repair', 'account-sync', 'restored', 'authorization'].includes(info.code)
     || (info.code === 'pending' && syncNeedsImport(data))
   );
   if (dom.overviewWorkFoot) setHidden(dom.overviewWorkFoot, !recoverable);
@@ -259,7 +259,7 @@ function renderGatewayModeFact(data) {
   setHidden(el, false);
   const transition = integrationModeTransition(data);
   if (transition) {
-    setText(el, transition);
+    setText(el, transition + ' · ' + integrationModeSyncText(data));
     return;
   }
   if (savedIntegrationMode(data) === 'gateway') {
@@ -273,7 +273,7 @@ function renderGatewayModeFact(data) {
       ? '直连模式 · 切换收尾未完成，暂勿退出后台'
       : ready
         ? '直连模式 · 退出本软件后第三方模型仍可用'
-        : integrationModeSyncText(data) || '已保存为直连模式');
+        : '已保存为零网关直连模式 · ' + integrationModeSyncText(data));
 }
 
 function renderAutoTakeover(data) {
@@ -1070,20 +1070,24 @@ function renderOperation(data) {
   const word = ACTION_STATE[op.state] || op.state || '进行中';
 
   if (op.action === 'auto-sync') {
-    if (AUTO_SYNC_QUIET_STATES.has(op.state || '')) {
+    const opState = op.state || '';
+    const liveAutoState = data?.integration?.autoSync?.state || '';
+    const settledByReadback = opState === 'requires_restart' && AUTO_SYNC_QUIET_STATES.has(liveAutoState);
+    if (!running && (AUTO_SYNC_QUIET_STATES.has(opState) || settledByReadback)) {
+      if (dom.opbar) dom.opbar.dataset.running = 'false';
       setHidden(dom.opbar, true);
       return;
     }
-    const syncing = op.state === 'syncing' || running;
-    const bad = op.state === 'failed' || op.state === 'interrupted' || op.state === 'unavailable';
+    const syncing = opState === 'syncing' || running;
+    const bad = opState === 'failed' || opState === 'interrupted' || opState === 'unavailable';
     setHidden(dom.opbar, false);
-    setDot(dom.opbarDot, bad ? 'bad' : op.state === 'done' ? 'ok' : 'warn');
+    setDot(dom.opbarDot, bad ? 'bad' : opState === 'done' ? 'ok' : 'warn');
     setText(dom.opbarName, syncing
-      ? '正在自动同步模型…'
-      : op.state === 'scheduled'
-        ? '准备自动同步模型…'
-        : '自动同步模型 · ' + word);
-    setText(dom.opbarNote, syncing || op.state === 'scheduled'
+      ? '正在自动同步模型目录…'
+      : opState === 'scheduled'
+        ? '等待自动同步模型目录…'
+        : '自动同步模型目录 · ' + word);
+    setText(dom.opbarNote, syncing || opState === 'scheduled'
       ? '保存后的改动会在后台自动同步到 Kimi Work，无需手动操作。'
       : operationNote(op) || '');
     if (dom.opbar) dom.opbar.dataset.running = syncing ? 'true' : 'false';
@@ -1137,19 +1141,196 @@ function renderActions(data) {
 /* ---------- 模型页同步状态条（统一消费 integration-vm） ---------- */
 
 function renderWorkspaceSync(data) {
-  const vm = resolveIntegrationViewModel(data);
-  const sync = vm.syncStatus;
-  const blocked = data?.compatibility?.guards?.modelSyncWriteBlocked === true;
-  const direct = savedIntegrationMode(data) === 'direct';
-  const showRestart = sync.code === 'restart' || sync.code === 'manual-exit' || vm.banner?.action === 'restart-kimi';
-  const showResync = !blocked && !showRestart && [
-    'restored', 'account-sync', 'feature-disabled', 'authorization', 'pending', 'conflict', 'attention',
-  ].includes(sync.code);
+  const integration = data.integration || {};
+  const models = Array.isArray(data.models) ? data.models : [];
+  const auto = autoSyncOf(data);
+  const mode = savedIntegrationMode(data);
+  const direct = mode === 'direct';
+  const effective = effectiveIntegrationMode(data);
+  const running = data?.kimiProcess?.running === true;
+  const managed = integration.desktop?.managed === true;
+  const cleanupPending = directRouteCleanupPending(data);
+  const resync = $('workspace-resync');
+  const showResync = (visible) => { if (resync) setHidden(resync, !visible); };
 
-  setText($('workspace-sync-state'), sync.word || '正在检查同步状态');
-  setText($('workspace-sync-note'), sync.note || '保存服务商与模型后会自动同步到 Kimi Work，无需手动点同步。');
-  setHidden($('workspace-restart'), !showRestart);
-  setHidden($('workspace-resync'), !showResync || (direct && directRestartRequired(data)));
+  if (data?.compatibility?.guards?.modelSyncWriteBlocked === true) {
+    setText($('workspace-sync-state'), '模型同步不可用（已停止写入）');
+    setText($('workspace-sync-note'), '当前官方 Kimi 版本未通过兼容检查，已暂停模型同步写入；本机网关与其他功能照常运行。');
+    setHidden($('workspace-restart'), true);
+    showResync(false);
+    return;
+  }
+  if (modelTakeoverRemoved(data)) {
+    setText($('workspace-sync-state'), '已断开连接，可重新同步');
+    setText($('workspace-sync-note'), '官方 Kimi 中同步的模型来源已移除；本地服务商和模型仍保留，点「重新同步模型目录」即可重新连接。');
+    setHidden($('workspace-restart'), true);
+    showResync(true);
+    return;
+  }
+  if (direct && directModeOf(data)?.supported === false) {
+    setText($('workspace-sync-state'), '当前官方 Kimi 不支持直连');
+    setText($('workspace-sync-note'), '零网关直连需要官方 Kimi 3.2.28 及以上版本；请升级官方 Kimi，或在「设置」页改用本机网关模式。');
+    setHidden($('workspace-restart'), true);
+    showResync(false);
+    return;
+  }
+  if (direct && models.length && directHasNoEligibleModels(data)) {
+    setText($('workspace-sync-state'), '没有可直连的模型');
+    setText($('workspace-sync-note'), '直连仅导入已开启工具调用、已绑定服务商并填好 API Key 的模型；请先在下方补齐，后台会自动写入。');
+    setHidden($('workspace-restart'), true);
+    showResync(false);
+    return;
+  }
+  if (!models.length) {
+    setText($('workspace-sync-state'), '尚未添加模型');
+    setText($('workspace-sync-note'), '添加服务商并选择模型，保存后会自动同步。');
+    setHidden($('workspace-restart'), true);
+    showResync(false);
+    return;
+  }
+  if (auto.state === 'waiting_login') {
+    setText($('workspace-sync-state'), '需要登录 Kimi');
+    setText($('workspace-sync-note'), '请先在官方 Kimi 窗口完成登录；保存的模型会在登录后自动同步。');
+    setHidden($('workspace-restart'), true);
+    showResync(false);
+    return;
+  }
+  const restartRequired = auto.state === 'requires_restart'
+    || (direct ? directRestartRequired(data) : nativeRestartReceipt(data));
+  if (restartRequired) {
+    setText($('workspace-sync-state'), '需要重启 Kimi');
+    setText($('workspace-sync-note'), direct
+      ? '直连配置已写入，正常重启 Kimi 后完成应用；在此之前请保留后台服务。'
+      : '模型配置已写入。正常重启 Kimi 后，在选择器中确认。');
+    setHidden($('workspace-restart'), false);
+    showResync(false);
+    return;
+  }
+
+  const reasons = [auto.reason, integration.reason, integration.nativeImport?.reason]
+    .filter((value) => typeof value === 'string' && value);
+  const hasReason = (...codes) => reasons.some((value) => codes.includes(value));
+  const accountChanged = hasReason('account_changed', 'native_import_account_changed');
+  const featureDisabled = integration.applied !== true
+    && reasons.some((value) => nativeImportFeatureDisabled(value));
+  const recovering = auto.state === 'failed' || nativeAccountSyncPending(data) || featureDisabled;
+  if (recovering && running && !managed) {
+    setText($('workspace-sync-state'), '需要重启并连接 Kimi');
+    setText($('workspace-sync-note'), '当前 Kimi 是直接从桌面打开的；请先正常退出并重启 Kimi，重新连接后再同步模型。');
+    setHidden($('workspace-restart'), false);
+    showResync(false);
+    return;
+  }
+  if (auto.state === 'scheduled' || auto.state === 'syncing'
+    || (data?.operation?.action === 'auto-sync' && isInFlight(data.operation))) {
+    setText($('workspace-sync-state'), '正在自动同步模型目录…');
+    setText($('workspace-sync-note'), '保存的更改由后台自动写入 Kimi Work，不需要手动点同步；需要重启时会在这里提示。');
+    setHidden($('workspace-restart'), true);
+    showResync(false);
+    return;
+  }
+  if (auto.state === 'failed') {
+    const reason = auto.reason || integration.reason || integration.nativeImport?.reason || '';
+    if (hasReason('direct_prepare_required', 'native_prepare_required')) {
+      setText($('workspace-sync-state'), '同步未完成，可重新同步');
+      setText($('workspace-sync-note'), '本机解析需要一次系统授权；点「重新同步模型目录」会完成准备并继续同步。');
+      setHidden($('workspace-restart'), true);
+      showResync(true);
+      return;
+    }
+    if (accountChanged) {
+      if (integration.readback?.accountVerified === true) {
+        setText($('workspace-sync-state'), '当前账号待同步');
+        setText($('workspace-sync-note'), '官方 Kimi 已切换到另一个登录账号，当前账号已确认登录；点「重新同步模型目录」把模型同步到当前账号。');
+        setHidden($('workspace-restart'), true);
+        showResync(true);
+        return;
+      }
+      setText($('workspace-sync-state'), '需要登录 Kimi');
+      setText($('workspace-sync-note'), '官方 Kimi 已切换到另一个登录账号，但尚未确认登录；请先在官方窗口完成登录，再点「重新同步模型目录」。');
+      setHidden($('workspace-restart'), true);
+      showResync(false);
+      return;
+    }
+    if (featureDisabled || nativeImportFeatureDisabled(auto.reason)) {
+      setText($('workspace-sync-state'), '需重新准备连接');
+      setText($('workspace-sync-note'), '官方 Kimi 的自定义模型入口尚未就绪；点「重新同步模型目录」会先准备本机解析，再同步模型。');
+      setHidden($('workspace-restart'), true);
+      showResync(true);
+      return;
+    }
+    setText($('workspace-sync-state'), '同步未完成，可重新同步');
+    setText($('workspace-sync-note'), endSentence(reason ? reasonText(reason) : '后台自动同步未能完成')
+      + '点「重新同步模型目录」可立即重试。');
+    setHidden($('workspace-restart'), true);
+    showResync(true);
+    return;
+  }
+  if (nativeAccountSyncPending(data)) {
+    setText($('workspace-sync-state'), '当前账号待同步');
+    setText($('workspace-sync-note'), '官方 Kimi 已切换到另一个登录账号，当前账号已确认登录；点「重新同步模型目录」把模型同步到当前账号。');
+    setHidden($('workspace-restart'), true);
+    showResync(true);
+    return;
+  }
+  if (featureDisabled) {
+    setText($('workspace-sync-state'), '需重新准备连接');
+    setText($('workspace-sync-note'), '官方 Kimi 的自定义模型入口尚未就绪；点「重新同步模型目录」会先准备本机解析，再同步模型。');
+    setHidden($('workspace-restart'), true);
+    showResync(true);
+    return;
+  }
+  if (direct) {
+    const synced = directImportComplete(data);
+    const restart = directRestartRequired(data);
+    const hosts = directStaticHostsReady(data);
+    const cleanup = directRouteCleanupPending(data);
+    setText($('workspace-sync-state'), restart ? '需要重启 Kimi' : cleanup ? '切换收尾未完成' : synced ? '已直连同步到 Kimi' : '等待自动写入直连配置');
+    setText($('workspace-sync-note'), restart
+      ? '直连配置已写入，正常重启 Kimi 后完成应用；在此之前请保留后台服务。'
+      : cleanup
+        ? '新的直连配置已写入并确认，旧的服务商来源还保留着；点「重新同步模型目录」可重试清理。在此之前不要退出后台服务，也不要当作旧路由已清理。'
+        : synced
+          ? (hosts
+            ? '已通过直连模式写入官方 Kimi 且静态 hosts 就绪；退出 KimiWork + 与后台服务后仍可直接使用这些模型。'
+            : '直连模型已写入官方 Kimi；点「重新同步模型目录」补齐静态 hosts 后即可彻底退出后台服务。')
+          : (integrationModeTransition(data) || '已保存为零网关直连模式') + '。' + integrationModeSyncText(data));
+    setHidden($('workspace-restart'), !restart);
+    showResync(!restart && (!synced || !hosts || cleanup));
+    return;
+  }
+  const modeChanged = mode !== effective;
+  if (cleanupPending) {
+    setText($('workspace-sync-state'), '切换收尾未完成');
+    setText($('workspace-sync-note'), '已保存为本机网关模式，旧来源尚未清理。点「重新同步模型目录」可重试清理旧来源并同步。在清理完成前请保留后台服务。');
+    setHidden($('workspace-restart'), true);
+    showResync(true);
+    return;
+  }
+  if (modeChanged) {
+    setText($('workspace-sync-state'), '等待自动同步网关模式');
+    setText($('workspace-sync-note'), integrationModeTransition(data) + '。' + integrationModeSyncText(data));
+    setHidden($('workspace-restart'), true);
+    showResync(false);
+    return;
+  }
+  const imported = Object.keys(integration.aliases || {}).sort();
+  const saved = models.map((model) => model.id).sort();
+  const matches = JSON.stringify(imported) === JSON.stringify(saved);
+  const unmanaged = integration.desktop?.managed === false;
+  const restart = matches && integration.applied && !integration.adopted && !unmanaged;
+  const synced = matches && (integration.adopted || (integration.applied && unmanaged));
+  let syncedNote = '模型已同步完成，现在可以在 Kimi Work 顶部模型选择器中使用。';
+  if (unmanaged) {
+    syncedNote = data.kimiProcess?.running === true
+      ? '模型已同步完成。当前 Kimi 是直接从桌面打开的，请在 Kimi 窗口确认模型，或重启 Kimi 同步配置。'
+      : '模型已同步完成。打开 Kimi 后可在模型选择器中确认。';
+  }
+  setText($('workspace-sync-state'), !models.length ? '尚未添加模型' : synced ? '已同步到 Kimi Work' : restart ? '需要重启 Kimi' : '等待自动同步到 Kimi Work');
+  setText($('workspace-sync-note'), !models.length ? '添加服务商并选择模型，保存后会自动同步。' : synced ? syncedNote
+    : restart ? '模型配置已写入。正常重启 Kimi 后，在选择器中确认。' : '模型已保存；后台会自动同步到官方模型选择器，需要刷新时顶部会提示重启 Kimi。');
+  setHidden($('workspace-restart'), !restart);
+  showResync(false);
 }
 
 /* ---------- 设置页：工作模式切换（统一 InlineConfirm） ---------- */
@@ -1268,11 +1449,13 @@ function renderIntegrationMode(data) {
 
   if (dom.integrationModeState) {
     const showState = pendingSync || (directSaved && directUnsupported) || restartRequired;
+    const transition = integrationModeTransition(data);
+    const syncText = integrationModeSyncText(data);
+    const stateText = transition ? (syncText ? transition + '。' + syncText : transition)
+      : (syncText || '已保存为' + integrationModeLabel(saved));
     setHidden(dom.integrationModeState, !showState);
     dom.integrationModeState.classList.toggle('note--warn', showState);
-    setText(dom.integrationModeState, showState
-      ? (integrationModeSyncText(data) || integrationModeTransition(data) || '已保存为' + integrationModeLabel(saved))
-      : '');
+    setText(dom.integrationModeState, showState ? stateText : '');
   }
   if (dom.nativeSyncLabel) {
     setText(dom.nativeSyncLabel, restartRequired
@@ -1302,7 +1485,7 @@ function renderIntegrationMode(data) {
       : restartRequired
         ? '直连配置已写入，重启一次 Kimi Work 后就会生效。'
         : cleanupPending
-          ? '直连配置已生效，但旧服务商配置尚未清理完成，请点「重新同步模型」完成收尾。'
+          ? '切换收尾未完成：直连配置已生效，但旧服务商配置尚未清理完成，请点「重新同步模型」重试清理。'
           : directImportComplete(data)
             ? '当前 Kimi 版本支持直连，模型已同步完成。'
             : integrationModeSyncText(data));

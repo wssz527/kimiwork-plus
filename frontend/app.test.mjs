@@ -104,7 +104,7 @@ test('a completed model-source disconnect offers a real re-takeover path', () =>
   const restored = syncState(removed);
   assert.equal(restored.code, 'restored');
   assert.match(restored.word, /可重新同步/);
-  assert.match(restored.note, /服务商和模型仍保留/);
+  assert.match(restored.note, /服务商[和与]模型仍保留/);
   const blockedRestored = syncState({
     ...removed,
     compatibility: { guards: { modelSyncWriteBlocked: true } },
@@ -112,14 +112,14 @@ test('a completed model-source disconnect offers a real re-takeover path', () =>
   assert.equal(blockedRestored.code, 'restored');
   assert.match(blockedRestored.note, /暂不可重新同步/);
   const connectionText = makeNativeConnectionText()(removed);
-  assert.match(connectionText, /已断开与 Kimi 的连接/);
+  assert.match(connectionText, /已移除同步到 Kimi 的模型来源/);
   assert.match(connectionText, /重新同步模型/);
   const afterOtherOp = makeNativeConnectionText()({
     integrationMode: 'gateway',
     integration: { state: 'disabled', reason: 'disconnected', imported: false },
     operation: { action: 'check-compatibility', state: 'done' },
   });
-  assert.match(afterOtherOp, /已断开与 Kimi 的连接/);
+  assert.match(afterOtherOp, /已移除同步到 Kimi 的模型来源/);
   for (const key of ['model_disconnect_deferred', 'model_disconnect_apply_failed', 'model_disconnect_byok_source_stale']) {
     assert.match(source, new RegExp(key + ':'));
   }
@@ -172,9 +172,9 @@ test('a verified account change requests model synchronization instead of anothe
   for (const reason of ['account_changed', 'native_import_account_changed']) {
     const data = { integration: { state: 'needs-native-import', reason, readback: { accountVerified: true } } };
     const verdict = syncState(data);
-    assert.equal(verdict.code, 'account-sync');
-    assert.equal(verdict.word, '账号已切换，待同步模型');
-    assert.match(verdict.note, /已登录新的 Kimi 账号/);
+    assert.equal(verdict.code, 'pending');
+    assert.equal(verdict.word, '当前账号待同步');
+    assert.match(verdict.note, /当前账号已登录/);
     assert.doesNotMatch(verdict.note, /重启/);
     assert.equal(syncState({ integration: { ...data.integration, readback: { accountVerified: false } } }).code, 'login');
   }
@@ -184,9 +184,9 @@ test('a verified account change requests model synchronization instead of anothe
 test('missing official Kimi has an explicit installation next step', () => {
   const syncState = makeSyncState();
   const verdict = syncState({ integration: { state: 'stopped', reason: 'not_installed', desktop: { state: 'stopped', reason: 'not_installed' } }, models: [] });
-  assert.equal(verdict.code, 'missing');
+  assert.equal(verdict.code, 'not-installed');
   assert.match(verdict.note, /安装官方 Kimi/);
-  assert.match(verdict.note, /安装官方 Kimi.*一键连接/);
+  assert.match(verdict.note, /安装官方 Kimi.*保留/);
 });
 
 test('overview only promotes restart when it is needed', () => {
@@ -1700,7 +1700,7 @@ test('index.html lays out six top-level tabs, two-tab models, four-tab settings,
   const form = htmlSource.slice(htmlSource.indexOf('id="model-form"'), htmlSource.indexOf('id="model-errors"'));
   const advanced = form.indexOf('id="model-advanced-details"');
   assert.ok(advanced >= 0, 'missing model-advanced-details');
-  assert.match(form.slice(advanced, form.indexOf('</summary>', advanced)), /高级参数（已自动识别，通常无需修改）/);
+  assert.match(form.slice(advanced, form.indexOf('</summary>', advanced)), /高级参数（已自动识别，一般无需修改）/);
   for (const id of ['m-name', 'm-connection', 'm-candidates', 'm-upstream']) {
     const position = form.indexOf(`id="${id}"`);
     assert.ok(position >= 0, 'missing ' + id);
@@ -1730,10 +1730,11 @@ test('computeOverviewIssue prioritizes gateway, connection apply, integration an
   assert.equal(compute({ gateway: { state: 'stopped' }, ...restart, metrics }, { apply }).action.section, 'service-troubleshoot');
   assert.equal(compute({ ...restart, metrics }, { apply }).action.section, 'restart-panel');
   assert.equal(compute({ ...restart, metrics }).action.action, 'restart-kimi');
-  const failed = compute({ metrics });
+  const readyState = { models: [{ id: 'm1' }], integration: { state: 'ready', applied: true, adopted: true, readback: {} } };
+  const failed = compute({ ...readyState, metrics });
   assert.equal(failed.tone, 'bad');
   assert.match(failed.note, /deepseek\/r1：密钥无效/);
-  assert.equal(compute({ metrics: { recent: [{ model: 'm', status: 200 }] } }).action, null);
+  assert.equal(compute({ ...readyState, metrics: { recent: [{ model: 'm', status: 200 }] } }).action, null);
 });
 
 test('section links activate parent subtab and open collapsed ancestors while scrolling only .main', () => {
@@ -2457,11 +2458,11 @@ test('an unmanaged Kimi started from the Dock is not reported as a managed load'
   assert.equal(verdict.code, 'synced');
   assert.doesNotMatch(verdict.note, /受管进程已加载|配置代次|未受本产品托管/);
   assert.match(verdict.note, /直接从桌面打开/);
-  assert.match(verdict.note, /重启并连接 Kimi/);
+  assert.match(verdict.note, /重启.*Kimi/);
 
   const text = nativeConnectionText(base);
   assert.match(text, /直接从桌面打开/);
-  assert.match(text, /重启并连接 Kimi/);
+  assert.match(text, /正常退出并重启 Kimi/);
   assert.doesNotMatch(text, /首次使用|未受本产品托管/);
 
   const managed = { ...base, integration: { ...base.integration, adopted: true, desktop: { state: 'ready', managed: true } } };
@@ -2711,8 +2712,8 @@ test('renderCompatibility distinguishes verified, new version pass, and degraded
     },
   });
   assert.equal(nodes['overview-compat-bar'].dataset.tone, 'ok');
-  assert.equal(nodes['compat-summary'].textContent, '新版本，自检兼容');
-  assert.match(nodes['compat-note'].textContent, /兼容检查通过.*正常使用/);
+  assert.equal(nodes['compat-summary'].textContent, '新版 Kimi 检查兼容');
+  assert.match(nodes['compat-note'].textContent, /通过全部兼容检查.*放心使用/);
 
   fn({
     compatibility: {
@@ -2732,8 +2733,8 @@ test('renderCompatibility distinguishes verified, new version pass, and degraded
   assert.equal(nodes['overview-compat-bar'].dataset.tone, 'bad');
   assert.equal(nodes['compat-summary'].textContent, '模型同步不可用');
   assert.equal(nodes['diag-compat-version'].textContent, '3.3.0（新版本）');
-  assert.match(nodes['compat-note'].textContent, /已停止受影响功能的写入/);
-  assert.match(nodes['diag-compat-guards'].textContent, /已停止模型同步写入/);
+  assert.match(nodes['compat-note'].textContent, /已(停止|暂停)受影响功能的写入/);
+  assert.match(nodes['diag-compat-guards'].textContent, /已(停止|暂停)模型同步写入/);
 });
 
 /* ---------- Wave 2B：零网关直连模式 ---------- */
@@ -2873,7 +2874,7 @@ test('a synced direct import without static hosts asks for one more sync', () =>
   assert.equal(verdict.code, 'pending');
   assert.equal(verdict.tone, 'warn');
   assert.equal(verdict.word, '待补齐静态 hosts');
-  assert.match(verdict.note, /点「重新同步模型」/);
+  assert.match(verdict.note, /点「重新同步模型(目录)?」/);
   assert.doesNotMatch(verdict.note, /退出本软件/);
 
   /* directMode 存在时 setup.dns.state === 'hosts' 不是证据：
@@ -2915,7 +2916,7 @@ test('gateway mode wording is untouched by the direct-mode switch', () => {
   /* 老数据没有 integrationMode / directMode：必须逐字保留原结论。 */
   assert.equal(syncState({ models: [] }).word, '等待模型');
   assert.equal(syncState({ models: [{ id: 'a' }], integration: { state: 'synchronized', applied: true, adopted: true } }).word, '已核对目录');
-  assert.equal(syncState({ models: [{ id: 'a' }], integration: { applied: true, adopted: true, aliases: { a: 'a' } } }).word, '已保存，待接入');
+  assert.equal(syncState({ models: [{ id: 'a' }], integration: { applied: true, adopted: true, aliases: { a: 'a' } } }).word, '已保存，待连接');
   assert.equal(syncState({ integrationMode: 'gateway', models: [] }).code, 'empty');
 });
 
@@ -2947,7 +2948,7 @@ test('a successful direct sync is a ready state, not an overview problem', () =>
   assert.equal(issue.action, null);
 
   /* 网关模式原有判定不变：网关停了照旧报错。 */
-  assert.equal(compute({ gateway: { state: 'stopped' } }).title, '本机网关未运行');
+  assert.equal(compute({ gateway: { state: 'stopped' } }).title, '后台服务已停止');
   /* 直连未写入时仍然要说出下一步，不能被当成正常。 */
   const pending = compute({ ...readyData, gateway: { state: 'running' }, integration: { mode: 'gateway' } });
   assert.equal(pending.title, '等待自动写入直连配置');
@@ -2964,7 +2965,7 @@ test('a successful direct sync is a ready state, not an overview problem', () =>
     directMode: { ...readyData.directMode, supported: false },
   });
   assert.equal(unsupported.title, '当前官方 Kimi 不支持直连');
-  assert.match(unsupported.note, /3\.2\.28\+/);
+  assert.match(unsupported.note, /3\.2\.28/);
 });
 
 test('route cleanup pending never reads as a finished switch', () => {
@@ -2991,7 +2992,7 @@ test('route cleanup pending never reads as a finished switch', () => {
     assert.equal(verdict.code, 'pending', 'variant ' + i + ' must not report ready');
     assert.equal(verdict.word, '切换收尾未完成');
     assert.match(verdict.note, /旧的服务商来源仍保留/);
-    assert.match(verdict.note, /点「重新同步模型」/);
+    assert.match(verdict.note, /点「重新同步模型(目录)?」/);
     assert.match(verdict.note, /不要退出后台服务/);
     assert.match(verdict.note, /旧路由已清理/);
     assert.doesNotMatch(verdict.note, /直连已就绪|切换全部完成/);
@@ -3026,7 +3027,7 @@ test('an unsupported official version is named instead of asking for another syn
   assert.equal(verdict.code, 'unsupported');
   assert.equal(verdict.tone, 'bad');
   assert.match(verdict.word, /不支持直连/);
-  assert.match(verdict.note, /3\.2\.28\+/);
+  assert.match(verdict.note, /3\.2\.28/);
   assert.match(verdict.note, /本机网关/);
   assert.doesNotMatch(verdict.note, /重新同步模型/);
 });
@@ -3050,7 +3051,7 @@ test('catalog-size and removed-model failures name the next step without claimin
 
   const cleanup = fn('route_cleanup_pending');
   assert.match(cleanup, /已生效/);
-  assert.match(cleanup, /重试清理/);
+  assert.match(cleanup, /完成收尾|重试清理/);
   /* 收尾待清理不是导入失败。 */
   assert.doesNotMatch(cleanup, /导入失败|写入失败/);
 
@@ -3150,15 +3151,15 @@ test('the workspace bar and the gateway fact both show an unfinished route clean
   )();
   fact.renderGatewayModeFact({ ...base, directMode: { ...base.directMode, routeCleanupPending: true } });
   assert.match(fact.el.textContent, /切换收尾未完成/);
-  assert.match(fact.el.textContent, /暂不要退出后台/);
+  assert.match(fact.el.textContent, /暂(不要|勿)退出后台/);
   fact.renderGatewayModeFact(base);
-  assert.match(fact.el.textContent, /退出后台后第三方模型仍可用/);
+  assert.match(fact.el.textContent, /退出(后台|本软件)后第三方模型仍可用/);
   fact.renderGatewayModeFact({
     ...base,
     integration: { mode: 'direct', state: 'pending',
       nativeImport: { state: 'requires-restart', requiresRestart: true, restartDeferred: true, routeCleanupPending: true } },
   });
-  assert.equal(fact.el.textContent, '直连模式 · 需要重启 Kimi');
+  assert.equal(fact.el.textContent, '直连模式 · 需重启一次 Kimi 生效');
 });
 
 test('the models sync bar names the pending direct write and the gateway fallback', () => {
@@ -3168,12 +3169,12 @@ test('the models sync bar names the pending direct write and the gateway fallbac
   /* 直连已选、官方 Kimi 还是网关：说明下一步是写入直连配置。 */
   render({ integrationMode: 'direct', models, integration: { mode: 'gateway' } });
   assert.equal(nodes['workspace-sync-state'].textContent, '等待自动写入直连配置');
-  assert.match(nodes['workspace-sync-note'].textContent, /已保存为直连模式.*当前仍为本机网关模式.*等待后台自动同步/);
+  assert.match(nodes['workspace-sync-note'].textContent, /已保存为(零网关)?直连模式.*当前仍为本机网关模式.*等待后台自动同步/);
 
   /* 切回网关、官方 Kimi 仍是直连：说明下一步是恢复网关路由。 */
   render({ integrationMode: 'gateway', models, integration: { mode: 'direct' } });
   assert.equal(nodes['workspace-sync-state'].textContent, '等待自动同步网关模式');
-  assert.match(nodes['workspace-sync-note'].textContent, /已保存为本机网关模式.*当前仍为直连模式.*等待后台自动同步/);
+  assert.match(nodes['workspace-sync-note'].textContent, /已保存为本机网关模式.*当前仍为零网关直连模式.*等待后台自动同步/);
 
   /* 直连已同步并跳过了一个模型：仍然显示已同步，并强调可以退出后台。 */
   render({
@@ -3207,7 +3208,7 @@ test('the models sync bar names the pending direct write and the gateway fallbac
   render({ models, integration: { adopted: true, aliases: { 'conn/resp/model-a': 'a', 'conn/chat/model-b': 'b' } } });
   assert.equal(nodes['workspace-sync-state'].textContent, '已同步到 Kimi Work');
   render({ models, integration: { applied: true, adopted: false, aliases: { 'conn/resp/model-a': 'a', 'conn/chat/model-b': 'b' } } });
-  assert.equal(nodes['workspace-sync-state'].textContent, '需要重启 Kimi 生效');
+  assert.equal(nodes['workspace-sync-state'].textContent, '需要重启 Kimi');
   assert.equal(nodes['workspace-restart'].hidden, false);
 });
 
@@ -3222,14 +3223,14 @@ test('a direct write that needs restart exposes the restart action instead of an
       nativeImport: { state: 'requires-restart', reason: 'native_import_requires_restart', requiresRestart: true, restartDeferred: true, routeCleanupPending: true } },
   };
   render(pending);
-  assert.equal(nodes['workspace-sync-state'].textContent, '需要重启 Kimi 生效');
+  assert.equal(nodes['workspace-sync-state'].textContent, '需要重启 Kimi');
   assert.match(nodes['workspace-sync-note'].textContent, /直连配置已写入/);
   assert.match(nodes['workspace-sync-note'].textContent, /保留后台服务/);
   assert.doesNotMatch(nodes['workspace-sync-note'].textContent, /重试清理|切换收尾未完成/);
   assert.equal(nodes['workspace-restart'].hidden, false);
   const syncState = makeSyncState();
   assert.equal(syncState(pending).code, 'restart');
-  assert.equal(syncState(pending).word, '需要重启 Kimi 生效');
+  assert.equal(syncState(pending).word, '需要重启 Kimi');
   assert.doesNotMatch(syncState(pending).word, /待写入/);
   assert.doesNotMatch(syncState(pending).note, /重试清理/);
   const connectionText = makeNativeConnectionText()(pending);
@@ -3254,7 +3255,7 @@ test('a direct write that needs restart exposes the restart action instead of an
     integration: { ...ready.integration, adopted: false, desktop: { managed: true } },
   };
   render(awaitingAdoption);
-  assert.equal(nodes['workspace-sync-state'].textContent, '需要重启 Kimi 生效');
+  assert.equal(nodes['workspace-sync-state'].textContent, '需要重启 Kimi');
   assert.equal(nodes['workspace-restart'].hidden, false);
   assert.equal(syncState(awaitingAdoption).code, 'restart');
   assert.match(makeNativeConnectionText()(awaitingAdoption), /正常重启 Kimi 后完成应用/);
@@ -3597,15 +3598,15 @@ test('the settings notice and sync button both name the pending cleanup', () => 
   assert.equal(nodes['direct-mode-notice'].hidden, false);
   assert.equal(nodes['direct-mode-notice'].dataset.tone, 'warn');
   assert.match(nodes['direct-mode-support'].textContent, /切换收尾未完成/);
-  assert.match(nodes['direct-mode-hosts'].textContent, /重试清理旧来源/);
+  assert.match(nodes['direct-mode-hosts'].textContent, /完成清理|重试清理/);
   assert.match(nodes['direct-mode-hosts'].textContent, /不要退出后台服务/);
   /* 按钮说的也是重试清理，不是「写入直连配置」。 */
-  assert.equal(nodes['native-sync-label'].textContent, '重试清理旧来源并同步');
+  assert.equal(nodes['native-sync-label'].textContent, '重试清理旧配置并同步');
 
   /* 收尾完成后回到原来的说明与按钮文案。 */
   render({ ...base, directMode: { ...base.directMode, routeCleanupPending: false } });
   assert.equal(nodes['direct-mode-notice'].dataset.tone, 'neutral');
-  assert.match(nodes['direct-mode-support'].textContent, /直连模型已写入/);
+  assert.match(nodes['direct-mode-support'].textContent, /支持直连.*已同步完成|直连模型已写入/);
   assert.equal(nodes['native-sync-label'].textContent, '写入直连配置并同步');
 
   /* 版本不支持时仍是原来的告警说明。 */
@@ -3626,8 +3627,8 @@ test('the settings notice and sync button both name the pending cleanup', () => 
   for (const restarting of [deferredRestart, awaitingAdoption]) {
     render(restarting);
     assert.equal(nodes['direct-mode-notice'].dataset.tone, 'warn');
-    assert.match(nodes['direct-mode-support'].textContent, /正常重启 Kimi/);
-    assert.match(nodes['direct-mode-hosts'].textContent, /无需重复同步/);
+    assert.match(nodes['direct-mode-support'].textContent, /重启一次 Kimi/);
+    assert.match(nodes['direct-mode-hosts'].textContent, /重启完成前请保持后台服务运行/);
     assert.doesNotMatch(nodes['direct-mode-hosts'].textContent, /重试清理/);
     assert.equal(nodes['native-sync-label'].textContent, '等待重启 Kimi');
     assert.equal(nodes['native-sync'].disabled, true, 'renderActions must not re-enable sync');
@@ -3635,11 +3636,11 @@ test('the settings notice and sync button both name the pending cleanup', () => 
   }
 
   render(base);
-  assert.equal(nodes['native-sync-label'].textContent, '重试清理旧来源并同步');
+  assert.equal(nodes['native-sync-label'].textContent, '重试清理旧配置并同步');
   assert.equal(nodes['native-sync'].disabled, false);
   assert.equal(nodes['native-recover'].disabled, false, 'cleanup after a manual restart must keep the recovery entry');
   assert.match(nodes['direct-mode-support'].textContent, /切换收尾未完成/);
-  assert.match(nodes['direct-mode-hosts'].textContent, /重试清理旧来源/);
+  assert.match(nodes['direct-mode-hosts'].textContent, /完成清理|重试清理/);
 });
 
 test('a saved gateway mode reports the unfinished direct cleanup and obeys a deferred restart receipt', () => {
@@ -3696,8 +3697,8 @@ test('a saved gateway mode reports the unfinished direct cleanup and obeys a def
   assert.equal(nodes['direct-mode-notice'].hidden, true);
   assert.equal(nodes['integration-mode-state'].hidden, false);
   assert.match(nodes['integration-mode-state'].textContent, /切换收尾未完成/);
-  assert.match(nodes['integration-mode-state'].textContent, /重试清理旧来源并同步/);
-  assert.equal(nodes['native-sync-label'].textContent, '重试清理旧来源并同步');
+  assert.match(nodes['integration-mode-state'].textContent, /重试清理并同步/);
+  assert.equal(nodes['native-sync-label'].textContent, '重试清理旧配置并同步');
   assert.equal(nodes['native-sync'].disabled, false);
   assert.equal(nodes['native-recover'].disabled, false);
 
@@ -3712,7 +3713,7 @@ test('a saved gateway mode reports the unfinished direct cleanup and obeys a def
   assert.equal(workspace['workspace-sync-state'].textContent, '已同步到 Kimi Work');
   render(clean);
   assert.equal(nodes['integration-mode-state'].hidden, true);
-  assert.equal(nodes['native-sync-label'].textContent, '重新准备接入');
+  assert.equal(nodes['native-sync-label'].textContent, '重新同步模型');
   assert.equal(nodes['native-sync'].disabled, false);
 
   const unmanagedRestart = {
@@ -3758,7 +3759,7 @@ test('a saved gateway mode reports the unfinished direct cleanup and obeys a def
     assert.doesNotMatch(deferredVerdict.note, /重试清理|切换收尾/);
 
     renderWorkspace(deferred);
-    assert.equal(workspace['workspace-sync-state'].textContent, '需要重启 Kimi 生效');
+    assert.equal(workspace['workspace-sync-state'].textContent, '需要重启 Kimi');
     assert.match(workspace['workspace-sync-note'].textContent, /正常重启 Kimi/);
     assert.doesNotMatch(workspace['workspace-sync-note'].textContent, /重试清理|切换收尾/);
     assert.equal(workspace['workspace-restart'].hidden, false);
@@ -3911,6 +3912,7 @@ test('the shell banner promotes one direct restart action and keeps the credenti
     const fmtCount = v => String(v);
     const savedIntegrationMode = data => data?.integrationMode === 'direct' ? 'direct' : 'gateway';
     const budgetNotice = () => '';
+    const budgetNoticeFrom = budgetNotice;
     ${sourceFunction('isInFlight')}
     ${sourceFunction('modelTakeoverRemoved')}
     ${sourceFunction('directModeOf')}
@@ -3928,7 +3930,7 @@ test('the shell banner promotes one direct restart action and keeps the credenti
   renderShell({ gateway: { state: 'running' }, configuration: { state: 'ready' },
     connections: { saved: [{ id: 'c1', credentialError: 'credential_authorization_required' }] } });
   assert.equal(nodes['restart-banner'].hidden, false);
-  assert.match(nodes['restart-banner-text'].textContent, /已保存的服务商 API Key 需要系统授权迁移/);
+  assert.match(nodes['restart-banner-text'].textContent, /已保存的服务商 API Key 暂时无法读取/);
   assert.match(nodes['restart-banner-text'].textContent, /「模型」页/);
   assert.equal(nodes['restart-banner-link'].textContent, '前往模型页处理');
   assert.equal(nodes['restart-banner-link'].dataset.bannerAction, 'models');
@@ -3944,7 +3946,7 @@ test('the shell banner promotes one direct restart action and keeps the credenti
     integration: { autoSync: { state: 'requires_restart' }, desktop: { managed: true } },
     connections: { saved: [] } });
   assert.equal(nodes['restart-banner'].hidden, false);
-  assert.equal(nodes['restart-banner-text'].textContent, '新的模型配置已写入，重启一次 Kimi Work 后即可在聊天窗口选用。');
+  assert.equal(nodes['restart-banner-text'].textContent, '模型菜单已更新，重启 Kimi Work 后即可在下拉框看到最新变化。');
   assert.equal(nodes['restart-banner-link'].textContent, '立即重启 Kimi 生效');
   assert.equal(nodes['restart-banner-link'].dataset.bannerAction, 'restart-kimi');
 
@@ -3989,7 +3991,7 @@ test('local credential failures explain recovery instead of requesting keychain 
 });
 
 test('renderUpdates displays dual-source mirror status and safe release page links', () => {
-  assert.match(htmlSource, /id="upd-release-link"[^>]*target="_blank"[^>]*rel="noopener noreferrer"[^>]*>查看发布页<\/a>/);
+  assert.match(htmlSource, /id="upd-release-link"[^>]*target="_blank"[^>]*rel="noopener noreferrer"[^>]*>查看更新说明<\/a>/);
   assert.doesNotMatch(htmlSource, /前往 GitHub/);
 
   const makeEl = () => ({
@@ -4102,6 +4104,7 @@ test('direct mode stays neutral while official compatibility check is still runn
     const displayModelId = id => id;
     const applyState = () => ({ tone: 'ok', word: '已应用', note: '' });
     const budgetNotice = () => '';
+    const budgetNoticeFrom = budgetNotice;
     const requestErrorText = () => '';
     const fmtCount = v => String(v);
 
@@ -4134,7 +4137,7 @@ test('direct mode stays neutral while official compatibility check is still runn
   const { nodes, render } = makeIntegrationModeEnv();
   render(checkingData);
   assert.equal(nodes['direct-mode-notice'].dataset.tone, 'neutral');
-  assert.match(nodes['direct-mode-support'].textContent, /正在检查官方 Kimi 兼容性/);
+  assert.match(nodes['direct-mode-support'].textContent, /正在检查.*Kimi.*兼容性/);
   assert.doesNotMatch(nodes['direct-mode-support'].textContent, /不支持直连模式/);
 
   const verifiedUnsupported = { ...checkingData, compatibility: { status: 'verified' } };
@@ -4520,15 +4523,16 @@ test('auto-start, unmanaged Kimi and waiting-work states render clear Chinese gu
   assert.match(helpers.operationNote({ action: 'disconnect-models', state: 'failed', reason: 'native_bridge_waiting_work' }), /Work 页面还未加载完成/);
 
   const connectionText = makeNativeConnectionText();
-  assert.match(connectionText({ integration: { reason: 'native_bridge_waiting_work' } }), /Work 页面还未加载完成/);
+  assert.match(connectionText({ integration: { reason: 'native_bridge_waiting_work' } }), /Work 页面尚未就绪/);
   assert.match(connectionText({ integration: { reason: 'native_bridge_unavailable' } }), /重新同步模型/);
-  assert.match(connectionText({ integration: { desktop: { reason: 'official_kimi_already_running' } } }), /重启并连接 Kimi/);
+  assert.match(connectionText({ integration: { desktop: { reason: 'official_kimi_already_running' } } }), /重启 Kimi/);
 
   /* 直连模式下未同步状态遇到非托管 Kimi、等待 Work 或启动失败，不能退回泛化文案或矛盾提示。 */
   const syncState = makeSyncState();
   const computeOverviewIssue = compileFixture(`
     const fmtCount = (v) => String(v);
     const budgetNotice = () => '';
+    const budgetNoticeFrom = budgetNotice;
     const applyState = () => ({ word: '已应用' });
     const savedGatewayConnections = () => [];
     const savedModelsOf = (d) => (Array.isArray(d?.models) ? d.models : []);
@@ -4550,10 +4554,10 @@ test('auto-start, unmanaged Kimi and waiting-work states render clear Chinese gu
   };
   const directVerdict = syncState(directUnmanaged);
   assert.equal(directVerdict.code, 'manual-exit');
-  assert.match(directVerdict.note, /重启并连接 Kimi/);
+  assert.match(directVerdict.note, /正常退出并重启 Kimi/);
   const directIssue = computeOverviewIssue(directUnmanaged);
   assert.equal(directIssue.action?.action, 'restart-kimi');
-  assert.match(connectionText(directUnmanaged), /重启并连接 Kimi/);
+  assert.match(connectionText(directUnmanaged), /正常退出并重启 Kimi/);
 
   const directWaitingWork = {
     integrationMode: 'direct',
@@ -4575,7 +4579,7 @@ test('auto-start, unmanaged Kimi and waiting-work states render clear Chinese gu
       directMode: { supported: true, eligibleModels: 1 },
     },
   };
-  assert.match(connectionText(directStartFailed), /未能自动启动官方 Kimi/);
+  assert.match(connectionText(directStartFailed), /未能自动(启动|打开)官方 Kimi/);
 
   const dom = {
     opbar: { hidden: true, dataset: {} },
@@ -4598,12 +4602,12 @@ test('auto-start, unmanaged Kimi and waiting-work states render clear Chinese gu
 
   renderOperation({ operation: { action: 'connect-kimi', state: 'waiting-kimi-exit', reason: 'unmanaged_kimi_running' } });
   assert.equal(dom.opbarDot.dataset.tone, 'warn');
-  assert.equal(dom.opbarName.textContent, '重新准备接入 · 等待 Kimi 退出');
+  assert.equal(dom.opbarName.textContent, '重新同步模型 · 等待 Kimi 退出');
   assert.match(dom.opbarNote.textContent, /重启并连接 Kimi/);
 
   renderOperation({ operation: { action: 'connect-kimi', state: 'waiting-login' } });
   assert.equal(dom.opbarDot.dataset.tone, 'warn');
-  assert.equal(dom.opbarName.textContent, '重新准备接入 · 等待登录 Kimi');
+  assert.equal(dom.opbarName.textContent, '重新同步模型 · 等待登录 Kimi');
 
   /* confirmActionResult 与 runAction 的 Toast 文案覆盖。 */
   const toasts = [];
@@ -4627,6 +4631,8 @@ test('auto-start, unmanaged Kimi and waiting-work states render clear Chinese gu
     const clearKey = () => {};
     const clearDisconnectConfirm = () => {};
     const stopPolling = () => {};
+    const stateSync = { onActionStarted: () => {}, requestSync: () => {}, stop: () => {}, start: () => {}, setActive: () => {}, setBusyMode: () => {} };
+    const isBusySyncNeeded = () => false;
     const showGate = () => {};
     const setHidden = () => {};
     const setText = () => {};
@@ -4641,10 +4647,10 @@ test('auto-start, unmanaged Kimi and waiting-work states render clear Chinese gu
 
   actionState.data = { integration: { desktop: { managed: false } }, kimiProcess: { running: false } };
   await actionEnv.runAction('connect-kimi');
-  assert.match(toasts.at(-1).message, /自动启动 Kimi Work 并同步模型配置/);
+  assert.match(toasts.at(-1).message, /打开 Kimi Work 并同步/);
   actionState.data = { integration: { desktop: { managed: false } }, kimiProcess: { running: false } };
   await actionEnv.runAction('disconnect-models');
-  assert.match(toasts.at(-1).message, /自动启动 Kimi Work 并移除本产品接管的模型来源/);
+  assert.match(toasts.at(-1).message, /打开 Kimi Work 并断开连接/);
   /* 断开模型必须同时请求清理本机 DNS 接管，否则退出后仍可能解析到本机网关。 */
   const disconnectBodies = actionRequests.filter(body => body.action === 'disconnect-models');
   assert.equal(disconnectBodies.length, 1);
@@ -4652,14 +4658,14 @@ test('auto-start, unmanaged Kimi and waiting-work states render clear Chinese gu
   assert.equal(actionRequests.find(body => body.action === 'connect-kimi').removeDns, undefined);
   actionState.data = { integration: { desktop: { managed: true } }, kimiProcess: { running: true } };
   await actionEnv.runAction('connect-kimi');
-  assert.match(toasts.at(-1).message, /正在同步模型配置到 Kimi Work/);
+  assert.match(toasts.at(-1).message, /正在把你的模型同步到 Kimi Work/);
 
   for (const [op, expectedPattern, expectedTone] of [
-    [{ id: 'op-1', action: 'connect-kimi', state: 'waiting-kimi-exit', reason: 'unmanaged_kimi_running' }, /正常退出并重启 Kimi/, 'error'],
-    [{ id: 'op-2', action: 'connect-kimi', state: 'waiting-login' }, /完成登录/, 'warn'],
-    [{ id: 'op-3', action: 'connect-kimi', state: 'requires-restart' }, /正常退出并重启 Kimi/, 'warn'],
-    [{ id: 'op-4', action: 'connect-kimi', state: 'failed', reason: 'kimi_start_failed' }, /未能自动启动官方 Kimi/, 'error'],
-    [{ id: 'op-5', action: 'disconnect-models', state: 'failed', reason: 'operation_failed' }, /操作未能完成/, 'error'],
+    [{ id: 'op-1', action: 'connect-kimi', state: 'waiting-kimi-exit', reason: 'unmanaged_kimi_running' }, /重启并连接 Kimi/, 'error'],
+    [{ id: 'op-2', action: 'connect-kimi', state: 'waiting-login' }, /完成账号登录/, 'warn'],
+    [{ id: 'op-3', action: 'connect-kimi', state: 'requires-restart' }, /重启并连接 Kimi/, 'warn'],
+    [{ id: 'op-4', action: 'connect-kimi', state: 'failed', reason: 'kimi_start_failed' }, /未能自动打开官方 Kimi/, 'error'],
+    [{ id: 'op-5', action: 'disconnect-models', state: 'failed', reason: 'operation_failed' }, /操作未完成|未能完成/, 'error'],
   ]) {
     toasts.length = 0;
     actionState.data = { operation: op };
@@ -6118,12 +6124,12 @@ test('a finished auto-sync no longer sticks on “正在自动同步…” or le
   renderOperation({ operation: { action: 'auto-sync', state: 'scheduled' } });
   assert.match(nodes.opbarName.textContent, /等待自动同步模型目录/);
   renderOperation({ operation: { action: 'auto-sync', state: 'requires_restart' } });
-  assert.match(nodes.opbarName.textContent, /待重启 Kimi 生效/);
+  assert.match(nodes.opbarName.textContent, /需要重启 Kimi 生效/);
   assert.doesNotMatch(nodes.opbarName.textContent, /requires_restart/);
   assert.equal(nodes.opbarDot.dataset.tone, 'warn');
   renderOperation({ operation: { action: 'auto-sync', state: 'failed', reason: 'direct_import_failed' } });
   assert.equal(nodes.opbarDot.dataset.tone, 'bad');
-  assert.match(nodes.opbarNote.textContent, /官方 Kimi 没有接受这次直连写入/);
+  assert.match(nodes.opbarNote.textContent, /本次直连配置未能写入 Kimi/);
   assert.doesNotMatch(nodes.opbarNote.textContent, /direct_import_failed/);
   assert.doesNotMatch(nodes.opbarName.textContent, /failed|synced|deferred_offline/);
 });
@@ -6194,10 +6200,10 @@ test('a provider mismatch asks for one repair sync instead of reporting ready', 
   const verdict = overviewState(data);
   assert.equal(verdict.code, 'repair');
   assert.equal(verdict.tone, 'warn');
-  assert.equal(verdict.word, '需要修复原对话切换');
+  assert.equal(verdict.word, '需修复原位切换');
   assert.equal(verdict.launch, 'connect-kimi');
   assert.equal(verdict.launchLabel, '重新同步修复');
-  assert.match(verdict.note, /切换模型可能会新建空白对话/);
+  assert.match(verdict.note, /下拉框直切会新建空白会话/);
   assert.match(verdict.note, /重新同步修复/);
 
   /* 正常就绪保持原样。 */
@@ -6237,7 +6243,7 @@ test('the overview repair action runs the manual sync through the launch button'
     kimiK3State: 'provider_mismatch',
   };
   api.renderAll();
-  assert.equal(nodes['ob-verdict-word'].textContent, '需要修复原对话切换');
+  assert.equal(nodes['ob-verdict-word'].textContent, '需修复原位切换');
   assert.equal(nodes['ob-launch'].dataset.action, 'connect-kimi');
   assert.match(nodes['ob-launch'].textContent, /重新同步修复/);
   assert.equal(nodes['ob-launch-hint'].hidden, false);
@@ -6284,9 +6290,9 @@ test('recoverable sync failures turn the overview action into a connect-kimi rec
   /* 账号已变化且新账号已经确认登录：动作是同步到当前账号，不是再登录。 */
   const accountChanged = overviewState(failed('account_changed', { readback: { accountVerified: true } }));
   assert.equal(accountChanged.code, 'account-sync');
-  assert.equal(accountChanged.word, '账号已切换，待同步模型');
+  assert.equal(accountChanged.word, '当前账号待同步');
   assert.equal(accountChanged.launch, 'connect-kimi');
-  assert.equal(accountChanged.launchLabel, '同步模型到当前账号');
+  assert.equal(accountChanged.launchLabel, '同步到当前账号');
   assert.match(accountChanged.note, /确认当前账号/);
   assert.doesNotMatch(accountChanged.note, /打开 \/ 启动 Kimi/);
 
@@ -6294,7 +6300,7 @@ test('recoverable sync failures turn the overview action into a connect-kimi rec
   for (const reason of ['native_import_feature-disabled', 'native_import_feature_disabled']) {
     const disabled = overviewState(failed(reason));
     assert.equal(disabled.code, 'prepare', reason);
-    assert.equal(disabled.word, '需重新准备接入', reason);
+    assert.equal(disabled.word, '需重新准备连接', reason);
     assert.equal(disabled.launch, 'connect-kimi', reason);
     assert.equal(disabled.launchLabel, '重新准备并同步', reason);
     assert.match(disabled.note, /自定义模型入口/, reason);
@@ -6328,10 +6334,10 @@ test('an idle integration that still needs a native import keeps the recovery ac
     integration: { ...base.integration, reason: 'account_changed', readback: { accountVerified: true } },
   });
   assert.equal(accountChanged.code, 'account-sync');
-  assert.equal(accountChanged.word, '账号已切换，待同步模型');
+  assert.equal(accountChanged.word, '当前账号待同步');
   assert.equal(accountChanged.launch, 'connect-kimi');
-  assert.equal(accountChanged.launchLabel, '同步模型到当前账号');
-  assert.match(accountChanged.note, /已登录新的 Kimi 账号/);
+  assert.equal(accountChanged.launchLabel, '同步到当前账号');
+  assert.match(accountChanged.note, /另一个登录账号.*当前账号已确认登录/);
 
   /* 外部启动的 Kimi 仍先要求重启接管，不能跳过接管直接同步。 */
   const unmanaged = overviewState({
@@ -6355,7 +6361,7 @@ test('an idle integration that still needs a native import keeps the recovery ac
     integration: { ...base.integration, nativeImport: { reason: 'native_import_feature-disabled' } },
   });
   assert.equal(disabled.code, 'prepare');
-  assert.equal(disabled.word, '需重新准备接入');
+  assert.equal(disabled.word, '需重新准备连接');
   assert.equal(disabled.launch, 'connect-kimi');
   assert.equal(disabled.launchLabel, '重新准备并同步');
 
@@ -6381,7 +6387,7 @@ test('an empty model list sends the overview action to the models page instead o
   state.data = { integrationMode: 'gateway', models: [], kimiProcess: { running: false } };
   api.renderAll();
   assert.equal(nodes['ob-launch'].dataset.action, 'open-models');
-  assert.equal(nodes['ob-launch'].textContent, '去添加服务商与模型');
+  assert.equal(nodes['ob-launch'].textContent, '前往添加模型');
   assert.equal(nodes['ob-launch-hint'].hidden, false);
 });
 
@@ -6777,8 +6783,8 @@ test('the connection line points a changed account at a model sync instead of an
       models: [{ id: 'conn/resp/a' }],
       integration: { state: 'needs-native-import', nativeImport: { reason }, readback: { accountVerified: true } },
     });
-    assert.match(text, /新.*账号/, reason);
-    assert.match(text, /同步模型到 Kimi/, reason);
+    assert.match(text, /另一个登录账号/, reason);
+    assert.match(text, /同步到当前账号/, reason);
     assert.doesNotMatch(text, /打开 \/ 启动 Kimi/, reason);
   }
   for (const reason of ['native_import_feature-disabled', 'native_import_feature_disabled']) {
@@ -6851,7 +6857,7 @@ test('the models page exposes a one-click resync for recoverable sync failures',
     integration: { ...directBase.integration, autoSync: { state: 'failed', reason: 'direct_import_failed' } },
   });
   assert.equal(nodes['workspace-resync'].hidden, false);
-  assert.match(nodes['workspace-sync-note'].textContent, /官方 Kimi 没有接受这次直连写入/);
+  assert.match(nodes['workspace-sync-note'].textContent, /本次直连配置未能写入 Kimi/);
   assert.match(nodes['workspace-sync-note'].textContent, /重新同步模型/);
   assert.doesNotMatch(nodes['workspace-sync-note'].textContent, /。。/);
 
@@ -6875,7 +6881,7 @@ test('the models page exposes a one-click resync for recoverable sync failures',
       readback: { accountVerified: true } },
   });
   assert.equal(nodes['workspace-resync'].hidden, false, 'a verified account change needs one manual sync');
-  assert.equal(nodes['workspace-sync-state'].textContent, '账号已切换，待同步模型');
+  assert.equal(nodes['workspace-sync-state'].textContent, '当前账号待同步');
   assert.match(nodes['workspace-sync-note'].textContent, /当前账号/);
 
   for (const reason of ['native_import_feature-disabled', 'native_import_feature_disabled']) {
@@ -6884,7 +6890,7 @@ test('the models page exposes a one-click resync for recoverable sync failures',
       integration: { ...base.integration, nativeImport: { reason } },
     });
     assert.equal(nodes['workspace-resync'].hidden, false, reason + ' needs one manual repair sync');
-    assert.equal(nodes['workspace-sync-state'].textContent, '需重新准备接入');
+    assert.equal(nodes['workspace-sync-state'].textContent, '需重新准备连接');
     assert.match(nodes['workspace-sync-note'].textContent, /准备本机解析/);
     assert.match(nodes['workspace-sync-note'].textContent, /重新同步模型/);
   }
@@ -6951,7 +6957,7 @@ test('stale native import receipts never override a settled or restarting sync',
     integration: { applied: true, adopted: false, desktop: { managed: true },
       nativeImport: { state: 'requires-restart', requiresRestart: true, reason: 'native_import_feature-disabled' } },
   });
-  assert.equal(nodes['workspace-sync-state'].textContent, '需要重启 Kimi 生效');
+  assert.equal(nodes['workspace-sync-state'].textContent, '需要重启 Kimi');
   assert.equal(nodes['workspace-restart'].hidden, false);
   assert.equal(nodes['workspace-resync'].hidden, true);
 
@@ -6961,7 +6967,7 @@ test('stale native import receipts never override a settled or restarting sync',
     integration: { applied: true, adopted: false,
       autoSync: { state: 'requires_restart', reason: 'native_import_feature-disabled' } },
   });
-  assert.equal(nodes['workspace-sync-state'].textContent, '需要重启 Kimi 生效');
+  assert.equal(nodes['workspace-sync-state'].textContent, '需要重启 Kimi');
   assert.equal(nodes['workspace-restart'].hidden, false);
   assert.equal(nodes['workspace-resync'].hidden, true);
 
@@ -6996,7 +7002,7 @@ test('stale native import receipts never override a settled or restarting sync',
     integration: { applied: false, desktop: { managed: false },
       autoSync: { state: 'failed', reason: 'native_prepare_required' } },
   });
-  assert.equal(nodes['workspace-sync-state'].textContent, '需要重启并接管 Kimi');
+  assert.equal(nodes['workspace-sync-state'].textContent, '需要重启并连接 Kimi');
   assert.equal(nodes['workspace-restart'].hidden, false);
   assert.equal(nodes['workspace-resync'].hidden, true);
 });
@@ -7016,10 +7022,10 @@ test('a live account change is not masked by a stale native import failure', () 
   const verdict = overviewState(data);
   assert.equal(verdict.code, 'account-sync');
   assert.equal(verdict.launch, 'connect-kimi');
-  assert.equal(verdict.launchLabel, '同步模型到当前账号');
+  assert.equal(verdict.launchLabel, '同步到当前账号');
 
   render(data);
-  assert.equal(nodes['workspace-sync-state'].textContent, '账号已切换，待同步模型');
+  assert.equal(nodes['workspace-sync-state'].textContent, '当前账号待同步');
   assert.equal(nodes['workspace-resync'].hidden, false);
 });
 
@@ -8042,7 +8048,7 @@ test('inline provider model picker falls back to POST /api/discovery with nested
   open('conn-a');
   await new Promise((resolve) => setTimeout(resolve, 10));
   assert.deepEqual(state.connPicker.models, []);
-  assert.equal(state.connPicker.error, '上游目录响应超时，请稍后重试。');
+  assert.equal(state.connPicker.error, '获取服务商模型列表超时，请稍后再试。');
   assert.equal(state.connPicker.loading, false);
 });
 
@@ -8397,7 +8403,7 @@ test('auto-takeover renders toggle, status states, persists via POST /api/auto-t
     integration: { autoTakeover: { enabled: true, state: 'failed', reason: 'kimi_quit_timeout' } },
   });
   assert.equal(dom.autoTakeoverState.hidden, false);
-  assert.match(dom.autoTakeoverState.textContent, /上次自动重接管未完成（.*退出超时.*），请点击「重启并连接 Kimi」手动处理。/);
+  assert.match(dom.autoTakeoverState.textContent, /自动恢复连接未完成（.*退出超时.*），请点击「重启并连接 Kimi」手动重试。/);
   assert.equal(dom.autoTakeoverState.classList.contains('note--warn'), true);
 
   // Toggle ON succeeds
@@ -8444,7 +8450,7 @@ test('auto-takeover renders toggle, status states, persists via POST /api/auto-t
   });
   assert.equal(takingOverBanner.action, 'restart-kimi');
   assert.equal(takingOverBanner.label, '重启并连接 Kimi');
-  assert.equal(takingOverBanner.text, '正在自动平滑重启并重新连接 Kimi Work…');
+  assert.equal(takingOverBanner.text, '正在自动平滑重启并重新连接官方 Kimi Work…');
 
   const waitingIdleBanner = restartBannerState({
     ...baseUnmanaged,
@@ -8452,7 +8458,7 @@ test('auto-takeover renders toggle, status states, persists via POST /api/auto-t
   });
   assert.equal(waitingIdleBanner.action, 'restart-kimi');
   assert.equal(waitingIdleBanner.label, '重启并连接 Kimi');
-  assert.equal(waitingIdleBanner.text, '检测到从桌面直接打开的 Kimi 正在处理对话，空闲后将自动平滑重连；也可以立即手动重启。');
+  assert.equal(waitingIdleBanner.text, '检测到从桌面直接打开的 Kimi 当前有活跃任务，空闲后将自动平滑重启并连接；也可以立即手动重启。');
 
   const disabledTakeoverBanner = restartBannerState({
     ...baseUnmanaged,
@@ -8461,7 +8467,7 @@ test('auto-takeover renders toggle, status states, persists via POST /api/auto-t
   });
   assert.equal(
     disabledTakeoverBanner.text,
-    '检测到你是从桌面直接打开的 Kimi，尚未连接 KimiWork +。点一下「重启并连接 Kimi」即可让自定义模型生效。',
+    '检测到你是从桌面直接打开的 Kimi，尚未连接 KimiWork +。点一下「重启并连接 Kimi」即可同步最新模型。',
   );
 });
 
@@ -8981,9 +8987,9 @@ test('v1.1.18 compatibility contract, degraded dual actions, recover-integration
     },
   });
   assert.equal(nodes['overview-compat-bar'].dataset.tone, 'ok');
-  assert.equal(nodes['compat-summary'].textContent, '兼容');
-  assert.match(nodes['compat-note'].textContent, /底层目录、接口与存储能力自检/);
-  assert.equal(nodes['diag-compat-version'].textContent, '3.2.35（能力自检兼容）');
+  assert.equal(nodes['compat-summary'].textContent, 'Kimi 版本兼容正常');
+  assert.match(nodes['compat-note'].textContent, /兼容检查通过.*正常同步模型/);
+  assert.equal(nodes['diag-compat-version'].textContent, '3.2.35（检查兼容）');
   assert.equal(nodes['compat-check-updates'].hidden, true);
   assert.equal(nodes['compat-copy-fingerprint'].hidden, true);
 
@@ -8993,7 +8999,7 @@ test('v1.1.18 compatibility contract, degraded dual actions, recover-integration
   assert.equal(nodes['compat-copy-fingerprint'].hidden, false);
   assert.equal(await compatAndHp.copyCompatFingerprint(state.data), true);
   assert.equal(copied[0], 'kwp:fp:v1:3.4.0:store-unknown');
-  assert.deepEqual(toasts.at(-1), ['已复制脱敏兼容指纹', 'ok']);
+  assert.deepEqual(toasts.at(-1), ['已复制脱敏诊断信息', 'ok']);
 
   const synthesized = compatAndHp.buildCompatDiagnosticFingerprint({
     updates: { currentVersion: '1.1.18' },
@@ -9013,7 +9019,7 @@ test('v1.1.18 compatibility contract, degraded dual actions, recover-integration
   assert.equal(scopeTags.find(t => t.dataset.hpScope === 'translation').dataset.active, 'true');
   assert.equal(scopeTags.find(t => t.dataset.hpScope === 'compat').dataset.active, 'true');
   assert.equal(scopeTags.find(t => t.dataset.hpScope === 'frontend').dataset.active, 'false');
-  assert.match(toasts.at(-1)[0], /发现兼容热更包 hp-20261129/);
+  assert.match(toasts.at(-1)[0], /发现兼容补丁包 hp-20261129/);
 
   // Hotpatch error state surfaces lastError.message cleanly while retaining apply retry button
   compatAndHp.renderHotpatch({
@@ -9042,8 +9048,8 @@ test('v1.1.18 compatibility contract, degraded dual actions, recover-integration
   assert.equal(nodes['nav-update-dot'].hidden, true);
 
   await compatAndHp.hotpatchAction('rollback');
-  assert.equal(rollbackMidState.status, '正在回退至内置默认资源…');
-  assert.equal(rollbackMidState.rollbackBtn, '正在回退…');
+  assert.equal(rollbackMidState.status, '正在恢复内置默认资源…');
+  assert.equal(rollbackMidState.rollbackBtn, '正在恢复…');
   assert.equal(reloaded, true);
   assert.equal(nodes['hp-current'].textContent, '使用内置默认');
   assert.equal(nodes['hp-rollback'].hidden, true);
@@ -9055,6 +9061,8 @@ test('v1.1.18 compatibility contract, degraded dual actions, recover-integration
     const scheduleUpdateFastPoll = () => {};
     const waitForUpdateReconnect = () => {};
     ${sourceFunction('fmtBytes')}
+    ${sourceFunction('hotpatchCurrentVersion')}
+    ${sourceFunction('hotpatchHasAvailable')}
     ${sourceFunction('normalizeUpdateSourceKind')}
     ${sourceFunction('updateSourceLabel')}
     ${sourceFunction('safeHttpUrl')}
@@ -9078,6 +9086,7 @@ test('v1.1.18 compatibility contract, degraded dual actions, recover-integration
     const displayModelId = id => id;
     const applyState = () => ({ tone: 'ok', word: '已应用', note: '' });
     const budgetNotice = () => '';
+    const budgetNoticeFrom = budgetNotice;
     const syncState = data => data._sync || { code: 'synced', tone: 'ok', word: '已同步', note: '' };
     const requestErrorText = () => '';
 

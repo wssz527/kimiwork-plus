@@ -1,9 +1,14 @@
 /* 单一权威集成状态视图模型（IntegrationViewModel）：
    收敛原分散在 app-overview.js 的 5 套接入/同步/直连/横幅/总览判断逻辑，
+   严格对齐后端真实 JSON 契约（data.directMode / data.setup.dns / integration.nativeImport 等），
    保证总览页、模型页同步条、设置页模式区与顶部提醒横幅永远口径一致、零研发黑话。 */
 
 import { directReasonText, displayModelId, reasonText } from './app-core.js';
 import { fmtCount } from './ui-primitives.js';
+
+function isInFlight(op) {
+  return Boolean(op && op.state === 'running');
+}
 
 function autoSyncOf(data) {
   const value = data?.integration?.autoSync;
@@ -39,11 +44,9 @@ function endSentence(text) {
 }
 
 function modelTakeoverRemoved(data) {
-  const info = data?.integration || {};
-  const op = data?.operation || {};
-  const disconnected = (op.action === 'disconnect-models' && op.state === 'removed')
-    || info.reason === 'disconnected';
-  return disconnected && info.state === 'disabled' && info.imported !== true;
+  if (data?.operation?.action === 'disconnect-models'
+    && data.operation.state === 'removed' && data?.integration?.imported !== true) return true;
+  return data?.integration?.autoSync?.reason === 'disconnected' && data?.integration?.imported !== true;
 }
 
 function savedIntegrationMode(data) {
@@ -55,322 +58,359 @@ function effectiveIntegrationMode(data) {
 }
 
 function integrationModeLabel(mode) {
-  return mode === 'direct' ? '直连模式' : '本机网关模式';
+  return mode === 'direct' ? '零网关直连模式' : '本机网关模式';
 }
 
 function directModeOf(data) {
-  const direct = data?.integration?.direct;
+  const direct = data?.directMode;
   return direct && typeof direct === 'object' ? direct : null;
 }
 
 function directHasNoEligibleModels(data) {
   const direct = directModeOf(data);
-  if (!direct || direct.supported === false) return false;
-  const models = Array.isArray(data?.models) ? data.models : [];
-  if (!models.length) return false;
-  return Number(direct.eligibleCount ?? 0) === 0;
+  if (!direct) return false;
+  if (Array.isArray(direct.eligibleModelIds)) {
+    return direct.eligibleModelIds.every((id) => typeof id !== 'string' || !id);
+  }
+  return direct.eligibleModels !== undefined && Number(direct.eligibleModels) === 0;
 }
 
 function directRouteCleanupPending(data) {
-  return Boolean(data?.integration?.directRouteCleanupPending === true
-    || data?.integration?.nativeImport?.reason === 'native_import_direct_cleanup_failed');
+  if (directModeOf(data)?.routeCleanupPending === true) return true;
+  const receipt = data?.integration?.nativeImport;
+  return receipt?.routeCleanupPending === true || receipt?.reason === 'route_cleanup_pending';
 }
 
 function nativeRestartReceipt(data) {
   const info = data?.integration || {};
-  return Boolean(info.restartRequired === true
-    || info.nativeImport?.restartRequired === true
-    || info.nativeImport?.state === 'requires-restart'
-    || info.autoSync?.state === 'requires_restart');
+  if (savedIntegrationMode(data) !== 'direct' && info.applied === true && info.desktop?.managed === false) return false;
+  const receipt = info.nativeImport || {};
+  return receipt.requiresRestart === true || receipt.restartDeferred === true || receipt.state === 'requires-restart';
 }
 
 function directImportComplete(data) {
   const info = data?.integration || {};
-  if (savedIntegrationMode(data) !== 'direct') return false;
+  if (info.mode !== 'direct') return false;
+  if (info.state !== 'ready' || info.applied !== true) return false;
+  const aliases = info.aliases && typeof info.aliases === 'object' ? info.aliases : {};
+  const hasAlias = (id) => Object.prototype.hasOwnProperty.call(aliases, id);
   const direct = directModeOf(data);
-  if (direct?.supported === false || directHasNoEligibleModels(data)) return false;
-  if (info.mode !== 'direct' || info.applied !== true || info.imported !== true) return false;
-  if (info.state !== 'ready' && info.state !== 'synced') return false;
-  if (Array.isArray(info.missingModels) && info.missingModels.length) return false;
-  if (Array.isArray(info.missingProviders) && info.missingProviders.length) return false;
-  if (info.autoSync?.pending === true || info.autoSync?.state === 'syncing' || info.autoSync?.state === 'scheduled') {
-    return false;
+  if (Array.isArray(direct?.eligibleModelIds)) {
+    const ids = direct.eligibleModelIds.filter((id) => typeof id === 'string' && id);
+    return ids.length > 0 && ids.every(hasAlias);
   }
-  return true;
+  const readbackAliases = info.readback?.modelAliases;
+  if (readbackAliases && typeof readbackAliases === 'object') {
+    const recorded = Object.keys(readbackAliases)
+      .filter((id) => typeof readbackAliases[id] === 'string' && readbackAliases[id]);
+    return recorded.length > 0 && recorded.every(hasAlias);
+  }
+  return info.adopted === true;
 }
 
 function directRestartRequired(data) {
-  if (savedIntegrationMode(data) !== 'direct') return false;
-  const direct = directModeOf(data);
-  if (direct?.supported === false || directHasNoEligibleModels(data)) return false;
-  if (nativeRestartReceipt(data)) return true;
-  if (directImportComplete(data) && !directStaticHostsReady(data)) return true;
-  return false;
+  const info = data?.integration || {};
+  if (directImportComplete(data)) return info.desktop?.managed === true && info.adopted !== true;
+  return nativeRestartReceipt(data);
 }
 
 function directStaticHostsReady(data) {
-  const hosts = directModeOf(data)?.hosts;
-  if (!hosts || typeof hosts !== 'object') return false;
-  return hosts.state === 'configured' || hosts.state === 'not-needed';
+  const direct = directModeOf(data);
+  if (direct) return direct.staticHostsReady === true;
+  return data?.setup?.dns?.state === 'hosts';
 }
 
 function integrationModeTransition(data) {
   const saved = savedIntegrationMode(data);
   const effective = effectiveIntegrationMode(data);
-  const label = integrationModeLabel(saved);
-  if (saved === effective && !directRouteCleanupPending(data)) return '';
-  if (saved === 'direct') {
-    if (directRouteCleanupPending(data)) {
-      return '新配置已生效，但旧服务商配置尚未清理完成；请点「重新同步模型」完成收尾。';
-    }
-    return '已保存为' + label + '，正在等待同步到 Kimi Work；完成前先不要关闭后台服务。';
-  }
-  return '已保存为' + label + '，正在等待同步到 Kimi Work。';
+  if (saved === effective) return '';
+  const current = modelTakeoverRemoved(data) ? '当前已断开连接'
+    : data?.integration?.applied === false || data?.integration?.state === 'unchecked' ? '当前生效模式待确认'
+      : '当前仍为' + integrationModeLabel(effective);
+  return '已保存为' + integrationModeLabel(saved) + ' · ' + current;
 }
 
 function integrationModeSyncText(data) {
-  const saved = savedIntegrationMode(data);
-  const effective = effectiveIntegrationMode(data);
-  const cleanupPending = directRouteCleanupPending(data);
-  if (saved === 'direct') {
-    const direct = directModeOf(data);
-    if (direct?.supported === false) {
-      return '当前 Kimi 版本较旧，不支持直连模式（需 3.2.28 及以上）。请升级 Kimi，或改用「本机网关模式（推荐）」。';
-    }
-    if (directRestartRequired(data)) {
-      return '直连配置已写入，请正常退出并重启一次 Kimi Work 使新配置生效。';
-    }
-    if (cleanupPending) {
-      return '直连配置已生效，但旧配置尚未清理完成。请点「重新同步模型」完成收尾，完成前请保持后台服务运行。';
-    }
-    if (saved !== effective || !directImportComplete(data)) {
-      return '已保存为直连模式，同步完成后才会正式切换。';
-    }
-    return '已生效（直连模式），聊天请求将直接发往服务商。';
+  const auto = data?.integration?.autoSync;
+  const direct = savedIntegrationMode(data) === 'direct';
+  if (modelTakeoverRemoved(data)) return '当前已断开与 Kimi 的模型连接，可在高级排障中重新同步恢复。';
+  if (data?.compatibility?.guards?.modelSyncWriteBlocked === true) return '兼容性检查已暂停同步，请查看连接状态。';
+  if (direct && data?.directMode?.supported === false && data?.compatibility?.status !== 'checking') {
+    return '当前官方 Kimi 版本不支持零网关直连，请升级 Kimi 或切回本机网关模式。';
   }
-  if (cleanupPending) {
-    return '网关配置已生效，但旧直连配置尚未清理完成。请点「重新同步模型」完成收尾。';
+  if (auto?.state === 'requires_restart' || (direct ? directRestartRequired(data) : nativeRestartReceipt(data))) {
+    return '请按提示正常重启 Kimi 使配置生效。';
   }
-  if (nativeRestartReceipt(data)) {
-    return '本机网关配置已写入，请重启一次 Kimi Work 刷新模型菜单。';
+  if (directRouteCleanupPending(data)) return '切换收尾未完成，旧服务商来源尚未清理。请在高级排障重试清理并同步。';
+  if (Array.isArray(data?.models) && !data.models.length) return '添加模型后会自动同步。';
+  switch (auto?.state) {
+    case 'synced': return integrationModeTransition(data) ? '等待后台自动同步。' : '已同步到 Kimi Work。';
+    case 'syncing': return '后台正在自动同步。';
+    case 'waiting_login': return '等待登录 Kimi 后自动同步。';
+    case 'deferred_offline': return '等待打开 Kimi 后自动同步。';
+    case 'waiting_unmanaged': return '需按提示重启并连接 Kimi 后同步。';
+    case 'failed': return auto.reason === 'direct_prepare_required'
+      ? '首次写入静态 hosts 需要系统授权，请在高级排障重新同步。'
+      : '后台自动同步未完成，请查看连接状态。';
+    default: return '等待后台自动同步。';
   }
-  if (saved !== effective) {
-    return '已保存为本机网关模式，同步完成后才会正式切换。';
-  }
-  return '';
 }
 
 function directModeState(data) {
   if (savedIntegrationMode(data) !== 'direct') return null;
   const info = data?.integration || {};
   const direct = directModeOf(data);
-  const reason = direct?.reason || info.reason || '';
-  const checking = data?.compatibility?.status === 'checking' && direct?.supported !== true;
-  if (!checking && direct?.supported === false) {
+  if (data?.compatibility?.status === 'checking' && direct?.supported !== true) {
     return {
-      code: 'unsupported', tone: 'bad', word: '当前 Kimi 版本不支持直连',
-      note: directReasonText(reason)
-        || '当前 Kimi 版本不支持直连模式（需 3.2.28 及以上）。请升级 Kimi，或前往「设置」切换为本机网关模式。',
+      code: 'checking', tone: 'neutral', word: '正在检查官方 Kimi 兼容性…',
+      note: '正在检查官方 Kimi 版本与直连支持，稍候自动刷新。',
     };
   }
-  if (directHasNoEligibleModels(data)) {
-    const skippedList = Array.isArray(direct?.skippedModels) ? direct.skippedModels
-      : (Array.isArray(direct?.skipped) ? direct.skipped : []);
-    const skipped = skippedList.length;
+  if (direct?.supported === false) {
     return {
-      code: 'empty', tone: 'warn', word: '没有可用于直连的模型',
-      note: (skipped ? '当前 ' + fmtCount(skipped) + ' 个模型均不满足直连条件' : '当前没有满足直连条件的模型')
-        + '（例如未开启工具调用、缺少 API Key 或协议不支持）。请去「模型」页补齐，或前往「设置」切回本机网关模式。',
+      code: 'unsupported', tone: 'bad', word: '当前官方 Kimi 不支持直连',
+      note: '零网关直连需要官方 Kimi 3.2.28 及以上版本。请升级官方 Kimi，或在下方改用本机网关模式。',
+    };
+  }
+  const synced = directImportComplete(data);
+  if (direct && directHasNoEligibleModels(data)) {
+    return {
+      code: 'pending', tone: 'warn', word: '没有可直连的模型',
+      note: '直连仅导入已开启工具调用、已绑定服务商并填好 API Key 的模型。请在「模型」页补齐，保存后会自动同步。',
     };
   }
   if (directRestartRequired(data)) {
-    const hosts = direct?.hosts;
-    const hostPending = hosts && hosts.state !== 'configured' && hosts.state !== 'not-needed';
     return {
-      code: 'restart', tone: 'warn', word: '需要重启 Kimi 生效',
-      note: hostPending
-        ? '直连配置已写入，但系统域名规则尚未就绪。请正常退出并重启 Kimi，或点「重新同步模型」完成配置。'
-        : '直连配置已写入，正常退出并重启一次 Kimi Work 后即可使用。',
+      code: 'restart', tone: 'warn', word: '需要重启 Kimi',
+      note: '直连配置已写入，正常重启 Kimi 后完成应用；在此之前请保留后台服务。',
     };
   }
   if (directRouteCleanupPending(data)) {
     return {
       code: 'pending', tone: 'warn', word: '切换收尾未完成',
-      note: '直连配置已生效，但旧配置尚未清理干净。请点「重新同步模型」完成收尾，完成前先不要退出后台服务。',
+      note: '新的直连配置已写入并确认，旧的服务商来源仍保留着；请点「重新同步模型目录」重试清理。在此之前不要退出后台服务，也不要当作旧路由已清理。',
     };
   }
-  if (directImportComplete(data)) {
-    const count = Number(direct?.eligibleCount || (Array.isArray(data?.models) ? data.models.length : 0));
-    return {
-      code: 'synced', tone: 'ok', word: '已生效（直连模式）',
-      note: count
-        ? '已同步 ' + fmtCount(count) + ' 个直连模型到 Kimi Work，对话请求将直接发往服务商。'
-        : '已同步直连配置到 Kimi Work。',
-    };
-  }
-  return null;
-}
-
-function syncState(data) {
-  if (!data || !data.integration) {
-    return { code: 'loading', tone: 'neutral', word: '读取中', note: '正在检查与 Kimi 的连接状态…' };
-  }
-  const info = data.integration;
-  const models = Array.isArray(data.models) ? data.models : [];
-  const auto = autoSyncOf(data);
-  const directSaved = savedIntegrationMode(data) === 'direct';
-
-  if (data?.compatibility?.guards?.modelSyncWriteBlocked === true) {
-    if (modelTakeoverRemoved(data)) {
+  if (!synced) {
+    if (info.desktop?.state === 'needs_user_close' || (data?.kimiProcess?.running === true && info.desktop?.managed === false)) {
       return {
-        code: 'restored', tone: 'warn', word: '已断开，暂不可重新同步',
-        note: '已断开与 Kimi 的连接，你在本软件保存的服务商和模型仍保留。因当前 Kimi 版本兼容异常，暂不可重新同步，请先在「设置」检查兼容更新。',
+        code: 'manual-exit', tone: 'warn', word: '需从 KimiWork + 重启一次 Kimi',
+        note: '当前 Kimi 是直接从桌面打开的，写入直连配置前请先点击「正常退出并重启 Kimi」，重新打开后后台会自动同步。',
       };
     }
     return {
-      code: 'blocked', tone: 'bad', word: '已暂停同步',
-      note: '检测到当前 Kimi 版本与模型接口变化，已暂停写入以保护你的配置。请先检查兼容更新。',
+      code: 'pending', tone: 'warn', word: '等待自动写入直连配置',
+      note: '已保存为零网关直连模式。' + integrationModeSyncText(data),
     };
   }
+  if (directStaticHostsReady(data)) {
+    if (data?.kimiProcess?.running === true && info.desktop?.managed === false) {
+      return {
+        code: 'ready', tone: 'ok', word: '直连运行中（免开本软件）',
+        note: '官方 Kimi 正直连第三方模型，无需保持 KimiWork + 运行。如需思考翻译或多账号切换，再从这里重启 Kimi 即可。',
+      };
+    }
+    return {
+      code: 'ready', tone: 'ok', word: '直连已就绪',
+      note: '已写入直连模型与静态 hosts，退出本软件及后台服务后也可直接在官方 Kimi 中使用。',
+    };
+  }
+  return {
+    code: 'pending', tone: 'warn', word: '待补齐静态 hosts',
+    note: '直连模型已写入官方 Kimi；请点「重新同步模型目录」写入静态 hosts，之后才能彻底退出后台服务。',
+  };
+}
+
+function syncState(data) {
+  const info = (data && data.integration) || {};
+  const preparation = info.preparation || {};
+  const receipt = info.nativeImport || {};
+  const models = Array.isArray(data && data.models) ? data.models : [];
 
   if (modelTakeoverRemoved(data)) {
+    const blocked = data?.compatibility?.guards?.modelSyncWriteBlocked === true;
     return {
-      code: 'restored', tone: 'neutral', word: '已断开，可重新同步',
-      note: '已恢复 Kimi 的原始状态；你在本软件保存的服务商和模型仍保留，随时可点击「重新同步模型」恢复使用。',
+      code: 'restored', tone: 'neutral', word: blocked ? '已断开连接' : '已断开连接，可重新同步',
+      note: blocked
+        ? '已从官方 Kimi 移除同步的模型来源，本地服务商与模型仍保留。当前 Kimi 版本未通过兼容检查，暂不可重新同步。'
+        : '已从官方 Kimi 移除同步的模型来源，本地服务商与模型仍保留，点「重新同步模型目录」即可重新连接。',
     };
   }
 
-  const reasons = [
-    info.stage, info.reason, info.nativeImport?.reason, info.onboarding?.reason, info.desktop?.reason,
-    info.onboarding?.state, info.onboarding?.stage, info.state,
-  ].filter(Boolean);
-  const has = (...keys) => keys.some((key) => reasons.includes(key));
+  const direct = directModeState(data);
+  if (direct) return direct;
 
-  if (info.appInstalled === false || has('kimi_app_missing', 'not_installed', 'application_not_found', 'kimi_application_missing')) {
-    return {
-      code: 'missing', tone: 'bad', word: '未找到 Kimi',
-      note: '本机还没有安装官方 Kimi 桌面版。请先安装官方 Kimi，再回到这里一键连接。',
-    };
-  }
-
-  if (directSaved) {
-    const directVerdict = directModeState(data);
-    if (directVerdict) return directVerdict;
-  }
-
-  const preparation = info.preparation || {};
   if (preparation.state === 'preparing') {
-    return { code: 'authorizing', tone: 'warn', word: '等待系统授权', note: '正在准备首次连接，请在弹出的系统窗口中完成授权。' };
+    return { code: 'authorizing', tone: 'warn', word: '等待系统授权', note: '正在准备首次连接，请在本机窗口处理系统授权。' };
   }
   if (preparation.state === 'cancelled') {
-    return { code: 'authorization', tone: 'warn', word: '需要系统授权', note: '上次系统授权已取消。点击「启动 Kimi Work」或「重新同步模型」即可继续，不会反复弹窗。' };
+    return { code: 'authorization', tone: 'warn', word: '需要授权', note: '上次系统授权已取消。点「打开 / 启动 Kimi」或「重新准备连接」可继续，不会反复弹窗。' };
   }
   if (preparation.state === 'failed' || preparation.state === 'interrupted') {
-    return { code: 'authorization', tone: 'bad', word: '连接准备未完成', note: '连接环境准备中断。检查系统授权后可重试，已保存的服务商配置不受影响。' };
+    return { code: 'authorization', tone: 'bad', word: '连接准备失败', note: '准备本地连接时中断。检查系统授权后可重试，已保存的服务商配置不受影响。' };
+  }
+
+  const reasons = [receipt.reason, info.onboarding?.reason, info.desktop?.reason, info.reason]
+    .filter((value) => typeof value === 'string');
+  const phases = [info.onboarding?.state, info.onboarding?.stage, info.stage, info.state]
+    .filter((value) => typeof value === 'string');
+  const has = (...values) => values.some((value) => reasons.includes(value) || phases.includes(value));
+  const unmanagedRunning = data?.kimiProcess?.running === true && info.desktop?.managed === false;
+
+  if (has('not_installed', 'application_not_found', 'kimi_application_missing')) {
+    return {
+      code: 'not-installed', tone: 'warn', word: '尚未安装官方 Kimi',
+      note: '请先安装官方 Kimi 并正常打开一次，再回到本面板继续；已有登录和 Work 数据会保留。',
+    };
+  }
+
+  const nativePending = nativeRestartReceipt(data) || directRouteCleanupPending(data);
+  if (info.readback && info.applied === true && !nativePending) {
+    return {
+      code: 'synced', tone: 'ok', word: '配置已生效',
+      note: unmanagedRunning
+        ? '已同步的模型配置仍保留在磁盘；当前 Kimi 是直接从桌面打开的，点击「正常退出并重启 Kimi」即可同步配置。'
+        : info.adopted === true ? '配置已生效；可在 Kimi 窗口的模型下拉框中确认。' : '模型目录与配置已一致；可在 Kimi 窗口的模型下拉框中确认。',
+    };
+  }
+
+  if (info.desktop?.state === 'failed' && /^(work_storage_|existing_login_|profile_mode_)/.test(info.desktop.reason || '')) {
+    return { code: 'conflict', tone: 'bad', word: '隔离启动未完成', note: nativeConnectionText(data) };
   }
 
   if (info.desktop?.state === 'needs_user_close') {
     return {
       code: 'manual-exit', tone: 'warn', word: '重启 Kimi 使配置生效',
-      note: '点击「重启并连接 Kimi」即可安全退出并重开 Kimi，原有登录和历史对话都会保留。',
+      note: '点击「正常退出并重启 Kimi」，将安全退出当前 Kimi 并重新打开以同步配置，原有登录和 Work 数据都会保留。',
     };
   }
 
-  if (nativeAccountSyncPending(data)) {
+  if (has('account_changed', 'native_import_account_changed') && info.readback?.accountVerified === true) {
     return {
-      code: 'account-sync', tone: 'warn', word: '账号已切换，待同步模型',
-      note: '检测到当前已登录新的 Kimi 账号。点击「同步模型到 Kimi」即可把你的第三方模型带入新账号。',
+      code: 'pending', tone: 'warn', word: '当前账号待同步',
+      note: '当前账号已登录，模型列表还未与此账号同步。请在「模型」页点「重新同步模型目录」完成同步。',
     };
   }
 
-  if (nativeImportFeatureDisabled(info.reason) || nativeImportFeatureDisabled(info.nativeImport?.reason)) {
+  if (has('native_import_waiting_login', 'waiting-login', 'account-unverified', 'account_changed',
+    'native_import_account_changed')) {
+    if (data?.profile?.canReuseLogin === true && !has('account_changed', 'native_import_account_changed')) {
+      if (info.desktop?.state === 'ready' && (data.profile.mode === 'official' || data.profile.mode === 'existing-authorized')) {
+        return {
+          code: 'login', tone: 'warn', word: '尚未确认官方登录',
+          note: '请查看官方窗口。已有登录有效时无需扫码；当前尚未获取到账号，模型同步还没有继续。',
+        };
+      }
+      const opening = data.operation?.action === 'launch-kimi' && isInFlight(data.operation);
+      return {
+        code: 'ready-launch', tone: opening ? 'warn' : 'neutral',
+        word: opening ? '正在打开官方 Work' : '可沿用已有登录',
+        note: opening ? '正在沿用官方登录和真实 Work 数据，请等待启动完成。' : '点击「打开 / 启动 Kimi」，沿用官方登录、对话、技能和已导入模型。',
+      };
+    }
     return {
-      code: 'feature-disabled', tone: 'warn', word: '自定义模型入口未开启',
-      note: 'Kimi 的自定义模型入口尚未准备就绪。点击「重新同步模型」即可自动开启并完成同步。',
+      code: 'login', tone: 'warn', word: '需要登录',
+      note: '请先在 Kimi Work 登录并确认当前账号，然后点「打开 / 启动 Kimi」继续。',
     };
   }
 
-  if (auto.state === 'syncing' || has('importing')) {
-    return { code: 'importing', tone: 'warn', word: '正在同步模型', note: '正在把你的第三方模型同步到 Kimi Work，请稍候…' };
+  if (has('native_import_manual_exit_required', 'manual-exit', 'translation_kimi_running', 'waiting-kimi-exit')) {
+    return {
+      code: 'manual-exit', tone: 'warn', word: '等待完全退出 Kimi',
+      note: '只需从 Kimi 托盘（macOS 为应用菜单）完全退出一次，关窗口不算；退出后本软件会自动重新打开并继续连接，不需要再点或重启电脑。',
+    };
   }
-
+  if (has('waiting-quit', 'translation_waiting_quit')) {
+    return {
+      code: 'waiting-quit', tone: 'warn', word: '等待 Kimi 退出',
+      note: '退出请求已发出；关闭完成后本软件会自动重新打开并继续，不用再退出一次或重复点击。',
+    };
+  }
+  if (has('daimon-pending', 'native_import_daimon_pending', 'native_import_daimon_unreconciled', 'native_profile_pending')) {
+    return {
+      code: 'daimon', tone: 'warn', word: '后台正在对齐模型',
+      note: '模型列表已交给 Kimi，后台还没有对齐完成、暂时不能选择；后台会自动继续，不必重复点击或重启电脑。',
+    };
+  }
+  if (nativeRestartReceipt(data)) {
+    return {
+      code: 'restart', tone: 'warn', word: '等待 Kimi 重启',
+      note: '模型配置已写入。请等当前任务结束，再正常重启 Kimi 并确认模型。',
+    };
+  }
   if (directRouteCleanupPending(data)) {
     return {
       code: 'pending', tone: 'warn', word: '切换收尾未完成',
-      note: '新配置已生效，但旧服务商配置尚未清理干净。请点「重新同步模型」完成收尾，完成前先不要退出后台服务。',
+      note: '新配置已写入并确认，但旧的服务商来源仍保留着；请点「重新同步模型目录」重试清理旧来源并同步。在清理完成前不要退出后台服务，也不要当作旧路由已清理。',
     };
   }
-
-  if (has('synchronized') || (info.state === 'ready' && info.imported === true && !syncNeedsImport(data))) {
+  if (has('synchronized')) {
     return {
-      code: 'synced', tone: 'ok', word: '已同步生效',
+      code: 'synced', tone: 'ok', word: '已核对目录',
       note: models.length
-        ? '已同步 ' + fmtCount(models.length) + ' 个模型到 Kimi Work，可在聊天窗口顶部模型下拉框自由切换。'
-        : '已与 Kimi Work 保持同步。',
+        ? '已核对 Kimi Work 模型列表，共 ' + fmtCount(models.length) + ' 个模型；这不等同于已经选模或收到回复。'
+        : '已核对 Kimi Work 模型列表；这不等同于已经选模或收到回复。',
     };
   }
-
   if (has('imported') || (info.stage === undefined && info.imported === true)) {
     return {
-      code: 'imported', tone: 'warn', word: '已写入，正在确认生效',
-      note: '模型配置已写入 Kimi Work，后台正在自动确认生效。',
+      code: 'imported', tone: 'warn', word: '已导入，待核对',
+      note: '模型列表已写入且不欠重启，正在等待最终状态确认；这一步由后台自动完成。',
     };
   }
-
-  if (has('requires-restart') || nativeRestartReceipt(data)) {
+  if (has('requires-restart')) {
     return {
       code: 'restart', tone: 'warn', word: '等待 Kimi 重启',
-      note: '模型配置已更新，正常重启一次 Kimi Work 后就会出现在模型菜单里。',
+      note: '模型已写入配置，Kimi Work 重启后才会显示。',
     };
   }
-
-  if (has('login') || info.state === 'needs-login') {
+  if (has('login')) {
     return {
-      code: 'login', tone: 'warn', word: '需要登录 Kimi',
-      note: '请先在 Kimi Work 窗口完成账号登录，再点击「打开 / 启动 Kimi」继续同步。',
+      code: 'login', tone: 'warn', word: '需要登录',
+      note: '请先在 Kimi Work 登录并确认当前账号，然后点「打开 / 启动 Kimi」继续。',
     };
   }
-
   if (has('waiting-kimi', 'launch', 'apply')) {
     return {
-      code: 'busy', tone: 'warn', word: '等待 Kimi 就绪',
-      note: '后台正在等待 Kimi Work 准备就绪，不会打断正在进行的对话。',
+      code: 'busy', tone: 'warn', word: '等待 Kimi',
+      note: '后台正在等待 Kimi 就绪；不会打断正在进行的任务。',
     };
   }
-
   if (has('paused', 'cancelled', 'disabled')) {
     return {
-      code: 'authorization', tone: 'warn', word: '自动连接已暂停',
-      note: '自动连接已暂停。点击「打开 / 启动 Kimi」或「重新同步模型」即可恢复，不会反复弹窗打扰。',
+      code: 'authorization', tone: 'warn', word: '连接已暂停',
+      note: '自动连接已暂停。点「打开 / 启动 Kimi」或「重新准备连接」可恢复，不会反复请求授权。',
     };
   }
-
+  if (has('importing')) {
+    return { code: 'importing', tone: 'warn', word: '正在导入', note: '正在把模型写入 Kimi 配置。' };
+  }
+  if (has('models')) {
+    return { code: 'pending', tone: 'neutral', word: '等待模型', note: '还没有可导入的模型；先保存至少一个真实模型。' };
+  }
   const busyReason = has('native_bridge_busy', 'waiting-idle') || info.desktop?.state === 'waiting-idle'
     || info.desktop?.state === 'waiting-quit' || info.state === 'pending';
   if (busyReason) {
     return {
       code: 'busy', tone: 'warn', word: '等待 Kimi 空闲',
-      note: 'Kimi Work 正在处理任务，空闲后会自动完成同步，不会打断当前对话。',
+      note: 'Kimi 正在处理任务或尚未退出；空闲后会自动同步，不会打断正在进行的请求。',
     };
   }
-
   if (info.state === 'conflict') {
     return {
-      code: 'conflict', tone: 'bad', word: '配置冲突',
-      note: '检测到 Kimi 中已有其他自定义模型来源，已暂停自动写入以免覆盖。请核对后重试。',
+      code: 'conflict', tone: 'bad', word: '连接冲突',
+      note: '配置中已有其他来源的模型设置，未覆盖。请核对后重试，本软件不会替你覆盖。',
     };
   }
-
-  if (!models.length || has('models')) {
+  if (!models.length) {
     return {
-      code: 'empty', tone: 'neutral', word: '等待添加模型',
-      note: '还没有添加第三方模型。先去「模型」页选一家服务商并勾选模型，就会自动同步到 Kimi。',
+      code: 'empty', tone: 'neutral', word: '等待模型',
+      note: '还没有保存任何模型。先加入至少一个真实模型，同步才有内容可导入。',
     };
   }
-
   return {
-    code: 'pending', tone: 'neutral', word: '已保存，待同步',
-    note: '模型已保存，点击「打开 / 启动 Kimi」即可同步并在 Kimi Work 中使用。',
+    code: 'pending', tone: 'neutral', word: '已保存，待连接',
+    note: '模型配置已保存，但还没有交给 Kimi 完成核对；用「打开 / 启动 Kimi」继续，后台会在空闲时自动同步。',
   };
 }
 
@@ -389,11 +429,11 @@ function restartBannerState(data, { credentialPending = false } = {}) {
       || (running && !managed && models.length > 0 && pendingWork);
     if (waitingUnmanaged) {
       const takeover = data?.integration?.autoTakeover || {};
-      let text = '检测到你是从桌面直接打开的 Kimi，尚未连接 KimiWork +。点一下「重启并连接 Kimi」即可让自定义模型生效。';
+      let text = '检测到你是从桌面直接打开的 Kimi，尚未连接 KimiWork +。点一下「重启并连接 Kimi」即可同步最新模型。';
       if (data?.autoTakeover === true && takeover.state === 'taking_over') {
-        text = '正在自动平滑重启并重新连接 Kimi Work…';
+        text = '正在自动平滑重启并重新连接官方 Kimi Work…';
       } else if (data?.autoTakeover === true && takeover.state === 'waiting_idle') {
-        text = '检测到从桌面直接打开的 Kimi 正在处理对话，空闲后将自动平滑重连；也可以立即手动重启。';
+        text = '检测到从桌面直接打开的 Kimi 当前有活跃任务，空闲后将自动平滑重启并连接；也可以立即手动重启。';
       }
       return {
         action: 'restart-kimi',
@@ -406,13 +446,13 @@ function restartBannerState(data, { credentialPending = false } = {}) {
       && data?.integration?.adopted !== true
       && !['idle', 'scheduled', 'syncing', 'deferred_offline', 'waiting_unmanaged', 'failed', 'waiting_login'].includes(auto.state || '');
     const needRestart = direct
-      ? directRestartRequired(data)
-      : (auto.state === 'requires_restart' || unadopted || (nativeRestartReceipt(data) && auto.state !== 'failed' && auto.state !== 'waiting_login'));
+      ? (auto.state === 'requires_restart' || directRestartRequired(data))
+      : (auto.state === 'requires_restart' || nativeRestartReceipt(data) || unadopted);
     if (needRestart) {
       return {
         action: 'restart-kimi',
         label: '立即重启 Kimi 生效',
-        text: '新的模型配置已写入，重启一次 Kimi Work 后即可在聊天窗口选用。',
+        text: '模型菜单已更新，重启 Kimi Work 后即可在下拉框看到最新变化。',
       };
     }
   }
@@ -429,7 +469,7 @@ function restartBannerState(data, { credentialPending = false } = {}) {
     return {
       action: 'models',
       label: '前往模型页处理',
-      text: '部分已保存的服务商 API Key 需要系统授权迁移。请前往「模型」页点「授权并迁移旧密钥」（弹窗选择「始终允许」即可一次完成）。',
+      text: '部分已保存的服务商 API Key 暂时无法读取。请前往「模型」页查看原因并重新授权。',
     };
   }
   return null;
@@ -437,7 +477,7 @@ function restartBannerState(data, { credentialPending = false } = {}) {
 
 function overviewState(data) {
   const base = { launch: 'launch-kimi', launchLabel: '启动 Kimi Work' };
-  if (!data) return { code: 'loading', tone: 'neutral', word: '读取中', note: '正在检查运行状态…', ...base };
+  if (!data) return { code: 'loading', tone: 'neutral', word: '读取中', note: '正在检查连接状态…', ...base };
 
   const auto = autoSyncOf(data);
   const models = Array.isArray(data.models) ? data.models : [];
@@ -445,150 +485,337 @@ function overviewState(data) {
   const managed = data?.integration?.desktop?.managed === true;
   const direct = savedIntegrationMode(data) === 'direct';
   const info = data?.integration || {};
-  const synced = syncState(data);
-  const banner = restartBannerState(data);
+  const operation = data?.operation || {};
 
-  if (synced.code === 'missing') {
-    return {
-      code: 'missing', tone: 'bad', word: '未找到官方 Kimi',
-      note: '请先安装官方 Kimi 桌面版，安装完成后刷新页面即可连接。',
-      launch: 'open-connection', launchLabel: '查看安装说明',
-    };
-  }
-  if (synced.code === 'blocked') {
-    return {
-      code: 'blocked', tone: 'bad', word: '当前版本兼容受限',
-      note: '已暂停模型写入以免损坏配置，本机网关和其他功能正常。请先在「设置」检查兼容更新。',
-      launch: 'open-connection', launchLabel: '查看兼容状态',
-    };
-  }
-  if (synced.code === 'restored') {
+  if (modelTakeoverRemoved(data)) {
     return {
       code: 'restored', tone: 'neutral', word: '已断开 Kimi 连接',
-      note: '已恢复 Kimi 的原始状态，你的服务商和模型仍保存在本软件中。随时可重新连接。',
-      launch: 'connect-kimi', launchLabel: '重新连接 Kimi',
+      note: '官方 Kimi 已恢复原始模型来源；本地服务商与模型仍保留，可随时重新同步恢复。',
+      ...base,
+    };
+  }
+  if (data?.compatibility?.guards?.modelSyncWriteBlocked === true) {
+    return {
+      code: 'blocked', tone: 'bad', word: '同步需要处理',
+      note: '当前官方 Kimi 版本未通过模型同步兼容性检查，已暂停写入；本机网关照常运行。请先检查兼容更新后重试。',
+      ...base,
+    };
+  }
+
+  if (direct) {
+    if (directModeOf(data)?.supported === false) {
+      return {
+        code: 'unsupported', tone: 'bad', word: '当前官方 Kimi 不支持直连',
+        note: '零网关直连需要官方 Kimi 3.2.28 及以上版本；请升级官方 Kimi，或前往「设置」页切回本机网关模式。',
+        launch: 'open-connection', launchLabel: '查看连接模式',
+      };
+    }
+    if (models.length && directHasNoEligibleModels(data)) {
+      return {
+        code: 'no-eligible', tone: 'warn', word: '没有可直连的模型',
+        note: '直连仅导入已开启工具调用、已绑定服务商并填好 API Key 的模型；请先在「模型」页补齐这三项。',
+        launch: 'open-models', launchLabel: '前往补齐模型',
+      };
+    }
+  }
+
+  if (auto.state === 'waiting_login') {
+    return {
+      code: 'login', tone: 'warn', word: '需要登录 Kimi',
+      note: '请先在官方 Kimi 窗口完成登录；保存的模型会在登录后自动同步。',
+      ...base,
     };
   }
   if (!models.length) {
     return {
-      code: 'empty', tone: 'neutral', word: '尚未添加模型',
-      note: '只需 1 分钟：去「模型」页选一家 AI 服务商、填入 API Key 并勾选模型，就能在 Kimi Work 里直接使用。',
-      launch: 'open-models', launchLabel: '去添加服务商与模型',
+      code: 'empty', tone: 'neutral', word: '等待添加模型',
+      note: '先在「模型」页添加至少一家服务商与模型；保存后会自动同步。',
+      launch: 'open-models', launchLabel: '前往添加模型',
     };
   }
-  if (direct && (synced.code === 'unsupported' || synced.code === 'empty')) {
+  if (auto.state === 'requires_restart' || (direct ? directRestartRequired(data) : nativeRestartReceipt(data))) {
     return {
-      code: synced.code, tone: synced.tone, word: synced.word, note: synced.note,
-      launch: synced.code === 'unsupported' ? 'open-connection' : 'open-models',
-      launchLabel: synced.code === 'unsupported' ? '切换为本机网关模式' : '去检查模型设置',
+      code: 'restart', tone: 'warn', word: '需重启 Kimi 生效',
+      note: '模型菜单已更新；重启 Kimi 后即可在下拉框里看到最新模型。',
+      launch: 'restart-kimi', launchLabel: '立即重启 Kimi 生效',
     };
   }
-  if (banner && banner.action === 'restart-kimi') {
+  const waitingUnmanaged = auto.state === 'waiting_unmanaged'
+    || (running && !managed && (auto.pending === true || syncNeedsImport(data)));
+  if (waitingUnmanaged) {
     return {
-      code: 'restart', tone: 'warn', word: '需要重启 Kimi 生效',
-      note: banner.text,
-      launch: 'restart-kimi', launchLabel: banner.label,
+      code: 'takeover', tone: 'warn', word: '需重启并连接 Kimi',
+      note: '检测到你是从桌面直接打开的官方 Kimi；重启并连接一次即可同步最新模型。',
+      launch: 'restart-kimi', launchLabel: '重启并连接 Kimi',
     };
   }
-  if (synced.code === 'account-sync') {
+  if (auto.state === 'scheduled' || auto.state === 'syncing' || (operation.action === 'auto-sync' && isInFlight(operation))) {
     return {
-      code: 'account-sync', tone: 'warn', word: synced.word, note: synced.note,
-      launch: 'connect-kimi', launchLabel: '同步模型到当前账号',
-    };
-  }
-  if (synced.code === 'feature-disabled') {
-    return {
-      code: 'feature-disabled', tone: 'warn', word: synced.word, note: synced.note,
-      launch: 'connect-kimi', launchLabel: '重新同步模型',
-    };
-  }
-  if (synced.code === 'login') {
-    return {
-      code: 'login', tone: 'warn', word: '请先登录 Kimi',
-      note: synced.note,
-      launch: running ? 'open-work' : 'launch-kimi',
-      launchLabel: running ? '打开 Kimi 登录' : '启动 Kimi 登录',
-    };
-  }
-  if (synced.code === 'importing' || auto.state === 'syncing') {
-    return {
-      code: 'syncing', tone: 'warn', word: '正在同步模型…',
-      note: '正在把你的最新模型列表同步到 Kimi Work，完成后即可选用。',
-      launch: running ? 'open-work' : 'launch-kimi',
-      launchLabel: running ? '打开 Kimi Work' : '启动 Kimi Work',
+      code: 'syncing', tone: 'warn', word: '正在自动同步…',
+      note: '正在把已保存的模型写入 Kimi Work；完成后即可在模型下拉框看到。',
+      ...base,
     };
   }
   if (auto.state === 'failed') {
-    const why = reasonText(auto.reason || info.reason);
+    const reason = auto.reason || info.nativeImport?.reason || info.reason || '';
+    if (reason === 'direct_prepare_required') {
+      return {
+        code: 'prepare', tone: 'warn', word: '同步需要处理',
+        note: '直连模式首次写入静态 hosts 需要一次系统授权。点「准备并同步模型」会直接从总览完成授权并同步模型，不需要再到「设置」页手动操作。',
+        launch: 'connect-kimi', launchLabel: '准备并同步模型',
+      };
+    }
+    if (reason === 'native_prepare_required') {
+      return {
+        code: 'prepare', tone: 'warn', word: '同步需要准备解析',
+        note: '本机连接解析尚未准备，需要一次系统授权。点「准备并同步模型」会完成这次准备并同步模型。',
+        launch: 'connect-kimi', launchLabel: '准备并同步模型',
+      };
+    }
+    if ((isAccountChangedReason(reason) || isAccountChangedReason(info.reason) || isAccountChangedReason(info.nativeImport?.reason))
+      && info.readback?.accountVerified === true) {
+      return {
+        code: 'account-sync', tone: 'warn', word: '当前账号待同步',
+        note: '官方 Kimi 已切换到另一个登录账号。请先在官方窗口确认当前账号，再点「同步到当前账号」把已保存的模型同步过去。',
+        launch: 'connect-kimi', launchLabel: '同步到当前账号',
+      };
+    }
+    if (nativeImportFeatureDisabled(reason)) {
+      return {
+        code: 'prepare', tone: 'warn', word: '需重新准备连接',
+        note: '官方 Kimi 的自定义模型入口尚未就绪，通常是本机解析未生效或官方进程仍保留旧缓存。点「重新准备并同步」会自动修复并同步模型。',
+        launch: 'connect-kimi', launchLabel: '重新准备并同步',
+      };
+    }
+    const translated = reason ? reasonText(reason) : '';
     return {
-      code: 'attention', tone: 'bad', word: '模型同步未完成',
-      note: (why ? endSentence(why) + ' ' : '') + '可以点击「重新同步模型」再试一次。',
-      launch: 'connect-kimi', launchLabel: '重新同步模型',
+      code: 'failed', tone: 'bad', word: '同步需要处理',
+      note: endSentence(translated || '后台自动同步未能完成') + '可在「设置」页查看原因并重试。',
+      ...base,
     };
   }
-  if (data?.kimiK3State === 'provider_mismatch') {
+
+  if (nativeAccountSyncPending(data) && running && managed) {
     return {
-      code: 'repair', tone: 'warn', word: '需要修复原对话切换',
-      note: '模型已导入，但当前从下拉框切换模型可能会新建空白对话。点一下「重新同步修复」即可恢复原对话内直接切换。',
-      launch: 'connect-kimi', launchLabel: '重新同步修复',
+      code: 'account-sync', tone: 'warn', word: '当前账号待同步',
+      note: '官方 Kimi 已切换到另一个登录账号，当前账号已确认登录。点「同步到当前账号」即可把已保存的模型同步过去。',
+      launch: 'connect-kimi', launchLabel: '同步到当前账号',
+    };
+  }
+  if (info.applied !== true
+    && (nativeImportFeatureDisabled(info.nativeImport?.reason) || nativeImportFeatureDisabled(info.reason))) {
+    return {
+      code: 'prepare', tone: 'warn', word: '需重新准备连接',
+      note: '官方 Kimi 的自定义模型入口尚未就绪，通常是本机解析未生效或官方进程仍保留旧缓存。点「重新准备并同步」会自动修复并同步模型。',
+      launch: 'connect-kimi', launchLabel: '重新准备并同步',
     };
   }
   if (auto.state === 'deferred_offline' || (!running && !direct && syncNeedsImport(data))) {
     return {
       code: 'deferred', tone: 'neutral', word: '已保存，打开 Kimi 时自动同步',
-      note: '你的第三方模型已保存，启动 Kimi Work 后会自动完成同步，无需手动点同步。',
+      note: '模型已保存；打开 Kimi Work 时会自动完成同步，不需要再点同步按钮。',
       ...base,
     };
   }
-  if (synced.code === 'synced') {
+  if (direct) {
+    const ready = directImportComplete(data) && directStaticHostsReady(data) && !directRouteCleanupPending(data);
+    if (!ready) {
+      return {
+        code: 'deferred', tone: 'warn', word: '已保存，打开 Kimi 时自动同步',
+        note: directRouteCleanupPending(data)
+          ? '新的直连配置已写入，但旧的服务商来源还没清理；后台会重试收尾，也可到「设置」页手动重新同步一次。'
+          : '已保存为零网关直连模式。' + integrationModeSyncText(data),
+        ...base,
+      };
+    }
     return {
-      code: 'ready', tone: 'ok',
-      word: running && managed ? '已连接，可直接使用' : '已准备就绪',
-      note: running && managed
-        ? '已同步 ' + fmtCount(models.length) + ' 个第三方模型，现在可以在 Kimi Work 顶部模型选择器自由切换。'
-        : '已准备好 ' + fmtCount(models.length) + ' 个第三方模型，点击按钮打开 Kimi Work 即可开始使用。',
-      launch: running ? 'open-work' : 'launch-kimi',
-      launchLabel: running ? '打开 Kimi Work' : '启动 Kimi Work',
+      code: 'ready', tone: 'ok', word: '已就绪',
+      note: '官方 Kimi 正在直连第三方模型；退出本软件后也能继续使用。',
+      ...base,
     };
   }
-  if (synced.code === 'busy' || synced.code === 'imported') {
+  if (directRouteCleanupPending(data)) {
     return {
-      code: synced.code, tone: 'warn', word: synced.word, note: synced.note,
-      launch: running ? 'open-work' : 'launch-kimi',
-      launchLabel: running ? '打开 Kimi Work' : '启动 Kimi Work',
+      code: 'pending', tone: 'warn', word: '切换收尾未完成',
+      note: '新配置已写入并确认，但旧的服务商来源仍保留着；后台会重试清理，也可到「设置」页手动重新同步一次。在清理完成前不要退出后台服务。',
+      ...base,
+    };
+  }
+  const transition = integrationModeTransition(data);
+  if (transition) {
+    return {
+      code: 'pending', tone: 'warn', word: '等待自动同步',
+      note: transition + '。' + integrationModeSyncText(data),
+      ...base,
+    };
+  }
+  if (data?.kimiK3State === 'provider_mismatch') {
+    return {
+      code: 'repair', tone: 'warn', word: '需修复原位切换',
+      note: '模型已导入，但官方使用了临时来源标识，下拉框直切会新建空白会话；点一次「重新同步修复」即可自动恢复原位直切。',
+      ...base, launch: 'connect-kimi', launchLabel: '重新同步修复',
+    };
+  }
+  if (auto.state === 'synced' || info.adopted === true || (info.applied === true && info.desktop?.managed === false)) {
+    return {
+      code: 'ready', tone: 'ok', word: '已就绪',
+      note: '可以在 Kimi 的模型下拉框里任意切换官方与第三方模型，当前对话会保留。',
+      ...base,
     };
   }
   return {
-    code: synced.code || 'pending', tone: synced.tone || 'neutral',
-    word: synced.word || '等待连接 Kimi',
-    note: synced.note || '点击启动 Kimi Work，后台会自动同步你的第三方模型。',
-    launch: running ? 'open-work' : 'launch-kimi',
-    launchLabel: running ? '打开 Kimi Work' : '启动 Kimi Work',
+    code: 'pending', tone: 'warn', word: '等待同步',
+    note: '模型已保存，后台会在 Kimi 空闲时自动同步；不用重复点击。',
+    ...base,
   };
 }
 
 function nativeConnectionText(data) {
-  if (!data) return '正在检查 Kimi Work 连接状态…';
+  const info = (data && data.integration) || {};
+  const preparation = info.preparation || {};
   if (modelTakeoverRemoved(data)) {
-    return '已断开与 Kimi 的连接并恢复默认。你的服务商配置和模型仍保存在本软件中，随时可以点击「重新同步模型」再次连接。';
+    return '已移除同步到 Kimi 的模型来源，本地服务商和模型仍保留。点「重新准备连接」或在设置页「手动重新同步模型目录」可重新连接。';
   }
-  const modeSync = integrationModeSyncText(data);
-  const synced = syncState(data);
-  const running = data?.kimiProcess?.running === true;
-  const managed = data?.integration?.desktop?.managed === true;
-  if (synced.code === 'missing') return synced.note;
-  if (synced.code === 'blocked') return synced.note;
-  if (synced.code === 'synced') {
-    const base = running && managed
-      ? 'Kimi Work 正在运行且已连接 KimiWork +，可在聊天框自由切换第三方模型。'
-      : '模型已同步完成。下次从这里启动 Kimi Work 即可直接使用。';
-    return modeSync && savedIntegrationMode(data) === 'direct' ? modeSync : base;
+  if (savedIntegrationMode(data) === 'direct') {
+    const direct = directModeOf(data);
+    if (data?.compatibility?.status === 'checking' && direct?.supported !== true) {
+      return '正在检查官方 Kimi 兼容性，稍候自动刷新。';
+    }
+    if (direct?.supported === false) {
+      return '当前官方 Kimi 版本不支持零网关直连（需要 3.2.28 及以上版本）；可改用本机网关模式。';
+    }
+    if (directRestartRequired(data)) {
+      return '直连配置已写入，正常重启 Kimi 后完成应用；在此之前请保留后台服务。';
+    }
+    if (directRouteCleanupPending(data)) {
+      return '新的直连配置已写入并确认，但旧的服务商来源还保留着，切换收尾未完成；点「重新同步模型目录」可重试清理。在此之前不要退出后台服务，也不要当作旧路由已清理。';
+    }
+    const directComplete = directImportComplete(data);
+    if (!directComplete && (info.desktop?.state === 'needs_user_close' || (data?.kimiProcess?.running === true && info.desktop?.managed === false))) {
+      return '当前 Kimi 是直接从桌面打开的，写入直连配置前请先点击「正常退出并重启 Kimi」，重新打开后后台会自动同步。';
+    }
+    const specificInfoReason = info.reason && info.reason !== 'direct_import_required' ? info.reason : '';
+    const primaryReason = specificInfoReason || info.nativeImport?.reason || (!directComplete ? info.desktop?.reason : '') || '';
+    const directText = directReasonText(primaryReason);
+    if (directText && primaryReason !== 'direct_import_required') return directText;
+    if (!directComplete) {
+      for (const candidate of [info.nativeImport?.reason, info.desktop?.reason, specificInfoReason]) {
+        if (typeof candidate === 'string' && candidate && candidate !== 'native_import_not_verified') {
+          const translated = reasonText(candidate);
+          if (translated && translated !== candidate) return translated;
+        }
+      }
+    }
+    const fallbackDirectText = directReasonText(info.reason || '');
+    if (fallbackDirectText) return fallbackDirectText;
+    if (preparation.state === 'preparing') return '正在准备首次连接，请处理系统授权窗口。';
+    if (directComplete) {
+      return directStaticHostsReady(data)
+        ? '已通过直连模式写入官方 Kimi 且静态 hosts 就绪；退出本软件与后台服务后仍可直接使用这些模型。'
+        : '直连模型已写入官方 Kimi；点「重新同步模型目录」补齐静态 hosts 后即可彻底退出后台服务。';
+    }
+    return '已保存为零网关直连模式。' + integrationModeSyncText(data);
   }
-  if (modeSync) return modeSync;
-  return synced.note;
+  if (preparation.state === 'preparing') return '正在准备首次连接，请处理系统授权窗口。';
+  if (preparation.state === 'cancelled') return '上次系统授权已取消。点「打开 / 启动 Kimi」或「重新准备连接」可继续。';
+  if (preparation.state === 'failed' || preparation.state === 'interrupted') return '连接准备未完成，请检查系统授权后重试。';
+  if (nativeRestartReceipt(data)) {
+    return '模型已写入 Kimi 选择器，但需要重启 Kimi Work 后才会生效。';
+  }
+  if (directRouteCleanupPending(data)) {
+    return '新配置已写入并确认，但旧的服务商来源仍保留着，切换收尾未完成；点「重新同步模型目录」可重试清理旧来源并同步。在清理完成前不要退出后台服务，也不要当作旧路由已清理。';
+  }
+  if (data?.kimiProcess?.running === true && info.desktop?.managed === false) {
+    return info.imported && info.readback
+      ? '当前 Kimi 是直接从桌面打开的，已同步的模型配置仍保留在磁盘；点击「正常退出并重启 Kimi」即可同步配置。'
+      : '当前 Kimi 是直接从桌面打开的，点击「正常退出并重启 Kimi」即可同步配置并继续连接。';
+  }
+  if (info.imported && info.readback) {
+    return info.adopted ? '配置已生效；可在 Kimi 窗口的模型下拉框中确认。' : '模型目录与配置已确认，等待 Kimi 窗口生效。';
+  }
+  if (info.imported) return 'Kimi 已接受模型列表，正在确认目录与账号状态。';
+
+  const reason = info.nativeImport?.reason || info.desktop?.reason || info.reason;
+  const reasons = {
+    work_storage_contract_unverified: '当前官方版本的免扫码隔离尚未验证，已恢复原数据位置。请先正常使用官方 Kimi，等待兼容更新。',
+    work_storage_target_conflict: '独立 Work 目录与原数据目录重叠，未更改原数据位置。请使用独立的增强服务数据目录。',
+    work_storage_restore_conflict: 'Work 数据位置已被其他操作改动，未覆盖。请先正常退出 Kimi，并核对数据位置后再继续。',
+    work_storage_isolation_busy: '另一份增强服务正在使用当前登录，请先结束那次隔离会话。',
+    work_storage_restore_failed: '原来的 Work 数据位置尚未恢复。请正常退出 Kimi 后重新打开本软件；恢复记录已保留。',
+    conversation_rollback_failed: '会话设置恢复尚未完成，请在「会话」页刷新。',
+    work_storage_journal_invalid: 'Work 数据位置的恢复记录无法验证，已暂停启动，请检查诊断信息。',
+    native_byok_dns_unavailable: '本机单域名 DNS 端口被占用或不可用。请停止占用该端口的旧版本或其他实例，再重新准备。',
+    native_byok_dns_stop_failed: '单域名 DNS 未能正常停止。请查看诊断并重新检查端口状态。',
+    native_byok_intranet_unavailable: '指定域名的本机解析尚未生效。请重新准备连接；若仍失败，请检查诊断中的网络解析状态。',
+    native_byok_reveal_failed: '官方功能标记未能写入或确认，未继续导入。请检查诊断信息。',
+    invalid_setup_flag: '官方功能标记文件不可读或格式无效，未继续导入。',
+    kimi_data_missing: '未找到官方 Kimi 数据目录。请先正常启动官方 Kimi，再重新准备。',
+    setup_report_missing: '系统解析操作没有返回可验证的结果，未继续导入。',
+    unsupported_hosts_encoding: '系统 hosts 文件编码不受支持，未修改原文件。',
+    hosts_verify_failed: '系统 hosts 文件写入后校验失败，请查看诊断信息。',
+    resolver_conflict: '检测到不是本工具写入的解析配置，未覆盖或移除。请先核对现有配置。',
+    setup_cancelled: '系统管理员授权已取消，未继续连接。需要时可重新点击准备。',
+    native_setup_failed: '系统解析准备未完成，原配置未被覆盖。请查看诊断后重试。',
+    existing_login_profile_invalid: '无法安全使用已有的官方登录目录，已暂停启动。',
+    existing_login_profile_unavailable: '未找到可用的官方登录目录，请先正常打开官方 Kimi。',
+    not_installed: '尚未安装官方 Kimi。请先安装并正常打开官方 Kimi，再回到本面板继续。',
+    application_not_found: '官方 Kimi 应用入口不可用。请重新安装官方 Kimi 后再试。',
+    base_url_changed: '检测到本机网关地址变化，正在自动恢复已有连接。',
+    profile_mode_change_requires_exit: '切换登录方式前，请先正常退出当前 Kimi，再选择所需方式启动。',
+    official_kimi_already_running: '当前 Kimi 是直接从桌面打开的，请点击「正常退出并重启 Kimi」，由 KimiWork + 重新打开即可同步配置。',
+    unmanaged_kimi_running: '当前 Kimi 是直接从桌面打开的，请点击「正常退出并重启 Kimi」，由 KimiWork + 重新打开即可同步配置。',
+    native_bridge_unavailable: '当前未连接到 Kimi 窗口。点「重新同步模型目录」会自动打开 Kimi；若 Kimi 已在运行，请点「正常退出并重启 Kimi」。',
+    native_bridge_waiting_work: '官方 Kimi 已运行，但 Work 页面尚未就绪。请确认 Kimi 已登录并切换到 Work 视图，或点「打开 Kimi Work」后重试。',
+    native_bridge_waiting_settings: '正在等待 Kimi 设置页完成模型同步。',
+    native_bridge_settings_open_refused: '官方 Kimi 拒绝打开 Work 设置页。请确认 Kimi 窗口已就绪且无弹窗阻塞后重试。',
+    native_bridge_activation_refused: '未能自动唤起 Kimi Work 视图。请手动切到官方 Kimi 的 Work 页面后重试。',
+    native_bridge_timeout: '等待官方 Kimi 页面响应超时。请确认 Kimi 窗口正常运行后重试。',
+    native_bridge_waiting_launch: '等待 Kimi 启动并建立连接通道。',
+    kimi_process_state_unknown: '无法确认官方 Kimi 当前运行状态。请先手动退出官方 Kimi，再从面板重试。',
+    kimi_start_failed: '未能自动启动官方 Kimi。请确认官方 Kimi 安装正常，或手动打开后再试。',
+    native_prepare_required: '本机连接解析尚未准备，需要一次系统授权。点「准备并同步模型」或「重新同步模型目录」完成准备并同步。',
+    native_import_waiting_login: '请先在 Kimi Work 登录并确认当前账号，然后点「打开 / 启动 Kimi」继续。',
+    native_import_no_account: '官方 Kimi 当前尚未确认登录账号，未继续导入模型。请先在官方窗口完成登录，再点「重新同步模型目录」。',
+    native_import_byok_not_ready: '官方 Kimi 的模型来源服务尚未就绪，未继续导入模型。请稍候或正常重启官方 Kimi 后再点「重新同步模型目录」。',
+    native_import_disconnected: '检测到与 Kimi 的连接已断开。确认需要恢复后，点「打开 / 启动 Kimi」或「重新准备连接」。',
+    'native_import_feature-disabled': '官方 Kimi 的自定义模型入口尚未就绪，通常是本机解析未生效或官方进程仍保留旧缓存。点「重新准备并同步」或「重新同步模型目录」会自动修复并同步模型。',
+    native_import_feature_disabled: '官方 Kimi 的自定义模型入口尚未就绪，通常是本机解析未生效或官方进程仍保留旧缓存。点「重新准备并同步」或「重新同步模型目录」会自动修复并同步模型。',
+    disconnected: '已移除同步到 Kimi 的模型来源，本地服务商和模型仍保留。点「重新准备连接」或在设置页「手动重新同步模型目录」可重新连接。',
+    profile_missing: '当前账号尚未同步第三方模型。请在设置页「手动重新同步模型目录」完成同步。',
+    profile_delisted: '官方 Kimi 中的第三方模型来源已断开或停用。请在设置页「手动重新同步模型目录」重新连接。',
+    native_scope_unverified: '当前自定义 Kimi 目录无法确认归属，自动连接已暂停。',
+    account_changed: '官方 Kimi 已切换到另一个登录账号。请先在官方窗口确认当前账号，再点「同步到当前账号」或「重新同步模型目录」把模型同步过去。',
+    native_import_account_changed: '官方 Kimi 已切换到另一个登录账号。请先在官方窗口确认当前账号，再点「同步到当前账号」或「重新同步模型目录」把模型同步过去。',
+    native_bridge_busy: 'Kimi 正在处理任务，空闲后会自动同步。',
+    native_import_retry_pending: '正在等待上一次同步完成。',
+  };
+  if (reason === 'native_import_manual_exit_required') {
+    return '只需从 Kimi 托盘完全退出一次；退出后会自动重新打开并继续，不用再点一次。';
+  }
+  if (reason === 'native_import_daimon_pending' || reason === 'native_import_daimon_unreconciled' || reason === 'native_profile_pending') {
+    return '模型暂时还不能选择；后台会自动对齐，不用重复点击或重启电脑。';
+  }
+  if (reasons[reason]) return reasons[reason];
+  if (reason === 'waiting-login') return '请在刚打开的当前 Kimi 窗口登录；本软件不会复制原账号 Cookie 或令牌。';
+  if (info.state === 'pending') return '模型列表已接受，等待 Kimi 内核完成切换。';
+  if (info.state === 'conflict') return '连接配置存在冲突，已保留当前内容；请检查配置后重试。';
+  if (info.state === 'account-unverified') return '请登录 Kimi Work 并确认当前账号，然后点「打开 / 启动 Kimi」继续。';
+  if (info.desktop?.state === 'waiting-idle' || info.desktop?.state === 'waiting-quit') return '等待 Kimi 空闲后恢复连接。';
+  return '正在检查模型连接；首次使用请点「打开 / 启动 Kimi」，在打开的 Kimi Work 中登录。';
 }
 
-/* 计算总览页「需要关注」卡片：统一处理网关停止（修正 B3 跳转到排障重启按钮）、兼容异常、授权迁移、同步阻塞与最近请求失败。 */
+function budgetNoticeFrom(budget) {
+  if (budget?.enabled !== true) return '';
+  const notices = [];
+  for (const [period, label] of [['daily', '今日'], ['monthly', '本月']]) {
+    const win = budget.spend?.[period];
+    if (win?.reached !== true) continue;
+    notices.push(label + '已达预算上限' + (win.action === 'block' ? '，新请求会被拒绝' : '，此上限仅提醒'));
+  }
+  if (notices.length && budget.warning === 'unpriced_models_not_limited') notices.push('未定价费用未计入');
+  return notices.length ? notices.join('。') + '。' : '';
+}
+
 function computeOverviewIssue(data, { apply = null, requestErrorText = null } = {}) {
   const gw = (data && data.gateway) || {};
   const directMode = savedIntegrationMode(data) === 'direct';
@@ -596,13 +823,13 @@ function computeOverviewIssue(data, { apply = null, requestErrorText = null } = 
   const directReady = directMode && directImportComplete(data) && directStaticHostsReady(data);
   const directUnsupported = directVerdict?.code === 'unsupported';
 
-  /* B3 修复：跳转到「设置 → 诊断排障」并定位聚焦 #daemon-restart，而非更新页！ */
+  /* B3 修复：后台服务未运行时跳转到「设置 → 诊断排障」并聚焦重启按钮 #daemon-restart，而非更新页。 */
   if (gw.state !== 'running' && !directReady && !directUnsupported) {
     return {
       tone: 'bad',
-      title: '后台服务当前已停止',
-      note: '自定义模型和用量统计暂时无法使用，点击前往设置页重启后台服务即可恢复。',
-      actionLabel: '去重启后台服务',
+      title: '后台服务已停止',
+      note: '自定义模型和用量统计暂不可用，点这里前往重启后台服务。',
+      actionLabel: '前往重启后台服务',
       action: { type: 'section', view: 'maintenance', section: 'service-troubleshoot', focusId: 'daemon-restart' },
     };
   }
@@ -611,11 +838,11 @@ function computeOverviewIssue(data, { apply = null, requestErrorText = null } = 
   if (compat && compat.status === 'degraded') {
     return {
       tone: 'bad',
-      title: compat.summary || 'Kimi 新版本兼容需要更新',
-      note: '为保护你的配置已暂停受影响功能的写入，其他功能照常运行。建议先检查兼容更新，或复制诊断信息反馈。',
+      title: compat.summary || '官方 Kimi 兼容异常',
+      note: '已暂停受影响功能的写入，本机网关和其他功能照常运行。可先检查兼容更新，或复制脱敏诊断指纹反馈排查。',
       actionLabel: '检查兼容更新',
       action: { type: 'compat-check-updates' },
-      secondaryActionLabel: '复制诊断信息',
+      secondaryActionLabel: '复制诊断指纹',
       secondaryAction: { type: 'copy-compat-fingerprint' },
     };
   }
@@ -625,38 +852,48 @@ function computeOverviewIssue(data, { apply = null, requestErrorText = null } = 
       tone: apply.tone || 'warn',
       title: apply.word,
       note: apply.note,
-      actionLabel: '前往授权迁移',
+      actionLabel: '前往模型页重新授权',
       action: { type: 'section', view: 'models', section: 'restart-panel' },
     };
   }
-
   if (apply && ['应用失败', '应用已超时', '等待应用', '自动应用不可用'].includes(apply.word)) {
     return {
       tone: apply.tone || 'warn',
       title: apply.word,
       note: apply.note,
-      actionLabel: '查看服务商状态',
-      action: { type: 'section', view: 'models', section: 'restart-panel' },
+      actionLabel: '前往连接排障',
+      action: { type: 'section', view: 'maintenance', section: 'native-troubleshoot' },
+    };
+  }
+
+  const budgetMessage = savedIntegrationMode(data) === 'direct' ? '' : budgetNoticeFrom(data && data.budget);
+  if (budgetMessage) {
+    return {
+      tone: 'warn',
+      title: '已达到预算上限',
+      note: budgetMessage,
+      actionLabel: '查看预算',
+      action: { type: 'budget' },
     };
   }
 
   const verdict = syncState(data);
-  if (verdict.code === 'missing') {
+  if (verdict.code === 'checking') {
     return {
-      tone: 'bad',
-      title: '未找到官方 Kimi',
-      note: verdict.note,
-      actionLabel: '查看连接说明',
-      action: { type: 'section', view: 'maintenance', section: 'native-panel' },
-    };
-  }
-  if (verdict.code === 'unsupported' || verdict.code === 'blocked') {
-    return {
-      tone: verdict.tone || 'warn',
+      tone: 'neutral',
       title: verdict.word,
       note: verdict.note,
-      actionLabel: '前往设置切换模式',
-      action: { type: 'section', view: 'maintenance', section: 'native-panel' },
+      actionLabel: '',
+      action: null,
+    };
+  }
+  if (verdict.code === 'empty') {
+    return {
+      tone: 'neutral',
+      title: '尚未添加模型',
+      note: '先在「模型」页添加服务商与模型，保存后会自动同步到 Kimi Work。',
+      actionLabel: '添加模型',
+      action: { type: 'view', view: 'models' },
     };
   }
   if (verdict.code === 'manual-exit' || verdict.code === 'restart') {
@@ -664,20 +901,20 @@ function computeOverviewIssue(data, { apply = null, requestErrorText = null } = 
       tone: verdict.tone || 'warn',
       title: verdict.word,
       note: verdict.note,
-      actionLabel: '重启 Kimi 生效',
+      actionLabel: '重启 Kimi',
       action: { type: 'action', action: 'restart-kimi' },
     };
   }
-  if (data?.kimiK3State === 'provider_mismatch') {
-    return {
-      tone: 'warn',
-      title: '需要修复原对话切换',
-      note: '模型已导入，但当前切换模型可能会新建空白对话。点一下即可自动修复。',
-      actionLabel: '重新同步修复',
-      action: { type: 'action', action: 'connect-kimi' },
-    };
-  }
-  if (['conflict', 'feature-disabled', 'account-sync', 'authorization'].includes(verdict.code)) {
+  if (verdict.code !== 'synced' && verdict.code !== 'ready') {
+    if (verdict.code === 'unsupported' || verdict.code === 'blocked') {
+      return {
+        tone: verdict.tone || 'warn',
+        title: verdict.word,
+        note: verdict.note,
+        actionLabel: '切换模式（网关 / 直连）',
+        action: { type: 'section', view: 'maintenance', section: 'native-panel' },
+      };
+    }
     return {
       tone: verdict.tone || 'warn',
       title: verdict.word,
@@ -698,25 +935,24 @@ function computeOverviewIssue(data, { apply = null, requestErrorText = null } = 
       tone: 'bad',
       title: '最近一次模型请求失败',
       note: modelName + '：' + detail,
-      actionLabel: budgetHit ? '查看费用上限' : '检查服务商与模型',
+      actionLabel: budgetHit ? '查看预算' : '检查服务商与模型',
       action: budgetHit ? { type: 'budget' } : { type: 'view', view: 'models' },
     };
   }
 
   return {
     tone: 'ok',
-    title: '一切运行正常',
-    note: '服务商连接与最近对话均未发现异常。',
+    title: '状态正常',
+    note: '最近没有未处理的连接或请求失败。',
     actionLabel: '',
     action: null,
   };
 }
 
-/* 统一权威入口：一次计算返回总览、模型同步条、设置模式区、横幅与排障所需全部派生视图模型。 */
 function resolveIntegrationViewModel(data, deps = {}) {
   const sync = syncState(data);
   const overview = overviewState(data);
-  const banner = restartBannerState(data);
+  const banner = restartBannerState(data, deps);
   const issue = computeOverviewIssue(data, deps);
   const mode = savedIntegrationMode(data);
   const effectiveMode = effectiveIntegrationMode(data);

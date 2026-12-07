@@ -1,4 +1,4 @@
-import { $, API, MODEL_ALIAS_PREFIXES, MODEL_ALIAS_UUID_PREFIX, dom, request, setHidden, setText, showToast, state, stripModelAliasPrefix } from './app-core.js';
+import { $, API, MODEL_ALIAS_PREFIXES, MODEL_ALIAS_UUID_PREFIX, dom, reasonText, request, setHidden, setText, showToast, state, stripModelAliasPrefix } from './app-core.js';
 import { savedIntegrationMode } from './app-overview.js';
 import { loadState } from './app.js';
 import { sanitizeReasonFallback } from './connection-form.js';
@@ -19,6 +19,7 @@ const CONVERSATION_REASONS = {
   conversation_profile_unsupported: '诊断隔离模式下不支持切换会话模型，请使用正常模式打开 Kimi。',
   conversation_rollback_failed: '恢复原会话设置时未完全成功，请检查 Kimi 状态后刷新。',
   conversation_kimi_restart_required: '切换会话模型需要先正常关闭并重开 Kimi，请重试并确认自动重启。',
+  conversation_kimi_restart_failed: '未能自动重启 Kimi，请手动打开 Kimi 后继续。',
   conversation_kimi_stop_failed: '未能自动退出 Kimi，请先手动退出 Kimi 窗口后再重试。',
   invalid_conversation_target_model: '目标模型已不在当前可切换列表中，请刷新会话后重选。',
   invalid_conversation_thinking_level: '目标模型不支持所选的思考深度，请改选其他档位。',
@@ -448,7 +449,15 @@ function mountConversationsPage() {
       if (reply?.directAnthropicHistoryWarning) parts.push('提示：直连 Anthropic 时，若原对话包含官方深度思考记录可能无法继续，遇到报错可新建对话。');
       if (Array.isArray(reply?.warnings)) for (const w of reply.warnings) if (typeof w === 'string' && w) parts.push(sanitizeReasonFallback(w));
       if (reply?.hasMore) parts.push('还有旧版本会话等待升级，可再次点击「一键升级旧会话」。');
-      if (reply?.restartReason) parts.push('重启提示：' + sanitizeReasonFallback(reply.restartReason));
+      if (reply?.restartReason) {
+        const mapped = conversationReasonText(reply.restartReason) || reasonText(reply.restartReason);
+        const note = mapped && mapped !== reply.restartReason
+          ? sanitizeReasonFallback(mapped)
+          : (/^[a-z0-9_.-]+$/i.test(String(reply.restartReason).trim())
+            ? '未能自动重启 Kimi，请手动打开 Kimi 后继续。'
+            : sanitizeReasonFallback(reply.restartReason));
+        if (note) parts.push('重启提示：' + note);
+      }
       setResult(parts.join(''));
       showToast(parts[0], 'ok');
     } catch (error) {

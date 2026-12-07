@@ -38,6 +38,7 @@ const ONBOARD_QUICK_CHIPS = [
 const CLEAN_DISCOVERY_REASON = {
   discovery_unavailable: '暂时无法连接这家服务商，请检查接口地址与网络连接。',
   discovery_timeout: '获取服务商模型列表超时，请稍后再试。',
+  upstream_timeout: '获取服务商模型列表超时，请稍后再试。',
   discovery_http_error: '服务商返回了错误状态，未能获取模型列表。',
   discovery_too_large: '服务商返回的模型列表过大，已停止读取。',
   discovery_invalid_catalog: '服务商返回的模型列表格式无法识别。',
@@ -693,6 +694,7 @@ async function probeAndMergeCatalog({
     : (res?.ok ? (res.message || '连接测试通过') : ((res && (res.message || upstreamReasonText(res.reason))) || '连接测试未通过，请检查地址与 API Key。'));
   let ok = Boolean(!error && res?.ok);
   let fromDiscovery = false;
+  let discoveryError = '';
 
   if (!rawModels.length && !authBlocked && apiDiscovery && discoveryBody) {
     try {
@@ -704,18 +706,20 @@ async function probeAndMergeCatalog({
         fromDiscovery = true;
         ok = true;
         message = '';
-      } else if (disc?.state && disc.state !== 'ok' && !message) {
-        message = discoveryReasonText(disc.reason) || '暂时无法获取模型列表。';
+      } else if (disc?.state && disc.state !== 'ok') {
+        discoveryError = discoveryReasonText(disc.reason) || '暂时无法获取模型列表。';
+        if (ok || !message) message = discoveryError;
       }
     } catch (discErr) {
-      if (!message) message = discoveryReasonText(discErr?.code) || discErr?.message || '暂时无法获取模型列表。';
+      discoveryError = discoveryReasonText(discErr?.code) || discErr?.message || '暂时无法获取模型列表。';
+      if (ok || !message) message = discoveryError;
     }
   }
 
   if (authBlocked) {
     return {
       ok: false, authBlocked: true, res, isAnthropic, detectedProtocol: null, effectiveUpstream: '',
-      models: [], usedFallback: false, fallbackProtocol: null, message,
+      models: [], usedFallback: false, fallbackProtocol: null, message, errorMessage: message,
       probeResult: res || { ok: false, message, detail: error?.detail || '' },
     };
   }
@@ -731,12 +735,14 @@ async function probeAndMergeCatalog({
       usedFallback: false,
       checkedAt: new Date().toISOString(),
       message,
+      errorMessage: '',
       probeResult: res || { ok: true, message },
     };
   }
 
   const fallback = buildFallback(isAnthropic);
   if (fallback && !detectedProtocol) detectedProtocol = fallback.protocol;
+  const errorMessage = discoveryError || (!ok ? message : '');
   return {
     ok, authBlocked: false, res, isAnthropic, detectedProtocol,
     effectiveUpstream: isAnthropic ? 'anthropic' : '',
@@ -747,6 +753,8 @@ async function probeAndMergeCatalog({
     fallbackProtocol: fallback ? fallback.protocol : null,
     checkedAt: null,
     message,
+    errorMessage,
+    discoveryError,
     probeResult: res || { ok: false, message, detail: error?.detail || '' },
   };
 }

@@ -1552,7 +1552,7 @@ async function fetchConnectionPickerModels(id, seq, connRow) {
     models: merged,
     detectedProtocol: out.detectedProtocol || connectionProtocol(connRow),
     detectedUpstreamProtocol: out.effectiveUpstream || connectionDefaultUpstreamProtocol(id),
-    error: !hasRemote && out.message ? out.message : '',
+    error: !hasRemote && out.errorMessage ? out.errorMessage : '',
     sourceNote: hasRemote
       ? '已从服务商获取 ' + fmtCount(out.models.length) + ' 个可用模型。'
       : (merged.length ? '当前显示已启用的 ' + fmtCount(merged.length) + ' 个模型，可点「刷新列表」重试，或直接手动输入添加。' : '暂未获取到模型列表，可直接在上方的输入框手动输入模型名称添加。'),
