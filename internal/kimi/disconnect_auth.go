@@ -8,12 +8,12 @@ import (
 
 func (c *Controller) HasManagedModelSources() bool {
 	settings := c.Settings()
-	home := c.kimiHome()
+	home := c.snapshotWorkHome(settings)
 	account := ""
 	if home != "" {
-		account = AccountScope(home)
+		account = snapshotAccountScope(home)
 	}
-	intent, err := readIntentFile(settings.StateDir)
+	intent, err := readIntentSnapshot(settings.StateDir)
 	if err == nil && intent != nil && intent.Active &&
 		(home == "" || intent.KimiHome == "" || filepath.Clean(intent.KimiHome) == filepath.Clean(home)) &&
 		(account == "" || intent.AccountDigest == "" || intent.AccountDigest == sha256Hex(account)) {
@@ -22,10 +22,18 @@ func (c *Controller) HasManagedModelSources() bool {
 	if account == "" {
 		return false
 	}
-	gateway := kthStoreState(home, account, settings.GatewayURL)
-	return gateway.owned ||
-		gateway.needsPendingSettle() && kthSourceOwned(gateway.source, gateway.account) ||
-		DirectSourceRemains(home, account, "") != ""
+	store, kind := readJSONSnapshot(filepath.Join(home, NativeWorkStore), maxStoreBytes)
+	if kind != "" {
+		return false
+	}
+	accounts, _ := store["accounts"].(map[string]any)
+	row, _ := accounts[account].(map[string]any)
+	if source, present := kthAccountSource(row); present && !inactiveSource(source) && kthSourceOwned(source, row) {
+		return true
+	}
+	gateway := scanKthStore(store, account, settings.GatewayURL)
+	return gateway.owned || gateway.needsPendingSettle() && kthSourceOwned(gateway.source, gateway.account) ||
+		directSourceRemainsInAccount(row, "") != ""
 }
 
 func (c *Controller) DisconnectModelsAuthorized(ctx context.Context) (DisconnectResult, error) {
@@ -147,18 +155,18 @@ func (c *Controller) disconnectLocalState(account string) (IntegrationResult, er
 // catalog this product imported, so the official source API is not needed.
 func (c *Controller) HasActiveManagedStoreSources() (hasActive bool, verified bool) {
 	settings := c.Settings()
-	home := c.kimiHome()
+	home := c.snapshotWorkHome(settings)
 	if home == "" {
 		return false, false
 	}
-	account, ok := c.profileAccount()
-	if !ok {
+	account := snapshotAccountScope(home)
+	if account == "" {
 		return false, false
 	}
 	// One snapshot decides the answer. Reading the store again for each scan
 	// could fail between the reads and turn a live source into "nothing left to
 	// disconnect", which is exactly the case a local-only clear must not happen.
-	store, kind := readJSONFile(filepath.Join(home, NativeWorkStore), maxStoreBytes)
+	store, kind := readJSONSnapshot(filepath.Join(home, NativeWorkStore), maxStoreBytes)
 	if kind == "absent" {
 		return false, true
 	}
@@ -169,11 +177,14 @@ func (c *Controller) HasActiveManagedStoreSources() (hasActive bool, verified bo
 	if !ok {
 		return false, false
 	}
+	row, _ := accounts[account].(map[string]any)
+	if source, present := kthAccountSource(row); present && !inactiveSource(source) && kthSourceOwned(source, row) {
+		return true, true
+	}
 	gateway := scanKthStore(store, account, settings.GatewayURL)
 	if gateway.owned || gateway.needsPendingSettle() {
 		return true, true
 	}
-	row, _ := accounts[account].(map[string]any)
 	if row == nil {
 		return false, true
 	}
@@ -193,7 +204,7 @@ func (c *Controller) HasActiveManagedStoreSources() (hasActive bool, verified bo
 // the intent cannot be read at all, because then an id-only source cannot be
 // ruled out.
 func managedDirectSourceID(stateDir, account string) (sourceID string, known bool) {
-	intent, err := readIntentFile(stateDir)
+	intent, err := readIntentSnapshot(stateDir)
 	if err != nil {
 		return "", false
 	}

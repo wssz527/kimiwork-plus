@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/wssz527/kimiwork-plus/internal/platform"
 )
 
 // AccountScope derives the Kimi account identity from the managed child's own
@@ -26,6 +28,15 @@ func AccountScope(kimiDir string) string {
 	if kind != "" {
 		return ""
 	}
+	return accountScopeFromConfig(config)
+}
+
+func snapshotAccountScope(kimiDir string) string {
+	config, _ := readJSONSnapshot(filepath.Join(kimiDir, NativeWorkConfig), maxConfigBytes)
+	return accountScopeFromConfig(config)
+}
+
+func accountScopeFromConfig(config map[string]any) string {
 	credentials, ok := config["credentials"].(map[string]any)
 	if !ok {
 		return ""
@@ -1258,8 +1269,8 @@ func findPath(targets []actionTarget, path string) (actionTarget, bool) {
 const (
 	importProbeExpression = `(function(){
 const api = globalThis.clawBridgeAPI;
-const sources = api?.byokSources;
-return typeof api?.importByokModels === "function" || (typeof sources?.list === "function" && typeof sources.preview === "function" && typeof sources.save === "function");
+` + jsClawModelImportCheck + `
+return canImportModels(api);
 })()`
 
 	openSettingsExpression = `(function(){
@@ -1306,24 +1317,23 @@ if(typeof api?.revealByok==="function"){
   const state=await api.revealByok();
   if(state?.available===false)return {ok:false,code:"feature-disabled"};
 }
-const sources=api?.byokSources;
+const sources=api?.byokSources;` + jsByokGatewayOwnership + jsByokOtherPending + `
 const unwrap=result=>result?.ok===true?result.value:null;` + settleDisconnectJS + `
 const disconnectDirect=async()=>{
   if(!directSourceID)return {ok:true,settled:true};
   if(typeof sources?.list!=="function"||typeof sources.disconnect!=="function")return {ok:false,settled:false};
-  const listed=await sources.list();
-  if(listed&&typeof listed==="object"&&listed.ok===false){
-    return {ok:false,settled:false,code:(typeof listed.reasonCode==="string"&&listed.reasonCode)?listed.reasonCode:"failed"};
+  const listed=await readByokSnapshot(sources);
+  if(listed.reasonCode){
+    return {ok:false,settled:false,code:listed.reasonCode};
   }
-  const current=listed?.ok===true?listed.value:null;
+  const current=listed.list;
   if(!current||!Array.isArray(current.sources)||typeof current.scopeToken!=="string")return {ok:false,settled:false};
   let direct=current.sources.find(source=>source.id===directSourceID);
   if(!direct)direct=current.sources.find(source=>source.kind==="custom"&&source.displayName==="` + DirectDisplayName + `");
   if(!direct)return {ok:true,settled:true};
   if(direct.kind!=="custom")return {ok:false,settled:false};
   if(direct.quarantined===true||direct.status==="disconnected")return {ok:true,settled:true};
-  const cleanupOtherPending=current.sources.some(source=>source.id!==direct.id&&
-    (Array.isArray(source.models)?source.models:[]).some(model=>model.status==="pending"));
+  const cleanupOtherPending=hasOtherPending(current,source=>source?.id===direct.id,false);
   const reply=await sources.disconnect({sourceId:direct.id,accountRevision:current.accountRevision,
     sourceRevision:direct.revision??null});
   return await settleDisconnect(reply,current,cleanupOtherPending);
@@ -1346,25 +1356,21 @@ if(!sources||typeof sources?.list!=="function"||typeof sources.preview!=="functi
 }
 baseURL=baseURL.replace(/\/$/,"");
 const catalogURL=baseURL+"/models/api.json";
-const listed=await sources.list();
-if(listed&&typeof listed==="object"&&listed.ok===false){
-  return {ok:false,code:(typeof listed.reasonCode==="string"&&listed.reasonCode)?listed.reasonCode:"failed"};
+const listed=await readByokSnapshot(sources);
+if(listed.reasonCode){
+  return {ok:false,code:listed.reasonCode};
 }
-const snapshot=listed?.ok===true?listed.value:null;
+const snapshot=listed.list;
 if(!snapshot||!Array.isArray(snapshot.sources)||typeof snapshot.scopeToken!=="string"){
   return {ok:false,code:"contract-changed"};
 }
 const existing=snapshot.sources.find(source=>source.id==="byok-kth");
 const ownPreviousLoopback=existing&&existing.kind==="kth"&&
-  /^http:\/\/(?:127\.0\.0\.1|\[::1\]):\d+\/v1(?:\/models\/api\.json)?\/?$/.test(existing.registryUrl||"");
+  loopback(existing.registryUrl);
 if(existing&&(existing.kind!=="kth"||(existing.registryUrl!==catalogURL&&existing.registryUrl!==baseURL&&!ownPreviousLoopback))){
   return {ok:false,code:"foreign-url"};
 }
-const hadOtherPending=snapshot.sources.some(source=>{
-  if(source.id===existing?.id)return false;
-  if(Array.isArray(source.models))return source.models.some(model=>model.status==="pending");
-  return snapshot.applyState!==undefined&&!["applied","idle","ready"].includes(snapshot.applyState);
-});
+const hadOtherPending=hasOtherPending(snapshot,source=>source?.id===existing?.id,true);
 const displayName=existing?.displayName;
 const draft={kind:"kth",displayName:(!displayName||displayName==="KTH"||displayName==="Kimi Work+")?"KimiWork +":displayName,registryUrl:catalogURL,
   registryKey:{mode:"set",value:token},reuseRegistryCredential:true};
@@ -1421,15 +1427,15 @@ const saved=await sources.save({previewId:preview.previewId,accountRevision:prev
 if(!saved?.ok||saved.value?.sourceId!==preview.sourceId)return {ok:false,code:saved?.reasonCode||"import-failed"};
 let status=saved.value.status;
 if(status==="pending"&&!hadOtherPending&&typeof sources.applyPending==="function"){
-  const listedLatest=await sources.list();
-  if(listedLatest&&typeof listedLatest==="object"&&listedLatest.ok===false){
-    return {ok:false,code:(typeof listedLatest.reasonCode==="string"&&listedLatest.reasonCode)?listedLatest.reasonCode:"failed"};
+  const listedLatest=await readByokSnapshot(sources);
+  if(listedLatest.reasonCode){
+    return {ok:false,code:listedLatest.reasonCode};
   }
-  const current=listedLatest?.ok===true?listedLatest.value:null;
+  const current=listedLatest.list;
   if(current?.scopeToken!==snapshot.scopeToken||current.accountRevision!==saved.value.accountRevision){
     return {ok:false,code:"byok-source-stale"};
   }
-  const applied=await sources.applyPending(saved.value.accountRevision);
+  const applied=await applyByokPending(sources.applyPending(saved.value.accountRevision));
   if(!applied?.ok)return {ok:false,code:applied?.reasonCode||"import-failed"};
   status=applied.value?.status;
 }
@@ -1517,20 +1523,5 @@ func directImportFailureReason(code string) string {
 // safeActionCode keeps an error code from the page inside the vocabulary the
 // panel renders.
 func safeActionCode(value string) string {
-	out := strings.Builder{}
-	for _, character := range value {
-		switch {
-		case character >= 'a' && character <= 'z',
-			character >= '0' && character <= '9',
-			character == '-', character == '_':
-			out.WriteRune(character)
-		}
-		if out.Len() >= 80 {
-			break
-		}
-	}
-	if out.Len() == 0 {
-		return "failed"
-	}
-	return out.String()
+	return firstNonEmpty(platform.FilterReasonCode(value, "-_", 80, false), "failed")
 }

@@ -552,14 +552,10 @@ func commitConfigFile(kimiDir, raw string, document map[string]any) error {
 }
 
 func replaceFile(file string, content []byte, mode os.FileMode) error {
-	temporary := file + "." + strconv.FormatInt(time.Now().UnixNano(), 10) + ".tmp"
-	if err := os.WriteFile(temporary, content, mode); err != nil {
+	if err := writePrivateFile(file, content, mode); err != nil {
 		return errors.New("write_failed")
 	}
-	if err := os.Rename(temporary, file); err != nil {
-		_ = os.Remove(temporary)
-		return errors.New("write_failed")
-	}
+	invalidateFileCache(file)
 	return nil
 }
 
@@ -594,7 +590,7 @@ func readIntentFile(stateDir string) (*nativeIntent, error) {
 // recorded in native-work-intent.json for the given state directory, Kimi home,
 // integration mode, and account scope.
 func ReadIntentAliases(stateDir, kimiHome, mode, accountScope string) map[string]string {
-	intent, err := readIntentFile(stateDir)
+	intent, err := readIntentSnapshot(stateDir)
 	if err != nil || intent == nil || !intent.Active || len(intent.Aliases) == 0 {
 		return nil
 	}

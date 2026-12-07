@@ -22,19 +22,19 @@ var deferredApplyWindow = 3 * time.Second
 // the import observed. Every answer is a code the caller can act on.
 func applyPendingExpression(scopeToken, expectedRevision string) string {
 	return `(async(scopeToken, expectedRevision)=>{
-const sources=globalThis.clawBridgeAPI?.byokSources;
+` + jsClawSources + jsByokReadSnapshot + jsByokApplyPending + `
 if(!sources||typeof sources.list!=="function"||typeof sources.applyPending!=="function"){
   return {ok:false,code:"unsupported"};
 }
-const reply=await sources.list();
-if(reply&&typeof reply==="object"&&reply.ok===false){
-  return {ok:false,code:(typeof reply.reasonCode==="string"&&reply.reasonCode)?reply.reasonCode:"failed"};
+const reply=await readByokSnapshot(sources);
+if(reply.reasonCode){
+  return {ok:false,code:reply.reasonCode};
 }
-const current=reply?.ok===true?reply.value:null;
+const current=reply.list;
 if(!current||typeof current.scopeToken!=="string")return {ok:false,code:"contract-changed"};
 if(current.scopeToken!==scopeToken)return {ok:false,code:"account-changed"};
 if(current.accountRevision!==expectedRevision)return {ok:false,code:"stale"};
-const applied=await sources.applyPending(expectedRevision);
+const applied=await applyByokPending(sources.applyPending(expectedRevision));
 if(!applied?.ok)return {ok:false,code:applied?.reasonCode||"apply-failed"};
 return {ok:true,status:typeof applied.value?.status==="string"?applied.value.status:""};
 })(` + quoteJS(scopeToken) + `,` + quoteJS(expectedRevision) + `)`
@@ -95,20 +95,20 @@ func (a *cdpActions) retryDeferredApply(ctx context.Context, settings actionTarg
 // the bounded retry can apply it without restarting Kimi. The caller's `current`
 // snapshot is the account evidence, and `otherPending` says another source's
 // confirmation is in flight and must not be applied on its behalf.
-const settleDisconnectJS = `
+const settleDisconnectJS = jsByokReadSnapshot + jsByokApplyPending + jsStringValue + `
 const settleDisconnect=async(reply,current,otherPending)=>{
 if(reply?.ok!==true)return {ok:false,settled:false};
-const statusOf=value=>typeof value?.status==="string"?value.status:"";
+const statusOf=value=>stringValue(value?.status);
 let status=statusOf(reply.value);
 const revision=typeof reply.value?.accountRevision==="string"?reply.value.accountRevision:"";
 if(status==="pending"&&!otherPending&&typeof sources.applyPending==="function"&&revision){
-  const listed=await sources.list();
-  if(listed&&typeof listed==="object"&&listed.ok===false){
-    return {ok:true,settled:false,code:(typeof listed.reasonCode==="string"&&listed.reasonCode)?listed.reasonCode:"failed"};
+  const listed=await readByokSnapshot(sources);
+  if(listed.reasonCode){
+    return {ok:true,settled:false,code:listed.reasonCode};
   }
-  const latest=listed?.ok===true?listed.value:null;
+  const latest=listed.list;
   if(latest&&latest.scopeToken===current.scopeToken&&latest.accountRevision===revision){
-    const applied=await sources.applyPending(revision);
+    const applied=await applyByokPending(sources.applyPending(revision));
     if(applied?.ok!==true)return {ok:false,settled:false};
     status=statusOf(applied.value);
   }
@@ -126,17 +126,17 @@ return {ok:true,settled:false};
 // already inactive, is never touched.
 func disconnectDirectSourceExpression(sourceID string) string {
 	return `(async(sourceID)=>{
-const sources=globalThis.clawBridgeAPI?.byokSources;
+` + jsClawSources + jsByokOtherPending + `
 if(!sourceID)return {ok:true,settled:true};
 if(!sources||typeof sources.list!=="function"||typeof sources.disconnect!=="function"){
   return {ok:false,settled:false};
 }
 ` + settleDisconnectJS + `
-const listed=await sources.list();
-if(listed&&typeof listed==="object"&&listed.ok===false){
-  return {ok:false,settled:false,code:(typeof listed.reasonCode==="string"&&listed.reasonCode)?listed.reasonCode:"failed"};
+const listed=await readByokSnapshot(sources);
+if(listed.reasonCode){
+  return {ok:false,settled:false,code:listed.reasonCode};
 }
-const current=listed?.ok===true?listed.value:null;
+const current=listed.list;
 if(!current||!Array.isArray(current.sources)||typeof current.scopeToken!=="string"){
   return {ok:false,settled:false};
 }
@@ -145,8 +145,7 @@ if(!direct)direct=current.sources.find(source=>source.kind==="custom"&&source.di
 if(!direct)return {ok:true,settled:true};
 if(direct.kind!=="custom")return {ok:false,settled:false};
 if(direct.quarantined===true||direct.status==="disconnected")return {ok:true,settled:true};
-const otherPending=current.sources.some(source=>source.id!==direct.id&&
-  (Array.isArray(source.models)?source.models:[]).some(model=>model.status==="pending"));
+const otherPending=hasOtherPending(current,source=>source?.id===direct.id,false);
 const reply=await sources.disconnect({sourceId:direct.id,accountRevision:current.accountRevision,
   sourceRevision:direct.revision??null});
 return await settleDisconnect(reply,current,otherPending);
@@ -198,20 +197,18 @@ func (a *cdpActions) settleCleanupAnswer(ctx context.Context, settings actionTar
 // alone.
 func disconnectGatewayExpression(gatewayURL string) string {
 	return `(async(expected)=>{
-const sources=globalThis.clawBridgeAPI?.byokSources;
-const expectedGateway=String(expected??"").trim().replace(/\/models\/api\.json\/?$/i,"").replace(/\/+$/,"").toLowerCase();
+` + jsClawSources + jsByokGatewayOwnership + jsByokOtherPending + `
+const expectedGateway=gatewayAddress(expected);
 if(!expectedGateway)return {ok:false,settled:false};
 if(!sources||typeof sources.list!=="function"||typeof sources.disconnect!=="function"){
   return {ok:false,settled:false};
 }
 ` + settleDisconnectJS + `
-const gatewayAddress=value=>String(value??"").trim().replace(/\/models\/api\.json\/?$/i,"").replace(/\/+$/,"").toLowerCase();
-const isLoopback=value=>/^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):\d+\//i.test(String(value??""));
-const listed=await sources.list();
-if(listed&&typeof listed==="object"&&listed.ok===false){
-  return {ok:false,settled:false,code:(typeof listed.reasonCode==="string"&&listed.reasonCode)?listed.reasonCode:"failed"};
+const listed=await readByokSnapshot(sources);
+if(listed.reasonCode){
+  return {ok:false,settled:false,code:listed.reasonCode};
 }
-const current=listed?.ok===true?listed.value:null;
+const current=listed.list;
 if(!current||!Array.isArray(current.sources)||typeof current.scopeToken!=="string"||
   typeof current.accountRevision!=="string"||!current.accountRevision)return {ok:false,settled:false};
 const gateway=current.sources.find(source=>source.id==="byok-kth"||source.kind==="kth");
@@ -220,11 +217,10 @@ const providers=Array.isArray(gateway.providers)?gateway.providers:[];
 const addresses=[];
 for(const provider of providers){if(typeof provider?.baseUrl==="string"&&provider.baseUrl)addresses.push(provider.baseUrl);}
 const registry=typeof gateway.registryUrl==="string"?gateway.registryUrl:"";
-const owned=registry?gatewayAddress(registry)===expectedGateway&&addresses.every(isLoopback):
-  addresses.length>0&&addresses.every(value=>isLoopback(value)&&gatewayAddress(value)===expectedGateway);
+const owned=registry?gatewayAddress(registry)===expectedGateway&&addresses.every(loopback):
+  addresses.length>0&&addresses.every(value=>loopback(value)&&gatewayAddress(value)===expectedGateway);
 if(!owned)return {ok:false,settled:false};
-const otherPending=current.sources.some(source=>source.id!==gateway.id&&
-  (Array.isArray(source.models)?source.models:[]).some(model=>model.status==="pending"));
+const otherPending=hasOtherPending(current,source=>source?.id===gateway.id,false);
 const reply=await sources.disconnect({sourceId:gateway.id,accountRevision:current.accountRevision,
   sourceRevision:gateway.revision??null});
 return await settleDisconnect(reply,current,otherPending);

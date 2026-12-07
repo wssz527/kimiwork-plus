@@ -109,33 +109,22 @@ func pathWithinDirForOS(goos, candidate, dir string) bool {
 // caller has already decided the path is safe; this only guarantees a reader
 // never sees a half-written document.
 func writePrivateFile(path string, content []byte, mode os.FileMode) error {
-	file, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".*.tmp")
+	file, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
 	if err != nil {
 		return err
 	}
 	temporary := file.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(temporary)
-		}
-	}()
-	if err := file.Chmod(mode); err != nil {
-		_ = file.Close()
+	defer os.Remove(temporary)
+	if err = file.Chmod(mode); err == nil {
+		_, err = file.Write(content)
+	}
+	if err == nil {
+		err = file.Sync()
+	}
+	if err = errors.Join(err, file.Close()); err != nil {
 		return err
 	}
-	if _, err := file.Write(content); err != nil {
-		_ = file.Close()
-		return err
-	}
-	if err := file.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(temporary, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return os.Rename(temporary, path)
 }
 
 // removeFile deletes a file if it exists, and reports whether it did.

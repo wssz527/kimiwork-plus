@@ -2,6 +2,7 @@ package appupdate
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,11 +14,11 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/wailsapp/wails/v3/pkg/updater"
 	"github.com/wailsapp/wails/v3/pkg/updater/providers/endpoint"
+	"github.com/wssz527/kimiwork-plus/internal/platform"
 )
 
 const (
@@ -796,75 +797,21 @@ func parseNonNegDecimal(s string) (int, bool) {
 }
 
 func compareReleaseSemver(a, b releaseSemver) int {
-	if a.major != b.major {
-		if a.major > b.major {
-			return 1
-		}
-		return -1
+	if order := cmp.Compare(a.major, b.major); order != 0 {
+		return order
 	}
-	if a.minor != b.minor {
-		if a.minor > b.minor {
-			return 1
-		}
-		return -1
+	if order := cmp.Compare(a.minor, b.minor); order != 0 {
+		return order
 	}
-	if a.patch != b.patch {
-		if a.patch > b.patch {
-			return 1
-		}
-		return -1
+	if order := cmp.Compare(a.patch, b.patch); order != 0 {
+		return order
 	}
-	if len(a.pre) == 0 && len(b.pre) == 0 {
-		return 0
-	}
-	if len(a.pre) == 0 {
-		return 1
-	}
-	if len(b.pre) == 0 {
-		return -1
-	}
-	minLen := len(a.pre)
-	if len(b.pre) < minLen {
-		minLen = len(b.pre)
-	}
-	for i := 0; i < minLen; i++ {
-		if a.pre[i] == b.pre[i] {
-			continue
-		}
-		na, aNum := parseNonNegDecimal(a.pre[i])
-		nb, bNum := parseNonNegDecimal(b.pre[i])
-		switch {
-		case aNum && bNum:
-			if na > nb {
-				return 1
-			}
-			if na < nb {
-				return -1
-			}
-			continue
-		case aNum && !bNum:
-			return -1
-		case !aNum && bNum:
-			return 1
-		default:
-			if a.pre[i] > b.pre[i] {
-				return 1
-			}
-			return -1
-		}
-	}
-	if len(a.pre) > len(b.pre) {
-		return 1
-	}
-	if len(a.pre) < len(b.pre) {
-		return -1
-	}
-	return 0
+	return platform.ComparePrerelease(a.pre, b.pre)
 }
 
 // feedEndpointProvider wraps a custom FeedURL manifest provider so Check uses
 // the caller's HTTPClient while Download disables total client timeout and
-// enforces stall timeout via stallTimeoutReader.
+// enforces stall timeout via the body reader.
 type feedEndpointProvider struct {
 	feedURL        string
 	channel        string
@@ -1024,12 +971,8 @@ func downloadURLToWriter(ctx context.Context, client *http.Client, urlStr string
 		total = resp.ContentLength
 	}
 
-	reader := &stallTimeoutReader{
-		parentCtx: ctx,
-		cancelReq: cancelReq,
-		body:      resp.Body,
-		timeout:   stallTimeout,
-	}
+	reader := platform.NewStallReader(resp.Body, stallTimeout, cancelReq)
+	defer reader.Close()
 
 	buf := make([]byte, 64*1024)
 	var written int64
@@ -1051,6 +994,12 @@ func downloadURLToWriter(ctx context.Context, client *http.Client, urlStr string
 			break
 		}
 		if rerr != nil {
+			if reader.Stalled() {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return fmt.Errorf("download stalled: no data received for %s", stallTimeout)
+			}
 			return rerr
 		}
 	}
@@ -1061,39 +1010,6 @@ func downloadURLToWriter(ctx context.Context, client *http.Client, urlStr string
 		return fmt.Errorf("download %s: truncated payload (%d of %d bytes)", safeURLForLog(urlStr), written, expectedSize)
 	}
 	return nil
-}
-
-// stallTimeoutReader aborts a stalled download via request context cancellation
-// instead of calling Response.Body.Close concurrently with Read.
-type stallTimeoutReader struct {
-	parentCtx context.Context
-	cancelReq context.CancelFunc
-	body      io.Reader
-	timeout   time.Duration
-	stalled   atomic.Bool
-}
-
-func (r *stallTimeoutReader) Read(p []byte) (int, error) {
-	if r.timeout <= 0 {
-		return r.body.Read(p)
-	}
-	var readDone atomic.Bool
-	timer := time.AfterFunc(r.timeout, func() {
-		if readDone.CompareAndSwap(false, true) {
-			r.stalled.Store(true)
-			r.cancelReq()
-		}
-	})
-	n, err := r.body.Read(p)
-	readDone.Store(true)
-	timer.Stop()
-	if err != nil && !errors.Is(err, io.EOF) && r.stalled.Load() {
-		if r.parentCtx != nil && r.parentCtx.Err() != nil {
-			return n, r.parentCtx.Err()
-		}
-		return n, fmt.Errorf("download stalled: no data received for %s", r.timeout)
-	}
-	return n, err
 }
 
 func cloneDownloadClient(base *http.Client) (*http.Client, *http.Transport) {
@@ -1131,19 +1047,28 @@ func wrapStripAuthOnRedirect(c *http.Client) *http.Client {
 	}
 	prev := clone.CheckRedirect
 	clone.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		crossHost := false
 		for _, prevReq := range via {
 			if prevReq == nil || prevReq.URL == nil {
 				continue
 			}
-			crossHost := !strings.EqualFold(prevReq.URL.Host, req.URL.Host)
-			downgrade := strings.EqualFold(prevReq.URL.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http")
-			if crossHost || downgrade {
-				req.Header.Del("Authorization")
-				break
+			if strings.EqualFold(prevReq.URL.Scheme, "https") && strings.EqualFold(req.URL.Scheme, "http") {
+				return errors.New("update redirect refused: HTTPS downgrade")
 			}
+			crossHost = crossHost || !strings.EqualFold(prevReq.URL.Host, req.URL.Host)
 		}
 		if prev != nil {
-			return prev(req, via)
+			if err := prev(req, via); err != nil {
+				return err
+			}
+		}
+		if crossHost {
+			req.Header.Del("Authorization")
+			req.Header.Del("Proxy-Authorization")
+			req.Header.Del("Cookie")
+		}
+		if prev != nil {
+			return nil
 		}
 		if len(via) >= 10 {
 			return errors.New("stopped after 10 redirects")

@@ -41,6 +41,8 @@ func RunContractWorker(stdin io.Reader, stdout io.Writer) int {
 		outcome = runContractPipeline(job, budget)
 	case "launch":
 		outcome = runLaunchPipeline(job, budget)
+	case "combined":
+		outcome = runCombinedProbe(job, budget)
 	case "self-check":
 		outcome = runSelfCheck(job, budget)
 	default:
@@ -48,6 +50,13 @@ func RunContractWorker(stdin io.Reader, stdout io.Writer) int {
 	}
 	writeOutcome(stdout, outcome)
 	return 0
+}
+
+func runCombinedProbe(job Job, budget time.Duration) Outcome {
+	plan, reason := planBundleDecoder(job.Source)
+	contract := runContractWithDecoder(job, budget, plan, reason)
+	launch := runLaunchWithDecoder(job, budget, plan, reason)
+	return Outcome{Contract: &contract, Launch: &launch}
 }
 
 func writeOutcome(out io.Writer, outcome Outcome) {
@@ -113,67 +122,90 @@ type contractReport struct {
 	Skipped   []any    `json:"skippedModels"`
 }
 
-func runContractPipeline(job Job, budget time.Duration) Outcome {
-	text := job.Source
-	if text == "" {
-		return Outcome{Error: "contract_source_empty"}
-	}
-	vm := goja.New()
-	vm.SetMaxCallStackSize(1024)
-	if err := newSandbox(vm); err != nil {
-		return Outcome{Error: "contract_sandbox_failed"}
-	}
+type bundleDecoderPlan struct {
+	table        string
+	decoder      string
+	offset       int
+	declarations string
+	bootstrap    string
+	aliases      map[string]bool
+}
 
+func planBundleDecoder(text string) (bundleDecoderPlan, string) {
+	if text == "" {
+		return bundleDecoderPlan{}, "contract_source_empty"
+	}
 	table, footer, at, ok := tableFunction(text)
 	if !ok {
-		return Outcome{Error: "table_not_found"}
+		return bundleDecoderPlan{}, "table_not_found"
 	}
 	decoder, offset, ok := decoderFunction(text)
 	if !ok {
-		return Outcome{Error: "decoder_not_found"}
+		return bundleDecoderPlan{}, "decoder_not_found"
 	}
-	tableBody := tableBodyOf(text, table)
-	decoderBody := functionBodyOf(text, decoder)
+	tableBody, decoderBody := tableBodyOf(text, table), functionBodyOf(text, decoder)
 	if tableBody == "" || decoderBody == "" {
-		return Outcome{Error: "bootstrap_unreadable"}
+		return bundleDecoderPlan{}, "bootstrap_unreadable"
 	}
-	bootstrapStart := strings.LastIndex(text[:at], "(function(")
-	if bootstrapStart < 0 {
-		return Outcome{Error: "bootstrap_not_found"}
+	start := strings.LastIndex(text[:at], "(function(")
+	if start < 0 {
+		return bundleDecoderPlan{}, "bootstrap_not_found"
 	}
-	bootstrap := text[bootstrapStart:at+len(footer)] + ";"
+	return bundleDecoderPlan{table: table, decoder: decoder, offset: offset, declarations: tableBody + "\n" + decoderBody,
+		bootstrap: text[start:at+len(footer)] + ";", aliases: aliases(text, decoder)}, ""
+}
 
+func (p bundleDecoderPlan) start(budget time.Duration) (*goja.Runtime, func(string) string, string) {
+	vm := goja.New()
+	vm.SetMaxCallStackSize(1024)
+	if err := newSandbox(vm); err != nil {
+		return nil, nil, "contract_sandbox_failed"
+	}
 	if err := guard(vm, budget, func() error {
-		if _, err := vm.RunString(tableBody + "\n" + decoderBody); err != nil {
+		if _, err := vm.RunString(p.declarations); err != nil {
 			return err
 		}
-		_, err := vm.RunString(bootstrap)
+		_, err := vm.RunString(p.bootstrap)
 		return err
 	}); err != nil {
-		return Outcome{Error: "bootstrap_failed:" + trimError(err)}
+		return nil, nil, "bootstrap_failed:" + trimError(err)
 	}
-
-	decodeFunc, callable := goja.AssertFunction(vm.Get(decoder))
-	if !callable {
-		return Outcome{Error: "decoder_not_callable"}
+	callable, ok := goja.AssertFunction(vm.Get(p.decoder))
+	if !ok {
+		return nil, nil, "decoder_not_callable"
 	}
-	memo := map[int]string{}
+	memo := make(map[int]string)
 	lookup := func(index int) (string, bool) {
 		if value, ok := memo[index]; ok {
 			return value, true
 		}
-		value, err := decodeFunc(goja.Undefined(), vm.ToValue(index))
+		value, err := callable(goja.Undefined(), vm.ToValue(index))
 		if err != nil || goja.IsUndefined(value) || goja.IsNull(value) {
 			return "", false
 		}
 		memo[index] = value.String()
 		return memo[index], true
 	}
-	aliasSet := aliases(text, decoder)
-	decode := func(source string) string { return decodeSource(source, aliasSet, lookup) }
+	return vm, func(source string) string { return decodeSource(source, p.aliases, lookup) }, ""
+}
+
+func runContractPipeline(job Job, budget time.Duration) Outcome {
+	plan, reason := planBundleDecoder(job.Source)
+	return runContractWithDecoder(job, budget, plan, reason)
+}
+
+func runContractWithDecoder(job Job, budget time.Duration, plan bundleDecoderPlan, reason string) Outcome {
+	if reason != "" {
+		return Outcome{Error: reason}
+	}
+	vm, decode, reason := plan.start(budget)
+	if reason != "" {
+		return Outcome{Error: reason}
+	}
+	text := job.Source
 
 	index := indexFunctions(text)
-	markerCalls := findDecodedMarkerCalls(vm, budget, table, decoder, offset, "byok-incomplete-catalog")
+	markerCalls := findDecodedMarkerCalls(vm, budget, plan.table, plan.decoder, plan.offset, "byok-incomplete-catalog")
 	parserName, routeCatalog := findRouteCatalogParser(text, decode, index, markerCalls...)
 	if !routeCatalog {
 		var found bool
@@ -217,7 +249,7 @@ func runContractPipeline(job Job, budget time.Duration) Outcome {
 	pending := map[string]bool{}
 	declared := map[string]bool{}
 	assembled := strings.Join(sources, "\n")
-	declaredAliases := aliasDeclarations(aliasSet)
+	declaredAliases := aliasDeclarations(plan.aliases)
 
 	var result goja.Value
 	for attempt := 0; attempt < maxRetries; attempt++ {
@@ -254,7 +286,7 @@ func runContractPipeline(job Job, budget time.Duration) Outcome {
 				return Outcome{Error: "contract_budget_exceeded", TimedOut: true}
 			}
 		} else {
-			report := contractReport{Table: table, Decoder: decoder, Parser: parserName,
+			report := contractReport{Table: plan.table, Decoder: plan.decoder, Parser: parserName,
 				Functions: len(closure), Pending: SortedIDs(keys(pending))}
 			if result == nil || !readCatalogReport([]byte(result.String()), routeCatalog, &report) {
 				return Outcome{Error: "parser_result_unrecognized"}
@@ -434,56 +466,28 @@ func aliasDeclarations(set map[string]bool) string {
 const launchSentinel = "/synthetic-kimi-runtime-probe"
 
 func runLaunchPipeline(job Job, budget time.Duration) Outcome {
-	text := job.Source
-	if text == "" {
+	plan, reason := planBundleDecoder(job.Source)
+	return runLaunchWithDecoder(job, budget, plan, reason)
+}
+
+func runLaunchWithDecoder(job Job, budget time.Duration, plan bundleDecoderPlan, reason string) Outcome {
+	if job.Source == "" {
 		return Outcome{Error: "launch_source_empty"}
 	}
-	functions := launchFunctions(text)
-	table, _, _, hasTable := tableFunction(text)
-	decoder, _, hasDecoder := decoderFunction(text)
-	decode := func(source string) string { return source }
-	if hasTable && hasDecoder {
-		vm := goja.New()
-		vm.SetMaxCallStackSize(1024)
-		if err := newSandbox(vm); err != nil {
+	decoded := job.Source
+	if reason == "" {
+		_, decode, execution := plan.start(budget)
+		if execution == "contract_sandbox_failed" {
 			return Outcome{Error: "launch_sandbox_failed"}
 		}
-		tableBody := tableBodyOf(text, table)
-		decoderBody := functionBodyOf(text, decoder)
-		if tableBody != "" && decoderBody != "" {
-			_, at, footer, ok := tablePosition(text)
-			if ok {
-				bootstrap := text[strings.LastIndex(text[:at], "(function("):at+len(footer)] + ";"
-				if err := guard(vm, budget, func() error {
-					if _, err := vm.RunString(tableBody + "\n" + decoderBody); err != nil {
-						return err
-					}
-					_, err := vm.RunString(bootstrap)
-					return err
-				}); err == nil {
-					if callable, ok := goja.AssertFunction(vm.Get(decoder)); ok {
-						memo := map[int]string{}
-						decode = func(source string) string {
-							return decodeSource(source, aliases(text, decoder), func(index int) (string, bool) {
-								if value, ok := memo[index]; ok {
-									return value, true
-								}
-								value, err := callable(goja.Undefined(), vm.ToValue(index))
-								if err != nil || goja.IsUndefined(value) || goja.IsNull(value) {
-									return "", false
-								}
-								memo[index] = value.String()
-								return memo[index], true
-							})
-						}
-					}
-				}
-			}
+		if execution == "" {
+			decoded = decode(job.Source)
 		}
 	}
-
-	decoded := decode(text)
-	functions = launchFunctions(decoded)
+	if !strings.Contains(decoded, "DAIMON_BUNDLE_DIR") {
+		return Outcome{Result: map[string]any{"state": "unverified", "reason": "bundle_override_reader_unconfirmed"}}
+	}
+	functions := launchFunctions(decoded)
 	readers := launchReaders(decoded, functions)
 	if len(readers) != 1 {
 		return Outcome{Result: map[string]any{"state": "unverified", "reason": "bundle_override_reader_unconfirmed"}}
@@ -711,11 +715,6 @@ func keys(set map[string]bool) []string {
 
 // tablePosition is tableFunction with the extra fields the launch pipeline
 // needs; it exists so both pipelines agree on which bootstrap they read.
-func tablePosition(text string) (name string, at int, footer string, ok bool) {
-	name, footer, at, ok = tableFunction(text)
-	return
-}
-
 // ReadWorkerJob is a test hook: it exposes the job decoder without exporting
 // the whole pipeline.
 func ReadWorkerJob(stdin io.Reader) (Job, error) {
@@ -750,6 +749,8 @@ func runInProcess(job Job, config ExecutorConfig) (Outcome, error) {
 		return runContractPipeline(job, budget), nil
 	case "launch":
 		return runLaunchPipeline(job, budget), nil
+	case "combined":
+		return runCombinedProbe(job, budget), nil
 	case "self-check":
 		return runSelfCheck(job, budget), nil
 	}

@@ -27,7 +27,7 @@ func trayAccountLabel(row bridge.AccountSummary) string {
 			cleaned = cleaned[len(cleaned)-6:]
 		}
 		if cleaned != "" {
-			name = "账号 " + cleaned + "（默认名）"
+			name = "Kimi 账号 · " + cleaned
 		} else {
 			name = "未命名账号"
 		}

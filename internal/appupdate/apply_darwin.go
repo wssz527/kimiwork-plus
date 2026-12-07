@@ -21,14 +21,20 @@ func configureDetachedHelper(cmd *exec.Cmd) {
 }
 
 func waitForProcessExit(pid int, timeout time.Duration) bool {
+	if pid <= 0 {
+		return true
+	}
 	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
-		if err := syscall.Kill(pid, 0); err != nil {
+	for delay := 25 * time.Millisecond; ; delay = min(2*delay, 200*time.Millisecond) {
+		if err := syscall.Kill(pid, 0); errors.Is(err, syscall.ESRCH) {
 			return true
 		}
-		time.Sleep(100 * time.Millisecond)
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false
+		}
+		time.Sleep(min(delay, remaining))
 	}
-	return syscall.Kill(pid, 0) != nil
 }
 
 func stopTargetDesktop(targetApp string, logf func(string, ...any)) {

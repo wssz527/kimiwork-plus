@@ -1,23 +1,32 @@
 package platform
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
-const localMasterKeySize = 32
+const (
+	localMasterKeySize = 32
+	localSecretV2      = "KimiWorkSecret\x00\x02"
+)
 
 var errLocalMasterKey = errors.New("credential_master_key_invalid")
 
 type localSecretStore struct {
-	dir     string
-	service string
+	dir        string
+	service    string
+	masterMu   sync.Mutex
+	masterInfo os.FileInfo
+	masterAEAD cipher.AEAD
 }
 
 func newLocalSecretStore(service string) (Credentials, error) {
@@ -45,28 +54,33 @@ func (s *localSecretStore) Get(key string) (string, error) {
 	if err := validateKey(key); err != nil {
 		return "", err
 	}
-	path := s.path(key)
-	info, err := os.Lstat(path)
+	data, err := readSecretFile(s.path(key), maxSecretBytes+28+len(localSecretV2))
 	if errors.Is(err, os.ErrNotExist) {
 		return "", ErrCredentialMissing
 	}
 	if err != nil {
 		return "", err
 	}
-	if !info.Mode().IsRegular() || info.Size() > maxSecretBytes+28 {
+	aad := s.service
+	if body, ok := bytes.CutPrefix(data, []byte(localSecretV2)); ok {
+		data = body
+		aad += "\x00" + key
+	}
+	if len(data) > maxSecretBytes+28 {
 		return "", ErrCredentialAccessDenied
 	}
-	data, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return "", ErrCredentialMissing
-	}
+	gcm, err := s.aead(false)
 	if err != nil {
 		return "", err
 	}
-	plain, err := decryptLocalSecret(data, s.service)
-	if err != nil {
-		return "", err
+	if len(data) < gcm.NonceSize()+gcm.Overhead() {
+		return "", ErrCredentialAccessDenied
 	}
+	plain, err := gcm.Open(nil, data[:gcm.NonceSize()], data[gcm.NonceSize():], []byte(aad))
+	if err != nil {
+		return "", ErrCredentialAccessDenied
+	}
+	defer clear(plain)
 	return string(plain), nil
 }
 
@@ -77,11 +91,20 @@ func (s *localSecretStore) Set(key, value string) error {
 	if err := validateValue(value); err != nil {
 		return err
 	}
-	data, err := encryptLocalSecret([]byte(value), s.service)
+	gcm, err := s.aead(true)
 	if err != nil {
 		return err
 	}
-	return writeLocalSecret(s.path(key), data)
+	blob := make([]byte, len(localSecretV2)+gcm.NonceSize(), len(localSecretV2)+gcm.NonceSize()+gcm.Overhead()+len(value))
+	copy(blob, localSecretV2)
+	nonce := blob[len(localSecretV2):]
+	if _, err := rand.Read(nonce); err != nil {
+		return err
+	}
+	plain := []byte(value)
+	defer clear(plain)
+	blob = gcm.Seal(blob, nonce, plain, []byte(s.service+"\x00"+key))
+	return writeFileAtomic(s.path(key), blob, 0o600)
 }
 
 func (s *localSecretStore) Delete(key string) error {
@@ -95,38 +118,29 @@ func (s *localSecretStore) Delete(key string) error {
 	return err
 }
 
-func encryptLocalSecret(plain []byte, service string) ([]byte, error) {
-	key, err := localMasterKey()
-	if err != nil {
-		return nil, err
+func (s *localSecretStore) aead(create bool) (cipher.AEAD, error) {
+	s.masterMu.Lock()
+	defer s.masterMu.Unlock()
+	path := filepath.Join(filepath.Dir(s.dir), "master.key")
+	info, err := os.Lstat(path)
+	if err == nil && info.Mode().IsRegular() && info.Mode().Perm() == 0o600 && info.Size() == localMasterKeySize &&
+		s.masterInfo != nil && info.ModTime() == s.masterInfo.ModTime() && os.SameFile(info, s.masterInfo) {
+		return s.masterAEAD, nil
 	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
+	s.masterInfo, s.masterAEAD = nil, nil
+	var key []byte
+	if create && errors.Is(err, os.ErrNotExist) {
+		key, err = localMasterKey()
+	} else if err == nil {
+		key, err = readLocalMasterKey(path)
 	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		return nil, err
-	}
-	return gcm.Seal(nonce, nonce, plain, []byte(service)), nil
-}
-
-func decryptLocalSecret(data []byte, service string) ([]byte, error) {
-	path, err := localMasterKeyPath()
-	if err != nil {
-		return nil, err
-	}
-	key, err := readLocalMasterKey(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, errLocalMasterKey
 	}
 	if err != nil {
 		return nil, err
 	}
+	defer clear(key)
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -135,14 +149,34 @@ func decryptLocalSecret(data []byte, service string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(data) < gcm.NonceSize()+gcm.Overhead() {
-		return nil, ErrCredentialAccessDenied
+	if after, statErr := os.Lstat(path); statErr == nil && (info == nil || os.SameFile(info, after) && info.ModTime() == after.ModTime()) {
+		s.masterInfo, s.masterAEAD = after, gcm
 	}
-	plain, err := gcm.Open(nil, data[:gcm.NonceSize()], data[gcm.NonceSize():], []byte(service))
+	return gcm, nil
+}
+
+func readSecretFile(path string, limit int) ([]byte, error) {
+	info, err := os.Lstat(path)
 	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() > int64(limit) {
 		return nil, ErrCredentialAccessDenied
 	}
-	return plain, nil
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil || !os.SameFile(info, opened) || opened.Size() > int64(limit) {
+		return nil, ErrCredentialAccessDenied
+	}
+	data, err := io.ReadAll(io.LimitReader(file, int64(limit)+1))
+	if len(data) > limit {
+		return nil, ErrCredentialAccessDenied
+	}
+	return data, err
 }
 
 func localMasterKeyPath() (string, error) {
@@ -171,20 +205,18 @@ func localMasterKey() ([]byte, error) {
 	}
 	key = make([]byte, localMasterKeySize)
 	if _, err := rand.Read(key); err != nil {
+		clear(key)
 		return nil, err
 	}
-	suffix, err := randomLocalSuffix()
+	temporary, err := stagedPrivateFile(path, key, 0o600)
 	if err != nil {
-		return nil, err
-	}
-	temporary := path + "." + suffix + ".tmp"
-	if err := writeLocalNewFile(temporary, key); err != nil {
+		clear(key)
 		return nil, err
 	}
 	defer os.Remove(temporary)
 	if err := os.Link(temporary, path); err != nil {
-		existing, readErr := readLocalMasterKey(path)
-		if readErr == nil {
+		clear(key)
+		if existing, readErr := readLocalMasterKey(path); readErr == nil {
 			return existing, nil
 		}
 		return nil, err
@@ -197,7 +229,7 @@ func readLocalMasterKey(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() {
+	if !info.Mode().IsRegular() || info.Size() != localMasterKeySize {
 		return nil, errLocalMasterKey
 	}
 	if info.Mode().Perm() != 0o600 {
@@ -205,50 +237,13 @@ func readLocalMasterKey(path string) ([]byte, error) {
 			return nil, err
 		}
 	}
-	key, err := os.ReadFile(path)
+	key, err := readSecretFile(path, localMasterKeySize)
 	if err != nil {
 		return nil, err
 	}
 	if len(key) != localMasterKeySize {
+		clear(key)
 		return nil, errLocalMasterKey
 	}
 	return key, nil
-}
-
-func writeLocalSecret(path string, data []byte) error {
-	suffix, err := randomLocalSuffix()
-	if err != nil {
-		return err
-	}
-	temporary := path + "." + suffix + ".tmp"
-	if err := writeLocalNewFile(temporary, data); err != nil {
-		return err
-	}
-	defer os.Remove(temporary)
-	return os.Rename(temporary, path)
-}
-
-func writeLocalNewFile(path string, data []byte) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := file.Write(data); err != nil {
-		file.Close()
-		os.Remove(path)
-		return err
-	}
-	if err := file.Close(); err != nil {
-		os.Remove(path)
-		return err
-	}
-	return nil
-}
-
-func randomLocalSuffix() (string, error) {
-	buffer := make([]byte, 16)
-	if _, err := rand.Read(buffer); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(buffer), nil
 }

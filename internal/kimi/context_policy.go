@@ -1,7 +1,6 @@
 package kimi
 
 import (
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -168,40 +167,14 @@ type contextReceiptState struct {
 }
 
 func (c *ContextPolicyConfig) readReceipt() contextReceiptState {
-	info, err := lstatPath(c.receipt)
-	if err != nil {
-		return contextReceiptState{kind: "absent"}
-	}
-	if info.isSymlink || !info.isFile || info.size > 1<<20 {
-		return contextReceiptState{kind: "unsafe"}
-	}
-	raw, err := os.ReadFile(c.receipt)
-	if err != nil {
-		return contextReceiptState{kind: "unsafe"}
-	}
-	var value contextReceiptFile
-	if json.Unmarshal(raw, &value) != nil || value.SchemaVersion != 1 ||
-		!uuidPattern.MatchString(value.OwnerID) || value.KimiDir == "" || value.ConfigPath == "" {
-		return contextReceiptState{kind: "corrupt"}
-	}
-	return contextReceiptState{kind: "valid", raw: raw, value: &value}
+	value, file := readTOMLReceipt(c.receipt, func(value contextReceiptFile) bool {
+		return value.SchemaVersion == 1 && uuidPattern.MatchString(value.OwnerID) && value.KimiDir != "" && value.ConfigPath != ""
+	})
+	return contextReceiptState{kind: file.kind, raw: file.raw, value: value}
 }
 
 func (c *ContextPolicyConfig) writeReceipt(value *contextReceiptFile) string {
-	encoded, err := json.Marshal(value)
-	if err != nil {
-		return "receipt_unavailable"
-	}
-	if err := os.MkdirAll(c.stateDir, 0o700); err != nil {
-		return "receipt_unavailable"
-	}
-	if info, err := lstatPath(c.stateDir); err != nil || info.isSymlink || !info.isDir {
-		return "receipt_unavailable"
-	}
-	if err := writePrivateFile(c.receipt, append(encoded, '\n'), 0o600); err != nil {
-		return "receipt_unavailable"
-	}
-	return ""
+	return writeTOMLReceipt(c.stateDir, c.receipt, value, "receipt_unavailable")
 }
 
 func (c *ContextPolicyConfig) removeReceipt() { removeFile(c.receipt) }
@@ -773,24 +746,7 @@ func (c *ContextPolicyConfig) snapshot() (contextScan, string) {
 }
 
 func (c *ContextPolicyConfig) commit(snapshot contextScan, next string) string {
-	current, err := os.ReadFile(c.paths.configPath)
-	if err != nil {
-		if isNotExist(err) {
-			return "config_missing"
-		}
-		return "config_unavailable"
-	}
-	if string(current) != snapshot.raw {
-		return "concurrent_modification"
-	}
-	mode := os.FileMode(0o600)
-	if info, err := lstatPath(c.paths.configPath); err == nil {
-		mode = info.mode
-	}
-	if err := writePrivateFile(c.paths.configPath, []byte(next), mode); err != nil {
-		return "write_failed"
-	}
-	return ""
+	return commitTOML(c.paths.configPath, snapshot.raw, next, false)
 }
 
 func renderContextBlock(policy *ContextPolicy) []string {

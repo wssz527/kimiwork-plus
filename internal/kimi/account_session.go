@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -100,11 +99,6 @@ const (
 	AccountErrSignOutIncomplete   = "account_session_sign_out_incomplete"
 	AccountErrWorkBusy            = "account_session_work_busy"
 )
-
-// accountSessionMu serialises account operations in this process. One official
-// application signs into one account at a time, so two concurrent switches
-// cannot both be right.
-var accountSessionMu sync.Mutex
 
 // restartAccountProcess is the recovery path: the application's own normal exit
 // followed by a managed relaunch. It is a seam so tests exercise the fallback
@@ -452,8 +446,8 @@ type AccountActivation struct {
 // AccountIdentity reads the current account and changes nothing. The official
 // page is preferred; a config-only answer is reported as not page verified.
 func (c *Controller) AccountIdentity(ctx context.Context) (AccountIdentity, error) {
-	accountSessionMu.Lock()
-	defer accountSessionMu.Unlock()
+	c.accountSessionMu.Lock()
+	defer c.accountSessionMu.Unlock()
 	c.lifecycle.Lock()
 	defer c.lifecycle.Unlock()
 
@@ -501,8 +495,8 @@ func (c *Controller) AccountIdentity(ctx context.Context) (AccountIdentity, erro
 // running. A caller that switches accounts while this is true would kill that
 // turn, so unknown counts as busy.
 func (c *Controller) AccountWorkBusy(ctx context.Context) (bool, error) {
-	accountSessionMu.Lock()
-	defer accountSessionMu.Unlock()
+	c.accountSessionMu.Lock()
+	defer c.accountSessionMu.Unlock()
 	c.lifecycle.Lock()
 	defer c.lifecycle.Unlock()
 
@@ -534,11 +528,12 @@ func (c *Controller) accountOffline(ctx context.Context) bool {
 }
 
 func (c *Controller) ActivateAccountOffline(ctx context.Context, session AccountSession, commit func() error) error {
+	defer c.conversationRead.invalidate()
 	if err := session.validate(); err != nil {
 		return errors.New(AccountErrSnapshotInvalid)
 	}
-	accountSessionMu.Lock()
-	defer accountSessionMu.Unlock()
+	c.accountSessionMu.Lock()
+	defer c.accountSessionMu.Unlock()
 	c.lifecycle.Lock()
 	defer c.lifecycle.Unlock()
 	if !c.accountOffline(ctx) {
@@ -602,8 +597,8 @@ func (c *Controller) ActivateAccountOffline(ctx context.Context, session Account
 // now: the freshest page tokens, the kimi.com login cookies, the config
 // credential entries and the Work kernel key file. It writes nothing.
 func (c *Controller) CaptureAccount(ctx context.Context) (AccountSession, error) {
-	accountSessionMu.Lock()
-	defer accountSessionMu.Unlock()
+	c.accountSessionMu.Lock()
+	defer c.accountSessionMu.Unlock()
 	c.lifecycle.Lock()
 	defer c.lifecycle.Unlock()
 
@@ -626,12 +621,13 @@ func (c *Controller) CaptureAccount(ctx context.Context) (AccountSession, error)
 // and matching shell and config identities. Otherwise one normal desktop restart
 // may recover the switch. A failed attempt restores the previous snapshot.
 func (c *Controller) ActivateAccount(ctx context.Context, session AccountSession) (AccountActivation, error) {
+	defer c.conversationRead.invalidate()
 	if err := session.validate(); err != nil {
 		return AccountActivation{State: AccountStateFailed, Reason: AccountErrSnapshotInvalid},
 			errors.New(AccountErrSnapshotInvalid)
 	}
-	accountSessionMu.Lock()
-	defer accountSessionMu.Unlock()
+	c.accountSessionMu.Lock()
+	defer c.accountSessionMu.Unlock()
 	result, err := c.activateAccount(ctx, session)
 	if err != nil || !result.Verified {
 		return result, err
@@ -787,8 +783,8 @@ func (c *Controller) activateAccount(ctx context.Context, session AccountSession
 // its login page. The caller captures the current account first (the bridge
 // does) and cancels by activating that snapshot again.
 func (c *Controller) BeginAccountLogin(ctx context.Context) error {
-	accountSessionMu.Lock()
-	defer accountSessionMu.Unlock()
+	c.accountSessionMu.Lock()
+	defer c.accountSessionMu.Unlock()
 	c.lifecycle.Lock()
 	defer c.lifecycle.Unlock()
 

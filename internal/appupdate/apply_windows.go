@@ -3,8 +3,6 @@
 package appupdate
 
 import (
-	"encoding/base64"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"os"
@@ -13,7 +11,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unicode/utf16"
 	"unsafe"
 
 	"github.com/wssz527/kimiwork-plus/internal/platform"
@@ -55,55 +52,39 @@ func isWindowsProcessAlive(pid int) bool {
 }
 
 func waitForProcessExit(pid int, timeout time.Duration) bool {
+	if pid <= 0 {
+		return true
+	}
 	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
+	handle, err := syscall.OpenProcess(syscall.SYNCHRONIZE, false, uint32(pid))
+	if err == nil {
+		defer syscall.CloseHandle(handle)
+		ms := uint32(min(max((timeout+time.Millisecond-1)/time.Millisecond, 0), 0xfffffffe))
+		result, err := syscall.WaitForSingleObject(handle, ms)
+		if err == nil {
+			return result == syscall.WAIT_OBJECT_0
+		}
+	}
+	for {
 		if !isWindowsProcessAlive(pid) {
 			return true
 		}
-		time.Sleep(150 * time.Millisecond)
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false
+		}
+		time.Sleep(min(remaining, 25*time.Millisecond))
 	}
-	return !isWindowsProcessAlive(pid)
-}
-
-func normalizeWindowsDirPrefix(dir string) string {
-	cleaned := strings.ReplaceAll(strings.TrimSpace(dir), "/", `\`)
-	cleaned = strings.TrimRight(cleaned, `\`)
-	if cleaned == "" {
-		return ""
-	}
-	return cleaned + `\`
 }
 
 func buildWindowsStopProcessScript(targetDir string, names ...string) string {
-	prefix := normalizeWindowsDirPrefix(targetDir)
-	if prefix == "" || len(names) == 0 {
-		return ""
-	}
-	quoted := make([]string, len(names))
-	for i, name := range names {
-		quoted[i] = "'" + strings.ReplaceAll(name, "'", "''") + "'"
-	}
-	return fmt.Sprintf(`$dir = '%s'; Get-Process -Name %s -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -and $_.Path.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false } } | Stop-Process -Force -ErrorAction SilentlyContinue`,
-		strings.ReplaceAll(prefix, "'", "''"), strings.Join(quoted, ","))
+	return platform.WindowsStopProcessScript(targetDir, names...)
 }
 
 func runWindowsPowerShell(script string) {
-	if strings.TrimSpace(script) == "" {
-		return
+	if strings.TrimSpace(script) != "" {
+		_ = platform.WindowsPowerShellCommand(script).Run()
 	}
-	u16 := utf16.Encode([]rune(script))
-	raw := make([]byte, len(u16)*2)
-	for i, code := range u16 {
-		binary.LittleEndian.PutUint16(raw[i*2:], code)
-	}
-	encoded := base64.StdEncoding.EncodeToString(raw)
-	psExe := "powershell.exe"
-	if root := os.Getenv("SystemRoot"); root != "" {
-		psExe = filepath.Join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-	}
-	cmd := exec.Command(psExe, "-NoProfile", "-NonInteractive", "-InputFormat", "None", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
-	_ = cmd.Run()
 }
 
 func stopTargetDesktop(targetDir string, logf func(string, ...any)) {
@@ -228,13 +209,12 @@ func replaceWindowsBinary(target, src string) error {
 }
 
 func sweepWindowsAsides(target string) {
-	matches, err := filepath.Glob(target + ".old.*")
+	root, err := os.OpenRoot(filepath.Dir(target))
 	if err != nil {
 		return
 	}
-	for _, m := range matches {
-		_ = os.Remove(m)
-	}
+	defer root.Close()
+	platform.SweepFileAsides(root, filepath.Base(target))
 }
 
 func launchSysProcAttr(launchMode string) *syscall.SysProcAttr {

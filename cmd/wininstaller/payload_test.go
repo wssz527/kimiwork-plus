@@ -100,6 +100,25 @@ func TestExtractPayloadRejectsZipSlip(t *testing.T) {
 	}
 }
 
+func TestExtractPayloadRejectsDestinationSymlinks(t *testing.T) {
+	sfx := buildSyntheticSFX(t, []byte("MZ-stub"), map[string]string{"resources/app.exe": "fixture"})
+	outside := t.TempDir()
+	dest := t.TempDir()
+	for _, link := range []string{filepath.Join(dest, "resources"), filepath.Join(dest, "root-link")} {
+		if err := os.Symlink(outside, link); err != nil {
+			t.Skipf("cannot create fixture symlink: %v", err)
+		}
+	}
+	for _, target := range []string{dest, filepath.Join(dest, "root-link")} {
+		if _, _, err := extractPayload(sfx, target); err == nil {
+			t.Fatalf("the installer followed a symlink from %q", target)
+		}
+	}
+	if entries, err := os.ReadDir(outside); err != nil || len(entries) != 0 {
+		t.Fatalf("installer wrote outside the destination: %v, %v", entries, err)
+	}
+}
+
 func TestBuildSelfDeleteScriptIsNonRecursiveAndTargetsUninstaller(t *testing.T) {
 	dir := `C:\Users\o'neil\AppData\Local\Programs\Kimi Work+`
 	script := buildSelfDeleteScript(dir)

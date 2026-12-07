@@ -4,7 +4,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
-	"regexp"
 	"strings"
 	"sync"
 )
@@ -20,7 +19,9 @@ var (
 	ErrInvalidPort = errors.New("invalid_dns_port")
 )
 
-var dnsLabel = regexp.MustCompile(`^[A-Za-z0-9-]+$`)
+const wireDomain = "\x03dev\x03msh\x04team\x00"
+
+var answerA = [16]byte{0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 1, 0, 4, 10, 255, 255, 254}
 
 func PrivateAddress(value string) bool {
 	ip := net.ParseIP(value)
@@ -44,32 +45,31 @@ func Reply(packet []byte) []byte {
 		return nil
 	}
 	offset := 12
-	labels := []string{}
-	for offset < len(packet) {
+	for {
+		if offset >= len(packet) {
+			return nil
+		}
 		length := int(packet[offset])
 		offset++
 		if length == 0 {
 			break
 		}
-		if length > 63 || offset+length > len(packet) {
+		if length > 63 || offset+length > len(packet) || offset+length-12 >= 255 {
 			return nil
 		}
-		label := string(packet[offset : offset+length])
-		if !dnsLabel.MatchString(label) {
-			return nil
+		for _, c := range packet[offset : offset+length] {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+				return nil
+			}
 		}
-		labels = append(labels, label)
 		offset += length
-		if len(strings.Join(labels, ".")) > 253 {
-			return nil
-		}
 	}
 	if offset+4 > len(packet) {
 		return nil
 	}
 	typeCode := binary.BigEndian.Uint16(packet[offset : offset+2])
 	classCode := binary.BigEndian.Uint16(packet[offset+2 : offset+4])
-	allowed := strings.ToLower(strings.Join(labels, ".")) == Domain && classCode == 1 && (typeCode == 1 || typeCode == 28)
+	allowed := classCode == 1 && (typeCode == 1 || typeCode == 28) && matchesWireDomain(packet[12:offset])
 	answer := allowed && typeCode == 1
 	question := packet[12 : offset+4]
 	response := make([]byte, 12, 12+len(question)+16)
@@ -86,14 +86,22 @@ func Reply(packet []byte) []byte {
 	if !answer {
 		return response
 	}
-	record := make([]byte, 16)
-	binary.BigEndian.PutUint16(record[0:2], 0xc00c)
-	binary.BigEndian.PutUint16(record[2:4], 1)
-	binary.BigEndian.PutUint16(record[4:6], 1)
-	binary.BigEndian.PutUint32(record[6:10], 1)
-	binary.BigEndian.PutUint16(record[10:12], 4)
-	copy(record[12:], net.ParseIP(Address).To4())
-	return append(response, record...)
+	return append(response, answerA[:]...)
+}
+
+func matchesWireDomain(name []byte) bool {
+	if len(name) != len(wireDomain) {
+		return false
+	}
+	for i, c := range name {
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != wireDomain[i] {
+			return false
+		}
+	}
+	return true
 }
 
 type Server struct {

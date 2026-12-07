@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/wssz527/kimiwork-plus/internal/platform"
 )
 
 const (
@@ -158,45 +160,24 @@ func validCoreVersion(v string) bool {
 func compareCoreVersions(a, b string) int {
 	x, y := coreVersionPattern.FindStringSubmatch(a), coreVersionPattern.FindStringSubmatch(b)
 	for i := 1; i <= 3; i++ {
-		if n := compareDecimal(x[i], y[i]); n != 0 {
+		if n := platform.CompareDecimal(x[i], y[i]); n != 0 {
 			return n
 		}
 	}
-	if x[4] == "" || y[4] == "" {
-		return strings.Compare(y[4], x[4])
+	var left, right []string
+	if x[4] != "" {
+		left = strings.Split(x[4], ".")
 	}
-	left, right := strings.Split(x[4], "."), strings.Split(y[4], ".")
-	for i := 0; i < min(len(left), len(right)); i++ {
-		xNumber, yNumber := decimalPattern.MatchString(left[i]), decimalPattern.MatchString(right[i])
-		switch {
-		case xNumber && yNumber:
-			if n := compareDecimal(left[i], right[i]); n != 0 {
-				return n
-			}
-		case xNumber:
-			return -1
-		case yNumber:
-			return 1
-		default:
-			if n := strings.Compare(left[i], right[i]); n != 0 {
-				return n
-			}
-		}
+	if y[4] != "" {
+		right = strings.Split(y[4], ".")
 	}
-	return len(left) - len(right)
-}
-
-func compareDecimal(a, b string) int {
-	if len(a) != len(b) {
-		return len(a) - len(b)
-	}
-	return strings.Compare(a, b)
+	return platform.ComparePrerelease(left, right)
 }
 
 func compareBundleVersions(a, b string) int {
 	x, y := strings.Split(a, "."), strings.Split(b, ".")
 	for i := 0; i < min(len(x), len(y)); i++ {
-		if n := compareDecimal(x[i], y[i]); n != 0 {
+		if n := platform.CompareDecimal(x[i], y[i]); n != 0 {
 			return n
 		}
 	}

@@ -5,7 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"strings"
+	"io"
 )
 
 // CredentialProbe is the answer to "can this process read that secret right now",
@@ -124,7 +124,11 @@ func (t *Transaction) Stage(value string) (string, error) {
 	if err := validateValue(value); err != nil {
 		return "", err
 	}
-	ref := RefPrefix + randomRef()
+	suffix, err := randomRef()
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrCredentialWriteDenied, err)
+	}
+	ref := RefPrefix + suffix
 	if err := t.store.Set(ref, value); err != nil {
 		if errors.Is(err, ErrCredentialAccessDenied) {
 			return "", ErrCredentialAccessDenied
@@ -180,14 +184,12 @@ func (t *Transaction) Close() error {
 // randomRef returns 16 hex characters. It is not a security boundary — the store
 // is — but it must not collide, because a collision would overwrite a key another
 // connection is using.
-func randomRef() string {
-	buffer := make([]byte, 8)
-	if _, err := rand.Read(buffer); err != nil {
-		// A failure here is fatal to the transaction: a predictable reference
-		// could collide with a live one.
-		return strings.Repeat("0", 16)
+func randomRef() (string, error) {
+	var buffer [8]byte
+	if _, err := io.ReadFull(rand.Reader, buffer[:]); err != nil {
+		return "", err
 	}
-	return hex.EncodeToString(buffer)
+	return hex.EncodeToString(buffer[:]), nil
 }
 
 // ReplaceValue is the whole sequence a panel needs for one key: stage, verify,

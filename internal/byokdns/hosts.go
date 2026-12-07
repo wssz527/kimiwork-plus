@@ -15,7 +15,10 @@ const DarwinHostsPath = "/etc/hosts"
 
 func HostsEntry() string { return Address + " " + Domain }
 
-var hostsLines = regexp.MustCompile(`[^\r\n]*(?:\r\n|\r|\n|$)`)
+var (
+	hostsLines   = regexp.MustCompile(`[^\r\n]*(?:\r\n|\r|\n|$)`)
+	hostsLineEnd = regexp.MustCompile(`\r\n|\r|\n`)
+)
 
 // UpdateHosts adds or removes the managed entry while preserving every other
 // byte the file had: BOM, line endings, comments and unrelated entries.
@@ -38,7 +41,7 @@ func UpdateHosts(content []byte, action string) ([]byte, bool, error) {
 	}
 	body := original[len(prefix):]
 	eol := "\r\n"
-	if match := regexp.MustCompile(`\r\n|\r|\n`).FindString(body); match != "" {
+	if match := hostsLineEnd.FindString(body); match != "" {
 		eol = match
 	}
 	lines := hostsLines.FindAllString(body, -1)

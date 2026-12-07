@@ -9,6 +9,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/wssz527/kimiwork-plus/assets/injection"
+	"github.com/wssz527/kimiwork-plus/internal/platform"
 )
 
 // Controller owns the managed child, native integration, CDP host and translation
@@ -157,23 +160,27 @@ type SurfaceSummary struct {
 // route, so a Configure that changes the mode cannot interleave with a reconcile
 // that is writing the previous one.
 type Controller struct {
-	lifecycle   sync.Mutex
-	reconcileMu sync.Mutex
-	mu          sync.Mutex
-	settings    ControllerSettings
-	settingsGen uint64
-	state       ControllerState
-	reason      string
-	child       *Child
-	isolation   *workIsolation
-	host        *Host
-	bridge      *BridgeHost
-	actions     PageActions
-	handler     TranslationHandler
-	native      *NativeState
-	integration *IntegrationResult
-	translation *TranslationStatus
-	startedAt   time.Time
+	workHomeRead     workHomeCache
+	conversationRead conversationCache
+	accountSessionMu sync.Mutex
+	swarmModeMu      sync.Mutex
+	lifecycle        sync.Mutex
+	reconcileMu      sync.Mutex
+	mu               sync.Mutex
+	settings         ControllerSettings
+	settingsGen      uint64
+	state            ControllerState
+	reason           string
+	child            *Child
+	isolation        *workIsolation
+	host             *Host
+	bridge           *BridgeHost
+	actions          PageActions
+	handler          TranslationHandler
+	native           *NativeState
+	integration      *IntegrationResult
+	translation      *TranslationStatus
+	startedAt        time.Time
 	// beforeReconcileHook runs between reading the generation and entering the
 	// reconcile critical section. It is a test seam for the window a Configure
 	// must be able to win; production leaves it nil.
@@ -272,6 +279,7 @@ func (c *Controller) Configure(settings ControllerSettings) error {
 		if !settings.Translation.Enabled && (previousEnabled || host.HasSessions()) {
 			withdrawCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			host.WithdrawAll(withdrawCtx)
+			c.conversationRead.invalidate()
 			cancel()
 			status := TranslationStatus{State: "inactive", Reason: "translation_disabled"}
 			c.mu.Lock()
@@ -375,7 +383,7 @@ func (c *Controller) NativeState(ctx context.Context) NativeState {
 	c.mu.Lock()
 	settings := c.settings
 	c.mu.Unlock()
-	state := DetectState(ctx, ProbeOptions{Archive: settings.Installation.Archive,
+	state := DetectState(ctx, ProbeOptions{Archive: settings.Installation.Archive, StateDir: settings.StateDir,
 		Executor: settings.Executor})
 	c.mu.Lock()
 	c.native = &state
@@ -779,16 +787,7 @@ func (c *Controller) abortStart(child *Child, reason string, cause error) error 
 }
 
 func isStableErrorCode(value string) bool {
-	if len(value) < 2 || value[0] < 'a' || value[0] > 'z' {
-		return false
-	}
-	for i := 1; i < len(value); i++ {
-		ch := value[i]
-		if !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_') {
-			return false
-		}
-	}
-	return true
+	return platform.ValidReasonCode(value, 2, len(value))
 }
 
 func stableErrorCode(err error, fallback string) string {
@@ -1097,8 +1096,8 @@ func (c *Controller) ReconcileWithReadback(ctx context.Context) IntegrationResul
 	if stale {
 		return result
 	}
-	if result.Applied && !result.Adopted && !result.Changed && accountSessionMu.TryLock() {
-		defer accountSessionMu.Unlock()
+	if result.Applied && !result.Adopted && !result.Changed && c.accountSessionMu.TryLock() {
+		defer c.accountSessionMu.Unlock()
 		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		defer cancel()
 		result = c.confirmRunningCatalog(ctx, result, gen)
@@ -1474,4 +1473,12 @@ func (s ControllerStatus) String() string {
 		parts = append(parts, "translation="+s.Translation.State)
 	}
 	return strings.Join(parts, " ")
+}
+
+var translationPayload = func() ([]byte, injection.Asset, error) {
+	data, asset, err := injection.TranslationRenderer()
+	if err != nil {
+		return nil, injection.Asset{}, errors.New("injection_payload_unavailable")
+	}
+	return data, asset, nil
 }

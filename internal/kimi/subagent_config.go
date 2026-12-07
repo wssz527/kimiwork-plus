@@ -3,7 +3,6 @@ package kimi
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -153,43 +152,16 @@ type receiptState struct {
 }
 
 func (c *SubagentConfig) readReceipt() receiptState {
-	info, err := lstatPath(c.receipt)
-	if err != nil {
-		return receiptState{kind: "absent"}
-	}
-	if info.isSymlink || !info.isFile || info.size > 1<<20 {
-		return receiptState{kind: "unsafe"}
-	}
-	raw, err := os.ReadFile(c.receipt)
-	if err != nil {
-		return receiptState{kind: "unsafe"}
-	}
-	var value subagentReceiptFile
-	if json.Unmarshal(raw, &value) != nil || value.SchemaVersion != 1 ||
-		!uuidPattern.MatchString(value.OwnerID) || value.HomeDir == "" ||
-		len(value.Managed) > 1<<20 || len(value.BlockHash) != 64 {
-		return receiptState{kind: "corrupt"}
-	}
-	return receiptState{kind: "valid", raw: raw, value: &value}
+	value, file := readTOMLReceipt(c.receipt, func(value subagentReceiptFile) bool {
+		return value.SchemaVersion == 1 && uuidPattern.MatchString(value.OwnerID) && value.HomeDir != "" && len(value.Managed) <= 1<<20 && len(value.BlockHash) == 64
+	})
+	return receiptState{kind: file.kind, raw: file.raw, value: value}
 }
 
 var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 func (c *SubagentConfig) writeReceipt(value *subagentReceiptFile) string {
-	encoded, err := json.Marshal(value)
-	if err != nil {
-		return "receipt_unavailable"
-	}
-	if err := os.MkdirAll(c.stateDir, 0o700); err != nil {
-		return "receipt_unavailable"
-	}
-	if info, err := lstatPath(c.stateDir); err != nil || info.isSymlink || !info.isDir {
-		return "receipt_unavailable"
-	}
-	if err := writePrivateFile(c.receipt, append(encoded, '\n'), 0o600); err != nil {
-		return "receipt_unavailable"
-	}
-	return ""
+	return writeTOMLReceipt(c.stateDir, c.receipt, value, "receipt_unavailable")
 }
 
 func (c *SubagentConfig) removeReceipt() { removeFile(c.receipt) }
@@ -882,24 +854,7 @@ func (c *SubagentConfig) releaseOwnedReceipt() {
 // commit replaces the config file, and only while the bytes that were parsed are
 // still the bytes on disk: the generator or an editor racing this call wins.
 func (c *SubagentConfig) commit(snapshot subagentScan, next string) string {
-	current, err := os.ReadFile(c.paths.configPath)
-	if err != nil {
-		if isNotExist(err) {
-			return "config_missing"
-		}
-		return "config_unavailable"
-	}
-	if string(current) != snapshot.raw {
-		return "concurrent_modification"
-	}
-	mode := os.FileMode(0o600)
-	if info, err := lstatPath(c.paths.configPath); err == nil {
-		mode = info.mode
-	}
-	if err := writePrivateFile(c.paths.configPath, []byte(next), mode); err != nil {
-		return "write_failed"
-	}
-	return ""
+	return commitTOML(c.paths.configPath, snapshot.raw, next, false)
 }
 
 // digestHex is the ownership hash used by the services module.

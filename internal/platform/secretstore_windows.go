@@ -3,7 +3,6 @@
 package platform
 
 import (
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -76,7 +75,10 @@ func newDPAPI(service string) (Credentials, error) {
 	return &dpapi{dir: dir}, nil
 }
 
-const windowsMaxLegacyPathLen = 248
+const (
+	windowsMaxLegacyPathLen = 248
+	maxDPAPIFileBytes       = maxSecretBytes * 2
+)
 
 func (d *dpapi) hashPath(key string) string {
 	digest := sha256.Sum256([]byte(key))
@@ -99,10 +101,10 @@ func (d *dpapi) Get(key string) (string, error) {
 	if err := validateKey(key); err != nil {
 		return "", err
 	}
-	ciphertext, err := os.ReadFile(d.hashPath(key))
+	ciphertext, err := readSecretFile(d.hashPath(key), maxDPAPIFileBytes)
 	if errors.Is(err, os.ErrNotExist) {
 		if legacy, ok := d.legacyHexPath(key); ok {
-			ciphertext, err = os.ReadFile(legacy)
+			ciphertext, err = readSecretFile(legacy, maxDPAPIFileBytes)
 		}
 	}
 	if err != nil {
@@ -111,7 +113,7 @@ func (d *dpapi) Get(key string) (string, error) {
 		}
 		return "", errors.New("credential_store_failed")
 	}
-	if len(ciphertext) == 0 || len(ciphertext) > maxSecretBytes*2 {
+	if len(ciphertext) == 0 || len(ciphertext) > maxDPAPIFileBytes {
 		return "", errors.New("credential_store_failed")
 	}
 	plain, err := unprotect(ciphertext)
@@ -128,32 +130,14 @@ func (d *dpapi) Set(key, value string) error {
 	if err := validateValue(value); err != nil {
 		return err
 	}
-	ciphertext, err := protect([]byte(value))
+	plain := []byte(value)
+	defer clear(plain)
+	ciphertext, err := protect(plain)
 	if err != nil {
 		return err
 	}
 	target := d.hashPath(key)
-	temporary := filepath.Join(d.dir, ".tmp-"+randomSuffix())
-	file, err := os.OpenFile(temporary, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return errors.New("credential_store_failed")
-	}
-	if _, err := file.Write(ciphertext); err != nil {
-		_ = file.Close()
-		_ = os.Remove(temporary)
-		return errors.New("credential_store_failed")
-	}
-	if err := file.Sync(); err != nil {
-		_ = file.Close()
-		_ = os.Remove(temporary)
-		return errors.New("credential_store_failed")
-	}
-	if err := file.Close(); err != nil {
-		_ = os.Remove(temporary)
-		return errors.New("credential_store_failed")
-	}
-	if err := os.Rename(temporary, target); err != nil {
-		_ = os.Remove(temporary)
+	if err := writeFileAtomic(target, ciphertext, 0o600); err != nil {
 		return errors.New("credential_store_failed")
 	}
 	if legacy, ok := d.legacyHexPath(key); ok && legacy != target {
@@ -176,14 +160,6 @@ func (d *dpapi) Delete(key string) error {
 		return errors.New("credential_store_failed")
 	}
 	return nil
-}
-
-func randomSuffix() string {
-	buffer := make([]byte, 8)
-	if _, err := rand.Read(buffer); err != nil {
-		return "tmp"
-	}
-	return hex.EncodeToString(buffer)
 }
 
 // protect wraps CryptProtectData. The description string is empty so the blob
@@ -224,11 +200,19 @@ func unprotect(ciphertext []byte) (string, error) {
 	if status == 0 {
 		return "", ErrCredentialAccessDenied
 	}
-	defer procLocalFree.Call(uintptr(unsafe.Pointer(out.data)))
-	if out.data == nil || out.size == 0 {
+	if out.data != nil {
+		defer procLocalFree.Call(uintptr(unsafe.Pointer(out.data)))
+	}
+	if out.size == 0 {
+		return "", nil
+	}
+	if out.data == nil {
 		return "", ErrCredentialAccessDenied
 	}
-	return string(unsafe.Slice(out.data, int(out.size))), nil
+	plain := unsafe.Slice(out.data, int(out.size))
+	defer clear(plain)
+	if len(plain) > maxSecretBytes {
+		return "", ErrCredentialAccessDenied
+	}
+	return string(plain), nil
 }
-
-var _ = strings.TrimSpace

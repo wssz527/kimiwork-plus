@@ -6,7 +6,8 @@ import (
 	"math"
 	"strconv"
 	"strings"
-	"sync"
+
+	"github.com/wssz527/kimiwork-plus/internal/platform"
 )
 
 // Swarm mode is a per-conversation setting the desktop renderer owns. The panel
@@ -56,14 +57,10 @@ type swarmSurface interface {
 	swarmSet(ctx context.Context, conversationKey string, enabled bool) (SwarmSnapshot, error)
 }
 
-// swarmModeMu is not the lifecycle lock: a Stop during a page call ends the pipe
-// and surfaces as an error instead of serialising behind that call.
-var swarmModeMu sync.Mutex
-
 // SwarmMode reads the active conversation's swarm mode and writes nothing.
 func (c *Controller) SwarmMode(ctx context.Context) (SwarmSnapshot, error) {
-	swarmModeMu.Lock()
-	defer swarmModeMu.Unlock()
+	c.swarmModeMu.Lock()
+	defer c.swarmModeMu.Unlock()
 
 	surface, err := c.swarmSurface()
 	if err != nil {
@@ -85,8 +82,8 @@ func (c *Controller) SwarmMode(ctx context.Context) (SwarmSnapshot, error) {
 // Confirmed therefore also requires the page to still show the same conversation
 // at the moment of confirmation, and the same epoch the write was stamped with.
 func (c *Controller) SetSwarmMode(ctx context.Context, expectedKey string, enabled bool) (SwarmSnapshot, error) {
-	swarmModeMu.Lock()
-	defer swarmModeMu.Unlock()
+	c.swarmModeMu.Lock()
+	defer c.swarmModeMu.Unlock()
 
 	surface, err := c.swarmSurface()
 	if err != nil {
@@ -252,7 +249,7 @@ func swarmRPCExpression(method, conversationKey string, enabled *bool) string {
 		params += `,enabled:` + strconv.FormatBool(*enabled)
 	}
 	params += `}`
-	return `(async()=>{` +
+	return `(async()=>{` + jsStringValue +
 		`var cp=globalThis.controlPlane;` +
 		`if(!cp||typeof cp.rpc!=="function")return{status:"no-control-plane"};` +
 		`var envelope;` +
@@ -263,7 +260,7 @@ func swarmRPCExpression(method, conversationKey string, enabled *bool) string {
 		`var data=err&&err.data;` +
 		`return{status:"rpc-failed",` +
 		`code:(err&&err.code!==undefined)?String(err.code):"",` +
-		`reasonCode:(data&&typeof data.reasonCode==="string")?data.reasonCode:""};}` +
+		`reasonCode:stringValue(data?.reasonCode)};}` +
 		`var result=envelope.result;` +
 		`return{status:"ok",` +
 		`conversationKey:(result&&typeof result.conversationKey==="string")?result.conversationKey:"",` +
@@ -337,18 +334,5 @@ func ValidSwarmConversationKey(key string) bool {
 }
 
 func safeSwarmCode(value string) string {
-	var out strings.Builder
-	for _, character := range value {
-		switch {
-		case character >= 'a' && character <= 'z',
-			character >= 'A' && character <= 'Z',
-			character >= '0' && character <= '9',
-			character == '-', character == '_', character == '.', character == ':':
-			out.WriteRune(character)
-		}
-		if out.Len() >= 64 {
-			break
-		}
-	}
-	return out.String()
+	return platform.FilterReasonCode(value, "-_.:", 64, true)
 }

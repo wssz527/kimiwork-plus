@@ -4,10 +4,12 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"encoding/json"
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 type WorkCapability struct {
@@ -27,15 +29,88 @@ type WorkCapabilities struct {
 
 const capabilityKernel = "app/daimon/dist/kimi-code-v2/kernel-bundle.mjs"
 
+type capabilityKey struct {
+	resources string
+	version   string
+	manifest  fileStamp
+	bundle    fileStamp
+}
+
+type capabilitySnapshot struct {
+	key    capabilityKey
+	digest [sha256.Size]byte
+	value  WorkCapabilities
+}
+
+var capabilityCache struct {
+	sync.RWMutex
+	entries map[string]capabilitySnapshot
+}
+
+func capabilityBundleKey(resources, version string) (capabilityKey, bool) {
+	key := capabilityKey{resources: resources, version: version}
+	bundle := filepath.Join(resources, "daimon-bundle")
+	manifest, err := os.Lstat(filepath.Join(bundle, "bundle.json"))
+	var content os.FileInfo
+	if err == nil {
+		key.manifest = stampOf(manifest)
+		content, err = os.Lstat(filepath.Join(bundle, filepath.FromSlash(capabilityKernel)))
+	} else if os.IsNotExist(err) {
+		content, err = os.Lstat(filepath.Join(resources, "daimon-core.tar.gz"))
+	}
+	key.bundle = stampOf(content)
+	return key, err == nil && key.bundle.Mode.IsRegular()
+}
+
 func ProbeWorkCapabilities(installation Installation) WorkCapabilities {
 	result := WorkCapabilities{State: "unverified", Swarm: WorkCapability{State: "unverified", Reason: "work_kernel_unverified"}, Tower: WorkCapability{State: "unverified", Reason: "work_kernel_unverified"}}
 	if installation.Archive == "" {
 		return result
 	}
-	manifest, kernel, err := readCapabilityBundle(filepath.Join(filepath.Dir(installation.Archive), "resources"))
+	resources := filepath.Join(filepath.Dir(installation.Archive), "resources")
+	key, ok := capabilityBundleKey(resources, installation.Version)
+	if !ok {
+		return result
+	}
+	capabilityCache.RLock()
+	snapshot, found := capabilityCache.entries[resources]
+	capabilityCache.RUnlock()
+	if found && snapshot.key == key {
+		result := snapshot.value
+		if value := result.Subagents.ForceKeySupported; value != nil {
+			copy := *value
+			result.Subagents.ForceKeySupported = &copy
+		}
+		return result
+	}
+	manifest, kernel, err := readCapabilityBundle(resources)
 	if err != nil {
 		return result
 	}
+	result = inspectKernelCapabilities(installation.Version, result, manifest, kernel)
+	if after, ok := capabilityBundleKey(resources, installation.Version); ok && after == key {
+		snapshot := capabilitySnapshot{key: key, digest: sha256.Sum256(kernel), value: result}
+		if value := result.Subagents.ForceKeySupported; value != nil {
+			copy := *value
+			snapshot.value.Subagents.ForceKeySupported = &copy
+		}
+		capabilityCache.Lock()
+		if capabilityCache.entries == nil {
+			capabilityCache.entries = make(map[string]capabilitySnapshot)
+		}
+		if len(capabilityCache.entries) >= 16 {
+			for path := range capabilityCache.entries {
+				delete(capabilityCache.entries, path)
+				break
+			}
+		}
+		capabilityCache.entries[resources] = snapshot
+		capabilityCache.Unlock()
+	}
+	return result
+}
+
+func inspectKernelCapabilities(version string, result WorkCapabilities, manifest, kernel []byte) WorkCapabilities {
 	var metadata struct {
 		Version      string `json:"version"`
 		KernelCommit string `json:"kernelCommit"`
@@ -60,7 +135,7 @@ func ProbeWorkCapabilities(installation Installation) WorkCapabilities {
 	}
 	result.Tower.KernelAvailable = bytes.Contains(kernel, []byte("TOWER_MODE_USER_ENABLED_ONLY")) && bytes.Contains(kernel, []byte("TowerFeature"))
 	if result.Tower.KernelAvailable {
-		if installation.Version == "3.2.27" && metadata.KernelCommit == "ecb904a69" {
+		if version == "3.2.27" && metadata.KernelCommit == "ecb904a69" {
 			result.Tower.State = "unsupported"
 			result.Tower.Reason = "work_tower_desktop_unavailable"
 		} else {

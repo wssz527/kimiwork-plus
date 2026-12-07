@@ -1946,11 +1946,13 @@ func TestWrapStripAuthOnMultiHopRedirect(t *testing.T) {
 		r1, _ := http.NewRequest("GET", "http://example.test/2", nil)
 		r2, _ := http.NewRequest("GET", "http://example.test/3", nil)
 		r2.Header.Set("Authorization", "Bearer secret")
-		if err := client.CheckRedirect(r2, []*http.Request{r0, r1}); err != nil {
-			t.Fatalf("unexpected error: %v", err)
-		}
-		if got := r2.Header.Get("Authorization"); got != "" {
-			t.Fatalf("expected Authorization stripped after prior https downgrade, got %q", got)
+		for _, redirect := range []struct {
+			next *http.Request
+			via  []*http.Request
+		}{{r1, []*http.Request{r0}}, {r2, []*http.Request{r0, r1}}} {
+			if err := client.CheckRedirect(redirect.next, redirect.via); err == nil || !strings.Contains(err.Error(), "HTTPS downgrade") {
+				t.Fatalf("expected HTTPS downgrade refusal, got %v", err)
+			}
 		}
 	})
 

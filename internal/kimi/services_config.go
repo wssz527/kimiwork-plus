@@ -174,30 +174,6 @@ type serviceReceiptEntry struct {
 	At      int64  `json:"at,omitempty"`
 }
 
-type jsonFileState struct {
-	kind  string
-	raw   []byte
-	value json.RawMessage
-}
-
-func readJSONState(path string, limit int64) jsonFileState {
-	info, err := lstatPath(path)
-	if err != nil {
-		return jsonFileState{kind: "absent"}
-	}
-	if info.isSymlink || !info.isFile || info.size > limit {
-		return jsonFileState{kind: "unsafe"}
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return jsonFileState{kind: "unsafe"}
-	}
-	if !json.Valid(raw) {
-		return jsonFileState{kind: "corrupt"}
-	}
-	return jsonFileState{kind: "valid", raw: raw, value: raw}
-}
-
 func (c *ServicesConfig) readIntent() (servicesIntentFile, jsonFileState) {
 	state := readJSONState(c.intent, 1<<20)
 	if state.kind != "valid" {
@@ -223,20 +199,7 @@ func (c *ServicesConfig) readReceipt() (servicesReceiptFile, jsonFileState) {
 }
 
 func (c *ServicesConfig) writeJSON(path string, value any) string {
-	encoded, err := json.Marshal(value)
-	if err != nil {
-		return "write_failed"
-	}
-	if err := os.MkdirAll(c.stateDir, 0o700); err != nil {
-		return "write_failed"
-	}
-	if info, err := lstatPath(c.stateDir); err != nil || info.isSymlink || !info.isDir {
-		return "write_failed"
-	}
-	if err := writePrivateFile(path, append(encoded, '\n'), 0o600); err != nil {
-		return "write_failed"
-	}
-	return ""
+	return writeTOMLReceipt(c.stateDir, path, value, "write_failed")
 }
 
 // ---------------------------------------------------------------------------
@@ -637,27 +600,7 @@ func (c *ServicesConfig) setReceipt(service string, entry *serviceReceiptEntry) 
 }
 
 func (c *ServicesConfig) commitServices(previous, next string) string {
-	current, err := os.ReadFile(c.paths.configPath)
-	if err != nil {
-		if isNotExist(err) {
-			return "config_missing"
-		}
-		return "config_unavailable"
-	}
-	if string(current) != previous {
-		return "concurrent_modification"
-	}
-	mode := os.FileMode(0o600)
-	if info, err := lstatPath(c.paths.configPath); err == nil {
-		mode = info.mode
-	}
-	if next == previous {
-		return ""
-	}
-	if err := writePrivateFile(c.paths.configPath, []byte(next), mode); err != nil {
-		return "write_failed"
-	}
-	return ""
+	return commitTOML(c.paths.configPath, previous, next, true)
 }
 
 // Intent is the saved request, for a panel that must show what was asked for.

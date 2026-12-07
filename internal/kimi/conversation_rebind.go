@@ -164,6 +164,14 @@ func (c *Controller) WorkConversations(ctx context.Context) ConversationList {
 			return result
 		}
 	}
+	revision, trackable := store.revision()
+	generation := c.conversationRead.epoch.Load()
+	if trackable && ctx.Err() == nil {
+		if cached, ok := c.conversationRead.get(revision, generation); ok && !store.hasPendingJournal() {
+			cached.Application, cached.KimiRunning = result.Application, result.KimiRunning
+			return cached
+		}
+	}
 	catalog := store.models()
 	result.Models = catalog.models
 	readCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
@@ -193,6 +201,11 @@ func (c *Controller) WorkConversations(ctx context.Context) ConversationList {
 		row.IsBYOK = strings.HasPrefix(row.ModelAlias, "byok-")
 		result.Conversations = append(result.Conversations, row)
 	}
+	if trackable && ctx.Err() == nil {
+		if next, ok := store.revision(); ok && next == revision {
+			c.conversationRead.put(revision, generation, result)
+		}
+	}
 	return result
 }
 
@@ -213,6 +226,7 @@ func conversationApplication(ctx context.Context, application string) RunningSta
 }
 
 func (c *Controller) RebindWorkConversations(ctx context.Context, request ConversationRebindRequest) (ConversationRebindResult, error) {
+	defer c.conversationRead.invalidate()
 	var result ConversationRebindResult
 	c.lifecycle.Lock()
 	defer c.lifecycle.Unlock()
@@ -705,7 +719,7 @@ func (s conversationStore) run(ctx context.Context, request conversationSQLiteRe
 		}
 		return result, errors.New("conversation_database_unavailable")
 	}
-	request.Database = filepath.Join(s.home, "agents", "main", "sessions", "hosted-logical", "conversations.sqlite")
+	request.Database = s.databasePath()
 	info, err := os.Stat(request.Database)
 	if errors.Is(err, os.ErrNotExist) {
 		return result, errors.New("conversation_database_missing")
@@ -720,7 +734,8 @@ func (s conversationStore) run(ctx context.Context, request conversationSQLiteRe
 	if err != nil {
 		return result, errors.New("invalid_conversation_rebind")
 	}
-	for _, node := range conversationNodes(s.install, s.nodePath) {
+	nodes := conversationExecCandidates(s.install, s.nodePath, request.Operation == "list")
+	for _, node := range nodes {
 		if ctx.Err() != nil {
 			if request.Operation == "rebind" {
 				return result, errors.New("conversation_rebind_cancelled")

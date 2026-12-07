@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"regexp"
 	"runtime"
@@ -27,7 +28,7 @@ const (
 	trayUpdatePlaceholder    = "发现新版本 · 前往更新…"
 	// trayUnlistedGatewayModel names a conversation bound to a gateway model the
 	// active catalog no longer lists, instead of showing its digest id.
-	trayUnlistedGatewayModel = "网关模型（目录未列出）"
+	trayUnlistedGatewayModel = "自定义模型（未在当前列表）"
 )
 
 var trayBYOKPrefixes = []string{"byok-kth-kimi/", "byok-kth-resp/"}
@@ -162,32 +163,32 @@ func trayTargetThinkingLevel(model kimi.ConversationModel) string {
 }
 
 func trayRebindFailureMessage(err error) string {
-	reason := "换模请求未能完成。"
+	reason := "切换模型未完成。"
 	if err != nil {
 		switch err.Error() {
 		case "account_service_unavailable":
 			reason = "本机后台暂不可用。"
 		case "account_action_rejected":
-			reason = "本机后台拒绝了这次换模请求。"
+			reason = "本机后台未能切换模型。"
 		case "operation_busy":
 			reason = "本机后台正在处理另一项操作，请稍后再试。"
 		case "conversation_kimi_state_unknown":
 			reason = "无法确认 Kimi 运行状态，请稍后再试。"
 		case "conversation_kimi_restart_required":
-			reason = "Kimi 正在运行，需要关闭并重开后才能换模。"
+			reason = "Kimi 正在运行，需要关闭并重开后才能切换模型。"
 		case "conversation_kimi_stop_failed":
-			reason = "未能关闭 Kimi，换模没有执行。"
+			reason = "未能关闭 Kimi，模型仍保持原样。"
 		case "conversation_rollback_failed":
-			reason = "换模未完成，数据回滚也需要人工确认。"
+			return "切换模型未完成。未能完全恢复原设置，请打开面板「会话」页检查后重试。"
 		case "invalid_conversation_thinking_level":
 			reason = "目标模型不支持当前会话的思考档位。"
 		case "invalid_conversation_target_model":
 			reason = "目标模型已不在可切换列表中。"
 		case "conversation_rebind_cancelled":
-			reason = "换模操作已取消。"
+			reason = "已取消切换模型。"
 		}
 	}
-	return reason + "请在面板的会话页面查看当前模型与 Kimi 运行状态后重试。"
+	return reason + "请打开面板「会话」页检查当前模型和 Kimi 的运行状态后重试。"
 }
 
 func trayRebindNotice(result kimi.ConversationRebindResult, restart bool) string {
@@ -243,6 +244,7 @@ type trayConversationsView struct {
 	open            func()
 	nav             *windowNavController
 	rebind          atomic.Bool
+	confirmRestart  func(trayRebindTarget) bool
 	submenus        []*application.Menu
 	retiredSubmenus []*application.Menu
 }
@@ -268,7 +270,7 @@ func (v *trayConversationsView) refresh(list kimi.ConversationList, err error) {
 			if index >= trayRecentConversations {
 				break
 			}
-			v.addConversation(conversation, list.Models, list.KimiRunning)
+			v.addConversation(conversation, list.Models)
 		}
 	}
 	v.menu.AddSeparator()
@@ -282,7 +284,7 @@ func (v *trayConversationsView) refresh(list kimi.ConversationList, err error) {
 	})
 }
 
-func (v *trayConversationsView) addConversation(conversation kimi.WorkConversation, models []kimi.ConversationModel, kimiRunning bool) {
+func (v *trayConversationsView) addConversation(conversation kimi.WorkConversation, models []kimi.ConversationModel) {
 	title := trayConversationTitle(conversation)
 	alias := conversation.ModelAlias
 	if conversation.MigrationTargetAlias != "" {
@@ -303,7 +305,7 @@ func (v *trayConversationsView) addConversation(conversation kimi.WorkConversati
 			continue
 		}
 		item.OnClick(func(*application.Context) {
-			v.confirmRebind(conversation, model, name, kimiRunning)
+			v.confirmRebind(conversation, model, name)
 		})
 	}
 }
@@ -319,19 +321,19 @@ func trayRebindTargetFor(conversation kimi.WorkConversation, model kimi.Conversa
 	}
 }
 
-func (v *trayConversationsView) confirmRebind(conversation kimi.WorkConversation, model kimi.ConversationModel, modelName string, kimiRunning bool) {
+func (v *trayConversationsView) confirmRebind(conversation kimi.WorkConversation, model kimi.ConversationModel, name string) {
 	if v.rebind.Load() || conversation.ModelAlias == model.Alias {
 		return
 	}
-	target := trayRebindTargetFor(conversation, model, modelName, kimiRunning)
-	application.InvokeAsync(func() {
-		if !target.restart {
-			go v.runRebind(target)
-			return
-		}
+	go v.runRebind(trayRebindTargetFor(conversation, model, name, false))
+}
+
+func (v *trayConversationsView) showRebindConfirmation(target trayRebindTarget) bool {
+	confirmed := false
+	application.InvokeSync(func() {
 		message := "切换会话《" + target.title + "》到 " + target.model + " 需要自动关闭并重开 Kimi Work（约 2–3 秒），请确认当前没有正在回复的任务。是否立即切换？"
 		dialog := v.app.Dialog.Question().SetTitle("切换最近会话模型").SetMessage(message)
-		confirm := func() { go v.runRebind(target) }
+		confirm := func() { confirmed = true }
 		if trayCancelButtonFirst(runtime.GOOS) {
 			dialog.AddButton("取消").SetAsCancel()
 			dialog.AddButton("立即切换").SetAsDefault().OnClick(confirm)
@@ -341,6 +343,13 @@ func (v *trayConversationsView) confirmRebind(conversation kimi.WorkConversation
 		}
 		dialog.Show()
 	})
+	return confirmed
+}
+
+func (v *trayConversationsView) rebindFailure(err error) {
+	application.InvokeAsync(func() {
+		v.app.Dialog.Error().SetTitle("切换模型未完成").SetMessage(trayRebindFailureMessage(err)).Show()
+	})
 }
 
 func (v *trayConversationsView) runRebind(target trayRebindTarget) {
@@ -348,6 +357,28 @@ func (v *trayConversationsView) runRebind(target trayRebindTarget) {
 		return
 	}
 	defer v.rebind.Store(false)
+	statusCtx, cancelStatus := context.WithTimeout(context.Background(), trayFetchTimeout)
+	var list kimi.ConversationList
+	err := v.client.request(statusCtx, http.MethodGet, "/api/work/conversations", nil, &list)
+	cancelStatus()
+	if err != nil {
+		v.rebindFailure(err)
+		return
+	}
+	if list.Application != kimi.Running && list.Application != kimi.NotRunning {
+		v.rebindFailure(errors.New("conversation_kimi_state_unknown"))
+		return
+	}
+	target.restart = list.Application == kimi.Running
+	if target.restart {
+		confirm := v.confirmRestart
+		if confirm == nil {
+			confirm = v.showRebindConfirmation
+		}
+		if !confirm(target) {
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), trayRebindTimeout)
 	defer cancel()
 	request := kimi.ConversationRebindRequest{
@@ -358,9 +389,7 @@ func (v *trayConversationsView) runRebind(target trayRebindTarget) {
 	}
 	var result kimi.ConversationRebindResult
 	if err := v.client.request(ctx, http.MethodPost, "/api/work/conversations/rebind", request, &result); err != nil {
-		application.InvokeAsync(func() {
-			v.app.Dialog.Error().SetTitle("会话换模未完成").SetMessage(trayRebindFailureMessage(err)).Show()
-		})
+		v.rebindFailure(err)
 		return
 	}
 	if message := trayRebindNotice(result, target.restart); message != "" {
@@ -431,11 +460,11 @@ func (t *trayController) open() {
 		return
 	}
 	go func() {
+		defer t.loading.Store(false)
 		ctx, cancel := context.WithTimeout(context.Background(), trayFetchTimeout)
 		defer cancel()
 		snapshot := fetchTraySnapshot(ctx, t.client)
-		application.InvokeAsync(func() {
-			defer t.loading.Store(false)
+		application.InvokeSync(func() {
 			t.updates.refresh(snapshot.updates, snapshot.updatesErr)
 			t.accounts.refresh(snapshot.accounts, snapshot.accountsErr)
 			t.conversations.refresh(snapshot.conversations, snapshot.conversationsErr)
@@ -495,13 +524,13 @@ func installTray(app *application.App, tray *application.SystemTray, dir string,
 	diagnosticsMenu.Add("导出窗口诊断").OnClick(func(*application.Context) {
 		path, err := diagnostics.Export(dir)
 		if err != nil {
-			app.Dialog.Error().SetTitle("无法导出窗口诊断").SetMessage("请检查应用状态目录是否可写，然后重试。").Show()
+			app.Dialog.Error().SetTitle("无法导出窗口诊断").SetMessage("请确认应用有权限保存文件，然后重试。").Show()
 			return
 		}
-		app.Dialog.Info().SetTitle("窗口诊断已导出").SetMessage("诊断不含面板令牌、密钥或页面内容。文件位置：\n" + path).Show()
+		app.Dialog.Info().SetTitle("窗口诊断已导出").SetMessage("诊断文件不包含你的 API Key、账号密码或聊天内容。文件位置：\n" + path).Show()
 	})
 	menu.AddSeparator()
-	menu.Add("退出窗口（网关继续运行）").OnClick(func(*application.Context) { app.Quit() })
+	menu.Add("关闭面板（后台继续运行）").OnClick(func(*application.Context) { app.Quit() })
 	tray.SetMenu(menu)
 
 	controller := &trayController{

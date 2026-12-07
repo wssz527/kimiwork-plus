@@ -76,7 +76,7 @@ func TestTrayAccountLabelFallback(t *testing.T) {
 	if got := trayAccountLabel(bridge.AccountSummary{ID: "acct-abcdef", Name: "Work A"}); got != "Work A" {
 		t.Fatalf("unexpected named label: %q", got)
 	}
-	if got := trayAccountLabel(bridge.AccountSummary{ID: "acct-abcdef", Name: "   "}); got != "\u8d26\u53f7 abcdef\uff08\u9ed8\u8ba4\u540d\uff09" {
+	if got := trayAccountLabel(bridge.AccountSummary{ID: "acct-abcdef", Name: "   "}); got != "Kimi \u8d26\u53f7 \u00b7 abcdef" {
 		t.Fatalf("unexpected fallback tail label: %q", got)
 	}
 	if got := trayAccountLabel(bridge.AccountSummary{ID: "---", Name: "", NeedsLogin: true}); got != "\u672a\u547d\u540d\u8d26\u53f7 \u00b7 \u9700\u91cd\u65b0\u767b\u5f55" {
@@ -100,7 +100,7 @@ func TestSingleInstanceKeyAndPlatformDiagnostics(t *testing.T) {
 		t.Fatalf("windows diagnostic message unexpected: %q", winNormal)
 	}
 	winTerm := windowDiagnosticMessage("windows", "web_content_process_terminated")
-	if strings.Contains(winTerm, "macOS") || !strings.Contains(winTerm, "Windows") {
+	if winTerm != "应用界面意外关闭，请从菜单栏导出诊断信息后重新打开应用。" {
 		t.Fatalf("windows terminated message unexpected: %q", winTerm)
 	}
 	macNormal := windowDiagnosticMessage("darwin", "window_created")

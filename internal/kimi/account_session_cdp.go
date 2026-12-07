@@ -404,7 +404,7 @@ func cookieSameSite(value string) string {
 // analytics SDK, and the desktop compares that same value against
 // `credentials.kimiWeb.userId`. Only those two official answers set `official`;
 // the token store is reported separately and never upgrades a read.
-const accountIdentityExpression = `(function(){
+const accountIdentityExpression = `(function(){` + jsDesktopStorageSnapshot + `
 var out = { userId: "", accessToken: false, refresh: false, official: false, anonymous: false };
 function flags(){
   try {
@@ -471,7 +471,7 @@ try {
       }
     } else if (globalThis.__KIMI_DESKTOP_BRIDGE && typeof globalThis.__KIMI_DESKTOP_BRIDGE.getLocalStorageSnapshot === "function") {
       try {
-        var snap = await globalThis.__KIMI_DESKTOP_BRIDGE.getLocalStorageSnapshot();
+        var snap = await readDesktopStorageSnapshot();
         if (Array.isArray(snap)) {
           var accessRow = snap.find(function(row){ return row && row.key === "access_token"; });
           var refreshRow = snap.find(function(row){ return row && row.key === "refresh_token"; });
@@ -507,7 +507,7 @@ try {
       if (typeof value === "string" && value) out[key] = value;
     }
   }
-  var api = globalThis.__KIMI_DESKTOP_BRIDGE;
+  var api = ` + jsDesktopBridge + `;
   if (api && typeof api.getLocalStorageSnapshot === "function") {
     try {
       var snapshot = await api.getLocalStorageSnapshot();
@@ -529,7 +529,7 @@ try {
 // quoted by quoteJS, so a stored token cannot break out of the literal.
 func accountStorageWriteExpression(set map[string]string, remove []string) string {
 	var out strings.Builder
-	out.WriteString(`(async function(){try{var store=globalThis.localStorage;if(!store)return false;var changes={};var api=globalThis.__KIMI_DESKTOP_BRIDGE;if(!api||typeof api.onLocalStorageChanged!=="function"||typeof api.getLocalStorageSnapshot!=="function")return false;`)
+	out.WriteString(`(async function(){try{var store=globalThis.localStorage;if(!store)return false;var changes={};var api=` + jsDesktopBridge + `;if(!api||typeof api.onLocalStorageChanged!=="function"||typeof api.getLocalStorageSnapshot!=="function")return false;`)
 	for _, key := range sortedAccountKeys(set) {
 		out.WriteString(`changes[` + quoteJS(key) + `]=` + quoteJS(set[key]) + `;`)
 	}

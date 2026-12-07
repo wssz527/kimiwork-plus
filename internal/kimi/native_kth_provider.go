@@ -370,39 +370,34 @@ func mapField(object map[string]any, name string) map[string]any {
 // every other source alone. `skipped` says the build has no source API at all,
 // which is not a failure: such a build imports through its own entry point.
 const kthDisconnectExpression = `(async()=>{
-const sources=globalThis.clawBridgeAPI?.byokSources;
+` + jsClawSources + jsByokReadSnapshot + jsByokGatewayOwnership + jsByokOtherPending + jsByokApplyPending + `
 if(!sources||typeof sources.list!=="function"||typeof sources.disconnect!=="function")return {ok:true,skipped:true};
-const loopback=value=>/^http:\/\/(?:127\.0\.0\.1|\[::1\]):\d+\/v1(?:\/models\/api\.json)?\/?$/i.test(String(value??""));
-const listed=await sources.list();
-if(listed&&typeof listed==="object"&&listed.ok===false){
-  return {ok:false,code:(typeof listed.reasonCode==="string"&&listed.reasonCode)?listed.reasonCode:"failed"};
+const listed=await readByokSnapshot(sources);
+if(listed.reasonCode){
+  return {ok:false,code:listed.reasonCode};
 }
-const snapshot=listed?.ok===true?listed.value:null;
+const snapshot=listed.list;
 if(!snapshot||!Array.isArray(snapshot.sources)||typeof snapshot.scopeToken!=="string"||
   typeof snapshot.accountRevision!=="string"||!snapshot.accountRevision)return {ok:false,code:"contract-changed"};
 const existing=snapshot.sources.find(source=>source?.id==="byok-kth");
 if(!existing||existing.quarantined===true||existing.status==="disconnected")return {ok:false,code:"source-missing"};
 if(existing.kind!=="kth"||!loopback(existing.registryUrl||""))return {ok:false,code:"foreign-source"};
-const hadOtherPending=snapshot.sources.some(source=>{
-  if(source?.id===existing.id)return false;
-  if(Array.isArray(source?.models))return source.models.some(model=>model?.status==="pending");
-  return snapshot.applyState!==undefined&&!["applied","idle","ready"].includes(snapshot.applyState);
-});
+const hadOtherPending=hasOtherPending(snapshot,source=>source?.id===existing.id,true);
 const disconnected=await sources.disconnect({sourceId:existing.id,accountRevision:snapshot.accountRevision,
   sourceRevision:existing.revision??null});
 if(disconnected?.ok!==true)return {ok:false,code:disconnected?.reasonCode||"disconnect-failed"};
 let status=typeof disconnected.value?.status==="string"?disconnected.value.status:"";
 if(status==="pending"&&!hadOtherPending&&typeof sources.applyPending==="function"&&
   typeof disconnected.value?.accountRevision==="string"&&disconnected.value.accountRevision){
-  const listedLatest=await sources.list();
-  if(listedLatest&&typeof listedLatest==="object"&&listedLatest.ok===false){
-    return {ok:false,code:(typeof listedLatest.reasonCode==="string"&&listedLatest.reasonCode)?listedLatest.reasonCode:"failed"};
+  const listedLatest=await readByokSnapshot(sources);
+  if(listedLatest.reasonCode){
+    return {ok:false,code:listedLatest.reasonCode};
   }
-  const latest=listedLatest?.ok===true?listedLatest.value:null;
+  const latest=listedLatest.list;
   if(!latest||latest.scopeToken!==snapshot.scopeToken||latest.accountRevision!==disconnected.value.accountRevision){
     return {ok:false,code:"byok-source-stale"};
   }
-  const applied=await sources.applyPending(disconnected.value.accountRevision);
+  const applied=await applyByokPending(sources.applyPending(disconnected.value.accountRevision));
   if(applied?.ok!==true)return {ok:false,code:applied?.reasonCode||"apply-failed"};
   status=typeof applied.value?.status==="string"?applied.value.status:"";
 }
@@ -417,26 +412,22 @@ return {ok:true,status:status,applyScopeToken:applyScopeToken,applyRevision:appl
 
 func kthSettlePendingExpression(directSourceID, expectedRevision string) string {
 	return `(async(directSourceID,expectedRevision)=>{
-const sources=globalThis.clawBridgeAPI?.byokSources;
+` + jsClawSources + jsByokReadSnapshot + jsByokOtherPending + jsByokApplyPending + `
 if(typeof sources?.list!=="function"||typeof sources.applyPending!=="function")return {ok:false,code:"contract-changed"};
-const reply=await sources.list();
-if(reply&&typeof reply==="object"&&reply.ok===false){
-  return {ok:false,code:(typeof reply.reasonCode==="string"&&reply.reasonCode)?reply.reasonCode:"failed"};
+const reply=await readByokSnapshot(sources);
+if(reply.reasonCode){
+  return {ok:false,code:reply.reasonCode};
 }
-const current=reply?.ok===true?reply.value:null;
+const current=reply.list;
 if(!current||!Array.isArray(current.sources)||typeof current.scopeToken!=="string"||
   typeof current.accountRevision!=="string"||!current.accountRevision)return {ok:false,code:"contract-changed"};
 if(!expectedRevision||current.accountRevision!==expectedRevision||current.sources.some(source=>
   source?.id==="byok-kth"&&source.quarantined!==true&&source.status!=="disconnected"))return {ok:true,status:"pending"};
 const direct=directSourceID&&(current.sources.find(source=>source?.id===directSourceID)||
   current.sources.find(source=>source?.kind==="custom"&&source.displayName==="` + DirectDisplayName + `"));
-const otherPending=current.sources.some(source=>{
-  if(source?.id==="byok-kth"||(source===direct&&source?.kind==="custom"))return false;
-  if(Array.isArray(source?.models))return source.models.some(model=>model?.status==="pending");
-  return current.applyState!==undefined&&!["applied","idle","ready"].includes(current.applyState);
-});
+const otherPending=hasOtherPending(current,source=>source?.id==="byok-kth"||(source===direct&&source?.kind==="custom"),true);
 if(otherPending)return {ok:true,status:"pending"};
-const applied=await sources.applyPending(current.accountRevision);
+const applied=await applyByokPending(sources.applyPending(current.accountRevision));
 if(applied?.ok!==true)return {ok:false,code:applied?.reasonCode||"apply-failed"};
 const status=typeof applied.value?.status==="string"?applied.value.status:"";
 if(status==="failed"||status==="apply-failed")return {ok:false,code:"apply-failed"};

@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -180,10 +181,17 @@ type Manager interface {
 
 // serviceManager is the only implementation; the platform difference is in the
 // plan it builds.
+type serviceStatusFlight struct {
+	done   chan struct{}
+	output []string
+}
+
 type serviceManager struct {
-	options ManagerOptions
-	goos    string
-	host    ManagerHost
+	statusMu     sync.Mutex
+	statusFlight *serviceStatusFlight
+	options      ManagerOptions
+	goos         string
+	host         ManagerHost
 }
 
 // OpenManager returns a Manager for this host.
@@ -477,6 +485,9 @@ const (
 
 // run executes a plan and returns the output of every command step, in order.
 func (m *serviceManager) run(ctx context.Context, action string) ([]string, error) {
+	if action != actionStatus {
+		defer m.invalidateStatusQuery()
+	}
 	steps, err := m.plan(action)
 	if err != nil {
 		return nil, err
@@ -603,14 +614,40 @@ func (m *serviceManager) Uninstall(ctx context.Context) (ManagerState, error) {
 // and is active, and the record this build wrote says which build wrote it. When
 // the platform query succeeds it wins on existence; when it fails, a readable
 // definition file still counts, and a record without either does not.
+func (m *serviceManager) invalidateStatusQuery() {
+	m.statusMu.Lock()
+	m.statusFlight = nil
+	m.statusMu.Unlock()
+}
+
+func (m *serviceManager) queryStatus(ctx context.Context) []string {
+	m.statusMu.Lock()
+	if flight := m.statusFlight; flight != nil {
+		m.statusMu.Unlock()
+		select {
+		case <-flight.done:
+			return flight.output
+		case <-ctx.Done():
+			return nil
+		}
+	}
+	flight := &serviceStatusFlight{done: make(chan struct{})}
+	m.statusFlight = flight
+	m.statusMu.Unlock()
+	flight.output, _ = m.run(ctx, actionStatus)
+	m.statusMu.Lock()
+	if m.statusFlight == flight {
+		m.statusFlight = nil
+	}
+	close(flight.done)
+	m.statusMu.Unlock()
+	return flight.output
+}
+
 func (m *serviceManager) Status(ctx context.Context) (ManagerState, error) {
 	state := ManagerState{Kind: kindFor(m.goos), Label: ServiceLabel,
 		DefinitionPath: m.definitionPath(), CurrentBuildID: m.options.BuildID}
-	outputs, err := m.run(ctx, actionStatus)
-	// A failing status command means "not registered" far more often than it
-	// means "broken"; the platform parsers below decide, so the error is not
-	// returned. The state carries the reason instead.
-	_ = err
+	outputs := m.queryStatus(ctx)
 	switch m.goos {
 	case "darwin":
 		registered := false

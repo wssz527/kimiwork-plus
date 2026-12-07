@@ -4,6 +4,8 @@ package platform
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
 	"errors"
 	"fmt"
 	"os"
@@ -377,5 +379,66 @@ func TestLocalSecretStoreRejectsOversizedCiphertext(t *testing.T) {
 	}
 	if _, err := store.Get("token"); !errors.Is(err, ErrCredentialAccessDenied) {
 		t.Fatalf("oversized ciphertext: %v", err)
+	}
+}
+
+func TestLocalSecretStore_AADAndMigrationRace(t *testing.T) {
+	isolateConfigDir(t)
+	local := openTestLocalStore(t, testLocalService)
+	if err := local.Set("first", "new-format"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(local.path("first"), local.path("second")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := local.Get("second"); !errors.Is(err, ErrCredentialAccessDenied) {
+		t.Fatalf("v2 ciphertext accepted under another key: %v", err)
+	}
+	key, err := readLocalMasterKey(testMasterKeyPath(local))
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := aes.NewCipher(key)
+	clear(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := bytes.Repeat([]byte{0xd1}, gcm.NonceSize())
+	blob := gcm.Seal(bytes.Clone(nonce), nonce, []byte("old-format"), []byte(testLocalService))
+	if err := os.WriteFile(local.path("v1"), blob, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := local.Get("v1"); err != nil || got != "old-format" {
+		t.Fatalf("legacy credential failed: %v", err)
+	}
+	legacy := &benchmarkCredentials{}
+	store := &migratingCredentialStore{current: local, legacy: legacy}
+	if _, err := store.Get("racing"); !errors.Is(err, ErrCredentialMissing) {
+		t.Fatal(err)
+	}
+	var workers sync.WaitGroup
+	for range 8 {
+		workers.Go(func() {
+			for range 6 {
+				if err := store.Set("racing", "fixture-value"); err != nil {
+					t.Error(err)
+				}
+				value, err := store.Get("racing")
+				if err != nil && !errors.Is(err, ErrCredentialMissing) || err == nil && value != "fixture-value" {
+					t.Errorf("concurrent read failed: %v", err)
+				}
+				if err := store.Delete("racing"); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+	workers.Wait()
+	if legacy.calls != 1 {
+		t.Fatalf("legacy was consulted %d times", legacy.calls)
 	}
 }

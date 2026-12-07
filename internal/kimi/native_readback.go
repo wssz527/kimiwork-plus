@@ -80,10 +80,11 @@ func (n *NativeIntegration) Readback(account string) ImportReadback {
 	}
 	out.ProfilePresent = true
 
-	if _, err := readJSONFile(filepath.Join(n.kimiDir, NativeWorkStore), maxStoreBytes); err == "" {
+	store, storeErr := readJSONSnapshot(filepath.Join(n.kimiDir, NativeWorkStore), maxStoreBytes)
+	if storeErr == "" {
 		out.StorePresent = true
 	}
-	config, configErr := readJSONFile(filepath.Join(n.kimiDir, NativeWorkConfig), maxConfigBytes)
+	config, configErr := readJSONSnapshot(filepath.Join(n.kimiDir, NativeWorkConfig), maxConfigBytes)
 	if configErr == "" && config != nil {
 		out.ConfigPresent = true
 	}
@@ -92,7 +93,7 @@ func (n *NativeIntegration) Readback(account string) ImportReadback {
 	if out.AccountDigest != "" {
 		scopeDigest = sha256Hex(out.AccountDigest)
 	}
-	intent, intentErr := n.readIntent()
+	intent, intentErr := readIntentSnapshot(n.stateDir)
 	intentMatchesAccount := intentErr == nil && intent != nil &&
 		(scopeDigest == "" || intent.AccountDigest == "" || intent.AccountDigest == scopeDigest)
 	if intentMatchesAccount {
@@ -109,28 +110,25 @@ func (n *NativeIntegration) Readback(account string) ImportReadback {
 	// The profile's own row is the authority for the URL, the credential
 	// reference and the model set; the intent only supplies the generation.
 	if out.StorePresent {
-		store, err := readJSONFile(filepath.Join(n.kimiDir, NativeWorkStore), maxStoreBytes)
-		if err == "" {
-			selected, ambiguous := selectProfile(kthProfiles(store), scopeDigest, intent)
-			if ambiguous {
-				out.Reason = firstNonEmpty(out.Reason, "account_ambiguous")
-			} else if selected.profile == nil {
-				if scopeDigest != "" {
-					out.Reason = firstNonEmpty(out.Reason, "profile_missing")
-				}
-			} else {
-				if value := normalizeNativeURL(stringField(selected.profile, "baseUrl")); value != "" {
-					out.URL = value
-				}
-				out.CredentialRef = stringField(selected.profile, "credentialRef")
-				aliases := make([]string, 0, 8)
-				for _, row := range profileRows(selected.profile) {
-					aliases = append(aliases, stringField(row, "alias"))
-				}
-				sort.Strings(aliases)
-				out.Aliases = aliases
-				out.Models = len(aliases)
+		selected, ambiguous := selectProfile(kthProfiles(store), scopeDigest, intent)
+		if ambiguous {
+			out.Reason = firstNonEmpty(out.Reason, "account_ambiguous")
+		} else if selected.profile == nil {
+			if scopeDigest != "" {
+				out.Reason = firstNonEmpty(out.Reason, "profile_missing")
 			}
+		} else {
+			if value := normalizeNativeURL(stringField(selected.profile, "baseUrl")); value != "" {
+				out.URL = value
+			}
+			out.CredentialRef = stringField(selected.profile, "credentialRef")
+			aliases := make([]string, 0, 8)
+			for _, row := range profileRows(selected.profile) {
+				aliases = append(aliases, stringField(row, "alias"))
+			}
+			sort.Strings(aliases)
+			out.Aliases = aliases
+			out.Models = len(aliases)
 		}
 	}
 	return out
@@ -154,11 +152,11 @@ func (n *NativeIntegration) ReadbackMode(account, mode, directSourceID string) I
 		return out
 	}
 	out.ProfilePresent = true
-	store, storeErr := readJSONFile(filepath.Join(n.kimiDir, NativeWorkStore), maxStoreBytes)
+	store, storeErr := readJSONSnapshot(filepath.Join(n.kimiDir, NativeWorkStore), maxStoreBytes)
 	if storeErr == "" {
 		out.StorePresent = true
 	}
-	config, configErr := readJSONFile(filepath.Join(n.kimiDir, NativeWorkConfig), maxConfigBytes)
+	config, configErr := readJSONSnapshot(filepath.Join(n.kimiDir, NativeWorkConfig), maxConfigBytes)
 	if configErr == "" && config != nil {
 		out.ConfigPresent = true
 	}
@@ -166,7 +164,7 @@ func (n *NativeIntegration) ReadbackMode(account, mode, directSourceID string) I
 	if account != "" {
 		scopeDigest = sha256Hex(account)
 	}
-	intent, intentErr := n.readIntent()
+	intent, intentErr := readIntentSnapshot(n.stateDir)
 	intentMatchesAccount := intentErr == nil && intent != nil &&
 		(scopeDigest == "" || intent.AccountDigest == "" || intent.AccountDigest == scopeDigest)
 	if intentMatchesAccount {

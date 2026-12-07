@@ -11,6 +11,11 @@ import (
 
 const windowsProfileShareAll = syscall.FILE_SHARE_READ | syscall.FILE_SHARE_WRITE | syscall.FILE_SHARE_DELETE
 
+func isPlainProfileDirectory(info os.FileInfo) bool {
+	attrs, ok := info.Sys().(*syscall.Win32FileAttributeData)
+	return ok && info.IsDir() && attrs.FileAttributes&syscall.FILE_ATTRIBUTE_REPARSE_POINT == 0
+}
+
 func validateProfileDirectoryPlatform(path string, info os.FileInfo) error {
 	attrs, ok := info.Sys().(*syscall.Win32FileAttributeData)
 	if !ok || attrs.FileAttributes&syscall.FILE_ATTRIBUTE_DIRECTORY == 0 || attrs.FileAttributes&syscall.FILE_ATTRIBUTE_REPARSE_POINT == 0 {
@@ -33,34 +38,39 @@ func validateWindowsDirectoryJunction(path string) error {
 		return errors.New("existing_login_profile_invalid")
 	}
 
-	targetInfo, err := os.Lstat(filepath.Clean(target))
-	if err != nil || !targetInfo.IsDir() || targetInfo.Mode()&os.ModeSymlink != 0 {
+	targetPtr, err := syscall.UTF16PtrFromString(filepath.Clean(target))
+	if err != nil {
 		return errors.New("existing_login_profile_invalid")
 	}
-
-	// Open through the junction with GENERIC_READ so ACL-denied targets are rejected.
-	resolvedHandle, err := syscall.CreateFile(
-		pathPtr,
-		syscall.GENERIC_READ,
-		windowsProfileShareAll,
-		nil,
-		syscall.OPEN_EXISTING,
-		syscall.FILE_FLAG_BACKUP_SEMANTICS,
-		0,
-	)
+	targetHandle, err := openWindowsProfileDirectory(targetPtr, syscall.FILE_FLAG_OPEN_REPARSE_POINT)
+	if err != nil {
+		return errors.New("existing_login_profile_invalid")
+	}
+	defer syscall.CloseHandle(targetHandle)
+	var targetInfo syscall.ByHandleFileInformation
+	if err := syscall.GetFileInformationByHandle(targetHandle, &targetInfo); err != nil ||
+		targetInfo.FileAttributes&syscall.FILE_ATTRIBUTE_DIRECTORY == 0 ||
+		targetInfo.FileAttributes&syscall.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		return errors.New("existing_login_profile_invalid")
+	}
+	resolvedHandle, err := openWindowsProfileDirectory(pathPtr, 0)
 	if err != nil {
 		return errors.New("existing_login_profile_invalid")
 	}
 	defer syscall.CloseHandle(resolvedHandle)
-
 	var resolvedInfo syscall.ByHandleFileInformation
-	if err := syscall.GetFileInformationByHandle(resolvedHandle, &resolvedInfo); err != nil {
-		return errors.New("existing_login_profile_invalid")
-	}
-	if resolvedInfo.FileAttributes&syscall.FILE_ATTRIBUTE_DIRECTORY == 0 {
+	if err := syscall.GetFileInformationByHandle(resolvedHandle, &resolvedInfo); err != nil ||
+		resolvedInfo.FileAttributes&syscall.FILE_ATTRIBUTE_DIRECTORY == 0 ||
+		resolvedInfo.VolumeSerialNumber != targetInfo.VolumeSerialNumber ||
+		resolvedInfo.FileIndexHigh != targetInfo.FileIndexHigh || resolvedInfo.FileIndexLow != targetInfo.FileIndexLow {
 		return errors.New("existing_login_profile_invalid")
 	}
 	return nil
+}
+
+func openWindowsProfileDirectory(path *uint16, flags uint32) (syscall.Handle, error) {
+	return syscall.CreateFile(path, syscall.GENERIC_READ, windowsProfileShareAll, nil, syscall.OPEN_EXISTING,
+		syscall.FILE_FLAG_BACKUP_SEMANTICS|flags, 0)
 }
 
 func readWindowsDirectoryReparseData(pathPtr *uint16) ([]byte, error) {
