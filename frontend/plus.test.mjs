@@ -347,9 +347,10 @@ test('the budget card never calls the estimate a provider hard limit', async () 
   try {
     await env.panel.refresh();
     const text = textOf(env.byId('plus-budget-body'));
-    assert.match(text, /不是供应商的硬上限/);
+    assert.match(text, /不是服务商的硬上限/);
     assert.match(text, /未定价（未计入金额）/);
-    assert.match(text, /在途（可能超出）/);
+    assert.match(text, /另有 1 次对话正在进行，完成后费用可能略高于当前数字/);
+    assert.doesNotMatch(text, /账本|在途/);
     assert.match(text, /model-b/);
     assert.match(text, /已记录费用仍参与预算判断/);
     assert.doesNotMatch(text, /不受预算限制/);
@@ -768,7 +769,7 @@ test('a real failure reason outranks the superseded note', async () => {
     await env.panel.refresh();
     const text = textOf(env.byId('plus-code-body'));
     assert.match(text, /Key 被拒绝或已过期/);
-    assert.doesNotMatch(text, /这份读数属于另一个来源或账号/);
+    assert.doesNotMatch(text, /这条余额属于其他账号|不作数/);
   } finally { env.restore(); }
 });
 
@@ -1216,12 +1217,13 @@ test('offline account switching stays clickable when Kimi Work is not running an
     assert.deepEqual(actions[0], { action: 'account-switch', accountId: 'acct-b' });
     env.panel.render(env.getState(), { view: 'accounts' });
     const afterText = textOf(env.byId('plus-accounts-body'));
-    assert.match(afterText, /已切换默认账号凭据，下次打开 Kimi Work 时将自动同步登录态/);
+    assert.match(afterText, /已设为下次启动的默认账号，打开 Kimi Work 后会自动登录/);
+    assert.doesNotMatch(afterText, /凭据/);
 
     env.panel.render(env.getState(), { view: 'overview' });
     const overviewText = textOf(env.byId('plus-overview-account'));
-    assert.match(overviewText, /已切换默认账号凭据，下次打开 Kimi Work 时将自动同步登录态/);
-    assert.doesNotMatch(overviewText, /\boffline\b/);
+    assert.match(overviewText, /已设为下次启动的默认账号，打开 Kimi Work 后会自动登录/);
+    assert.doesNotMatch(overviewText, /\boffline\b|凭据/);
 
     const captureBtn = findButton(env.byId('plus-accounts-body'), '只保存当前登录');
     assert.ok(captureBtn);
@@ -1306,10 +1308,10 @@ test('an offline switch notice tells the user the sync happens next launch', asy
     select.value = 'acct-b';
     select.listeners.change[0]();
     await new Promise(resolve => setTimeout(resolve, 1000));
-    const notice = env.notices.find(item => /正在切换默认账号凭据/.test(item.message));
+    const notice = env.notices.find(item => /正在设为下次启动的默认账号/.test(item.message));
     assert.ok(notice, 'offline switch must announce the next-launch sync');
-    assert.match(notice.message, /下次打开 Kimi Work 时将自动同步登录态/);
-    assert.doesNotMatch(notice.message, /必要时正常重启/);
+    assert.match(notice.message, /打开 Kimi Work 后会自动登录/);
+    assert.doesNotMatch(notice.message, /必要时正常重启|凭据/);
   } finally { env.restore(); }
 });
 
@@ -1377,5 +1379,98 @@ test('account bar marks unmatched placeholder option disabled and selected to pr
     assert.equal(placeholder.selected, true);
     select.listeners.change[0]();
     assert.equal(actions.length, 0);
+  } finally { env.restore(); }
+});
+
+test('render() skips duplicate accounts/overview/capabilities rebuilds and stays lazy for inactive views', () => {
+  const data = {
+    accounts: {
+      state: 'ready',
+      currentId: 'acct-a',
+      accounts: [
+        { id: 'acct-a', name: '主账号', lastUsedAt: 1700000000000 },
+        { id: 'acct-b', name: '备账号', needsLogin: true },
+      ],
+    },
+    workCapabilities: {
+      state: 'inspected',
+      kernelVersion: '3.2.29',
+      subagents: { forceKeySupported: false },
+      swarm: { state: 'user-controlled' },
+      tower: { state: 'unsupported', reason: 'work_tower_desktop_unavailable' },
+    },
+  };
+  const env = makePlus({ data, extraRoots: ['view-accounts'] });
+  try {
+    const counts = { bar: 0, overview: 0, mgmt: 0, cap: 0 };
+    const spy = (id, key) => {
+      const el = env.byId(id);
+      const orig = el.replaceChildren.bind(el);
+      el.replaceChildren = (...nodes) => { counts[key] += 1; return orig(...nodes); };
+    };
+    spy('plus-account-bar', 'bar');
+    spy('plus-overview-account', 'overview');
+    spy('plus-accounts-body', 'mgmt');
+    spy('plus-capabilities-body', 'cap');
+
+    // Calling render twice for accounts view must only paint bar + management once and skip inactive views.
+    env.panel.render(data, { view: 'accounts' });
+    env.panel.render(data, { view: 'accounts' });
+    assert.equal(counts.bar, 1);
+    assert.equal(counts.mgmt, 1);
+    assert.equal(counts.overview, 0, 'inactive overview card must not render while on accounts view');
+    assert.equal(counts.cap, 0, 'inactive capabilities panel must not render while on accounts view');
+
+    // Top bar option marks needsLogin accounts clearly.
+    const select = env.byId('plus-account-select');
+    assert.equal(select.children[1].textContent, '备账号（需重新登录）');
+
+    // Rendering overview twice paints overview card only once.
+    env.panel.render(data, { view: 'overview' });
+    env.panel.render(data, { view: 'overview' });
+    assert.equal(counts.overview, 1);
+    assert.equal(counts.bar, 1);
+
+    // Rendering maintenance twice paints capabilities only once.
+    env.panel.render(data, { view: 'maintenance' });
+    env.panel.render(data, { view: 'maintenance' });
+    assert.equal(counts.cap, 1);
+  } finally { env.restore(); }
+});
+
+test('external SSE state via render() settles in-flight account operation immediately without waiting for poll', async () => {
+  const baseAccounts = {
+    state: 'ready',
+    currentId: 'acct-a',
+    accounts: [{ id: 'acct-a', name: 'A' }, { id: 'acct-b', name: 'B' }],
+  };
+  let statePollCount = 0;
+  const env = makePlus({
+    data: { accounts: baseAccounts },
+    routes: {
+      '/api/actions': () => ({ operation: { id: 'op-sse-1', action: 'account-switch', state: 'running' } }),
+      '/api/state': () => {
+        statePollCount += 1;
+        return { accounts: baseAccounts, operation: { id: 'op-sse-1', action: 'account-switch', state: 'running' } };
+      },
+    },
+  });
+  try {
+    env.panel.render(env.getState());
+    const switchBtn = findButton(env.byId('plus-accounts-body'), '切换');
+    const startedAt = Date.now();
+    switchBtn.listeners.click[0]();
+    await new Promise(resolve => setTimeout(resolve, 25));
+    const finished = {
+      accounts: { ...baseAccounts, currentId: 'acct-b', activation: { state: 'hot', hot: true } },
+      operation: { id: 'op-sse-1', action: 'account-switch', state: 'done' },
+    };
+    env.setState(finished);
+    env.panel.render(finished, { view: 'accounts' });
+    await new Promise(resolve => setTimeout(resolve, 25));
+    const elapsed = Date.now() - startedAt;
+    assert.equal(statePollCount, 0, 'terminal SSE push must avoid fallback /api/state poll');
+    assert.ok(elapsed < 500, 'SSE settlement must complete well before 900ms poll interval');
+    assert.ok(env.notices.some(n => n.message === '账号已切换'));
   } finally { env.restore(); }
 });

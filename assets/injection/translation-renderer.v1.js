@@ -68,6 +68,7 @@
   const SETTLE_MS = 260;
   const QUIET_MS = 900;
   const SCAN_MS = 400;
+  const DIRTY_FLUSH_MS = 120;
   const EXPAND_GRACE_MS = 450;
   const REPLY_TIMEOUT_MS = 150000;
   const MAX_REPLY_CHARS = 400000;
@@ -80,22 +81,26 @@
   const PROVIDERS = ['bing', 'google', 'custom'];
   const LANGUAGES = ['zh', 'en', 'ja', 'ko', 'es', 'fr', 'de', 'ru'];
   const VIEWS = ['translated', 'original'];
+  const INLINE_LEAF_TAGS = new Set([
+    'SPAN', 'CODE', 'A', 'STRONG', 'EM', 'B', 'I', 'U', 'S',
+    'BR', 'HR', 'SVG', 'PATH', 'IMG', 'SMALL', 'SUB', 'SUP', 'MARK', 'TIME', 'KBD', 'WBR',
+  ]);
   const COLLAPSED_HINT = '展开后翻译';
   const TRANSIENT_STATUSES = new Set([COLLAPSED_HINT, '正在展开…', '请先展开思考内容', '暂无可翻译内容']);
   const ERROR_LABELS = {
-    translation_timeout: '翻译超时',
+    translation_timeout: '翻译超时，请重试',
     translation_aborted: '已取消',
     translation_unavailable: '网关未连接',
-    translation_http_error: '服务不可用',
-    translation_invalid_response: '译文格式不符',
-    translation_response_too_large: '译文过大',
-    translation_text_too_large: '思考文本过长',
-    translation_invalid_config: '翻译配置无效',
-    translation_endpoint_required: '未配置端点',
-    translation_network_error: '网络错误',
-    translation_busy: '翻译队列繁忙',
+    translation_http_error: '翻译服务暂时不可用',
+    translation_invalid_response: '译文格式异常，请重试',
+    translation_response_too_large: '译文过长，已保留原文',
+    translation_text_too_large: '这段思考内容过长，未翻译',
+    translation_invalid_config: '请检查翻译设置',
+    translation_endpoint_required: '未设置翻译模型',
+    translation_network_error: '网络连接失败',
+    translation_busy: '翻译队列繁忙，请稍候',
     translation_disabled: '翻译已关闭',
-    translation_input_invalid: '思考内容格式无效',
+    translation_input_invalid: '暂无法翻译此段内容',
   };
 
   const WORK = {
@@ -363,8 +368,13 @@
     seq: 0,
     live: new Set(),
     ctxs: new WeakMap(),
+    dirtyBlocks: new Set(),
+    needsStructureScan: false,
     observer: null,
+    io: null,
     scanTimer: 0,
+    dirtyTimer: 0,
+    dirtyRaf: 0,
     startupTimer: 0,
     bootHandler: null,
     style: null,
@@ -631,12 +641,14 @@
     ensureMirror(ctx);
     syncVisibility(ctx);
     setStatus(ctx, '', '');
+    if (ctx.surface.settled(ctx.block)) ctx.frozen = true;
   }
 
   function clearTranslation(ctx) {
     const hadOutput = Boolean(ctx.translation || ctx.mirror || ctx.rendered || ctx.block.classList.contains(CLASS.hiding));
     ctx.translation = '';
     ctx.rendered = false;
+    ctx.frozen = false;
     detach(ctx.mirror);
     ctx.mirror = null;
     ctx.block.classList.remove(CLASS.hiding);
@@ -651,14 +663,15 @@
     const style = doc.createElement('style');
     style.id = CLASS.style;
     style.textContent = `
-.${CLASS.bar}{display:flex;align-items:center;gap:2px;margin:2px 0 0;font:12px/18px var(--font-ui,system-ui);color:var(--Labels-Secondary,#888)}
-.${CLASS.btn}{font:inherit;color:inherit;background:transparent;border:0;padding:0 5px;border-radius:4px;cursor:pointer;white-space:nowrap}
+.${CLASS.bar}{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:6px 0 4px;padding:2px 0;font:12px/1.4 var(--font-ui,system-ui);color:var(--Labels-Secondary,#888)}
+.${CLASS.btn}{display:inline-flex;align-items:center;justify-content:center;min-height:28px;font:inherit;color:inherit;background:transparent;border:1px solid transparent;padding:0 10px;border-radius:6px;cursor:pointer;white-space:nowrap;user-select:none;transition:background-color .12s ease,color .12s ease,border-color .12s ease}
 .${CLASS.btn}:hover{background:var(--Fills-F2,rgba(128,128,128,.12));color:var(--Labels-Primary,inherit)}
-.${CLASS.btn}[aria-pressed="true"]{color:var(--Labels-Primary,inherit);font-weight:600}
-.${CLASS.status}{opacity:.75;border:0;background:transparent;color:inherit;font:inherit;padding:0 4px}
+.${CLASS.btn}:focus-visible{outline:2px solid var(--Labels-Primary,currentColor);outline-offset:1px}
+.${CLASS.btn}[aria-pressed="true"]{background:var(--Fills-F2,rgba(128,128,128,.14));border-color:var(--Borders-B1,rgba(128,128,128,.22));color:var(--Labels-Primary,inherit);font-weight:600}
+.${CLASS.status}{display:inline-flex;align-items:center;min-height:28px;opacity:.8;border:0;background:transparent;color:inherit;font:inherit;padding:0 4px}
 .${CLASS.status}[data-state="error"]{color:var(--Labels-Danger,#b9433e);opacity:1}
-.${CLASS.status}[data-state="busy"]{opacity:.55}
-.${CLASS.note}{margin-left:auto;opacity:.5;font-size:11px;white-space:nowrap}
+.${CLASS.status}[data-state="busy"]{opacity:.65}
+.${CLASS.note}{margin-left:auto;opacity:.6;font-size:12px;line-height:28px;white-space:nowrap}
 .${CLASS.hiding} > .think-body-wrap{display:none !important}
 .${CLASS.hiding} > .resize-container{display:none !important}
 .think-block:not(:has(> .think-summary[aria-expanded="true"])) > .${CLASS.translated}{display:none !important}
@@ -698,8 +711,8 @@
 
     const note = doc.createElement('span');
     note.className = CLASS.note;
-    note.textContent = '由网关管理';
-    note.title = '翻译服务、密钥与目标语言在网关面板中设置';
+    note.textContent = 'KimiWork + 翻译';
+    note.title = '在 KimiWork + 设置页可更换翻译模型或关闭';
 
     bar.append(translatedBtn, originalBtn, retryBtn, statusEl, note);
 
@@ -713,13 +726,25 @@
       surface: SURFACE_DEF,
       source: '', sourceNode: null, sourceFingerprint: null,
       translation: '', rendered: false, mirror: null,
+      frozen: false, inViewport: true,
       token: 0, timer: 0, pending: [], lastMutation: NaN,
       manualTrigger: false, expandGraceUntil: 0,
     };
     state.ctxs.set(block, ctx);
     state.live.add(ctx);
+    if (state.io) {
+      try { state.io.observe(block); } catch {}
+    }
 
     const stop = event => { if (event?.preventDefault) event.preventDefault(); if (event?.stopPropagation) event.stopPropagation(); };
+    const stopBubble = event => { if (event?.stopPropagation) event.stopPropagation(); };
+    for (const type of ['click', 'mousedown', 'pointerdown']) {
+      bar.addEventListener(type, stopBubble);
+    }
+    for (const btn of [translatedBtn, originalBtn, retryBtn]) {
+      btn.addEventListener('mousedown', stop);
+      btn.addEventListener('pointerdown', stop);
+    }
     const triggerExpand = () => {
       if (ctx.surface.expand(ctx.block)) {
         ctx.manualTrigger = true;
@@ -735,6 +760,7 @@
     translatedBtn.addEventListener('click', (event) => {
       try {
         stop(event);
+        ctx.frozen = false;
         const changed = state.settings.view !== 'translated';
         state.settings.view = 'translated';
         if (changed) applyView();
@@ -750,6 +776,7 @@
     originalBtn.addEventListener('click', (event) => {
       try {
         stop(event);
+        ctx.frozen = false;
         if (state.settings.view === 'original') return;
         state.settings.view = 'original';
         applyView();
@@ -760,6 +787,7 @@
     retryBtn.addEventListener('click', (event) => {
       try {
         stop(event);
+        ctx.frozen = false;
         ctx.token += 1;
         ctx.translation = '';
         const key = cacheKey(ctx.source);
@@ -789,6 +817,11 @@
     ctx.timer = 0;
     ctx.manualTrigger = false;
     ctx.expandGraceUntil = 0;
+    ctx.frozen = false;
+    if (state.io) {
+      try { state.io.unobserve(ctx.block); } catch {}
+    }
+    state.dirtyBlocks.delete(ctx.block);
     // Retiring the token makes every reply still in flight for this context
     // stale, so a late answer cannot repaint a block that is no longer ours.
     ctx.token += 1;
@@ -804,6 +837,7 @@
   function applyView() {
     for (const ctx of [...state.live]) {
       if (!ctx.block.isConnected) { drop(ctx); continue; }
+      ctx.frozen = false;
       syncVisibility(ctx);
       if (!ctx.translation && ctx.source) schedule(ctx, 0);
     }
@@ -827,6 +861,15 @@
     if (!state.active) return;
     if (!ctx.block.isConnected) { drop(ctx); return; }
     const surface = ctx.surface;
+    const expanded = surface.expanded(ctx.block);
+    if (!expanded && !ctx.source && !ctx.manualTrigger) {
+      syncVisibility(ctx);
+      return;
+    }
+    if (!ctx.translation && !ctx.manualTrigger && !surface.settled(ctx.block)) {
+      syncVisibility(ctx);
+      return;
+    }
     const text = readSourceText(ctx.block, surface, ctx);
     // Collapsing Work removes .think-body (a v-if node), so a missing source
     // while the block is still present means "temporarily collapsed", not
@@ -836,7 +879,6 @@
     if (!text) {
       if (!ctx.source) clearTranslation(ctx);
       if (ctx.manualTrigger) {
-        const expanded = surface.expanded(ctx.block);
         if (expanded && Date.now() < ctx.expandGraceUntil) {
           setStatus(ctx, '正在展开…', 'busy');
           schedule(ctx, 120);
@@ -852,6 +894,7 @@
     }
     if (text !== ctx.source) {
       // Any content change retires replies and the mirror for the old text.
+      ctx.frozen = false;
       ctx.token += 1;
       ctx.source = text;
       ctx.translation = '';
@@ -862,7 +905,7 @@
     }
     // A collapsed block is not visible, whatever its DOM contains. Keeping its
     // existing translation is right; sending the text it hides is not.
-    if (!surface.expanded(ctx.block)) {
+    if (!expanded) {
       ctx.expandGraceUntil = 0;
       if (ctx.manualTrigger) {
         ctx.manualTrigger = false;
@@ -871,6 +914,7 @@
       syncVisibility(ctx);
       return;
     }
+    const isManual = ctx.manualTrigger;
     ctx.manualTrigger = false;
     ctx.expandGraceUntil = 0;
     if (TRANSIENT_STATUSES.has(ctx.statusEl.textContent)) setStatus(ctx, '', '');
@@ -891,7 +935,15 @@
     const key = cacheKey(text);
     if (state.cache.has(key)) { applyTranslation(ctx, state.cache.get(key)); return; }
     if (recentFailure(key)) { setStatus(ctx, '稍后重试', 'error'); return; }
-    if (ctx.translation) { syncVisibility(ctx); return; }
+    if (ctx.translation) {
+      ctx.frozen = true;
+      syncVisibility(ctx);
+      return;
+    }
+    if (state.io && ctx.inViewport === false && !isManual) {
+      syncVisibility(ctx);
+      return;
+    }
     // Only the same text is de-duplicated. A newer text is dispatched at once
     // with the new token, so the older reply can never match this context.
     const pending = ctx.pending.filter(entry => entry.token === ctx.token);
@@ -907,7 +959,8 @@
   }
 
   function enqueue(task) {
-    state.queue.push(task);
+    if (task.ctx.inViewport) state.queue.unshift(task);
+    else state.queue.push(task);
     pump();
   }
 
@@ -1017,21 +1070,79 @@
     try {
       if (!state.active) return;
       if (!onSurface()) { leaveSurface(); return; }
+      state.needsStructureScan = false;
       const blocks = doc.querySelectorAll(SURFACE_DEF.root) || [];
       for (const block of blocks) mount(block);
       for (const ctx of [...state.live]) {
         if (!ctx.block.isConnected) { drop(ctx); continue; }
+        const dirty = state.dirtyBlocks.delete(ctx.block);
+        if (ctx.frozen && !dirty) continue;
         refresh(ctx);
+      }
+      state.dirtyBlocks.clear();
+    } catch {}
+  }
+
+  function cancelDirtyFlush() {
+    if (state.dirtyTimer) {
+      clearTimeout(state.dirtyTimer);
+      state.dirtyTimer = 0;
+    }
+    if (state.dirtyRaf && typeof globalThis.cancelAnimationFrame === 'function') {
+      try { globalThis.cancelAnimationFrame(state.dirtyRaf); } catch {}
+      state.dirtyRaf = 0;
+    }
+  }
+
+  function flushDirty() {
+    try {
+      if (!state.active) return;
+      if (!onSurface()) { leaveSurface(); return; }
+      if (state.needsStructureScan) {
+        scan();
+        return;
+      }
+      const batch = [...state.dirtyBlocks];
+      state.dirtyBlocks.clear();
+      for (const block of batch) {
+        if (!block.isConnected) {
+          const dead = state.ctxs.get(block);
+          if (dead) drop(dead);
+          continue;
+        }
+        const ctx = state.ctxs.get(block) || mount(block);
+        if (ctx) refresh(ctx);
       }
     } catch {}
   }
 
+  function scheduleDirtyFlush() {
+    if (!state.active || state.scanTimer || state.dirtyTimer || state.dirtyRaf) return;
+    const epoch = state.epoch;
+    state.dirtyTimer = setTimeout(() => {
+      state.dirtyTimer = 0;
+      if (state.epoch !== epoch || !state.active) return;
+      if (typeof globalThis.requestAnimationFrame === 'function') {
+        state.dirtyRaf = globalThis.requestAnimationFrame(() => {
+          state.dirtyRaf = 0;
+          if (state.epoch !== epoch || !state.active) return;
+          flushDirty();
+        });
+      } else {
+        flushDirty();
+      }
+    }, DIRTY_FLUSH_MS);
+  }
+
   function scheduleScan(delay = SCAN_MS) {
     if (!state.active) return;
+    cancelDirtyFlush();
     clearTimeout(state.scanTimer);
+    const epoch = state.epoch;
     state.scanTimer = setTimeout(() => {
       try {
         state.scanTimer = 0;
+        if (state.epoch !== epoch || !state.active) return;
         scan();
       } catch {}
     }, delay);
@@ -1046,43 +1157,85 @@
   }
 
   function nodeHasSurfaceRoot(node) {
-    if (!node) return false;
+    if (!node || node.nodeType !== 1) return false;
     if (typeof node.matches === 'function' && node.matches(SURFACE_DEF.root)) return true;
+    const tag = typeof node.tagName === 'string' ? node.tagName.toUpperCase() : '';
+    if (tag && INLINE_LEAF_TAGS.has(tag)) return false;
+    if (node.childNodes && node.childNodes.length === 0) return false;
     if (typeof node.querySelector === 'function' && node.querySelector(SURFACE_DEF.root)) return true;
     return false;
   }
 
-  // A mutation inside a tracked context marks its content as freshly mutated
-  // (for the quiet window). Mutations the engine itself caused (any node with
-  // our attribute, including toolbar buttons and mirrors) are ignored, so our
-  // own painting can never reschedule or retranslate: without this, a mirror
-  // update would restart the quiet window after every reply and repeatedly
-  // delay or duplicate the next dispatch. A childList mutation on a container
-  // (the conversation list itself) is also relevant: that is how new reasoning
-  // blocks are appended, and the target is not inside any block.
-  function trackedTarget(record) {
-    const target = elementOf(record?.target);
-    if (!target) return null;
-    if (target.closest(`[${ATTR}]`)) return null;
-    const block = target.closest(SURFACE_DEF.root);
-    if (block) return block;
-    if (record.type === 'childList'
-      && [...(record.addedNodes || []), ...(record.removedNodes || [])].some(nodeHasSurfaceRoot)) return target;
-    return null;
+  function listHasSurfaceRoot(nodes) {
+    if (!nodes || !nodes.length) return false;
+    for (let i = 0; i < nodes.length; i += 1) {
+      if (nodeHasSurfaceRoot(nodes[i])) return true;
+    }
+    return false;
   }
 
+  function onIntersect(entries) {
+    try {
+      if (!state.active || !entries) return;
+      for (const entry of entries) {
+        const ctx = state.ctxs.get(entry?.target);
+        if (!ctx) continue;
+        const visible = Boolean(entry.isIntersecting);
+        ctx.inViewport = visible;
+        if (visible && !ctx.translation && !ctx.frozen && ctx.surface.expanded(ctx.block)) {
+          schedule(ctx, 0);
+        }
+      }
+    } catch {}
+  }
+
+  // Hot path during model streaming: filter out answer-body mutations outside
+  // thinking blocks in O(1) without allocating arrays or calling querySelector
+  // on inline leaf tags. Only affected thinking blocks are marked dirty and
+  // flushed incrementally; full structural scans run solely when a surface root
+  // is added or removed.
   function onMutations(records) {
     try {
-      if (!state.active) return;
-      let relevant = false;
-      for (const record of records) {
-        const block = trackedTarget(record);
-        if (!block) continue;
-        relevant = true;
-        const ctx = state.ctxs.get(block);
-        if (ctx && record.type !== 'attributes') ctx.lastMutation = Date.now();
+      if (!state.active || !records || !records.length) return;
+      const now = Date.now();
+      const targetCache = new Map();
+      let hasDirty = false;
+      let hasStructure = false;
+      for (let i = 0; i < records.length; i += 1) {
+        const record = records[i];
+        const target = elementOf(record?.target);
+        if (!target) continue;
+        let block;
+        if (targetCache.has(target)) {
+          block = targetCache.get(target);
+        } else {
+          block = target.closest(`[${ATTR}]`) ? false : (target.closest(SURFACE_DEF.root) || null);
+          targetCache.set(target, block);
+        }
+        if (block === false) continue;
+        if (block) {
+          state.dirtyBlocks.add(block);
+          hasDirty = true;
+          const ctx = state.ctxs.get(block);
+          if (ctx) {
+            ctx.frozen = false;
+            if (record.type !== 'attributes') ctx.lastMutation = now;
+          } else {
+            hasStructure = true;
+          }
+          continue;
+        }
+        if (record.type === 'childList'
+          && (listHasSurfaceRoot(record.addedNodes) || listHasSurfaceRoot(record.removedNodes))) {
+          hasStructure = true;
+        }
       }
-      if (relevant) scheduleScan();
+      if (hasStructure) {
+        state.needsStructureScan = true;
+        scheduleScan();
+      } else if (hasDirty) {
+        scheduleDirtyFlush();
+      }
     } catch {}
   }
 
@@ -1093,6 +1246,11 @@
     state.epoch += 1;
     ensureStyles();
     if (SURFACE === 'chat') watchRoute();
+    if (!state.io && typeof globalThis.IntersectionObserver === 'function') {
+      try {
+        state.io = new globalThis.IntersectionObserver(onIntersect, { rootMargin: '200px 0px' });
+      } catch { state.io = null; }
+    }
     if (!state.observer && typeof globalThis.MutationObserver === 'function') {
       state.observer = new globalThis.MutationObserver(onMutations);
       state.observer.observe(doc.body, {
@@ -1120,10 +1278,14 @@
     state.epoch += 1;
     unwatchRoute();
     if (state.observer) { state.observer.disconnect(); state.observer = null; }
+    if (state.io) { try { state.io.disconnect(); } catch {} state.io = null; }
+    cancelDirtyFlush();
     clearTimeout(state.scanTimer);
     clearTimeout(state.startupTimer);
     state.scanTimer = 0;
     state.startupTimer = 0;
+    state.dirtyBlocks.clear();
+    state.needsStructureScan = false;
     for (const ctx of [...state.live]) drop(ctx);
     state.live.clear();
     for (const waiter of state.waiters.values()) {
