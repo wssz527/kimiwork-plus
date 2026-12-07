@@ -31,6 +31,9 @@ const (
 
 	diagnosticStateRunning = "running"
 
+	diagnosticStageRedetect         = "redetect-install"
+	diagnosticStageCompatibility    = "check-compatibility"
+	diagnosticStageTakeover         = "takeover-kimi"
 	diagnosticStagePrepare          = "prepare-byok"
 	diagnosticStageImportModels     = "import-models"
 	diagnosticStageImportDirect     = "import-direct"
@@ -315,11 +318,30 @@ func (l *diagnosticsLog) persistLocked(events []diagnosticEvent) error {
 // diagnosticText keeps short machine-readable values and replaces anything
 // that could be a URL, a path or free text. Callers only pass codes, states,
 // stages and build identifiers through it.
+func diagnosticSecretShape(value string) bool {
+	lower := strings.ToLower(value)
+	if strings.Contains(lower, "bearer") || strings.Contains(lower, "sk-") {
+		return true
+	}
+	run := 0
+	for _, r := range lower {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
+			run++
+			if run >= 24 {
+				return true
+			}
+		} else {
+			run = 0
+		}
+	}
+	return false
+}
+
 func diagnosticText(value string, max int) string {
 	if value == "" {
 		return ""
 	}
-	if len(value) > max {
+	if len(value) > max || diagnosticSecretShape(value) {
 		return "redacted"
 	}
 	for _, r := range value {
@@ -364,7 +386,7 @@ func diagnosticCodeList(value string) string {
 }
 
 func diagnosticCode(value string) bool {
-	if value == "" || len(value) > 64 || strings.Contains(value, "..") {
+	if value == "" || len(value) > 64 || strings.Contains(value, "..") || diagnosticSecretShape(value) {
 		return false
 	}
 	for i, r := range value {
@@ -435,7 +457,7 @@ func diagnosticCommit(value string) bool {
 }
 
 func diagnosticBuildText(value string, max int) bool {
-	if value == "" || len(value) > max {
+	if value == "" || len(value) > max || diagnosticSecretShape(value) {
 		return false
 	}
 	run := 0
@@ -469,7 +491,7 @@ func diagnosticReason(value string) string {
 	if value == "" {
 		return ""
 	}
-	if len(value) > 100 || value[0] < 'a' || value[0] > 'z' {
+	if len(value) > 100 || diagnosticSecretShape(value) || value[0] < 'a' || value[0] > 'z' {
 		return "redacted"
 	}
 	for _, r := range value {
@@ -499,7 +521,7 @@ func diagnosticImportState(value string) string {
 // diagnosticStage accepts only the stages this product sets.
 func diagnosticStage(value string) string {
 	switch value {
-	case "", diagnosticStagePrepare, diagnosticStageImportModels, diagnosticStageImportDirect, diagnosticStageDisconnectModels:
+	case "", diagnosticStageRedetect, diagnosticStageCompatibility, diagnosticStageTakeover, diagnosticStagePrepare, diagnosticStageImportModels, diagnosticStageImportDirect, diagnosticStageDisconnectModels:
 		return value
 	}
 	return "redacted"
@@ -518,7 +540,7 @@ var diagnosticActions = map[string]struct{}{
 	"disconnect-models": {}, "prepare-native": {}, "remove-dns": {}, "check-translation": {},
 	"check-compatibility": {}, "apply-connections": {}, "account-capture": {},
 	"account-begin-add": {}, "account-complete-add": {}, "account-cancel-add": {},
-	"account-switch": {}, "account-remove": {}, "set-swarm": {}, "check-upstream": {},
+	"account-switch": {}, "account-remove": {}, "set-swarm": {}, "check-upstream": {}, recoverIntegrationAction: {}, "rebind-conversations": {},
 }
 
 // sanitizeDiagnosticEvent rebuilds an event from known fields only. It is used
@@ -631,6 +653,10 @@ func documentInt64(value any) int64 {
 		return v
 	case int:
 		return int64(v)
+	case int32:
+		return int64(v)
+	case float32:
+		return int64(v)
 	case float64:
 		return int64(v)
 	case json.Number:
@@ -660,9 +686,12 @@ func (n *Native) setOperationStage(id, stage string) {
 	if n.operation == nil || n.operation["id"] != id {
 		return
 	}
-	if stage == "" {
-		delete(n.operation, "stage")
-		return
+	if core.String(n.operation["stage"]) != stage {
+		if stage == "" {
+			delete(n.operation, "stage")
+		} else {
+			n.operation["stage"] = stage
+		}
+		n.invalidateState("operation")
 	}
-	n.operation["stage"] = stage
 }

@@ -115,22 +115,6 @@ func normalizeDirectEndpoint(value, protocol string) string {
 	return strings.ToLower(parsed.Scheme) + "://" + strings.ToLower(parsed.Host) + path
 }
 
-func jsonInt(value any) int64 {
-	switch typed := value.(type) {
-	case float64:
-		return int64(typed)
-	case float32:
-		return int64(typed)
-	case int:
-		return int64(typed)
-	case int64:
-		return typed
-	case int32:
-		return int64(typed)
-	}
-	return 0
-}
-
 // directProviderPlan is one provider the import will declare, plus the models
 // that belong to it. It is built without any key.
 type directProviderPlan struct {
@@ -235,7 +219,7 @@ func buildDirectPlan(d core.Document, availability ...map[string]bool) directPla
 			plan.skip(id, directSkipInvalidBaseURL)
 			continue
 		}
-		window := jsonInt(row["contextWindow"])
+		window := documentInt64(row["contextWindow"])
 		if window <= 0 {
 			plan.skip(id, directSkipContextWindow)
 			continue
@@ -341,10 +325,10 @@ func directModelOf(row map[string]any, id string) kimi.DirectModel {
 		ID:             id,
 		Model:          upstream,
 		DisplayName:    displayName,
-		MaxContextSize: jsonInt(row["contextWindow"]),
+		MaxContextSize: documentInt64(row["contextWindow"]),
 		Capabilities:   capabilities,
 	}
-	if output := jsonInt(row["maxOutputTokens"]); output > 0 {
+	if output := documentInt64(row["maxOutputTokens"]); output > 0 {
 		model.MaxOutputSize = output
 	}
 	model.SupportEfforts = directEfforts(row["reasoningEfforts"])
@@ -495,7 +479,22 @@ func (n *Native) staticHostsReady() bool {
 			hostsPath = byokdns.DarwinHostsPath
 		}
 	}
-	return staticHostsAvailable(hostsPath, n.darwinResolverPath(), n.probe)
+	switch runtime.GOOS {
+	case "darwin":
+		if !n.cachedHostsEntry(hostsPath) {
+			return false
+		}
+		stamp := stampFile(n.darwinResolverPath())
+		return stamp.info == nil && stamp.known
+	case "windows":
+		return n.cachedHostsEntry(hostsPath) && n.probe != nil && n.probe.DNS(context.Background()).Passed
+	default:
+		return true
+	}
+}
+
+func (n *Native) cachedHostsEntry(path string) bool {
+	return n.hostsCache.get(path, "", 0, func() bool { return byokdns.HasManagedHostsEntry(path) })
 }
 
 func staticHostsAvailable(hostsPath, resolverPath string, probe *byokdns.Probe) bool {
@@ -551,7 +550,11 @@ func (n *Native) directBypassedFeatures(d, search core.Document) []string {
 		}
 	}
 	if n.service != nil && n.service.StateDir != "" {
-		if text, err := core.ReadInstructions(filepath.Join(n.service.StateDir, "shared-instructions.md")); err == nil && text != "" {
+		path := filepath.Join(n.service.StateDir, "shared-instructions.md")
+		if n.instructionsCache.get(path, "", 0, func() bool {
+			text, err := core.ReadInstructions(path)
+			return err == nil && text != ""
+		}) {
 			bypassed = append(bypassed, "shared_instructions")
 		}
 	}
@@ -616,9 +619,11 @@ func directModeRow(mode string, supported, staticHostsReady bool, bypassed []str
 // directModeState is the native answer: it adds what only a live installation
 // can know (compatibility, hosts, enabled features) to the document translation.
 func (n *Native) directModeState(d, integration, search core.Document) core.Document {
-	plan := buildDirectPlan(d)
-	if n.isDirectMode() {
+	var plan directPlan
+	if core.IntegrationMode(d) == core.IntegrationModeDirect {
 		plan = buildDirectPlan(d, n.credentialAvailability(d))
+	} else {
+		plan = buildDirectPlan(d)
 	}
 	n.mu.Lock()
 	report := n.compatibility

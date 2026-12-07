@@ -15,6 +15,10 @@ type lifecycleControllerFake struct {
 	readID    string
 }
 
+func (f *lifecycleControllerFake) Active(context.Context) (platform.ServiceOperation, bool, error) {
+	return platform.ServiceOperation{}, false, nil
+}
+
 func (f *lifecycleControllerFake) Begin(_ context.Context, spec platform.OperationSpec) (platform.ServiceOperation, error) {
 	f.spec = spec
 	return f.operation, nil

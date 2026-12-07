@@ -15,13 +15,13 @@ func (n *Native) reconcile(previous os.FileInfo) os.FileInfo {
 	if previous != nil && os.SameFile(previous, current) && previous.Size() == current.Size() && previous.ModTime() == current.ModTime() {
 		return previous
 	}
-	d, _, err := n.service.Store.Read()
-	if err != nil || n.policies.Configure(d) != nil {
+	if n.reconfigurePoliciesFromStore() != nil {
 		return previous
 	}
 	n.policies.mu.Lock()
 	n.policies.services.Update(n.policies.services.Intent())
 	n.policies.mu.Unlock()
+	n.invalidateState("policies")
 	observed, _ := os.Stat(path)
 	return observed
 }

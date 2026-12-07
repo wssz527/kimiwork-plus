@@ -23,6 +23,8 @@ type Runtime struct {
 	token            string
 	gateway          *protocol.Gateway
 	active           core.Document
+	activeRev        string
+	invalidate       func(...string)
 	usage            *ledger.Ledger
 	quota            *quota.Accounts
 	budget           *budgetGate
@@ -66,6 +68,15 @@ func persistentToken(dir string) (string, error) {
 	}
 	return d["token"], nil
 }
+func (r *Runtime) invalidateState(topics ...string) {
+	r.mu.RLock()
+	invalidate := r.invalidate
+	r.mu.RUnlock()
+	if invalidate != nil {
+		invalidate(topics...)
+	}
+}
+
 func (r *Runtime) Token() string { return r.token }
 func (r *Runtime) credential(ref string) string {
 	if r.keys == nil {
@@ -76,12 +87,9 @@ func (r *Runtime) credential(ref string) string {
 		return ""
 	}
 	id := strings.TrimPrefix(ref, "connection:")
-	for _, v := range core.Rows(d["connections"]) {
-		c := core.Object(v)
-		if c["id"] == id {
-			key, _ := credentialFor(c, r.keys)
-			return key
-		}
+	if c := findConnection(d, id); c != nil {
+		key, _ := credentialFor(c, r.keys)
+		return key
 	}
 	return ""
 }
@@ -153,17 +161,17 @@ func (r *Runtime) Apply(d core.Document) error {
 	if e != nil {
 		return e
 	}
-	raw, _ := json.Marshal(d)
-	var active core.Document
-	_ = json.Unmarshal(raw, &active)
+	active := cloneDocument(d)
+	activeRev := core.Revision(active)
 	// The policy is applied together with the gateway, never before it: a
 	// configuration that fails to build must leave the running policy untouched,
 	// because a new limit with an old catalog would price the wrong models.
 	r.budget.configure(policy, prices)
 	r.mu.Lock()
 	r.gateway = g
-	r.active = active
+	r.active, r.activeRev = active, activeRev
 	r.mu.Unlock()
+	r.invalidateState("config")
 	return nil
 }
 func presetRequestHeaders(base string, preset map[string]any) (sessionHeader, userAgent string) {
@@ -196,13 +204,21 @@ func (r *Runtime) record(e protocol.UsageEntry) error {
 			}
 		}
 	}
-	r.usage.Record(entry)
+	if result := r.usage.Record(entry); result.Changed {
+		r.budget.invalidateSpendCache()
+		r.invalidateState("usage")
+	}
 	return nil
 }
 func (r *Runtime) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 	r.mu.RLock()
 	g := r.gateway
 	r.mu.RUnlock()
+	if g == nil {
+		fail(w, errors.New("gateway_unavailable"))
+		return
+	}
+	defer r.invalidateState("usage")
 	g.ServeHTTP(w, q)
 }
 func (r *Runtime) ActiveRequests() int {
@@ -216,16 +232,27 @@ func (r *Runtime) ActiveRequests() int {
 }
 
 func (r *Runtime) State() core.Document {
+	d, rev, _ := r.store.Read()
+	return r.StateWithDoc(d, rev)
+}
+
+func (r *Runtime) StateWithDoc(d core.Document, rev string) core.Document {
 	r.mu.RLock()
-	g, active := r.gateway, r.active
+	g, active, activeRev := r.gateway, r.active, r.activeRev
 	r.mu.RUnlock()
-	d, _, _ := r.store.Read()
-	applied := core.Revision(d) == core.Revision(active)
+	if g == nil {
+		return nil
+	}
+	applied := rev == activeRev
 	status := "applied"
 	if !applied {
 		status = "failed"
 	}
 	activeRows := connectionRows(active, r.keys)
+	savedRows := activeRows
+	if !applied {
+		savedRows = connectionRows(d, r.keys)
+	}
 	apply := core.Document{"state": status}
 	for _, row := range activeRows {
 		if core.Object(row)["credentialError"] != nil {
@@ -233,7 +260,7 @@ func (r *Runtime) State() core.Document {
 			apply["reason"] = "credentials_unavailable"
 		}
 	}
-	return core.Document{"metrics": g.Metrics(), "usage": r.usage.Status(), "budget": r.budget.budgetStatus(core.Rows(active["models"])), "connections": core.Document{"active": activeRows, "saved": connectionRows(d, r.keys), "restartRequired": !applied, "apply": apply}, "gateway": core.Document{"state": "running", "modelCount": len(core.Rows(active["models"])), "activeRequests": g.Inflight()}}
+	return core.Document{"metrics": g.Metrics(), "usage": r.usage.Status(), "budget": r.budget.budgetStatus(core.Rows(active["models"])), "connections": core.Document{"active": activeRows, "saved": savedRows, "restartRequired": !applied, "apply": apply}, "gateway": core.Document{"state": "running", "modelCount": len(core.Rows(active["models"])), "activeRequests": g.Inflight()}}
 }
 func (r *Runtime) Action(ctx context.Context, path string, in core.Document) (any, error) {
 	switch path {
@@ -263,7 +290,12 @@ func (r *Runtime) Action(ctx context.Context, path string, in core.Document) (an
 		if in["confirm"] != true {
 			return nil, errors.New("invalid_confirmation")
 		}
-		return r.usage.Clear(in["before"], core.String(in["timeZone"])), nil
+		result := r.usage.Clear(in["before"], core.String(in["timeZone"]))
+		if result.OK || result.Removed > 0 {
+			r.budget.invalidateSpendCache()
+			r.invalidateState("usage")
+		}
+		return result, nil
 	case "/api/budget":
 		return r.budgetView()
 	case "/api/quota", "/api/quota/refresh", "/api/quota/sources":

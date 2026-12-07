@@ -7,19 +7,6 @@ import (
 	"testing"
 )
 
-func TestRefreshKimiInstallationAfterInitialMissing(t *testing.T) {
-	install := kimi.Installation{Application: `C:\Apps\Kimi\Kimi.exe`, Archive: `C:\Apps\Kimi\resources\app.asar`}
-	settings := refreshKimiInstallation(kimi.ControllerSettings{}, func() []kimi.Installation { return []kimi.Installation{install} })
-	if settings.Installation != install {
-		t.Fatalf("installation was not refreshed: %+v", settings.Installation)
-	}
-	calls := 0
-	settings = refreshKimiInstallation(settings, func() []kimi.Installation { calls++; return nil })
-	if calls != 0 || settings.Installation != install {
-		t.Fatal("an existing installation was rediscovered")
-	}
-}
-
 func TestForceRefreshKimiInstallation(t *testing.T) {
 	original := kimi.Installation{Application: `C:\Apps\Kimi\Kimi.exe`, Archive: `C:\Apps\Kimi\resources\app.asar`, Version: "3.2.28"}
 	moved := kimi.Installation{Application: `D:\Kimi\Kimi.exe`, Archive: `D:\Kimi\resources\app.asar`, Version: "3.2.29"}

@@ -3,7 +3,9 @@ package bridge
 import (
 	"context"
 	"os"
+	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,6 +24,8 @@ func initialCompatibilityReport() kimi.CompatibilityReport {
 
 func (n *Native) compatibilitySnapshot() kimi.CompatibilityReport {
 	report := n.compatibility
+	report.VerifiedVersions = slices.Clone(report.VerifiedVersions)
+	report.AffectedFeatures = slices.Clone(report.AffectedFeatures)
 	if report.VerifiedVersions == nil {
 		report.VerifiedVersions = append([]string(nil), kimi.VerifiedOfficialVersions...)
 	}
@@ -128,6 +132,9 @@ func (n *Native) runCompatibilityCheck(ctx context.Context, reuseContract *kimi.
 
 	n.mu.Lock()
 	priorStatus := n.compatibility.Status
+	if !reflect.DeepEqual(n.compatibility, report) {
+		n.invalidateState("integration")
+	}
 	var action string
 	if n.operation["state"] == "running" {
 		action = core.String(n.operation["action"])
@@ -156,11 +163,16 @@ func (n *Native) handleCompatibilityResult(ctx context.Context, report kimi.Comp
 		}
 	}
 	if action != recoverIntegrationAction && report.Status == kimi.CompatStatusDegraded && (priorStatus != report.Status || report.VersionChanged) {
-		go func() {
-			parent := context.WithoutCancel(ctx)
-			if n.autoSync != nil {
-				parent = n.autoSync.ctx
-			}
+		n.mu.Lock()
+		fingerprint := n.compatFingerprint
+		fingerprint.OfficialVersion = report.OfficialVersion
+		if n.degradedFingerprint != nil && *n.degradedFingerprint == fingerprint {
+			n.mu.Unlock()
+			return
+		}
+		n.degradedFingerprint = &fingerprint
+		n.mu.Unlock()
+		n.startBackground(func(parent context.Context) {
 			checkCtx, cancel := context.WithTimeout(parent, 30*time.Second)
 			defer cancel()
 			status := report.Status
@@ -170,7 +182,7 @@ func (n *Native) handleCompatibilityResult(ctx context.Context, report kimi.Comp
 			if status == kimi.CompatStatusDegraded && checkCtx.Err() == nil {
 				n.checkRecoveryAppUpdate(checkCtx)
 			}
-		}()
+		})
 	}
 }
 
@@ -198,13 +210,20 @@ func (n *Native) tryRecoveryRules(ctx context.Context) bool {
 		}
 		check = &recoveryRulesCheck{done: make(chan struct{})}
 		n.recoveryRules = check
-		go func() {
+		if !n.startBackground(func(context.Context) {
+			defer func() {
+				_ = recover()
+				n.mu.Lock()
+				n.recoveryRules = nil
+				close(check.done)
+				n.mu.Unlock()
+			}()
 			check.applied = hook(deadline)
-			n.mu.Lock()
+		}) {
 			n.recoveryRules = nil
-			close(check.done)
 			n.mu.Unlock()
-		}()
+			return false
+		}
 	}
 	n.mu.Unlock()
 	select {
@@ -327,6 +346,9 @@ func (n *Native) maybeRecheckCompatibility(ctx context.Context) {
 			_ = kimi.SaveOfficialObservation(n.service.StateDir, report)
 			n.mu.Lock()
 			priorStatus := n.compatibility.Status
+			if !reflect.DeepEqual(n.compatibility, report) {
+				n.invalidateState("integration")
+			}
 			var action string
 			if n.operation["state"] == "running" {
 				action = core.String(n.operation["action"])

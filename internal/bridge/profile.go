@@ -54,6 +54,8 @@ func (n *Native) syncWorkHome() (err error) {
 	n.mu.Lock()
 	previous := n.mcp
 	n.mcp = manager
+	n.toolsPath = store.Path()
+	n.toolsCache.invalidate()
 	n.mu.Unlock()
 	if previous != nil {
 		_ = previous.Close(context.Background())

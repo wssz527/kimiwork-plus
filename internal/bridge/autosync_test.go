@@ -1199,13 +1199,12 @@ func TestAutoSyncReconnectAfterDisconnectImportsTheRestoredSurface(t *testing.T)
 
 	// Two saves inside one window end on the surface that was in place before
 	// the disconnect. It still has to be written again.
-	h.n.autoSync.debounce = 5 * time.Second
+	h.n.autoSync.debounce = 100 * time.Millisecond
 	h.save(t, "/api/models", base)
 	h.save(t, "/api/models", added)
 	if state := h.state(); state != autoSyncScheduled {
 		t.Fatalf("restoring the surface published %q", state)
 	}
-	h.n.autoSync.kickIfReady()
 	waitAutoSyncState(t, h, autoSyncSynced)
 	if imports := h.counts(); imports != 2 {
 		t.Fatalf("the restored surface ran %d imports", imports)
