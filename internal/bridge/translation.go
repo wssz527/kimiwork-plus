@@ -2,7 +2,6 @@ package bridge
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 
@@ -17,10 +16,17 @@ func savedTranslationSettings(d core.Document) (core.TranslationConfig, error) {
 	return settings, err
 }
 
+func translationDocument(c core.TranslationConfig) core.Document {
+	d := core.Document{"enabled": c.Enabled, "provider": c.Provider, "targetLanguage": c.TargetLanguage,
+		"view": c.View, "customEndpoint": c.CustomEndpoint, "customModel": c.CustomModel, "apiKeyEnv": c.APIKeyEnv}
+	if c.APIKeyRef != "" {
+		d["apiKeyRef"] = c.APIKeyRef
+	}
+	return d
+}
+
 func translationRevision(c core.TranslationConfig) string {
-	b, _ := json.Marshal(c)
-	var d core.Document
-	_ = json.Unmarshal(b, &d)
+	d := translationDocument(c)
 	if c.APIKeyEnvDisabled {
 		d[translationKeyEnvDisabled] = true
 	}
@@ -161,10 +167,7 @@ func (s *Service) saveTranslation(in core.Document) (any, error) {
 		}
 		settings.APIKeyRef = staged
 	}
-	b, _ := json.Marshal(settings)
-	var normalized map[string]any
-	_ = json.Unmarshal(b, &normalized)
-	d["translation"] = normalized
+	d["translation"] = translationDocument(settings)
 	if settings.APIKeyEnvDisabled {
 		d[translationKeyEnvDisabled] = true
 	} else {
@@ -177,6 +180,7 @@ func (s *Service) saveTranslation(in core.Document) (any, error) {
 		}
 		return nil, e
 	}
+	defer s.InvalidateState("config")
 	obsolete := []string{}
 	if current.APIKeyRef != "" && current.APIKeyRef != settings.APIKeyRef {
 		obsolete = append(obsolete, current.APIKeyRef)
@@ -197,7 +201,7 @@ func (s *Service) saveTranslation(in core.Document) (any, error) {
 			return nil, e
 		}
 	}
-	state, e := s.State()
+	state, e := s.stateWithDoc(d, core.Revision(d))
 	return core.Document{"ok": true, "state": state}, e
 }
 func translationPreviewSettings(value any, d core.Document) (core.TranslationConfig, error) {
@@ -251,24 +255,11 @@ func (s *Service) translationAction(ctx context.Context, path string, in core.Do
 		return core.Document{"preview": core.Document{"original": original, "translated": translated, "provider": c.Provider, "targetLanguage": c.TargetLanguage}}, nil
 	}
 	id := core.String(in["modelId"])
-	var model, connection map[string]any
-	for _, v := range core.Rows(d["models"]) {
-		m := core.Object(v)
-		if m["id"] == id {
-			model = m
-			break
-		}
-	}
+	model := findModel(d, id)
 	if model == nil {
 		return nil, errors.New("translation_model_required")
 	}
-	for _, v := range core.Rows(d["connections"]) {
-		c := core.Object(v)
-		if c["id"] == model["connectionId"] {
-			connection = c
-			break
-		}
-	}
+	connection := findConnection(d, core.String(model["connectionId"]))
 	if connection == nil {
 		return nil, errors.New("translation_connection_required")
 	}

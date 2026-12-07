@@ -151,6 +151,13 @@ func observeRecoveryUpdateRequests(t *testing.T, n *Native) <-chan struct{} {
 	}
 	t.Cleanup(updates.Close)
 	n.service.Updates = updates
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := n.Close(ctx); err != nil {
+			t.Error(err)
+		}
+	})
 	return requests
 }
 
@@ -262,5 +269,22 @@ func TestCompatibilityRedetectsMissingInstallationAtInterval(t *testing.T) {
 	n.maybeRecheckCompatibility(ctx)
 	if calls != 2 || ctrl.Settings().Installation != install || n.compatFingerprint.ArchivePath != install.Archive {
 		t.Fatalf("installation was not picked up at the next interval: calls=%d install=%+v", calls, ctrl.Settings().Installation)
+	}
+}
+
+func TestRecoveryRulesPanicReleasesWaiters(t *testing.T) {
+	n := &Native{}
+	n.SetRecoveryCheckHook(func(context.Context) bool { panic("broken recovery hook") })
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if n.tryRecoveryRules(ctx) || ctx.Err() != nil {
+		t.Fatal("panicking hook left a waiter behind")
+	}
+	n.SetRecoveryCheckHook(func(context.Context) bool { return true })
+	if !n.tryRecoveryRules(ctx) {
+		t.Fatal("a later recovery hook could not run")
+	}
+	if err := n.Close(ctx); err != nil {
+		t.Fatal(err)
 	}
 }

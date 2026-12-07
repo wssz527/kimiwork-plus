@@ -2,10 +2,10 @@ package bridge
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"path/filepath"
 	"runtime"
+	"time"
 
 	"github.com/wssz527/kimiwork-plus/internal/byokdns"
 	"github.com/wssz527/kimiwork-plus/internal/core"
@@ -54,17 +54,25 @@ func (n *Native) byokState() core.Document {
 	n.mu.Unlock()
 	status := byokdns.Status{Flag: "missing", Intranet: byokdns.ProbeResult{}}
 	if n.probe != nil {
-		status = n.probe.Check(context.Background(), n.byokFlagFile())
+		flag := n.byokFlagFile()
+		status = n.byokCache.get(flag, "", time.Minute, func() byokdns.Status {
+			return n.probe.Check(context.Background(), flag)
+		})
 	}
-	out := core.Document{}
-	raw, _ := json.Marshal(status)
-	_ = json.Unmarshal(raw, &out)
+	intranet := core.Document{"passed": status.Intranet.Passed}
+	if status.Intranet.Address != "" {
+		intranet["address"] = status.Intranet.Address
+	}
+	if status.Intranet.Error != "" {
+		intranet["error"] = status.Intranet.Error
+	}
+	out := core.Document{"revealed": status.Revealed, "flag": status.Flag, "intranet": intranet}
 	dns := core.Document{"state": "hosts"}
 	if runtime.GOOS == "darwin" {
 		// A static /etc/hosts entry answers the lookup with no listener running,
 		// which is the state Direct Mode needs; the listener's own state stays
 		// reported, because a gateway-mode installation still uses it.
-		staticHosts := byokdns.HasManagedHostsEntry(n.darwinHostsPath())
+		staticHosts := n.cachedHostsEntry(n.darwinHostsPath())
 		dns["state"] = "stopped"
 		if n.dns != nil && n.dns.Port() != 0 {
 			dns["state"] = "ready"
@@ -120,6 +128,7 @@ func (n *Native) prepareBYOKSilent(ctx context.Context) error {
 func (n *Native) prepareBYOKWith(ctx context.Context, setup *byokdns.Setup) error {
 	if n.probe != nil {
 		n.probe.Invalidate()
+		n.byokCache.invalidate()
 	}
 	// Direct Mode resolves the intranet name from a static hosts entry, so a
 	// listener that cannot bind is not a failure: the port is not used at all.
@@ -136,6 +145,7 @@ func (n *Native) prepareBYOKWith(ctx context.Context, setup *byokdns.Setup) erro
 			return nil
 		}
 		n.probe.Invalidate()
+		n.byokCache.invalidate()
 		status := n.probe.Check(ctx, n.byokFlagFile())
 		if !status.Intranet.Passed {
 			return errors.New("native_byok_intranet_unavailable")
@@ -163,6 +173,7 @@ func (n *Native) prepareBYOKWith(ctx context.Context, setup *byokdns.Setup) erro
 		return nil
 	}
 	n.probe.Invalidate()
+	n.byokCache.invalidate()
 	status := n.probe.Check(ctx, n.byokFlagFile())
 	if !status.Revealed {
 		return errors.New("native_byok_reveal_failed")
@@ -182,6 +193,7 @@ func (n *Native) byokIntranetReady(ctx context.Context) bool {
 		return false
 	}
 	n.probe.Invalidate()
+	n.byokCache.invalidate()
 	status := n.probe.Check(ctx, n.byokFlagFile())
 	return status.Revealed && status.Intranet.Passed
 }
@@ -225,29 +237,10 @@ func (n *Native) restartManagedOfficial(ctx context.Context) error {
 	return n.syncWorkHome()
 }
 
-// importAfterStaleFeatureDisabled retries one import after a managed restart
-// when the page refused the BYOK surface although the machine is ready. The
-// retry runs at most once: a second refusal is a real gate, not a stale cache.
-func (n *Native) importAfterStaleFeatureDisabled(ctx context.Context, imported kimi.ImportResult, err error,
-	run func(context.Context) (kimi.ImportResult, error)) (kimi.ImportResult, error) {
-	if !n.staleFeatureDisabled(ctx, firstCode(imported.Reason, core.ErrorCode(err))) {
-		return imported, err
-	}
-	if restartErr := n.restartManagedOfficial(ctx); restartErr != nil {
-		return imported, err
-	}
-	return run(ctx)
-}
-
-// disconnectAfterStaleFeatureDisabled is the same one-shot retry for an
-// explicit disconnect.
-func (n *Native) disconnectAfterStaleFeatureDisabled(ctx context.Context, removed kimi.DisconnectResult, err error,
-	run func(context.Context) (kimi.DisconnectResult, error)) (kimi.DisconnectResult, error) {
-	if !n.staleFeatureDisabled(ctx, removed.Reason) {
-		return removed, err
-	}
-	if restartErr := n.restartManagedOfficial(ctx); restartErr != nil {
-		return removed, err
+func retryAfterStaleFeatureDisabled[T any](n *Native, ctx context.Context, reason string, result T, err error,
+	run func(context.Context) (T, error)) (T, error) {
+	if !n.staleFeatureDisabled(ctx, reason) || n.restartManagedOfficial(ctx) != nil {
+		return result, err
 	}
 	return run(ctx)
 }
@@ -287,14 +280,17 @@ func (n *Native) recoverDisconnectFeatureDisabled(ctx context.Context, id string
 	if retried.OK || !isFeatureDisabledReason(retried.Reason) {
 		return retried, retryErr
 	}
-	return n.disconnectAfterStaleFeatureDisabled(ctx, retried, retryErr, n.disconnectModelsWithAutoStart)
+	return retryAfterStaleFeatureDisabled(n, ctx, retried.Reason, retried, retryErr, n.disconnectModelsWithAutoStart)
 }
 
 func (n *Native) removeBYOK(ctx context.Context) error {
 	if err := n.byokSetup().Run(ctx, "remove-dns"); err != nil {
 		return err
 	}
-	n.probe.Invalidate()
+	if n.probe != nil {
+		n.probe.Invalidate()
+		n.byokCache.invalidate()
+	}
 	if runtime.GOOS == "darwin" && n.dns != nil {
 		if err := n.dns.Close(); err != nil {
 			return errors.New("native_byok_dns_stop_failed")

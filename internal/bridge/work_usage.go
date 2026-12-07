@@ -8,10 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -78,6 +81,16 @@ type workUsageCollector struct {
 	snapshotGateway func(*ledger.Ledger) []gatewayDedupRecord
 	cursor          workWireCursorState
 	loaded          bool
+	dirCache        map[string]wireDirectory
+	active          map[string]struct{}
+	rootInfo        os.FileInfo
+	lastCold        int64
+	pendingFlush    bool
+	lastFlush       int64
+	dedup           *gatewayDedupIndex
+	dedupStamp      ledgerVersion
+	dedupCount      int
+	dedupFile       os.FileInfo
 }
 
 func newWorkUsageCollector(stateDir, kimiHome string, usage *ledger.Ledger, store *core.Store, budget *budgetGate) *workUsageCollector {
@@ -98,7 +111,11 @@ func (c *workUsageCollector) SetHome(kimiHome string) {
 		return
 	}
 	c.mu.Lock()
-	c.kimiHome = kimiHome
+	if c.kimiHome != kimiHome {
+		c.kimiHome = kimiHome
+		c.dirCache, c.active, c.rootInfo = nil, nil, nil
+		c.lastCold = 0
+	}
 	c.mu.Unlock()
 }
 
@@ -123,6 +140,7 @@ func (c *workUsageCollector) MarkCleared(before any, timeZone string) {
 	}
 	if cutoff > c.cursor.ClearedBeforeMS {
 		c.cursor.ClearedBeforeMS = cutoff
+		c.pendingFlush = true
 		c.saveCursorLocked()
 	}
 }
@@ -157,7 +175,21 @@ func (c *workUsageCollector) saveCursorLocked() {
 	if c.cursor.Files == nil {
 		c.cursor.Files = map[string]workWireFileMark{}
 	}
-	_ = core.AtomicJSON(c.cursorPath, c.cursor)
+	c.lastFlush = c.now()
+	if core.PrivateDirectory(filepath.Dir(c.cursorPath)) == nil && core.AtomicJSON(c.cursorPath, c.cursor) == nil {
+		c.pendingFlush = false
+	}
+}
+
+func (c *workUsageCollector) Flush() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.pendingFlush {
+		c.saveCursorLocked()
+	}
 }
 
 type workModelMeta struct {
@@ -301,22 +333,20 @@ type gatewayDedupRecord struct {
 	input      *int64
 	output     *int64
 	total      *int64
-	used       bool
 }
 
 func snapshotGatewayRecords(l *ledger.Ledger) []gatewayDedupRecord {
 	if l == nil {
 		return nil
 	}
-	records := l.Records()
-	out := make([]gatewayDedupRecord, 0, len(records))
-	for _, rec := range records {
+	var out []gatewayDedupRecord
+	visitLedgerSince(l, 0, func(rec *ledger.Record) bool {
 		if rec == nil || rec.Source == workUsageSource {
-			continue
+			return true
 		}
-		parsed, err := time.Parse("2006-01-02T15:04:05.000Z", rec.At)
-		if err != nil {
-			continue
+		at, ok := parseRFC3339MillisFast(rec.At)
+		if !ok {
+			return true
 		}
 		var modelID, modelAlias string
 		if rec.ModelID != nil {
@@ -330,7 +360,7 @@ func snapshotGatewayRecords(l *ledger.Ledger) []gatewayDedupRecord {
 			latencyMS = *rec.LatencyMS
 		}
 		out = append(out, gatewayDedupRecord{
-			atMS:       parsed.UnixMilli(),
+			atMS:       at,
 			latencyMS:  latencyMS,
 			inFlight:   rec.Status == "started",
 			modelID:    modelID,
@@ -339,7 +369,8 @@ func snapshotGatewayRecords(l *ledger.Ledger) []gatewayDedupRecord {
 			output:     rec.OutputTokens,
 			total:      rec.TotalTokens,
 		})
-	}
+		return true
+	})
 	return out
 }
 
@@ -382,42 +413,113 @@ func gatewayMatchesModel(rec gatewayDedupRecord, candidates []string) bool {
 	return false
 }
 
-func shouldDeferForInflightGateway(existing []gatewayDedupRecord, nowMS, atMS int64, candidates []string) bool {
-	if nowMS-atMS >= 5000 || nowMS-atMS < -5000 {
+type gatewayDedupIndex struct {
+	outputs  map[int64]gatewayDedupBucket
+	inflight []gatewayDedupRecord
+}
+
+type gatewayDedupBucket struct {
+	records    []gatewayDedupRecord
+	maxLatency int64
+}
+
+type gatewayDedupLookup struct {
+	index *gatewayDedupIndex
+	used  map[*gatewayDedupRecord]struct{}
+}
+
+func indexGatewayRecords(records []gatewayDedupRecord) *gatewayDedupIndex {
+	index := &gatewayDedupIndex{outputs: make(map[int64]gatewayDedupBucket)}
+	for _, record := range records {
+		if record.inFlight {
+			index.inflight = append(index.inflight, record)
+		} else if record.output != nil {
+			bucket := index.outputs[*record.output]
+			bucket.records = append(bucket.records, record)
+			bucket.maxLatency = max(bucket.maxLatency, record.latencyMS)
+			index.outputs[*record.output] = bucket
+		}
+	}
+	return index
+}
+
+func (c *workUsageCollector) gatewayIndex() *gatewayDedupIndex {
+	if c.snapshotGateway != nil {
+		return indexGatewayRecords(c.snapshotGateway(c.ledger))
+	}
+	stamp, info := ledgerStamp(c.ledger)
+	if c.dedup == nil || !equalLedgerStamps(c.dedupStamp, stamp, c.dedupFile, info) {
+		c.dedup = indexGatewayRecords(snapshotGatewayRecords(c.ledger))
+		c.dedupStamp, c.dedupFile = stamp, info
+		if info == nil {
+			c.dedupCount = c.ledger.Status().Records
+		}
+	}
+	return c.dedup
+}
+
+// Retain the gateway-only index when the append can be attributed entirely to
+// this scan. A concurrent gateway write, retention cut or compaction forces a
+// fresh index the next time a wire event needs deduplication.
+func (c *workUsageCollector) advanceGatewayIndex(scan *workUsageSyncContext) {
+	stamp, info := ledgerStamp(c.ledger)
+	prior := c.dedupStamp
+	if info == nil || c.dedupFile == nil {
+		if source, ok := any(c.ledger).(interface{ Generation() uint64 }); ok && source.Generation() == prior.generation+scan.ledgerChanges {
+			// With the generation-only API there is no count to prove that the
+			// append retained every gateway receipt at the retention boundary.
+			status := c.ledger.Status()
+			if c.dedupCount+scan.ledgerAdded == status.Records && stamp.generation == prior.generation+scan.ledgerChanges {
+				c.dedupStamp, c.dedupCount = stamp, status.Records
+			}
+		}
+		return
+	}
+	if stamp.count == prior.count+scan.ledgerAdded && stamp.state == "ok" && os.SameFile(c.dedupFile, info) &&
+		info.Size() == c.dedupFile.Size()+scan.ledgerBytes {
+		c.dedupStamp, c.dedupFile = stamp, info
+	}
+}
+
+func (g *gatewayDedupIndex) shouldDefer(nowMS, atMS int64, candidates []string) bool {
+	if g == nil || nowMS-atMS >= 5000 || nowMS-atMS < -5000 {
 		return false
 	}
-	for i := range existing {
-		rec := &existing[i]
-		if !rec.inFlight {
-			continue
-		}
+	for _, rec := range g.inflight {
 		if nowMS-rec.atMS > 10*60*1000 || atMS < rec.atMS-5000 {
 			continue
 		}
-		if gatewayMatchesModel(*rec, candidates) {
+		if gatewayMatchesModel(rec, candidates) {
 			return true
 		}
 	}
 	return false
 }
 
-func matchGatewayDuplicate(existing []gatewayDedupRecord, atMS int64, candidates []string, input, output, total *int64) bool {
-	if output == nil {
+func (g *gatewayDedupLookup) match(atMS int64, candidates []string, input, output, total *int64) bool {
+	if output == nil || g == nil || g.index == nil {
 		return false
 	}
-	for i := range existing {
-		rec := &existing[i]
-		if rec.used || rec.inFlight {
+	bucket := g.index.outputs[*output]
+	oldest := atMS - workUsageDedupWindow
+	if oldest <= bucket.maxLatency {
+		oldest = 0
+	} else {
+		oldest -= bucket.maxLatency
+	}
+	start := sort.Search(len(bucket.records), func(i int) bool { return bucket.records[i].atMS >= oldest })
+	for i := start; i < len(bucket.records); i++ {
+		rec := &bucket.records[i]
+		if atMS < rec.atMS-5000 {
+			break
+		}
+		if _, used := g.used[rec]; used {
 			continue
 		}
-		finishMS := rec.atMS + rec.latencyMS
-		if atMS < rec.atMS-5000 || atMS > finishMS+workUsageDedupWindow {
+		if atMS-rec.atMS-workUsageDedupWindow > rec.latencyMS {
 			continue
 		}
 		if !gatewayMatchesModel(*rec, candidates) {
-			continue
-		}
-		if rec.output == nil || *rec.output != *output {
 			continue
 		}
 		tokenMatch := (input != nil && rec.input != nil && *input == *rec.input) ||
@@ -425,7 +527,7 @@ func matchGatewayDuplicate(existing []gatewayDedupRecord, atMS int64, candidates
 		if !tokenMatch {
 			continue
 		}
-		rec.used = true
+		g.used[rec] = struct{}{}
 		return true
 	}
 	return false
@@ -445,14 +547,17 @@ func shortHomeTagForOS(goos, kimiHome string) string {
 }
 
 type workUsageSyncContext struct {
-	c          *workUsageCollector
-	loaded     bool
-	resolver   workModelResolver
-	prices     *protocol.PriceTable
-	existingGW []gatewayDedupRecord
+	c             *workUsageCollector
+	loaded        bool
+	resolver      workModelResolver
+	prices        *protocol.PriceTable
+	existingGW    *gatewayDedupLookup
+	ledgerBytes   int64
+	ledgerAdded   int
+	ledgerChanges uint64
 }
 
-func (s *workUsageSyncContext) ensure() (workModelResolver, *protocol.PriceTable, []gatewayDedupRecord) {
+func (s *workUsageSyncContext) ensure() (workModelResolver, *protocol.PriceTable, *gatewayDedupLookup) {
 	if !s.loaded {
 		s.loaded = true
 		var doc core.Document
@@ -465,16 +570,16 @@ func (s *workUsageSyncContext) ensure() (workModelResolver, *protocol.PriceTable
 		if s.c.budget != nil {
 			s.prices = s.c.budget.Prices()
 		}
-		snapshot := s.c.snapshotGateway
-		if snapshot == nil {
-			snapshot = snapshotGatewayRecords
-		}
-		s.existingGW = snapshot(s.c.ledger)
+		s.existingGW = &gatewayDedupLookup{index: s.c.gatewayIndex(), used: make(map[*gatewayDedupRecord]struct{})}
 	}
 	return s.resolver, s.prices, s.existingGW
 }
 
-func (c *workUsageCollector) Sync() int {
+func (c *workUsageCollector) Sync() int { return c.sync(false) }
+
+func (c *workUsageCollector) SyncBackground() int { return c.sync(true) }
+
+func (c *workUsageCollector) sync(background bool) int {
 	if c == nil || c.ledger == nil {
 		return 0
 	}
@@ -483,73 +588,85 @@ func (c *workUsageCollector) Sync() int {
 	if c.kimiHome == "" {
 		return 0
 	}
-	sessionsDir := filepath.Join(c.kimiHome, "runtime", "kimi-code", "home", "sessions")
-	info, err := os.Lstat(sessionsDir)
-	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+	root := filepath.Join(c.kimiHome, "runtime", "kimi-code", "home", "sessions")
+	info, err := os.Lstat(root)
+	if err != nil || !info.IsDir() {
+		c.rootInfo = nil
 		return 0
 	}
 	c.loadCursorLocked()
-
+	nowMS := c.now()
+	cold := !background || !sameFileVersion(c.rootInfo, info) || nowMS-c.lastCold >= 30_000
 	homeTag := shortHomeTag(c.kimiHome)
-	homePrefix := homeTag + ":"
-	maxFiles := c.maxFiles
-	if maxFiles <= 0 {
-		maxFiles = workUsageMaxFiles
-	}
-	files, truncated := discoverWireFiles(sessionsDir, maxFiles, workUsageMaxDepth)
-	present := make(map[string]bool, len(files))
-	var changedFiles []wireFileEntry
-	for _, f := range files {
-		key := homePrefix + f.rel
-		present[key] = true
-		mark, ok := c.cursor.Files[key]
-		if ok && mark.Size == f.size && mark.ModTimeNS == f.modTimeNS && mark.Offset == f.size {
-			continue
-		}
-		changedFiles = append(changedFiles, f)
-	}
-
-	cursorDirty := false
-	if !truncated {
-		for key := range c.cursor.Files {
-			if strings.HasPrefix(key, homePrefix) && !present[key] {
-				delete(c.cursor.Files, key)
-				cursorDirty = true
+	prefix := homeTag + ":"
+	var files []wireFileEntry
+	deleted := false
+	if cold {
+		c.rootInfo, c.lastCold = info, nowMS
+		var complete bool
+		files, complete = c.discoverWireFiles(root, info)
+		c.active = make(map[string]struct{})
+		present := make(map[string]bool, len(files))
+		for _, f := range files {
+			present[prefix+f.rel] = true
+			if f.modTimeNS/1e6 >= nowMS-15*60_000 {
+				c.active[f.rel] = struct{}{}
 			}
 		}
-	}
-	if len(changedFiles) == 0 {
-		if cursorDirty {
-			c.saveCursorLocked()
+		if complete {
+			for key := range c.cursor.Files {
+				if strings.HasPrefix(key, prefix) && !present[key] {
+					delete(c.cursor.Files, key)
+					deleted = true
+				}
+			}
 		}
-		return 0
+	} else {
+		for rel := range c.active {
+			path := filepath.Join(root, filepath.FromSlash(rel))
+			if !wireParentsAreDirectories(root, filepath.Dir(path)) {
+				continue
+			}
+			f, ok := inspectWireFile(path, rel)
+			if ok {
+				files = append(files, f)
+			}
+			if !ok || f.modTimeNS/1e6 < nowMS-15*60_000 {
+				delete(c.active, rel)
+			}
+		}
+		slices.SortFunc(files, func(a, b wireFileEntry) int { return strings.Compare(a.rel, b.rel) })
 	}
-
-	nowMS := c.now()
-	minAtMS := nowMS - workUsageRetentionMS
-	if c.cursor.ClearedBeforeMS > minAtMS {
-		minAtMS = c.cursor.ClearedBeforeMS
-	}
+	minAtMS := max(nowMS-workUsageRetentionMS, c.cursor.ClearedBeforeMS)
 	syncCtx := &workUsageSyncContext{c: c}
-
 	imported := 0
-	for _, f := range changedFiles {
-		key := homePrefix + f.rel
-		startOffset := int64(0)
-		if mark, ok := c.cursor.Files[key]; ok && mark.Offset <= f.size {
-			startOffset = mark.Offset
+	for _, f := range files {
+		key := prefix + f.rel
+		mark, exists := c.cursor.Files[key]
+		if exists && mark.Size == f.size && mark.ModTimeNS == f.modTimeNS && mark.Offset == f.size {
+			continue
+		}
+		startOffset := mark.Offset
+		if startOffset > f.size || startOffset < 0 {
+			startOffset = 0
 		}
 		newOffset, count := c.scanWireFile(homeTag, f, startOffset, nowMS, minAtMS, syncCtx)
 		imported += count
-		c.cursor.Files[key] = workWireFileMark{
-			Size:      f.size,
-			ModTimeNS: f.modTimeNS,
-			Offset:    newOffset,
+		next := workWireFileMark{Size: f.size, ModTimeNS: f.modTimeNS, Offset: newOffset}
+		if !exists || next != mark {
+			c.cursor.Files[key] = next
+			c.pendingFlush = true
 		}
-		cursorDirty = true
 	}
-	if cursorDirty {
+	c.pendingFlush = c.pendingFlush || deleted
+	if c.pendingFlush && (deleted || imported > 0 || !background || nowMS-c.lastFlush >= 15_000) {
 		c.saveCursorLocked()
+	}
+	if syncCtx.ledgerChanges > 0 && c.dedup != nil {
+		c.advanceGatewayIndex(syncCtx)
+	}
+	if imported > 0 && c.budget != nil {
+		c.budget.invalidateSpendCache()
 	}
 	return imported
 }
@@ -561,56 +678,97 @@ type wireFileEntry struct {
 	modTimeNS int64
 }
 
-func discoverWireFiles(root string, maxFiles, maxDepth int) ([]wireFileEntry, bool) {
-	var out []wireFileEntry
-	truncated := false
-	var walk func(dir, relPrefix string, depth int)
-	walk = func(dir, relPrefix string, depth int) {
-		if depth > maxDepth {
+type wireDirectory struct {
+	info    os.FileInfo
+	entries []wireDirectoryEntry
+}
+
+type wireDirectoryEntry struct {
+	name string
+	dir  bool
+}
+
+func inspectWireFile(path, rel string) (wireFileEntry, bool) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return wireFileEntry{}, false
+	}
+	return wireFileEntry{rel: rel, fullPath: path, size: info.Size(), modTimeNS: info.ModTime().UnixNano()}, true
+}
+
+func wireParentsAreDirectories(root, dir string) bool {
+	for dir != root {
+		info, err := os.Lstat(dir)
+		if err != nil || !info.IsDir() {
+			return false
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false
+		}
+		dir = parent
+	}
+	return true
+}
+
+func (c *workUsageCollector) discoverWireFiles(root string, info os.FileInfo) ([]wireFileEntry, bool) {
+	limit := c.maxFiles
+	if limit <= 0 {
+		limit = workUsageMaxFiles
+	}
+	var files []wireFileEntry
+	complete := true
+	nextCache := make(map[string]wireDirectory, len(c.dirCache))
+	var walk func(string, string, os.FileInfo, int)
+	walk = func(dir, rel string, info os.FileInfo, depth int) {
+		if len(files) >= limit {
+			complete = false
 			return
 		}
-		if len(out) >= maxFiles {
-			truncated = true
-			return
-		}
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			return
-		}
-		for _, entry := range entries {
-			if len(out) >= maxFiles {
-				truncated = true
+		cached := c.dirCache[dir]
+		if !sameFileVersion(info, cached.info) {
+			entries, err := os.ReadDir(dir)
+			if err != nil {
+				complete = false
 				return
 			}
-			name := entry.Name()
-			if name == "" || strings.HasPrefix(name, ".") {
+			cached = wireDirectory{info: info}
+			for _, entry := range entries {
+				name := entry.Name()
+				if strings.HasPrefix(name, ".") {
+					continue
+				}
+				if entry.IsDir() || name == "wire.jsonl" && entry.Type().IsRegular() {
+					cached.entries = append(cached.entries, wireDirectoryEntry{name: name, dir: entry.IsDir()})
+				}
+			}
+		}
+		nextCache[dir] = cached
+		for _, entry := range cached.entries {
+			if len(files) >= limit {
+				complete = false
+				return
+			}
+			path := filepath.Join(dir, entry.name)
+			if !entry.dir {
+				if f, ok := inspectWireFile(path, rel+entry.name); ok {
+					files = append(files, f)
+				}
 				continue
 			}
-			full := filepath.Join(dir, name)
-			info, err := os.Lstat(full)
-			if err != nil || info.Mode()&os.ModeSymlink != 0 {
-				continue
-			}
-			rel := name
-			if relPrefix != "" {
-				rel = relPrefix + "/" + name
-			}
-			if info.IsDir() {
-				walk(full, rel, depth+1)
-				continue
-			}
-			if name == "wire.jsonl" && info.Mode().IsRegular() {
-				out = append(out, wireFileEntry{
-					rel:       rel,
-					fullPath:  full,
-					size:      info.Size(),
-					modTimeNS: info.ModTime().UnixNano(),
-				})
+			if depth < workUsageMaxDepth {
+				if child, err := os.Lstat(path); err == nil && child.IsDir() {
+					walk(path, rel+entry.name+"/", child, depth+1)
+				} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+					complete = false
+				}
 			}
 		}
 	}
-	walk(root, "", 0)
-	return out, truncated
+	walk(root, "", info, 0)
+	slices.SortFunc(files, func(a, b wireFileEntry) int { return strings.Compare(a.rel, b.rel) })
+	c.dirCache = nextCache
+	return files, complete
 }
 
 func (c *workUsageCollector) scanWireFile(
@@ -652,6 +810,17 @@ func (c *workUsageCollector) scanWireFile(
 			}
 			if ok {
 				res := c.ledger.Record(entry)
+				if res.OK && res.Changed && syncCtx.existingGW != nil && c.snapshotGateway == nil {
+					syncCtx.ledgerChanges++
+					if !res.Duplicate {
+						syncCtx.ledgerAdded++
+					}
+					if c.dedupFile != nil {
+						if raw, err := json.Marshal(res.Record); err == nil {
+							syncCtx.ledgerBytes += int64(len(raw) + 1)
+						}
+					}
+				}
 				if res.OK && !res.Duplicate {
 					imported++
 				}
@@ -722,7 +891,7 @@ func buildWireLedgerEntry(
 	minAtMS int64,
 	resolver workModelResolver,
 	prices *protocol.PriceTable,
-	existingGW []gatewayDedupRecord,
+	existingGW *gatewayDedupLookup,
 ) (ledger.Entry, bool, bool) {
 	var ev wireUsageEvent
 	if json.Unmarshal(line, &ev) != nil {
@@ -747,19 +916,21 @@ func buildWireLedgerEntry(
 	var inputTokens *int64
 	if inputOther != nil || cacheRead != nil || cacheWrite != nil {
 		var sum int64
-		if inputOther != nil {
-			sum += *inputOther
-		}
-		if cacheRead != nil {
-			sum += *cacheRead
-		}
-		if cacheWrite != nil {
-			sum += *cacheWrite
+		for _, value := range []*int64{inputOther, cacheRead, cacheWrite} {
+			if value != nil {
+				if *value > math.MaxInt64-sum {
+					return ledger.Entry{}, false, false
+				}
+				sum += *value
+			}
 		}
 		inputTokens = &sum
 	}
 	var totalTokens *int64
 	if inputTokens != nil && outputTokens != nil {
+		if *outputTokens > math.MaxInt64-*inputTokens {
+			return ledger.Entry{}, false, false
+		}
 		sum := *inputTokens + *outputTokens
 		totalTokens = &sum
 	}
@@ -769,10 +940,10 @@ func buildWireLedgerEntry(
 
 	meta, rawAlias := resolver.resolve(ev.Model)
 	candidates := wireCandidateIDs(meta, rawAlias)
-	if matchGatewayDuplicate(existingGW, ev.Time, candidates, inputTokens, outputTokens, totalTokens) {
+	if existingGW.match(ev.Time, candidates, inputTokens, outputTokens, totalTokens) {
 		return ledger.Entry{}, false, false
 	}
-	if shouldDeferForInflightGateway(existingGW, nowMS, ev.Time, candidates) {
+	if existingGW != nil && existingGW.index.shouldDefer(nowMS, ev.Time, candidates) {
 		return ledger.Entry{}, false, true
 	}
 

@@ -19,6 +19,7 @@ func (n *Native) readSwarm(ctx context.Context) (any, error) {
 	n.mu.Lock()
 	n.swarm = snapshot
 	n.mu.Unlock()
+	n.invalidateState("integration")
 	return core.Document{"swarm": snapshot}, nil
 }
 
@@ -27,5 +28,6 @@ func (n *Native) setSwarm(ctx context.Context, conversationKey string, enabled b
 	n.mu.Lock()
 	n.swarm = snapshot
 	n.mu.Unlock()
+	n.invalidateState("integration")
 	return core.Document{"swarm": snapshot}, err
 }

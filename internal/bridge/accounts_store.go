@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -51,10 +52,12 @@ type accountCapture struct {
 }
 
 type accountVault struct {
-	mu   sync.Mutex
-	path string
-	keys KeyStore
-	now  func() time.Time
+	mu    sync.Mutex
+	path  string
+	keys  KeyStore
+	now   func() time.Time
+	cache fileStamp
+	index accountIndex
 }
 
 func newAccountVault(dir string, keys KeyStore) *accountVault {
@@ -66,10 +69,29 @@ func accountID(userID string) string {
 	return "account-" + hex.EncodeToString(digest[:12])
 }
 
+func cloneAccountIndex(index accountIndex) accountIndex {
+	index.Accounts = slices.Clone(index.Accounts)
+	index.RetiredCredentials = slices.Clone(index.RetiredCredentials)
+	return index
+}
+
+func (v *accountVault) write(index accountIndex) error {
+	if err := core.AtomicJSON(v.path, index); err != nil {
+		return err
+	}
+	v.cache, v.index = stampFile(v.path), cloneAccountIndex(index)
+	return nil
+}
+
 func (v *accountVault) read() (accountIndex, error) {
+	stamp := stampFile(v.path)
+	if v.cache.matches(stamp) {
+		return cloneAccountIndex(v.index), nil
+	}
 	raw, err := core.ReadPrivateFile(v.path, 256<<10)
 	if errors.Is(err, os.ErrNotExist) {
-		return accountIndex{Version: 1, Accounts: []accountRecord{}}, nil
+		v.cache, v.index = stamp, accountIndex{Version: 1, Accounts: []accountRecord{}}
+		return cloneAccountIndex(v.index), nil
 	}
 	if err != nil {
 		return accountIndex{}, errors.New("account_store_unavailable")
@@ -95,6 +117,7 @@ func (v *accountVault) read() (accountIndex, error) {
 	if index.CurrentID != "" && !seen[index.CurrentID] || index.RestoreID != "" && !seen[index.RestoreID] || index.Adding && index.RestoreID == "" || index.PendingAccountID != "" && !seen[index.PendingAccountID] {
 		return accountIndex{}, errors.New("account_store_invalid")
 	}
+	v.cache, v.index = stamp, cloneAccountIndex(index)
 	return index, nil
 }
 
@@ -121,7 +144,7 @@ func (v *accountVault) cleanup(index *accountIndex) error {
 		}
 	}
 	index.RetiredCredentials = remaining
-	if err := core.AtomicJSON(v.path, index); err != nil {
+	if err := v.write(*index); err != nil {
 		return errors.New("account_store_write_failed")
 	}
 	if len(remaining) > 0 {
@@ -241,7 +264,7 @@ func (v *accountVault) stage(snapshot accountCapture, background bool) (AccountS
 	if oldRef != "" {
 		index.RetiredCredentials = append(index.RetiredCredentials, oldRef)
 	}
-	if err := core.AtomicJSON(v.path, index); err != nil {
+	if err := v.write(index); err != nil {
 		_ = remove(row.CredentialRef)
 		return AccountSummary{}, errors.New("account_store_write_failed")
 	}
@@ -312,7 +335,7 @@ func (v *accountVault) setPending(id string, adding bool) error {
 		}
 	}
 	index.RestoreID, index.Adding = id, adding
-	if err := core.AtomicJSON(v.path, index); err != nil {
+	if err := v.write(index); err != nil {
 		return errors.New("account_store_write_failed")
 	}
 	return nil
@@ -337,7 +360,7 @@ func (v *accountVault) updateTokenLifetime(id string, lifetime kimi.AccountToken
 			return nil
 		}
 		applyAccountTokenLifetime(row, lifetime)
-		if err := core.AtomicJSON(v.path, index); err != nil {
+		if err := v.write(index); err != nil {
 			return errors.New("account_store_write_failed")
 		}
 		return nil
@@ -373,7 +396,7 @@ func (v *accountVault) markActivation(id string, needsLogin, offline bool) error
 				}
 				index.Accounts[i].LastUsedAt = v.now().UnixMilli()
 			}
-			if err := core.AtomicJSON(v.path, index); err != nil {
+			if err := v.write(index); err != nil {
 				return errors.New("account_store_write_failed")
 			}
 			return nil
@@ -399,7 +422,7 @@ func (v *accountVault) remove(id string) error {
 		if row.ID == id {
 			index.Accounts = append(index.Accounts[:i], index.Accounts[i+1:]...)
 			index.RetiredCredentials = append(index.RetiredCredentials, row.CredentialRef)
-			if err := core.AtomicJSON(v.path, index); err != nil {
+			if err := v.write(index); err != nil {
 				return errors.New("account_store_write_failed")
 			}
 			return v.cleanup(&index)

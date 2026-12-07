@@ -41,10 +41,7 @@ func (n *Native) initAccounts(gateway *Runtime) error {
 		},
 		BeginLogin: n.controller.BeginAccountLogin,
 		Busy: func(ctx context.Context) error {
-			gateway.mu.RLock()
-			active := gateway.gateway
-			gateway.mu.RUnlock()
-			if active.Inflight() > 0 {
+			if gateway != nil && gateway.ActiveRequests() > 0 {
 				return errors.New("account_work_busy")
 			}
 			busy, err := n.controller.AccountWorkBusy(ctx)
@@ -241,6 +238,7 @@ func (n *Native) completePendingAccount(ctx context.Context, id string) {
 	previous := n.operation
 	opID := RandomKey()[:16]
 	n.operation = core.Document{"id": opID, "action": "auto-sync", "state": "running", "startedAt": time.Now().UnixMilli()}
+	n.invalidateState("operation")
 	n.mu.Unlock()
 	defer func() {
 		n.mu.Lock()
@@ -248,6 +246,7 @@ func (n *Native) completePendingAccount(ctx context.Context, id string) {
 		if n.operation != nil && n.operation["id"] == opID {
 			n.operation = previous
 			n.notifyOperationIdleLocked()
+			n.invalidateState("operation", "accounts")
 		}
 		n.mu.Unlock()
 		n.autoSync.operationFinished("account-page-sync", "", nil, err)

@@ -36,12 +36,7 @@ func (s *Service) probeConnection(ctx context.Context, in core.Document) (protoc
 		if err != nil {
 			return protocol.ProbeResult{}, err
 		}
-		for _, row := range core.Rows(d["connections"]) {
-			if connection := core.Object(row); connection["id"] == request.ConnectionID {
-				saved = connection
-				break
-			}
-		}
+		saved = findConnection(d, request.ConnectionID)
 		if saved == nil {
 			return protocol.ProbeResult{}, errors.New("connection_unavailable")
 		}

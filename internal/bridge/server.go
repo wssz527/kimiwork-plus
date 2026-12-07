@@ -19,7 +19,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/wssz527/kimiwork-plus/frontend"
 	"github.com/wssz527/kimiwork-plus/internal/appupdate"
 	"github.com/wssz527/kimiwork-plus/internal/core"
 	"github.com/wssz527/kimiwork-plus/internal/hotpatch"
@@ -54,16 +53,26 @@ type Service struct {
 	Extra       func(context.Context, string, core.Document) (any, error)
 	NativeState func() core.Document
 	OnConfig    func(core.Document) error
+	OnClose     func(context.Context) error
 	// ScheduleAutoSync is set when the native layer is attached. It is told the
 	// document before and after every save that can change the Kimi catalog.
-	ScheduleAutoSync func(path string, prev, next core.Document)
-	autoSync         *autoSyncCoordinator
-	mutation         sync.Mutex
-	mu               sync.RWMutex
-	discoveries      map[string]core.Document
-	http             *http.Server
-	stop             context.CancelFunc
-	stopOnce         sync.Once
+	ScheduleAutoSync   func(path string, prev, next core.Document)
+	autoSync           *autoSyncCoordinator
+	mutation           sync.Mutex
+	mu                 sync.RWMutex
+	discoveries        map[string]core.Document
+	http               *http.Server
+	stop               context.CancelFunc
+	stopOnce           sync.Once
+	stateHub           stateHub
+	events             eventHub
+	frontendCache      frontendCache
+	serviceCache       serviceStatusCache
+	serviceStatusTTL   time.Duration
+	connectionsMu      sync.Mutex
+	newConnections     map[net.Conn]struct{}
+	closingConnections bool
+	nativeWithDoc      func(core.Document, string) core.Document
 }
 
 func (s *Service) SetStop(stop context.CancelFunc) { s.stop = stop }
@@ -87,7 +96,7 @@ func (s *Service) Start(port string, setup ...func() error) error {
 	previous, previousErr := ReadEndpoint(s.StateDir)
 	reusePreviousPort := port == "" && previousErr == nil
 	if reusePreviousPort {
-		port = previous.URL[len("http://127.0.0.1:"):]
+		port, _ = strings.CutPrefix(previous.URL, "http://127.0.0.1:")
 	}
 	if port == "" {
 		port = "0"
@@ -104,7 +113,7 @@ func (s *Service) Start(port string, setup ...func() error) error {
 		key = previous.Key
 	}
 	s.Endpoint = Endpoint{URL: "http://" + l.Addr().String(), Key: key, PID: os.Getpid(), Version: Version, BuildID: BuildID}
-	s.http = &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32768}
+	s.http = &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32768, ConnState: s.trackConnections}
 	for _, initialize := range setup {
 		if e = initialize(); e != nil {
 			l.Close()
@@ -115,56 +124,128 @@ func (s *Service) Start(port string, setup ...func() error) error {
 		l.Close()
 		return e
 	}
+	s.invalidateServiceStatus()
 	go s.http.Serve(l)
 	return nil
 }
+func (s *Service) trackConnections(conn net.Conn, state http.ConnState) {
+	s.connectionsMu.Lock()
+	defer s.connectionsMu.Unlock()
+	if state != http.StateNew {
+		delete(s.newConnections, conn)
+		return
+	}
+	if s.closingConnections {
+		_ = conn.Close()
+		return
+	}
+	if s.newConnections == nil {
+		s.newConnections = make(map[net.Conn]struct{})
+	}
+	s.newConnections[conn] = struct{}{}
+}
+
+func (s *Service) closeNewConnections() {
+	s.connectionsMu.Lock()
+	s.closingConnections = true
+	pending := s.newConnections
+	s.newConnections = nil
+	s.connectionsMu.Unlock()
+	for conn := range pending {
+		_ = conn.Close()
+	}
+}
+
 func (s *Service) Close(ctx context.Context) error {
+	s.events.Close()
+	s.closeNewConnections()
+	s.serviceCache.mu.Lock()
+	s.serviceCache.closed = true
+	s.serviceCache.mu.Unlock()
+	var err error
+	if s.http != nil {
+		err = s.http.Shutdown(ctx)
+	}
 	if s.Updates != nil {
 		s.Updates.Close()
 	}
-	if s.autoSync != nil {
+	if s.OnClose != nil {
+		err = errors.Join(err, s.OnClose(ctx))
+	} else if s.autoSync != nil {
 		s.autoSync.stop()
 	}
-	if s.http == nil {
-		return nil
-	}
-	return s.http.Shutdown(ctx)
+	return errors.Join(err, s.events.wait(ctx))
 }
-func (s *Service) SetGateway(h http.Handler) { s.mu.Lock(); s.Gateway = h; s.mu.Unlock() }
+func (s *Service) SetGateway(h http.Handler) {
+	s.mu.Lock()
+	s.Gateway = h
+	s.mu.Unlock()
+	if gateway, ok := h.(*Runtime); ok {
+		gateway.mu.Lock()
+		gateway.invalidate = s.InvalidateState
+		gateway.mu.Unlock()
+	}
+	s.InvalidateState("integration")
+}
 func reply(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
+
+var statusByCode = map[string]int{
+	"configuration_conflict":                  409,
+	"translation_settings_conflict":           409,
+	"connection_in_use":                       409,
+	"connection_unavailable":                  409,
+	"subagent_model_in_use":                   409,
+	"subagent_model_unavailable":              409,
+	"operation_busy":                          409,
+	"account_session_unavailable":             409,
+	"account_work_home_unavailable":           409,
+	"account_page_sync_pending":               409,
+	"quota_source_not_removable":              409,
+	"quota_credential_connection_unavailable": 409,
+	"account_work_busy":                       409,
+	"account_login_pending":                   409,
+	"account_login_not_pending":               409,
+	"account_login_unchanged":                 409,
+	"account_current_in_use":                  409,
+	"update_not_available":                    409,
+	"rollback_unavailable":                    409,
+	"direct_duplicate_endpoint":               409,
+	"direct_mode_unsupported":                 409,
+	"direct_foreign_source":                   409,
+	"native_import_direct_mode":               409,
+	"native_import_gateway_mode":              409,
+	"conversation_kimi_restart_required":      409,
+	"conversation_database_busy":              409,
+	"operation_wait_cancelled":                http.StatusRequestTimeout,
+	"conversation_not_found":                  404,
+	"direct_preview_refused":                  503,
+	"direct_catalog_too_large":                413,
+	"direct_import_failed":                    502,
+	"direct_no_eligible_models":               400,
+	"direct_missing_api_key":                  400,
+	"unauthorized":                            401,
+	"origin_refused":                          403,
+	"not_found":                               404,
+	"account_not_found":                       404,
+	"release_url_unavailable":                 404,
+	"protocol_conflict":                       400,
+	"context_window_exceeds_limit":            400,
+	"kimi_k3_model_id_conflict":               400,
+	"connection_protocol_required":            400,
+}
+
 func fail(w http.ResponseWriter, e error) {
 	code := core.ErrorCode(e)
-	status := 503
-	if strings.HasPrefix(code, "invalid_") || code == "protocol_conflict" || code == "context_window_exceeds_limit" || code == "kimi_k3_model_id_conflict" || code == "connection_protocol_required" {
-		status = 400
-	}
-	switch code {
-	case "configuration_conflict", "translation_settings_conflict", "connection_in_use", "connection_unavailable", "subagent_model_in_use", "subagent_model_unavailable", "operation_busy", "account_session_unavailable", "account_work_home_unavailable", "account_page_sync_pending", "quota_source_not_removable", "quota_credential_connection_unavailable", "account_work_busy", "account_login_pending", "account_login_not_pending", "account_login_unchanged", "account_current_in_use", "update_not_available", "rollback_unavailable", "direct_duplicate_endpoint", "direct_mode_unsupported", "direct_foreign_source", "native_import_direct_mode", "native_import_gateway_mode":
-		status = 409
-	case "conversation_kimi_restart_required", "conversation_database_busy":
-		status = 409
-	case "operation_wait_cancelled":
-		status = http.StatusRequestTimeout
-	case "conversation_not_found":
-		status = 404
-	case "direct_preview_refused":
-		status = 503
-	case "direct_catalog_too_large":
-		status = 413
-	case "direct_import_failed":
-		status = 502
-	case "direct_no_eligible_models", "direct_missing_api_key":
-		status = 400
-	case "unauthorized":
-		status = 401
-	case "origin_refused":
-		status = 403
-	case "not_found", "account_not_found", "release_url_unavailable":
-		status = 404
+	status := statusByCode[code]
+	if status == 0 {
+		status = http.StatusServiceUnavailable
+		if strings.HasPrefix(code, "invalid_") {
+			status = http.StatusBadRequest
+		}
 	}
 	var quotaError *quota.PanelActionError
 	if errors.As(e, &quotaError) {
@@ -192,187 +273,117 @@ func fail(w http.ResponseWriter, e error) {
 	}
 	reply(w, status, core.Document{"error": body})
 }
+
+var messageByCode = map[string]string{
+	"configuration_conflict":                   "配置已在其他窗口修改，请刷新后再保存。",
+	"native_preview_unavailable":               "此项原生能力当前不可用，请检查后台服务状态后重试。",
+	"invalid_base_url":                         "请输入有效的服务商 API 地址。",
+	"connection_unavailable":                   "所选连接已不可用，请刷新列表并重新选择。",
+	"subagent_model_in_use":                    "子代理仍在使用这些模型，请先修改子代理设置。",
+	"subagent_model_unavailable":               "所选子代理模型已不可用，请刷新列表并重新选择。",
+	"account_session_unavailable":              "请先打开并登录 Kimi Work，再保存当前账号。",
+	"account_work_home_unavailable":            "找不到 Kimi Work 的配置。请先安装并打开 Kimi Work，登录后再切换账号。",
+	"account_page_sync_pending":                "正在等待 Kimi Work 同步账号登录状态，请稍后重试。",
+	"operation_wait_cancelled":                 "等待后台同步结束超时，请稍后重试。",
+	"invalid_probe_request":                    "请检查测试时填写的地址、模型 ID 和接口类型。",
+	"invalid_probe_protocol":                   "请检查测试时填写的地址、模型 ID 和接口类型。",
+	"probe_missing_key":                        "请先填写 API Key。",
+	"probe_unauthorized":                       "服务商未接受这次请求，请检查 API Key 和模型权限。",
+	"probe_model_required":                     "服务商没有返回可用模型列表，请填写一个模型 ID 后重试。",
+	"probe_timeout":                            "连接测试超时，请检查网络后重试。",
+	"probe_unreachable":                        "无法连接服务商，请检查 API 地址和网络。",
+	"probe_inference_failed":                   "服务商未接受测试请求，请检查模型 ID 和接口类型。",
+	"connection_in_use":                        "仍有模型使用此连接，请先修改模型。",
+	"connection_protocol_required":             "请为该连接选择接口协议（Chat 或 Responses）后再保存。",
+	"invalid_connection_protocols":             "一个连接只能选择一种接口协议，且必须是 Chat 或 Responses。",
+	"invalid_connection_protocol_in_use":       "这条连接仍有已保存的模型使用 Responses。改用 Chat 接口会中断已有会话，请保留现有协议或先为这些模型更换连接。",
+	"operation_busy":                           "上一次操作仍在进行，请稍后重试。",
+	"credentials_unavailable":                  "暂时无法在本机安全保存 API Key，请稍后重试。",
+	"account_work_busy":                        "Work 仍有任务运行，请等待任务结束后再切换账号。",
+	"invalid_conversation_rebind":              "请选择至少一个会话和一个目标模型。",
+	"invalid_conversation_target_model":        "目标模型当前不可用，请刷新列表并重新选择。",
+	"invalid_conversation_migration_target":    "还无法把旧会话切换到这个模型，请先同步模型，再刷新会话列表。",
+	"invalid_conversation_thinking_level":      "目标模型不支持所选思考档位，请重新选择。",
+	"conversation_rebind_cancelled":            "已取消切换模型，原会话设置已保留。请刷新后重试。",
+	"conversation_kimi_restart_required":       "Kimi 正在运行。请刷新状态，确认重启后再切换会话模型。",
+	"conversation_kimi_state_unknown":          "无法确认 Kimi 的运行状态，请刷新后重试。",
+	"conversation_profile_unsupported":         "请用默认方式打开 Kimi，再切换会话使用的模型。",
+	"conversation_kimi_stop_failed":            "未能确认 Kimi 已安全退出，请手动退出 Kimi 后重试。",
+	"conversation_not_found":                   "部分所选会话已不可用，请刷新列表。",
+	"conversation_database_busy":               "Kimi 正在使用本机会话记录，请退出 Kimi 后重试。",
+	"conversation_database_missing":            "暂时无法读取 Kimi 的本机会话记录，请刷新状态后重试。",
+	"conversation_database_unavailable":        "暂时无法读取 Kimi 的本机会话记录，请刷新状态后重试。",
+	"conversation_database_schema_unsupported": "暂时无法读取 Kimi 的本机会话记录，请刷新状态后重试。",
+	"conversation_node_unavailable":            "暂时无法读取 Kimi 的本机会话记录，请刷新状态后重试。",
+	"conversation_bindings_invalid":            "无法读取会话的模型设置，切换已停止。",
+	"conversation_preferences_invalid":         "无法读取会话的模型设置，切换已停止。",
+	"conversation_bindings_read_only":          "会话设置文件是只读的。请取消文件的只读属性后重试。",
+	"conversation_rollback_failed":             "原会话的模型设置还未恢复。请完全退出 Kimi，再打开「会话」页刷新。",
+	"account_work_state_unavailable":           "无法确认 Work 是否空闲。请打开官方 Work 并刷新状态后重试。",
+	"account_login_pending":                    "请先完成官方登录，或取消并恢复原账号。",
+	"account_current_in_use":                   "当前账号或待恢复的账号不能移除，请先完成切换。",
+	"account_identity_unverified":              "尚未确认官方页面与 Work 的账号一致，请检查官方登录状态后重试。",
+	"account_identity_mismatch":                "尚未确认官方页面与 Work 的账号一致，请检查官方登录状态后重试。",
+	"account_credentials_rejected":             "这个账号的登录已过期，请重新登录该账号。",
+	"account_switch_restore_failed":            "切换失败且原账号尚未确认恢复，请在账号管理中恢复原账号。",
+	"credential_keychain_locked":               "登录钥匙串已锁定，请在 macOS 中解锁后从本窗口重新保存；密钥未写入。",
+	"credential_keychain_unavailable":          "当前登录会话无法使用系统钥匙串，请检查应用签名和会话权限；密钥未写入。",
+	"credential_session_unavailable":           "当前后台会话不能显示授权窗口，请从应用窗口重新保存。",
+	"hotpatch_unavailable":                     "当前服务未启用轻量热更新能力。",
+	"hotpatch_check_failed":                    "检查轻量热更新失败，请检查网络连接后重试。",
+	"hotpatch_core_version_incompatible":       "该热更新资源包需要更新主程序版本后才能使用，请先更新 KimiWork + 主程序。",
+	"hotpatch_not_available":                   "请先检查轻量热更新，确认有可用资源包后再应用。",
+	"hotpatch_download_failed":                 "下载轻量热更新资源包失败，请重试。",
+	"hotpatch_verification_failed":             "轻量热更新资源包签名校验未通过，已拒绝应用。",
+	"hotpatch_invalid_archive":                 "轻量热更新资源包内容异常，已拒绝应用。",
+	"hotpatch_storage_failed":                  "保存或激活轻量热更新资源包失败，已保留当前内置版本。",
+	"hotpatch_rollback_unavailable":            "当前正在使用内置默认版本，无需回退。",
+	"credential_authorization_required":        "此条目需要系统授权，请从应用窗口重新保存并响应系统提示。",
+	"credential_authorization_cancelled":       "系统授权已取消，密钥未保存；原配置仍保留。",
+	"credential_authorization_failed":          "系统未接受授权，密钥未保存；原配置仍保留。",
+	"credential_store_corrupt":                 "无法读取保存的 API Key，请从应用窗口重新输入并保存。",
+	"credential_master_key_invalid":            "本机凭据主密钥缺失或无效，原文件未被覆盖。请保留应用数据并从备份恢复；不要删除后重建，否则已有凭据无法恢复。",
+	"credential_readback_mismatch":             "无法确认新的 API Key 已保存，已清理这次保存的内容。请重试，若仍失败请重启后台服务。",
+	"credentials_readback_failed":              "无法确认新的 API Key 已保存，已清理这次保存的内容。请重试，若仍失败请重启后台服务。",
+	"credential_interaction_not_restored":      "系统授权窗口未能恢复正常，请重启后台服务后重试。",
+	"credential_store_failed":                  "系统未能保存 API Key，请打开诊断信息查看原因。",
+	"invalid_subagent_roles":                   "角色模型分配无效，请确认所选模型均在候选池中且支持工具调用。",
+	"updates_unavailable":                      "当前进程未启用自动更新管理。",
+	"release_url_unavailable":                  "当前没有可打开的发布页地址，请先检查更新。",
+	"invalid_external_url":                     "外部链接地址无效，仅支持 HTTPS 链接。",
+	"export_write_failed":                      "无法写入导出文件，请检查下载目录权限后重试。",
+	"open_url_failed":                          "无法调起系统默认浏览器，请手动在浏览器中打开链接。",
+	"update_not_available":                     "当前没有可安装的新版本，请先点击「检查更新」。",
+	"rollback_unavailable":                     "当前没有可回退的上一版本备份。",
+	"invalid_update_settings":                  "更新设置参数无效，请确认渠道为稳定版或预览版。",
+	"invalid_integration_mode":                 "接入模式无效，请选择网关或直连。",
+	"invalid_auto_takeover":                    "自动重新接管开关参数无效。",
+	"invalid_kimi_k3_compatibility":            "请在本机网关模式下调整 K3 原会话切换设置。",
+	"kimi_k3_model_id_conflict":                "有模型 ID 与 K3 兼容别名冲突，请修改对应模型 ID。",
+	"direct_no_eligible_models":                "当前没有可直连导入的模型，请确认连接地址、上下文长度和工具调用支持。",
+	"direct_duplicate_endpoint":                "多个连接使用同一地址和协议，直连无法区分，请修改其中一个连接的地址。",
+	"direct_missing_api_key":                   "缺少导入所需的服务商密钥，请在连接页重新保存密钥后重试。",
+	"direct_mode_unsupported":                  "当前 Kimi Work 版本不支持直连导入，请升级官方 Work 或改用网关模式。",
+	"direct_preview_refused":                   "Kimi 未接受本次直连导入，现有配置未被预先断开；请检查连接与模型设置后重试。",
+	"direct_catalog_too_large":                 "一次同步的模型太多，请减少一次同步的模型数量或拆分连接后重试。",
+	"direct_import_failed":                     "Kimi 没有完成这次直连写入；请重新同步，仍失败时查看诊断信息。",
+	"direct_foreign_source":                    "Kimi 里已添加了其他模型来源，现有设置已保留。请先确认要使用哪些模型。",
+	"native_import_direct_mode":                "当前是直连模式，网关模型同步不会执行；请先切换到网关模式。",
+	"native_import_gateway_mode":               "当前是网关模式，直连导入不会执行；请先切换到直连模式。",
+	"upstream_discovery_unavailable":           "暂时无法取得服务商的模型列表，请稍后重试或手动填写模型 ID。",
+	"rebind_failed":                            "未能切换会话模型，请刷新会话列表后重试。",
+	"events_limit_reached":                     "同时连接的面板过多，请稍后重试。",
+	"hotpatch_invalid_model_hints":             "更新包中的模型列表有误，请等新版发布后重试。",
+	"hotpatch_invalid_compat_rules":            "更新包中的 Kimi 兼容设置有误，请等新版发布后重试。",
+}
+
 func message(code string) string {
-	switch code {
-	case "configuration_conflict":
-		return "配置已在其他窗口修改，请刷新后再保存。"
-	case "native_preview_unavailable":
-		return "此项原生能力当前不可用，请检查后台服务状态后重试。"
-	case "invalid_base_url":
-		return "请输入有效的上游 API 地址。"
-	case "connection_unavailable":
-		return "所选连接已不可用，请刷新列表并重新选择。"
-	case "subagent_model_in_use":
-		return "子代理仍在使用这些模型，请先修改子代理设置。"
-	case "subagent_model_unavailable":
-		return "所选子代理模型已不可用，请刷新列表并重新选择。"
-	case "account_session_unavailable":
-		return "请先打开并登录 Kimi Work，再保存当前账号。"
-	case "account_work_home_unavailable":
-		return "找不到 Kimi Work 的配置。请先安装并打开 Kimi Work，登录后再切换账号。"
-	case "account_page_sync_pending":
-		return "正在等待 Kimi Work 同步账号登录状态，请稍后重试。"
-	case "operation_wait_cancelled":
-		return "等待后台同步结束超时，请稍后重试。"
-	case "invalid_probe_request", "invalid_probe_protocol":
-		return "请检查填写的探测参数与接口协议。"
-	case "probe_missing_key":
-		return "请先填写 API Key。"
-	case "probe_unauthorized":
-		return "上游拒绝了认证，请检查 API Key 和模型权限。"
-	case "probe_model_required":
-		return "上游未提供可用的模型目录，请填写一个模型 ID 后重试。"
-	case "probe_timeout":
-		return "连接测试超时，请检查网络后重试。"
-	case "probe_unreachable":
-		return "无法连接上游，请检查 API 地址和网络。"
-	case "probe_inference_failed":
-		return "上游未接受测试请求，请检查模型 ID 和接口协议。"
-	case "connection_in_use":
-		return "仍有模型使用此连接，请先修改模型。"
-	case "connection_protocol_required":
-		return "请为该连接选择接口协议（Chat 或 Responses）后再保存。"
-	case "invalid_connection_protocols":
-		return "一个连接只能选择一种接口协议，且必须是 Chat 或 Responses。"
-	case "invalid_connection_protocol_in_use":
-		return "这条连接仍有已保存的模型使用 Responses。改成 Chat Completions 会中断已有会话，请保留现有协议或先为这些模型更换连接。"
-	case "operation_busy":
-		return "上一次操作仍在进行，请稍后重试。"
-	case "credentials_unavailable":
-		return "加密凭据存储不可用，密钥未保存。"
-	case "account_work_busy":
-		return "Work 仍有任务运行，请等待任务结束后再切换账号。"
-	case "invalid_conversation_rebind":
-		return "请选择至少一个会话和一个目标模型。"
-	case "invalid_conversation_target_model":
-		return "目标模型当前不可用，请刷新列表并重新选择。"
-	case "invalid_conversation_migration_target":
-		return "找不到此模型的旧别名，请先同步模型再刷新会话列表。"
-	case "invalid_conversation_thinking_level":
-		return "目标模型不支持所选思考档位，请重新选择。"
-	case "conversation_rebind_cancelled":
-		return "改绑已取消，未写入会话。请刷新后重试。"
-	case "conversation_kimi_restart_required":
-		return "Kimi 正在运行。请刷新状态并确认重启后再改绑。"
-	case "conversation_kimi_state_unknown":
-		return "无法确认 Kimi 的运行状态，请刷新后重试。"
-	case "conversation_profile_unsupported":
-		return "诊断隔离模式不可改绑会话，请使用默认方式打开 Kimi。"
-	case "conversation_kimi_stop_failed":
-		return "未能确认 Kimi 已安全退出，请手动退出 Kimi 后重试。"
-	case "conversation_not_found":
-		return "部分所选会话已不可用，请刷新列表。"
-	case "conversation_database_busy":
-		return "Kimi 会话库正在使用，请退出 Kimi 后重试。"
-	case "conversation_database_missing", "conversation_database_unavailable", "conversation_database_schema_unsupported", "conversation_node_unavailable":
-		return "当前无法访问 Kimi 会话库，请刷新状态后重试。"
-	case "conversation_bindings_invalid", "conversation_preferences_invalid":
-		return "会话绑定数据格式异常，改绑已中止。"
-	case "conversation_bindings_read_only":
-		return "会话绑定文件是只读的，改绑已中止。请取消文件的只读属性后重试。"
-	case "conversation_rollback_failed":
-		return "会话绑定恢复尚未完成。请完全退出 Kimi，在「旧会话改绑模型」中刷新。"
-	case "account_work_state_unavailable":
-		return "无法确认 Work 是否空闲。请打开官方 Work 并刷新状态后重试。"
-	case "account_login_pending":
-		return "请先完成官方登录，或取消并恢复原账号。"
-	case "account_current_in_use":
-		return "当前账号或待恢复的账号不能移除，请先完成切换。"
-	case "account_identity_unverified", "account_identity_mismatch":
-		return "尚未确认官方页面与 Work 的账号一致，请检查官方登录状态后重试。"
-	case "account_credentials_rejected":
-		return "该账号的登录凭据已失效，请仅为该账号重新登录。"
-	case "account_switch_restore_failed":
-		return "切换失败且原账号尚未确认恢复，请在账号管理中恢复原账号。"
-	case "credential_keychain_locked":
-		return "登录钥匙串已锁定，请在 macOS 中解锁后从本窗口重新保存；密钥未写入。"
-	case "credential_keychain_unavailable":
-		return "当前登录会话无法使用系统钥匙串，请检查应用签名和会话权限；密钥未写入。"
-	case "credential_session_unavailable":
-		return "当前后台会话不能显示授权窗口，请从应用窗口重新保存。"
-	case "hotpatch_unavailable":
-		return "当前服务未启用轻量热更新能力。"
-	case "hotpatch_check_failed":
-		return "检查轻量热更新失败，请检查网络连接后重试。"
-	case "hotpatch_core_version_incompatible":
-		return "该热更新资源包需要更新主程序版本后才能使用，请先更新 KimiWork + 主程序。"
-	case "hotpatch_not_available":
-		return "请先检查轻量热更新，确认有可用资源包后再应用。"
-	case "hotpatch_download_failed":
-		return "下载轻量热更新资源包失败，请重试。"
-	case "hotpatch_verification_failed":
-		return "轻量热更新资源包签名校验未通过，已拒绝应用。"
-	case "hotpatch_invalid_archive":
-		return "轻量热更新资源包内容异常，已拒绝应用。"
-	case "hotpatch_storage_failed":
-		return "保存或激活轻量热更新资源包失败，已保留当前内置版本。"
-	case "hotpatch_rollback_unavailable":
-		return "当前正在使用内置默认版本，无需回退。"
-	case "credential_authorization_required":
-		return "此条目需要系统授权，请从应用窗口重新保存并响应系统提示。"
-	case "credential_authorization_cancelled":
-		return "系统授权已取消，密钥未保存；原配置仍保留。"
-	case "credential_authorization_failed":
-		return "系统未接受授权，密钥未保存；原配置仍保留。"
-	case "credential_store_corrupt":
-		return "凭据条目内容无法识别，请从应用窗口重新输入并保存。"
-	case "credential_master_key_invalid":
-		return "本机凭据主密钥缺失或无效，原文件未被覆盖。请保留应用数据并从备份恢复；不要删除后重建，否则已有凭据无法恢复。"
-	case "credential_readback_mismatch", "credentials_readback_failed":
-		return "新凭据写入后未通过读回验证，未验证的值已清理。请重试；若仍失败，请重启后台服务。"
-	case "credential_interaction_not_restored":
-		return "系统凭据交互状态未能恢复，请重启后台服务后重试。"
-	case "credential_store_failed":
-		return "系统凭据操作未完成，请查看诊断状态；密钥未保存。"
-	case "invalid_subagent_roles":
-		return "角色模型分配无效，请确认所选模型均在候选池中且支持工具调用。"
-	case "updates_unavailable":
-		return "当前进程未启用自动更新管理。"
-	case "release_url_unavailable":
-		return "当前没有可打开的发布页地址，请先检查更新。"
-	case "invalid_external_url":
-		return "外部链接地址无效，仅支持 HTTPS 链接。"
-	case "export_write_failed":
-		return "无法写入导出文件，请检查下载目录权限后重试。"
-	case "open_url_failed":
-		return "无法调起系统默认浏览器，请手动在浏览器中打开链接。"
-	case "update_not_available":
-		return "当前没有可安装的新版本，请先点击「检查更新」。"
-	case "rollback_unavailable":
-		return "当前没有可回退的上一版本备份。"
-	case "invalid_update_settings":
-		return "更新设置参数无效，请确认渠道为稳定版或预览版。"
-	case "invalid_integration_mode":
-		return "接入模式无效，请选择网关或直连。"
-	case "invalid_auto_takeover":
-		return "自动重新接管开关参数无效。"
-	case "invalid_kimi_k3_compatibility":
-		return "请在本机网关模式下调整 K3 原会话切换设置。"
-	case "kimi_k3_model_id_conflict":
-		return "有模型 ID 与 K3 兼容别名冲突，请修改对应模型 ID。"
-	case "direct_no_eligible_models":
-		return "当前没有可直连导入的模型，请确认连接地址、上下文长度和工具调用支持。"
-	case "direct_duplicate_endpoint":
-		return "多个连接使用同一地址和协议，直连无法区分，请修改其中一个连接的地址。"
-	case "direct_missing_api_key":
-		return "缺少导入所需的服务商密钥，请在连接页重新保存密钥后重试。"
-	case "direct_mode_unsupported":
-		return "当前 Kimi Work 版本不支持直连导入，请升级官方 Work 或改用网关模式。"
-	case "direct_preview_refused":
-		return "Kimi 未接受本次直连导入，现有配置未被预先断开；请检查连接与模型设置后重试。"
-	case "direct_catalog_too_large":
-		return "单次直连目录过大，请减少一次同步的模型数量或拆分连接后重试。"
-	case "direct_import_failed":
-		return "Kimi 没有完成这次直连写入；请重新同步，仍失败时查看诊断信息。"
-	case "direct_foreign_source":
-		return "官方 Kimi 中已有不是本产品写入的模型源，未覆盖；请先核对现有来源。"
-	case "native_import_direct_mode":
-		return "当前是直连模式，网关模型同步不会执行；请先切换到网关模式。"
-	case "native_import_gateway_mode":
-		return "当前是网关模式，直连导入不会执行；请先切换到直连模式。"
+	if text, ok := messageByCode[code]; ok {
+		return text
 	}
 	return "操作未完成，请检查输入或诊断信息。"
 }
+
 func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -406,11 +417,17 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			name = "index.html"
 		}
 		if !strings.Contains(name, "/") && (strings.HasSuffix(name, ".html") || strings.HasSuffix(name, ".css") || strings.HasSuffix(name, ".js")) {
-			if b, ok := s.readFrontend(name); ok {
-				w.Header().Set("Content-Type", mime.TypeByExtension(filepath.Ext(name)))
+			if asset, ok := s.frontendAsset(name); ok {
+				w.Header().Set("Content-Type", asset.contentType)
+				w.Header().Set("Cache-Control", "no-cache")
+				w.Header().Set("ETag", asset.etag)
 				w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'")
+				if matchesETag(r.Header.Values("If-None-Match"), asset.etag) {
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
 				if r.Method != "HEAD" {
-					w.Write(b)
+					_, _ = w.Write(asset.body)
 				}
 				return
 			}
@@ -423,6 +440,16 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/api/health" && r.Method == "GET" {
 		reply(w, 200, core.Document{"version": Version, "buildId": BuildID, "pid": os.Getpid(), "state": "running", "isolated": true})
 		return
+	}
+	if r.Method == http.MethodGet {
+		switch r.URL.Path {
+		case "/api/state":
+			s.serveState(w, r)
+			return
+		case "/api/events":
+			s.serveEvents(w, r)
+			return
+		}
 	}
 	var input core.Document
 	if r.Method == "POST" {
@@ -439,7 +466,8 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/work/conversations/rebind" {
 			bodyLimit = 2 << 20
 		}
-		b, e := io.ReadAll(io.LimitReader(r.Body, int64(bodyLimit)+1))
+		r.Body = http.MaxBytesReader(w, r.Body, int64(bodyLimit)+1)
+		b, e := io.ReadAll(r.Body)
 		if e != nil || len(b) > bodyLimit || json.Unmarshal(b, &input) != nil || input == nil {
 			fail(w, errors.New("invalid_json"))
 			return
@@ -460,13 +488,110 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	reply(w, status, out)
 }
 func (s *Service) readFrontend(name string) ([]byte, bool) {
-	if s.Hotpatch != nil {
-		if data, ok := s.Hotpatch.ReadFrontend(name); ok {
-			return data, true
-		}
+	asset, ok := s.frontendAsset(name)
+	return asset.body, ok
+}
+
+func (s *Service) openExternalHTTPS(rawURL, invalidCode string) (core.Document, error) {
+	safeURL, err := platform.ValidateExternalHTTPURL(rawURL)
+	if err != nil || !strings.HasPrefix(safeURL, "https://") {
+		return nil, errors.New(invalidCode)
 	}
-	data, err := frontend.Assets.ReadFile(name)
-	return data, err == nil
+	opener := s.OpenURL
+	if opener == nil {
+		opener = platform.OpenExternalURL
+	}
+	if err := opener(safeURL); err != nil {
+		return nil, errors.New("open_url_failed")
+	}
+	return core.Document{"ok": true, "url": safeURL}, nil
+}
+
+func (s *Service) exportAction(ctx context.Context, path, prefix string, in core.Document, includeReport bool) (core.Document, error) {
+	if s.Extra == nil {
+		return nil, errors.New("native_preview_unavailable")
+	}
+	report, err := s.Extra(ctx, path, in)
+	if err != nil {
+		return nil, err
+	}
+	savedPath, err := s.writeExportJSON(prefix, report)
+	if err != nil {
+		return nil, err
+	}
+	result := core.Document{"ok": true, "path": savedPath}
+	if includeReport {
+		result["report"] = report
+	}
+	return result, nil
+}
+
+func (s *Service) updatesAction(ctx context.Context, path string, in core.Document) (core.Document, error) {
+	if s.Updates == nil {
+		return nil, errors.New("updates_unavailable")
+	}
+	if path != "/api/updates/open-release" {
+		defer s.InvalidateState("updates")
+	}
+	switch path {
+	case "/api/updates/check":
+		st, err := s.Updates.CheckNow(ctx)
+		return core.Document{"ok": err == nil, "updates": st}, nil
+	case "/api/updates/download":
+		st, err := s.Updates.StartDownloadAndApply()
+		if err != nil {
+			return nil, err
+		}
+		return core.Document{"ok": true, "updates": st}, nil
+	case "/api/updates/cancel":
+		return core.Document{"ok": true, "updates": s.Updates.Cancel()}, nil
+	case "/api/updates/rollback":
+		st, err := s.Updates.StartRollback()
+		if err != nil {
+			return nil, err
+		}
+		return core.Document{"ok": true, "updates": st}, nil
+	case "/api/updates/open-release":
+		st := s.Updates.State()
+		rawURL := ""
+		switch avail := st["available"].(type) {
+		case *appupdate.AvailableRelease:
+			if avail != nil {
+				rawURL = avail.ReleaseURL
+			}
+		case core.Document:
+			rawURL = core.String(avail["releaseUrl"])
+		case map[string]any:
+			rawURL = core.String(avail["releaseUrl"])
+		}
+		if rawURL == "" {
+			rawURL = core.String(st["releaseUrl"])
+		}
+		return s.openExternalHTTPS(rawURL, "release_url_unavailable")
+	case "/api/updates/settings":
+		var autoCheck *bool
+		if raw, ok := in["autoCheck"]; ok {
+			b, valid := raw.(bool)
+			if !valid {
+				return nil, errors.New("invalid_update_settings")
+			}
+			autoCheck = &b
+		}
+		channel := ""
+		if raw, ok := in["channel"]; ok {
+			c, valid := raw.(string)
+			if !valid || (c != "stable" && c != "preview") {
+				return nil, errors.New("invalid_update_settings")
+			}
+			channel = c
+		}
+		st, err := s.Updates.UpdateSettings(autoCheck, channel)
+		if err != nil {
+			return nil, err
+		}
+		return core.Document{"ok": true, "updates": st}, nil
+	}
+	return nil, errors.New("not_found")
 }
 
 func (s *Service) action(ctx context.Context, method, path string, in core.Document) (any, error) {
@@ -500,142 +625,22 @@ func (s *Service) action(ctx context.Context, method, path string, in core.Docum
 		case "/api/connections/probe":
 			return s.probeConnection(ctx, in)
 		case "/api/open-url":
-			rawURL, ok := in["url"].(string)
-			if !ok {
-				return nil, errors.New("invalid_external_url")
-			}
-			safeURL, err := platform.ValidateExternalHTTPURL(rawURL)
-			if err != nil || !strings.HasPrefix(safeURL, "https://") {
-				return nil, errors.New("invalid_external_url")
-			}
-			opener := s.OpenURL
-			if opener == nil {
-				opener = platform.OpenExternalURL
-			}
-			if err := opener(safeURL); err != nil {
-				return nil, errors.New("open_url_failed")
-			}
-			return core.Document{"ok": true, "url": safeURL}, nil
+			return s.openExternalHTTPS(core.String(in["url"]), "invalid_external_url")
 		case "/api/diagnostics/export":
-			if s.Extra == nil {
-				return nil, errors.New("native_preview_unavailable")
-			}
-			report, err := s.Extra(ctx, path, nil)
-			if err != nil {
-				return nil, err
-			}
-			savedPath, err := s.writeExportJSON("kimi-work-plus-diagnostics", report)
-			if err != nil {
-				return nil, err
-			}
-			return core.Document{"ok": true, "path": savedPath, "report": report}, nil
+			return s.exportAction(ctx, path, "kimi-work-plus-diagnostics", nil, true)
 		case "/api/usage/export":
-			if s.Extra == nil {
-				return nil, errors.New("native_preview_unavailable")
-			}
-			exported, err := s.Extra(ctx, path, in)
-			if err != nil {
-				return nil, err
-			}
-			savedPath, err := s.writeExportJSON("kimi-work-plus-usage", exported)
-			if err != nil {
-				return nil, err
-			}
-			return core.Document{"ok": true, "path": savedPath}, nil
+			return s.exportAction(ctx, path, "kimi-work-plus-usage", in, false)
 		case "/api/updates/hotpatch/check", "/api/updates/hotpatch/apply", "/api/updates/hotpatch/rollback":
 			return s.hotpatchAction(ctx, path)
-		case "/api/updates/check":
-			if s.Updates == nil {
-				return nil, errors.New("updates_unavailable")
-			}
-			st, err := s.Updates.CheckNow(ctx)
-			return core.Document{"ok": err == nil, "updates": st}, nil
-		case "/api/updates/download":
-			if s.Updates == nil {
-				return nil, errors.New("updates_unavailable")
-			}
-			st, err := s.Updates.StartDownloadAndApply()
-			if err != nil {
-				return nil, err
-			}
-			return core.Document{"ok": true, "updates": st}, nil
-		case "/api/updates/cancel":
-			if s.Updates == nil {
-				return nil, errors.New("updates_unavailable")
-			}
-			return core.Document{"ok": true, "updates": s.Updates.Cancel()}, nil
-		case "/api/updates/rollback":
-			if s.Updates == nil {
-				return nil, errors.New("updates_unavailable")
-			}
-			st, err := s.Updates.StartRollback()
-			if err != nil {
-				return nil, err
-			}
-			return core.Document{"ok": true, "updates": st}, nil
-		case "/api/updates/open-release":
-			if s.Updates == nil {
-				return nil, errors.New("updates_unavailable")
-			}
-			st := s.Updates.State()
-			rawURL := ""
-			switch avail := st["available"].(type) {
-			case *appupdate.AvailableRelease:
-				if avail != nil {
-					rawURL = avail.ReleaseURL
-				}
-			case core.Document:
-				rawURL = core.String(avail["releaseUrl"])
-			case map[string]any:
-				rawURL = core.String(avail["releaseUrl"])
-			}
-			if rawURL == "" {
-				rawURL = core.String(st["releaseUrl"])
-			}
-			if rawURL == "" {
-				return nil, errors.New("release_url_unavailable")
-			}
-			safeURL, err := platform.ValidateExternalHTTPURL(rawURL)
-			if err != nil {
-				return nil, errors.New("release_url_unavailable")
-			}
-			opener := s.OpenURL
-			if opener == nil {
-				opener = platform.OpenExternalURL
-			}
-			if err := opener(safeURL); err != nil {
-				return nil, errors.New("open_url_failed")
-			}
-			return core.Document{"ok": true, "url": safeURL}, nil
-		case "/api/updates/settings":
-			if s.Updates == nil {
-				return nil, errors.New("updates_unavailable")
-			}
-			var autoCheck *bool
-			if raw, ok := in["autoCheck"]; ok {
-				b, valid := raw.(bool)
-				if !valid {
-					return nil, errors.New("invalid_update_settings")
-				}
-				autoCheck = &b
-			}
-			channel := ""
-			if raw, ok := in["channel"]; ok {
-				c, valid := raw.(string)
-				if !valid || (c != "stable" && c != "preview") {
-					return nil, errors.New("invalid_update_settings")
-				}
-				channel = c
-			}
-			st, err := s.Updates.UpdateSettings(autoCheck, channel)
-			if err != nil {
-				return nil, err
-			}
-			return core.Document{"ok": true, "updates": st}, nil
+		case "/api/updates/check", "/api/updates/download", "/api/updates/cancel", "/api/updates/rollback", "/api/updates/open-release", "/api/updates/settings":
+			return s.updatesAction(ctx, path, in)
 		case "/api/workspace", "/api/models", "/api/connections", "/api/connections/delete", "/api/subagents", "/api/translation", "/api/budget/save", "/api/integration-mode", "/api/kimi-k3-compatibility", "/api/auto-takeover":
 			return s.configure(path, in)
 		case "/api/actions", "/api/context", "/api/tools", "/api/web-tools", "/api/quota/code", "/api/quota/magpie", "/api/work/conversations/rebind":
 			if s.Extra != nil {
+				if path != "/api/actions" {
+					defer s.InvalidateState("policies")
+				}
 				return s.Extra(ctx, path, in)
 			}
 		case "/api/translation/preview", "/api/translation/from-connection":
@@ -664,6 +669,7 @@ func (s *Service) action(ctx context.Context, method, path string, in core.Docum
 			if s.Migration == nil {
 				return core.Document{"ok": true, "migration": core.Document{"status": "not_needed"}}, nil
 			}
+			defer s.InvalidateState("config")
 			if _, err := s.Migration.ResumeInteractive(); err != nil {
 				return nil, err
 			}
@@ -818,6 +824,7 @@ func (s *Service) configure(path string, in core.Document) (any, error) {
 		s.discardStagedCredentials(pending)
 		return nil, e
 	}
+	defer s.InvalidateState("config")
 	if len(removed.CredentialRefs) > 0 {
 		defer s.discardUnreferencedCredentials(removed.CredentialRefs, "")
 	}
@@ -831,7 +838,7 @@ func (s *Service) configure(path string, in core.Document) (any, error) {
 		// alone; the coordinator compares the two documents itself.
 		s.ScheduleAutoSync(path, previous, d)
 	}
-	state, e := s.State()
+	state, e := s.stateWithDoc(d, core.Revision(d))
 	result := core.Document{"ok": true, "state": state}
 	if removed.ConnectionID != "" {
 		result["removed"] = removed
@@ -842,15 +849,49 @@ func (s *Service) configure(path string, in core.Document) (any, error) {
 // cloneDocument is the document as it was before a save: the merge helpers only
 // replace the rows they own, but a caller must never see a mutated history.
 func cloneDocument(d core.Document) core.Document {
-	raw, err := json.Marshal(d)
-	if err != nil {
+	if d == nil {
 		return nil
 	}
-	var copy core.Document
-	if json.Unmarshal(raw, &copy) != nil {
-		return nil
+	copy := make(core.Document, len(d))
+	for k, v := range d {
+		copy[k] = cloneDocumentValue(v)
 	}
 	return copy
+}
+
+func cloneDocumentValue(value any) any {
+	switch v := value.(type) {
+	case core.Document:
+		if v == nil {
+			return nil
+		}
+		return map[string]any(cloneDocument(v))
+	case map[string]any:
+		if v == nil {
+			return nil
+		}
+		return map[string]any(cloneDocument(v))
+	case []any:
+		if v == nil {
+			return nil
+		}
+		copy := make([]any, len(v))
+		for i, row := range v {
+			copy[i] = cloneDocumentValue(row)
+		}
+		return copy
+	case []string:
+		if v == nil {
+			return nil
+		}
+		out := make([]any, len(v))
+		for i, value := range v {
+			out[i] = value
+		}
+		return out
+	default:
+		return value
+	}
 }
 
 func (s *Service) writeExportJSON(prefix string, value any) (string, error) {
@@ -953,14 +994,22 @@ func (s *Service) hotpatchAction(ctx context.Context, path string) (core.Documen
 	case "/api/updates/hotpatch/check":
 		status, err = s.Hotpatch.Check(ctx)
 	case "/api/updates/hotpatch/apply":
-		status, err = s.Hotpatch.Apply(ctx)
+		status, err = applyHotpatch(ctx, s.Hotpatch)
 	case "/api/updates/hotpatch/rollback":
 		status, err = s.Hotpatch.Rollback()
+		if err == nil {
+			err = SyncHotpatchOverrides(s.Hotpatch)
+		}
 	}
+	reload := err == nil && path != "/api/updates/hotpatch/check" && status.FrontendChanged
+	defer s.invalidateState(&reload, "hotpatch")
 	if errors.Is(err, hotpatch.ErrBusy) {
 		return nil, errors.New("operation_busy")
 	}
 	result := core.Document{"ok": err == nil, "hotpatch": status}
+	if err != nil && (errors.Is(err, errHotpatchModelHints) || errors.Is(err, errHotpatchCompatRules)) {
+		return nil, err
+	}
 	if path != "/api/updates/hotpatch/check" {
 		result["reloadUI"] = status.FrontendChanged
 	}
@@ -968,15 +1017,23 @@ func (s *Service) hotpatchAction(ctx context.Context, path string) (core.Documen
 }
 
 func (s *Service) State() (core.Document, error) {
-	d, rev, e := s.Store.Read()
-	if e != nil {
-		return nil, e
+	d, rev, err := s.configSnapshot(s.configInfo())
+	if err != nil {
+		return nil, err
 	}
+	return s.stateWithDoc(cloneDocument(d), rev)
+}
+
+func (s *Service) stateWithDoc(d core.Document, rev string) (core.Document, error) {
 	s.mu.RLock()
 	g := s.Gateway
 	s.mu.RUnlock()
 	var gatewayState core.Document
-	if source, ok := g.(interface{ State() core.Document }); ok {
+	if source, ok := g.(interface {
+		StateWithDoc(core.Document, string) core.Document
+	}); ok {
+		gatewayState = source.StateWithDoc(d, rev)
+	} else if source, ok := g.(interface{ State() core.Document }); ok {
 		gatewayState = source.State()
 	}
 	var connections []any
@@ -998,32 +1055,39 @@ func (s *Service) State() (core.Document, error) {
 		"kimiProcess": core.Document{"running": nil, "state": "unknown"}, "context": core.Document{"policy": core.Document{"mode": "inherit"}, "status": "unavailable"},
 		"tools": core.Document{"available": false, "reason": "native_preview_unavailable", "servers": []any{}}, "search": core.Document{"status": "unavailable"},
 		"metrics": core.Document{"requests": 0, "errors": 0}, "diagnostics": core.Document{"operationLog": core.Document{"available": false, "retained": 0, "limit": diagnosticsEventLimit, "lastAt": int64(0), "reason": "diagnostics_unconfigured"}}, "setup": core.Document{"revealed": false, "intranet": core.Document{"passed": false}}, "operation": nil,
-		"integrationMode": core.IntegrationMode(d), "directMode": directModeBase(d),
+		"integrationMode":     core.IntegrationMode(d),
 		"kimiK3Compatibility": core.KimiK3Compatibility(d),
 		"autoTakeover":        core.AutoTakeover(d),
 	}
 	for k, v := range gatewayState {
 		state[k] = v
 	}
-	settings, e := savedTranslationSettings(d)
-	if e != nil {
-		return nil, e
-	}
-	runtimeState := "inactive"
-	reason := "no_managed_child"
-	if !settings.Enabled {
-		runtimeState = "disabled"
-		reason = "translation_disabled"
-	}
-	state["translation"] = s.translationState(d, settings, core.Document{"state": runtimeState, "reason": reason})
 	core.Object(state["gateway"])["url"] = s.Endpoint.URL + "/v1"
 	if s.Migration != nil {
 		state["migration"] = s.Migration.Status()
 	}
-	if s.NativeState != nil {
-		for k, v := range s.NativeState() {
-			state[k] = v
+	var native core.Document
+	if s.nativeWithDoc != nil {
+		native = s.nativeWithDoc(d, rev)
+	} else if s.NativeState != nil {
+		native = s.NativeState()
+	}
+	for k, v := range native {
+		state[k] = v
+	}
+	if _, exists := state["directMode"]; !exists {
+		state["directMode"] = directModeBase(d)
+	}
+	if _, exists := state["translation"]; !exists {
+		settings, err := savedTranslationSettings(d)
+		if err != nil {
+			return nil, err
 		}
+		runtimeState, reason := "inactive", "no_managed_child"
+		if !settings.Enabled {
+			runtimeState, reason = "disabled", "translation_disabled"
+		}
+		state["translation"] = s.translationState(d, settings, core.Document{"state": runtimeState, "reason": reason})
 	}
 	if s.Hotpatch != nil {
 		state["hotpatch"] = s.Hotpatch.Status()

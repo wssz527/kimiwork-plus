@@ -94,10 +94,9 @@ func TestServiceStateSkipsRedundantConnectionScanWithGateway(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Runtime.State scans active + saved once each (2 calls); Service.State must
-	// not add a redundant third scan on top of it.
-	if got := keys.count("conn-ref-1"); got != 2 {
-		t.Fatalf("conn-ref-1 Get calls with Gateway = %d, want 2", got)
+	// An applied configuration shares the credential scan between active and saved.
+	if got := keys.count("conn-ref-1"); got != 1 {
+		t.Fatalf("conn-ref-1 Get calls with Gateway = %d, want 1", got)
 	}
 	if len(core.Rows(core.Object(state["connections"])["saved"])) != 1 {
 		t.Fatalf("connections missing from State(): %+v", state["connections"])

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"sync"
 
 	"github.com/wssz527/kimiwork-plus/internal/core"
@@ -23,6 +24,10 @@ type nativePolicies struct {
 	// only sees the file, so a policy that could not be written left no trace for
 	// it; keeping the update result is what lets State report the wait.
 	lastSubagentStatus kimi.SubagentStatus
+	observed           [5]fileStamp
+	cachedSubagents    core.Document
+	cachedContext      kimi.ContextStatus
+	cachedSearch       core.Document
 }
 
 func newNativePolicies(dir, home string) (*nativePolicies, error) {
@@ -62,6 +67,7 @@ func (p *nativePolicies) setHome(home string) (bool, error) {
 	p.subagents = subagents
 	p.context = contextPolicy
 	p.services = services
+	p.cachedSubagents = nil
 	// The previous home's status described a file this instance can no longer
 	// see, and the next Configure writes the one that applies here.
 	p.lastSubagentStatus = kimi.SubagentStatus{}
@@ -71,6 +77,7 @@ func (p *nativePolicies) setHome(home string) (bool, error) {
 func (p *nativePolicies) setCapabilities(caps kimi.SubagentCapabilities) {
 	p.mu.Lock()
 	p.capabilities = caps
+	p.cachedSubagents = nil
 	p.mu.Unlock()
 }
 func decodeStrict(in any, out any) error {
@@ -133,6 +140,7 @@ func (p *nativePolicies) Configure(d core.Document) error {
 	aliases := kimi.ReadIntentAliases(p.dir, p.home, core.IntegrationMode(d), kimi.AccountScope(p.home))
 	resolved := applySubagentAliases(normalized, aliases)
 	p.configured = resolved
+	p.cachedSubagents = nil
 	p.lastSubagentStatus = p.subagents.Update(nativeSubagentPolicy(resolved), p.capabilities)
 	if value := d["context"]; value != nil {
 		var policy kimi.ContextPolicy
@@ -146,6 +154,27 @@ func (p *nativePolicies) Configure(d core.Document) error {
 func (p *nativePolicies) State(d core.Document) core.Document {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	paths := [...]string{p.subagents.ConfigPath(),
+		filepath.Join(p.dir, "native-subagent-config-receipt.json"),
+		filepath.Join(p.dir, "native-context-policy-receipt.json"),
+		filepath.Join(p.dir, "native-services-config-receipt.json"),
+		filepath.Join(p.dir, "native-search-services-intent.json")}
+	var observed [5]fileStamp
+	stale := p.cachedSubagents == nil
+	for i, path := range paths {
+		observed[i] = stampFile(path)
+		stale = stale || !p.observed[i].matches(observed[i])
+	}
+	if stale {
+		p.cachedSubagents = p.subagentsView()
+		p.cachedContext = p.context.State()
+		p.cachedSearch = p.servicesView()
+		p.observed = observed
+	}
+	return core.Document{"subagents": cloneDocument(p.cachedSubagents), "context": contextDocument(d, p.cachedContext), "search": cloneDocument(p.cachedSearch)}
+}
+
+func (p *nativePolicies) subagentsView() core.Document {
 	status := p.subagents.Inspect()
 	binding := p.subagents.Binding(nativeSubagentPolicy(p.configured), false)
 	// Inspect reads the file, and a policy waiting for its models leaves no
@@ -157,7 +186,7 @@ func (p *nativePolicies) State(d core.Document) core.Document {
 		binding.Policy = waiting
 		binding.Runtime = kimi.SubagentRuntime{State: kimi.RuntimeWaitingConfig, Mode: waiting.Mode, Reason: waiting.Reason}
 	}
-	return core.Document{"subagents": core.Document{"configured": p.configured, "policy": status, "runtime": binding.Runtime, "configPath": p.subagents.ConfigPath()}, "context": p.contextView(d), "search": p.servicesView()}
+	return core.Document{"configured": cloneDocument(p.configured), "policy": status, "runtime": binding.Runtime, "configPath": p.subagents.ConfigPath()}
 }
 
 // waitingStatus reports the pending update when the file has nothing to say.
@@ -172,7 +201,10 @@ func waitingStatus(configured core.Document, onDisk, last kimi.SubagentStatus) (
 	return last, true
 }
 func (p *nativePolicies) contextView(d core.Document) core.Document {
-	status := p.context.State()
+	return contextDocument(d, p.context.State())
+}
+
+func contextDocument(d core.Document, status kimi.ContextStatus) core.Document {
 	policy := d["context"]
 	if policy == nil {
 		policy = core.Document{"mode": "inherit"}
@@ -214,6 +246,7 @@ func (s *Service) saveNativeContext(p *nativePolicies, in core.Document) (any, e
 		if core.Object(services) == nil || decodeStrict(services, &input) != nil {
 			return nil, errors.New("invalid_services")
 		}
+		p.cachedSubagents = nil
 		result := p.services.Update(input)
 		if result.State == kimi.NativeStateConflict {
 			return nil, errors.New(result.Reason)
@@ -224,6 +257,7 @@ func (s *Service) saveNativeContext(p *nativePolicies, in core.Document) (any, e
 	if core.Object(in["policy"]) == nil || decodeStrict(in["policy"], &policy) != nil {
 		return nil, errors.New("invalid_context_policy")
 	}
+	p.cachedSubagents = nil
 	result := p.context.Update(policy)
 	if result.State == kimi.NativeStateConflict && result.Reason == "invalid_policy" {
 		return nil, errors.New("invalid_context_policy")
@@ -236,9 +270,13 @@ func (s *Service) saveNativeContext(p *nativePolicies, in core.Document) (any, e
 		return nil, err
 	}
 	d, _, err := s.Store.Update(rev, func(d core.Document) error {
-		raw, _ := json.Marshal(policy)
-		var value any
-		_ = json.Unmarshal(raw, &value)
+		value := core.Document{"mode": policy.Mode}
+		if policy.TriggerRatio != nil {
+			value["triggerRatio"] = *policy.TriggerRatio
+		}
+		if policy.ReservedTokens != nil {
+			value["reservedTokens"] = *policy.ReservedTokens
+		}
 		d["context"] = value
 		return nil
 	})

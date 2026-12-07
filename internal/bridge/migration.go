@@ -239,6 +239,15 @@ func copyPrivateFileAtomic(src, dst string) error {
 	return nil
 }
 
+func collectMigrationConfigRefs(doc core.Document, refs map[string]bool) {
+	excludedEnv := ""
+	if core.String(core.Object(doc["translation"])["apiKeyEnv"]) == "" {
+		defaults, _ := savedTranslationSettings(nil)
+		excludedEnv = defaults.APIKeyEnv
+	}
+	collectCredentialRefs(doc, refs, excludedEnv)
+}
+
 func CollectCredentialRefs(dir string) []string {
 	refs := map[string]bool{}
 	collectFromConfig := func(path string) {
@@ -250,23 +259,7 @@ func CollectCredentialRefs(dir string) []string {
 		if json.Unmarshal(raw, &doc) != nil {
 			return
 		}
-		for _, v := range core.Rows(doc["connections"]) {
-			c := core.Object(v)
-			if ref := credentialReference(c); ref != "" {
-				refs[ref] = true
-			}
-			if env := core.String(c["apiKeyEnv"]); env != "" {
-				refs[env] = true
-			}
-		}
-		if tr := core.Object(doc["translation"]); tr != nil {
-			if ref := core.String(tr["apiKeyRef"]); ref != "" {
-				refs[ref] = true
-			}
-			if env := core.String(tr["apiKeyEnv"]); env != "" {
-				refs[env] = true
-			}
-		}
+		collectMigrationConfigRefs(doc, refs)
 	}
 
 	collectFromConfig(filepath.Join(dir, "gateway.json"))
@@ -275,7 +268,7 @@ func CollectCredentialRefs(dir string) []string {
 			After core.Document `json:"after"`
 		}
 		if json.Unmarshal(raw, &pending) == nil && pending.After != nil {
-			collectCredentialRefs(pending.After, refs, "")
+			collectMigrationConfigRefs(pending.After, refs)
 		}
 	}
 	if raw, err := core.ReadPrivateFile(filepath.Join(dir, "accounts.json"), 256<<10); err == nil {
@@ -466,10 +459,11 @@ type MigrationCoordinator struct {
 	newKeys   KeyStore
 	last      PreviewMigrationState
 	known     bool
+	checked   bool
 }
 
 func NewMigrationCoordinator(targetDir, sourceDir string, oldKeys, newKeys KeyStore) *MigrationCoordinator {
-	state, found, _ := ReadMigrationState(targetDir)
+	state, found, err := ReadMigrationState(targetDir)
 	return &MigrationCoordinator{
 		targetDir: targetDir,
 		sourceDir: sourceDir,
@@ -477,6 +471,7 @@ func NewMigrationCoordinator(targetDir, sourceDir string, oldKeys, newKeys KeySt
 		newKeys:   newKeys,
 		last:      state,
 		known:     found,
+		checked:   err == nil,
 	}
 }
 
@@ -512,10 +507,9 @@ func (c *MigrationCoordinator) ResumeInteractive() (PreviewMigrationState, error
 func (c *MigrationCoordinator) Status() core.Document {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.known {
-		if state, found, err := ReadMigrationState(c.targetDir); err == nil && found {
-			c.last = state
-			c.known = true
+	if !c.checked {
+		if state, found, err := ReadMigrationState(c.targetDir); err == nil {
+			c.last, c.known, c.checked = state, found, true
 		}
 	}
 	if !c.known {

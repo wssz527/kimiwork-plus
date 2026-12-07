@@ -2,8 +2,10 @@ package bridge
 
 import (
 	"errors"
-	"github.com/wssz527/kimiwork-plus/internal/platform"
+	"strings"
 	"sync"
+
+	"github.com/wssz527/kimiwork-plus/internal/platform"
 )
 
 // errCredentialAuthorizationRequired is what a background read reports while a
@@ -18,13 +20,18 @@ type CachedKeys struct {
 	gate sync.RWMutex
 	// store is never called while mu is held: it can block on the system
 	// dialog, and the cache lock must not be part of that wait.
-	store   KeyStore
-	values  map[string]string
-	changes map[string]uint64
+	store  KeyStore
+	values map[string]string
+	reads  map[string]*credentialRead
+}
+
+type credentialRead struct {
+	count int
+	epoch uint64
 }
 
 func CacheKeys(store KeyStore) *CachedKeys {
-	return &CachedKeys{store: store, values: map[string]string{}, changes: map[string]uint64{}}
+	return &CachedKeys{store: store, values: map[string]string{}, reads: map[string]*credentialRead{}}
 }
 func (k *CachedKeys) Get(name string) (string, error) {
 	if v, ok := k.cached(name); ok {
@@ -38,7 +45,8 @@ func (k *CachedKeys) Get(name string) (string, error) {
 		return "", errCredentialAuthorizationRequired
 	}
 	defer k.gate.RUnlock()
-	change := k.change(name)
+	change := k.beginRead(name)
+	defer k.endRead(name)
 	v, e := k.store.Get(name)
 	if errors.Is(e, platform.ErrCredentialMissing) {
 		e = nil
@@ -62,7 +70,8 @@ func (k *CachedKeys) GetVisible(name string) (string, error) {
 	if value, ok := k.cached(name); ok {
 		return value, nil
 	}
-	change := k.change(name)
+	change := k.beginRead(name)
+	defer k.endRead(name)
 	value, err := getVisibleCredential(k.store, name)
 	if err == nil {
 		k.keep(name, change, value)
@@ -77,10 +86,40 @@ func (k *CachedKeys) cached(name string) (string, bool) {
 	return value, ok
 }
 
-func (k *CachedKeys) change(name string) uint64 {
+func (k *CachedKeys) beginRead(name string) uint64 {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	return k.changes[name]
+	read := k.reads[name]
+	if read == nil {
+		read = &credentialRead{}
+		k.reads[name] = read
+	}
+	read.count++
+	return read.epoch
+}
+
+func (k *CachedKeys) endRead(name string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	read := k.reads[name]
+	read.count--
+	if read.count == 0 {
+		delete(k.reads, name)
+	}
+}
+
+func randomCredentialRef(name string) bool {
+	if len(name) < 64 {
+		return false
+	}
+	prefix, suffix := name[:len(name)-64], name[len(name)-64:]
+	switch prefix {
+	case "connection-", "account-session-", "translation-", "tavily-":
+		return strings.IndexFunc(suffix, func(r rune) bool {
+			return !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f')
+		}) == -1
+	}
+	return false
 }
 
 // keep stores a value read before the current generation, so a write or delete
@@ -88,7 +127,7 @@ func (k *CachedKeys) change(name string) uint64 {
 func (k *CachedKeys) keep(name string, change uint64, value string) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.changes[name] == change {
+	if k.reads[name].epoch == change && (value != "" || !randomCredentialRef(name)) {
 		k.values[name] = value
 	}
 }
@@ -134,8 +173,10 @@ func (k *CachedKeys) SetVisible(name, value string) error {
 func (k *CachedKeys) invalidate(name string, tombstone bool) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	k.changes[name]++
-	if tombstone {
+	if read := k.reads[name]; read != nil {
+		read.epoch++
+	}
+	if tombstone && !randomCredentialRef(name) {
 		k.values[name] = ""
 		return
 	}
@@ -218,7 +259,9 @@ func (k *CachedKeys) stageBackground(name, value string) error {
 func (k *CachedKeys) accept(name, value string) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	k.changes[name]++
+	if read := k.reads[name]; read != nil {
+		read.epoch++
+	}
 	k.values[name] = value
 }
 

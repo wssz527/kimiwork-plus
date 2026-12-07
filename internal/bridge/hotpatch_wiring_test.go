@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -145,4 +146,48 @@ func TestHotpatchWiringSyncsProvidersCompatAndRecoveryHook(t *testing.T) {
 		t.Fatalf("expected embedded opencode-go preset restored after rollback")
 	}
 	_ = kimi.CompatRulesOverride{}
+}
+
+func TestInvalidHotpatchOverridesReturnErrorAndRollBack(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, component, payload string
+		want                           error
+	}{
+		{"model hints", "providers/model-hints.json", "providers", `[1]`, errHotpatchModelHints},
+		{"compat rules", "compat/compat-rules.json", "compat", `{"extraAgentApiSymbols":12}`, errHotpatchCompatRules},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Cleanup(func() { _ = SyncHotpatchOverrides(nil) })
+			pub, priv, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			files := map[string]string{tc.path: tc.payload}
+			if tc.component == "providers" {
+				files["providers/providers.json"] = `{"presets":[{}]}`
+			}
+			archive, manifest := buildSignedHotpatchArchive(t, priv, "2026.11.29.1", files, []string{tc.component})
+			feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/bundle.tar.gz" {
+					_, _ = w.Write(archive)
+					return
+				}
+				_, _ = w.Write([]byte(manifest))
+			}))
+			defer feed.Close()
+			manager, err := hotpatch.NewManager(hotpatch.Options{StateDir: t.TempDir(), CurrentVersion: "1.1.18", FeedURL: feed.URL + "/manifest.json", HTTPClient: feed.Client(), PublicKey: pub})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := manager.Check(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := applyHotpatch(t.Context(), manager); !errors.Is(err, tc.want) {
+				t.Fatalf("apply returned %v, want %v", err, tc.want)
+			}
+			if current := manager.Status().CurrentBundleVersion; current != "" {
+				t.Fatalf("invalid bundle %s remained active", current)
+			}
+		})
+	}
 }

@@ -4,7 +4,9 @@ import (
 	"context"
 	"math"
 	"net/http"
+	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wssz527/kimiwork-plus/internal/core"
@@ -21,19 +23,20 @@ type budgetGate struct {
 	ledger *ledger.Ledger
 	now    func() time.Time
 
-	mu     sync.RWMutex
-	policy protocol.BudgetPolicy
-	prices *protocol.PriceTable
-	// slot is the serialising gate. A nil channel means requests run in
-	// parallel, which is the default and the behaviour of every earlier release.
-	slot chan struct{}
+	mu         sync.RWMutex
+	policy     protocol.BudgetPolicy
+	prices     *protocol.PriceTable
+	slot       chan struct{}
+	spendEpoch atomic.Uint64
+	spendMu    sync.Mutex
+	spendCache atomic.Pointer[spendWindow]
 }
 
 func newBudgetGate(instance *ledger.Ledger, now func() time.Time) *budgetGate {
 	if now == nil {
 		now = time.Now
 	}
-	return &budgetGate{ledger: instance, now: now}
+	return &budgetGate{ledger: instance, now: now, slot: make(chan struct{}, 1)}
 }
 
 // configure swaps the policy in atomically, so a live request never sees a
@@ -43,13 +46,6 @@ func (g *budgetGate) configure(policy protocol.BudgetPolicy, prices *protocol.Pr
 	defer g.mu.Unlock()
 	g.policy = policy
 	g.prices = prices
-	if policy.Enabled && policy.Serialize && policy.Location != nil {
-		if g.slot == nil {
-			g.slot = make(chan struct{}, 1)
-		}
-		return
-	}
-	g.slot = nil
 }
 
 // Policy returns the policy in force.
@@ -83,7 +79,7 @@ func (g *budgetGate) Admit(ctx context.Context, request protocol.BudgetRequest) 
 		return decision, nil
 	}
 	release := func() {}
-	if slot := g.serialSlot(); slot != nil {
+	if slot := g.slot; policy.Serialize && slot != nil {
 		select {
 		case slot <- struct{}{}:
 			release = func() { <-slot }
@@ -94,54 +90,42 @@ func (g *budgetGate) Admit(ctx context.Context, request protocol.BudgetRequest) 
 		}
 	}
 	now := g.now()
-	day, month := g.spend(now, policy.Location, protocol.BudgetSourcePrefix+policy.Currency)
-	var blocking []struct {
-		name  string
-		reset time.Time
-	}
+	day, month := g.spendTotals(now, policy.Location, protocol.BudgetSourcePrefix+policy.Currency)
+	var lastName string
+	var lastReset time.Time
 	for _, window := range []struct {
 		name  string
 		limit *protocol.BudgetLimit
 		spent protocol.Spend
-		reset time.Time
 	}{
-		{name: "daily", limit: policy.Daily, spent: day, reset: protocol.NextDay(now, policy.Location)},
-		{name: "monthly", limit: policy.Monthly, spent: month, reset: protocol.NextMonth(now, policy.Location)},
+		{name: "daily", limit: policy.Daily, spent: day},
+		{name: "monthly", limit: policy.Monthly, spent: month},
 	} {
 		if window.limit == nil || window.spent.Cost < window.limit.Limit {
 			continue
 		}
 		decision.Windows = append(decision.Windows, window.name)
-		if window.limit.Action == protocol.BudgetActionBlock {
-			blocking = append(blocking, struct {
-				name  string
-				reset time.Time
-			}{window.name, window.reset})
+		if window.limit.Action != protocol.BudgetActionBlock {
+			continue
+		}
+		var reset time.Time
+		if window.name == "daily" {
+			reset = protocol.NextDay(now, policy.Location)
+		} else {
+			reset = protocol.NextMonth(now, policy.Location)
+		}
+		if lastName == "" || reset.After(lastReset) {
+			lastName, lastReset = window.name, reset
 		}
 	}
-	if len(blocking) > 0 {
-		// A retry only succeeds once every blocking window has lifted, so both the
-		// wait and the named window are the last one to reset. Naming the sooner
-		// window would invite a retry that is refused again.
-		last := blocking[0]
-		for _, window := range blocking[1:] {
-			if window.reset.After(last.reset) {
-				last = window
-			}
-		}
+	if lastName != "" {
 		decision.Refusal = &protocol.Refusal{Status: 429, Code: "budget_limit_reached"}
-		decision.RefuseWindow = last.name
-		decision.RetryAfter = int(last.reset.Sub(now).Seconds()) + 1
+		decision.RefuseWindow = lastName
+		decision.RetryAfter = int(lastReset.Sub(now).Seconds()) + 1
 		release()
 		return decision, nil
 	}
 	return decision, release
-}
-
-func (g *budgetGate) serialSlot() chan struct{} {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-	return g.slot
 }
 
 // Settle implements protocol.BudgetGate. It prices against the table the request
@@ -163,24 +147,94 @@ func (g *budgetGate) Settle(settlement protocol.BudgetSettlement) (*float64, *st
 
 // Historical costs keep their currency even when the last model price is removed.
 // Only costs in the selected budget currency can be added together.
+type ledgerVersion struct {
+	generation uint64
+	count      int
+	written    string
+	state      string
+}
+
+func ledgerStamp(l *ledger.Ledger) (ledgerVersion, os.FileInfo) {
+	if source, ok := any(l).(interface{ Generation() uint64 }); ok {
+		return ledgerVersion{generation: source.Generation()}, nil
+	}
+	status := l.Status()
+	stamp := ledgerVersion{count: status.Records, state: status.State}
+	if status.LastWriteAt != nil {
+		stamp.written = *status.LastWriteAt
+	}
+	info, _ := os.Lstat(status.File)
+	return stamp, info
+}
+
+func equalLedgerStamps(left, right ledgerVersion, a, b os.FileInfo) bool {
+	return left == right && (a == nil && b == nil || sameFileVersion(a, b))
+}
+
+func visitLedgerSince(l *ledger.Ledger, since int64, visit func(*ledger.Record) bool) {
+	if source, ok := any(l).(interface {
+		VisitSince(int64, func(*ledger.Record) bool)
+	}); ok {
+		source.VisitSince(since, visit)
+		return
+	}
+	for _, record := range l.Records() {
+		if !visit(record) {
+			return
+		}
+	}
+}
+
+type spendWindow struct {
+	stamp                ledgerVersion
+	file                 os.FileInfo
+	epoch                uint64
+	dayStart, monthStart int64
+	source               string
+	day, month           protocol.Spend
+}
+
+func (g *budgetGate) invalidateSpendCache() { g.spendEpoch.Add(1) }
+
 func (g *budgetGate) spend(now time.Time, location *time.Location, source string) (protocol.Spend, protocol.Spend) {
+	day, month := g.spendTotals(now, location, source)
+	to := now.UTC().Format(time.RFC3339)
+	day.To, month.To = to, to
+	return day, month
+}
+
+func (g *budgetGate) spendTotals(now time.Time, location *time.Location, source string) (protocol.Spend, protocol.Spend) {
 	dayStart := protocol.DayStart(now, location).UnixMilli()
 	monthStart := protocol.MonthStart(now, location).UnixMilli()
-	day := protocol.Spend{From: time.UnixMilli(dayStart).UTC().Format(time.RFC3339),
-		To: now.UTC().Format(time.RFC3339)}
-	month := protocol.Spend{From: time.UnixMilli(monthStart).UTC().Format(time.RFC3339),
-		To: now.UTC().Format(time.RFC3339)}
 	if g.ledger == nil {
-		day.Partial, month.Partial = true, true
-		return day, month
+		return protocol.Spend{From: time.UnixMilli(dayStart).UTC().Format(time.RFC3339), Partial: true},
+			protocol.Spend{From: time.UnixMilli(monthStart).UTC().Format(time.RFC3339), Partial: true}
 	}
-	for _, record := range g.ledger.Records() {
+	valid := func(cached *spendWindow, epoch uint64, stamp ledgerVersion, info os.FileInfo) bool {
+		return cached != nil && cached.epoch == epoch && cached.dayStart == dayStart && cached.monthStart == monthStart &&
+			cached.source == source && equalLedgerStamps(cached.stamp, stamp, cached.file, info)
+	}
+	epoch := g.spendEpoch.Load()
+	stamp, info := ledgerStamp(g.ledger)
+	if cached := g.spendCache.Load(); valid(cached, epoch, stamp, info) {
+		return cached.day, cached.month
+	}
+	g.spendMu.Lock()
+	defer g.spendMu.Unlock()
+	epoch = g.spendEpoch.Load()
+	stamp, info = ledgerStamp(g.ledger)
+	if cached := g.spendCache.Load(); valid(cached, epoch, stamp, info) {
+		return cached.day, cached.month
+	}
+	day := protocol.Spend{From: time.UnixMilli(dayStart).UTC().Format(time.RFC3339)}
+	month := protocol.Spend{From: time.UnixMilli(monthStart).UTC().Format(time.RFC3339)}
+	visitLedgerSince(g.ledger, monthStart, func(record *ledger.Record) bool {
 		if record.Source == workUsageSource {
-			continue
+			return true
 		}
 		at := parseLedgerInstant(record.At)
 		if at < monthStart {
-			continue
+			return true
 		}
 		// A request that has not finished has no cost yet. It is reported as
 		// in flight rather than as an unpriced one, because its usage has not
@@ -188,7 +242,7 @@ func (g *budgetGate) spend(now time.Time, location *time.Location, source string
 		started := record.Status == "started"
 		priced := !started && record.EstimatedCost != nil && record.PriceSource != nil &&
 			*record.PriceSource == source
-		refused := refusedBeforeForwarding(record)
+		refused := !started && !priced && refusedBeforeForwarding(record)
 		for _, window := range []*protocol.Spend{&month, &day} {
 			if at < dayStart && window == &day {
 				continue
@@ -205,11 +259,13 @@ func (g *budgetGate) spend(now time.Time, location *time.Location, source string
 				}
 			}
 		}
-	}
+		return true
+	})
 	for _, window := range []*protocol.Spend{&day, &month} {
 		window.Partial = window.Unpriced > 0
 		window.Cost = math.Round(window.Cost*1e8) / 1e8
 	}
+	g.spendCache.Store(&spendWindow{stamp: stamp, file: info, epoch: epoch, dayStart: dayStart, monthStart: monthStart, source: source, day: day, month: month})
 	return day, month
 }
 
@@ -230,12 +286,47 @@ func refusedBeforeForwarding(record *ledger.Record) bool {
 	}
 }
 
-func parseLedgerInstant(value string) int64 {
-	parsed, err := time.Parse("2006-01-02T15:04:05.000Z", value)
+const ledgerTimeLayout = "2006-01-02T15:04:05.000Z"
+
+func parseRFC3339MillisFast(value string) (int64, bool) {
+	if len(value) == 24 && value[4] == '-' && value[7] == '-' && value[10] == 'T' &&
+		value[13] == ':' && value[16] == ':' && value[19] == '.' && value[23] == 'Z' {
+		var digits [24]int
+		valid := true
+		for _, i := range [...]int{0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18, 20, 21, 22} {
+			digit := value[i] - '0'
+			if digit > 9 {
+				valid = false
+				break
+			}
+			digits[i] = int(digit)
+		}
+		if valid {
+			year := digits[0]*1000 + digits[1]*100 + digits[2]*10 + digits[3]
+			month := time.Month(digits[5]*10 + digits[6])
+			day := digits[8]*10 + digits[9]
+			hour, minute, second := digits[11]*10+digits[12], digits[14]*10+digits[15], digits[17]*10+digits[18]
+			if month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59 {
+				return 0, false
+			}
+			ms := digits[20]*100 + digits[21]*10 + digits[22]
+			at := time.Date(year, month, day, hour, minute, second, ms*int(time.Millisecond), time.UTC)
+			return at.UnixMilli(), at.Day() == day
+		}
+	}
+	at, err := time.Parse(ledgerTimeLayout, value)
 	if err != nil {
+		return 0, false
+	}
+	return at.UnixMilli(), true
+}
+
+func parseLedgerInstant(value string) int64 {
+	at, ok := parseRFC3339MillisFast(value)
+	if !ok {
 		return 0
 	}
-	return parsed.UnixMilli()
+	return at
 }
 
 // budgetStatus renders the panel's view: what is enforced, what it has cost so

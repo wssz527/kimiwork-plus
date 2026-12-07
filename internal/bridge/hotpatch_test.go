@@ -124,7 +124,18 @@ func TestHotpatchHTTPAPIAndFrontendLifecycle(t *testing.T) {
 		}
 	}
 
-	_, embedded := request("GET", "/", nil, "")
+	initial, embedded := request("GET", "/", nil, "")
+	initialTag := initial.Header.Get("ETag")
+	if initialTag == "" {
+		t.Fatal("embedded HTML has no ETag")
+	}
+	conditional := func(tag string) func(*http.Request) {
+		return func(req *http.Request) { req.Header.Set("If-None-Match", `"other", W/`+tag) }
+	}
+	if res, body := request("GET", "/", conditional(initialTag), ""); res.StatusCode != 304 || len(body) != 0 || res.Header.Get("Content-Security-Policy") == "" || res.Header.Get("Cache-Control") != "no-cache" {
+		t.Fatalf("embedded validation: %d %v %q", res.StatusCode, res.Header, body)
+	}
+	var overlayTag string
 	_, embeddedScript := request("GET", "/app.js", nil, "")
 	for _, tc := range []struct {
 		method, path, state string
@@ -151,10 +162,17 @@ func TestHotpatchHTTPAPIAndFrontendLifecycle(t *testing.T) {
 			t.Fatalf("full update state changed: %s", body)
 		}
 		if tc.state == "applied" {
-			if resp, body = request("GET", "/", nil, ""); resp.StatusCode != 200 || string(body) != html || resp.Header.Get("Cache-Control") != "no-store" {
+			if resp, body = request("GET", "/", conditional(initialTag), ""); resp.StatusCode != 200 || string(body) != html || resp.Header.Get("Cache-Control") != "no-cache" {
 				t.Fatalf("overlay = %d %s %q", resp.StatusCode, resp.Header.Get("Cache-Control"), body)
 			}
-			if resp, body = request("HEAD", "/index.html", nil, ""); resp.StatusCode != 200 || len(body) != 0 || resp.Header.Get("Cache-Control") != "no-store" {
+			overlayTag = resp.Header.Get("ETag")
+			if overlayTag == "" || overlayTag == initialTag {
+				t.Fatalf("overlay ETag did not change: %s", overlayTag)
+			}
+			if res, body := request("GET", "/", conditional(overlayTag), ""); res.StatusCode != 304 || len(body) != 0 {
+				t.Fatalf("overlay validation: %d %q", res.StatusCode, body)
+			}
+			if resp, body = request("HEAD", "/index.html", nil, ""); resp.StatusCode != 200 || len(body) != 0 || resp.Header.Get("Cache-Control") != "no-cache" {
 				t.Fatalf("overlay HEAD = %d %s %q", resp.StatusCode, resp.Header.Get("Cache-Control"), body)
 			}
 			if _, body = request("GET", "/app.js", nil, ""); !bytes.Equal(body, embeddedScript) || len(body) == 0 {
@@ -162,7 +180,7 @@ func TestHotpatchHTTPAPIAndFrontendLifecycle(t *testing.T) {
 			}
 		}
 	}
-	if _, restored := request("GET", "/", nil, ""); !bytes.Equal(restored, embedded) || len(restored) == 0 {
+	if res, restored := request("GET", "/", conditional(overlayTag), ""); res.StatusCode != 200 || res.Header.Get("ETag") != initialTag || !bytes.Equal(restored, embedded) || len(restored) == 0 {
 		t.Fatal("rollback did not restore embedded HTML")
 	}
 }

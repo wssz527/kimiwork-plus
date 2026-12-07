@@ -5,7 +5,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/wssz527/kimiwork-plus/internal/core"
@@ -31,14 +33,6 @@ func (s *Service) serviceOptions() (platform.ManagerOptions, error) {
 	return options, nil
 }
 
-func (s *Service) serviceManager() (platform.Manager, error) {
-	options, err := s.serviceOptions()
-	if err != nil {
-		return nil, err
-	}
-	return openServiceManager(options)
-}
-
 func (s *Service) serviceController() (platform.Controller, error) {
 	options, err := s.serviceOptions()
 	if err != nil {
@@ -47,13 +41,108 @@ func (s *Service) serviceController() (platform.Controller, error) {
 	return openServiceController(platform.ControllerOptions{ManagerOptions: options, HelperPath: options.Binary})
 }
 
-func (s *Service) serviceStatus() core.Document {
-	state := core.Document{"mode": "release", "state": "running", "buildId": BuildID,
+type serviceStatusCache struct {
+	mu         sync.Mutex
+	doc        core.Document
+	at         time.Time
+	generation uint64
+	refreshing bool
+	closed     bool
+	manager    uintptr
+	controller uintptr
+}
+
+func defaultServiceStatus() core.Document {
+	return core.Document{"mode": "release", "state": "running", "buildId": BuildID,
 		"windowIndependent": true, "loginStartup": "manual"}
+}
+
+func (s *Service) serviceStatus() core.Document {
 	if s.StateDir == "" {
+		return defaultServiceStatus()
+	}
+	manager := openServiceManager
+	controller := openServiceController
+	mp, cp := reflect.ValueOf(manager).Pointer(), reflect.ValueOf(controller).Pointer()
+	cache := &s.serviceCache
+	cache.mu.Lock()
+	doc, at, refreshing := cache.doc, cache.at, cache.refreshing
+	if cache.manager != mp || cache.controller != cp {
+		cache.doc, doc = nil, nil
+		cache.manager, cache.controller = mp, cp
+		cache.generation++
+	}
+	ttl := s.serviceStatusTTL
+	if ttl == 0 {
+		ttl = 15 * time.Second
+	}
+	if !cache.closed && !refreshing && (doc == nil || time.Since(at) >= ttl) {
+		generation := cache.generation
+		cache.refreshing = true
+		cache.mu.Unlock()
+		if doc == nil {
+			return cloneDocument(s.refreshServiceStatus(generation, manager, controller))
+		}
+		go s.refreshServiceStatus(generation, manager, controller)
+		return cloneDocument(doc)
+	}
+	cache.mu.Unlock()
+	if doc == nil {
+		return defaultServiceStatus()
+	}
+	return cloneDocument(doc)
+}
+
+func (s *Service) invalidateServiceStatus() {
+	if s.StateDir == "" {
+		return
+	}
+	manager := openServiceManager
+	controller := openServiceController
+	cache := &s.serviceCache
+	cache.mu.Lock()
+	cache.generation++
+	cache.at = time.Time{}
+	if cache.closed || cache.refreshing {
+		cache.mu.Unlock()
+		return
+	}
+	cache.manager = reflect.ValueOf(manager).Pointer()
+	cache.controller = reflect.ValueOf(controller).Pointer()
+	cache.refreshing = true
+	generation := cache.generation
+	cache.mu.Unlock()
+	go s.refreshServiceStatus(generation, manager, controller)
+}
+
+func (s *Service) refreshServiceStatus(generation uint64, manager func(platform.ManagerOptions) (platform.Manager, error),
+	controller func(platform.ControllerOptions) (platform.Controller, error)) core.Document {
+	doc := s.probeServiceStatus(manager, controller)
+	cache := &s.serviceCache
+	cache.mu.Lock()
+	cache.refreshing = false
+	changed := false
+	if !cache.closed && cache.generation == generation {
+		changed = !reflect.DeepEqual(cache.doc, doc)
+		cache.doc, cache.at = doc, time.Now()
+	}
+	cache.mu.Unlock()
+	if changed {
+		s.InvalidateState("service")
+	}
+	return doc
+}
+
+func (s *Service) probeServiceStatus(openManager func(platform.ManagerOptions) (platform.Manager, error),
+	openController func(platform.ControllerOptions) (platform.Controller, error)) core.Document {
+	state := defaultServiceStatus()
+	options, err := s.serviceOptions()
+	if err != nil {
+		state["registrationState"] = "unavailable"
+		state["registrationReason"] = core.ErrorCode(err)
 		return state
 	}
-	manager, err := s.serviceManager()
+	manager, err := openManager(options)
 	if err != nil {
 		state["registrationState"] = "unavailable"
 		state["registrationReason"] = core.ErrorCode(err)
@@ -76,7 +165,7 @@ func (s *Service) serviceStatus() core.Document {
 		state["registrationState"] = "unavailable"
 		state["registrationReason"] = core.ErrorCode(err)
 	}
-	if controller, controllerErr := s.serviceController(); controllerErr == nil {
+	if controller, controllerErr := openController(platform.ControllerOptions{ManagerOptions: options, HelperPath: options.Binary}); controllerErr == nil {
 		if operation, ok, activeErr := controller.Active(ctx); activeErr == nil && ok {
 			state["operation"] = operation
 		}
@@ -113,6 +202,7 @@ func (s *Service) lifecycleAction(ctx context.Context, in core.Document) (any, e
 	if err != nil && operation.ID == "" {
 		return nil, err
 	}
+	s.invalidateServiceStatus()
 	result := core.Document{"operation": operation, "operationId": operation.ID}
 	if operation.State != nil {
 		result["service"] = *operation.State

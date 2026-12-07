@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"reflect"
 	"sync"
 
 	"github.com/wssz527/kimiwork-plus/internal/core"
@@ -19,6 +20,7 @@ type webKey struct {
 	keys        KeyStore
 	ref         string
 	previousRef string
+	staged      bool
 }
 
 func (k *webKey) Get() (string, error) {
@@ -52,6 +54,7 @@ func (k *webKey) Set(value string) error {
 	}
 	k.mu.Lock()
 	k.previousRef = k.ref
+	k.staged = true
 	k.ref = ref
 	k.mu.Unlock()
 	return nil
@@ -59,13 +62,17 @@ func (k *webKey) Set(value string) error {
 
 func (k *webKey) commit() {
 	k.mu.Lock()
-	k.previousRef = ""
+	oldRef, keys := k.previousRef, k.keys
+	k.previousRef, k.staged = "", false
 	k.mu.Unlock()
+	if oldRef != "" && keys != nil {
+		_ = keys.Delete(oldRef)
+	}
 }
 
 func (k *webKey) rollback() {
 	k.mu.Lock()
-	if k.previousRef == "" && k.ref == "" {
+	if !k.staged {
 		k.mu.Unlock()
 		return
 	}
@@ -75,7 +82,7 @@ func (k *webKey) rollback() {
 		toDelete = k.ref
 	}
 	k.ref = k.previousRef
-	k.previousRef = ""
+	k.previousRef, k.staged = "", false
 	k.mu.Unlock()
 	if toDelete != "" && keys != nil {
 		_ = keys.Delete(toDelete)
@@ -150,11 +157,14 @@ func (n *Native) saveWebServices(block map[string]any) error {
 }
 
 func (n *Native) initEnhancements() error {
+	n.policies.mu.Lock()
+	defer n.policies.mu.Unlock()
 	home := n.policies.home
 	store, err := kimi.NewMCPFileStore(home)
 	if err != nil {
 		return err
 	}
+	n.toolsPath = store.Path()
 	n.mcp, err = kimi.NewMCPManager(store)
 	if err != nil {
 		return err
@@ -183,6 +193,15 @@ func (n *Native) toolsState(ctx context.Context) core.Document {
 }
 
 func (n *Native) toolsStateLocked(ctx context.Context) core.Document {
+	return cloneDocument(n.toolsCache.get(n.toolsPath, "", 0, func() core.Document {
+		return n.readToolsState(ctx)
+	}))
+}
+
+func (n *Native) readToolsState(ctx context.Context) core.Document {
+	if n.mcp == nil {
+		return core.Document{"available": false, "reason": "native_preview_unavailable", "servers": []any{}}
+	}
 	result := n.mcp.List(ctx)
 	servers := result.Servers
 	if servers == nil {
@@ -218,6 +237,8 @@ func (n *Native) toolsAction(ctx context.Context, in core.Document) (any, error)
 	if !result.OK {
 		return nil, errors.New(result.Reason)
 	}
+	n.toolsCache.invalidate()
+	n.invalidateState("policies")
 	return core.Document{"tools": n.toolsStateLocked(ctx), "result": result}, nil
 }
 
@@ -240,19 +261,34 @@ func (n *Native) webAction(in core.Document) (any, error) {
 			n.webKeys.rollback()
 		}
 	}()
+	n.policies.cachedSubagents = nil
+	previous := n.policies.services.Intent()
 	block, err := n.web.SaveProvider(provider, key)
 	if err != nil {
 		return nil, err
 	}
 	if block != nil {
-		if err := n.saveWebServices(block); err != nil {
-			return nil, err
-		}
+		err = n.saveWebServices(block)
 	}
-	if err = n.web.Commit(provider); err != nil {
+	if err == nil {
+		err = n.web.Commit(provider)
+	}
+	if err != nil {
+		if block != nil && !reflect.DeepEqual(previous, n.policies.services.Intent()) {
+			if previous.Search == nil {
+				previous.Search = &kimi.ServiceSettings{}
+			}
+			if previous.Fetch == nil {
+				previous.Fetch = &kimi.ServiceSettings{}
+			}
+			if status := n.policies.services.Update(previous); status.State == kimi.NativeStateConflict {
+				err = errors.Join(err, errors.New(firstCode(status.Reason, "web_services_restore_failed")))
+			}
+		}
 		return nil, err
 	}
 	n.webKeys.commit()
 	committed = true
+	n.invalidateState("policies")
 	return core.Document{"state": n.web.State(n.policies.servicesView())}, nil
 }

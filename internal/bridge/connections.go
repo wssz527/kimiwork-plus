@@ -160,8 +160,25 @@ func collectCredentialRefs(d core.Document, refs map[string]bool, clearedTransla
 		refs[settings.APIKeyEnv] = true
 	}
 }
+func findRow(rows any, id string) core.Document {
+	for _, raw := range core.Rows(rows) {
+		row := core.Object(raw)
+		if row["id"] == id {
+			return row
+		}
+	}
+	return nil
+}
+
+func findConnection(d core.Document, id string) core.Document { return findRow(d["connections"], id) }
+func findModel(d core.Document, id string) core.Document      { return findRow(d["models"], id) }
+
 func connectionRows(d core.Document, keys KeyStore) []any {
 	rows := []any{}
+	modelCounts := make(map[string]int)
+	for _, value := range core.Rows(d["models"]) {
+		modelCounts[core.String(core.Object(value)["connectionId"])]++
+	}
 	for _, v := range core.Rows(d["connections"]) {
 		c := core.Object(v)
 		row := core.Document{}
@@ -175,13 +192,7 @@ func connectionRows(d core.Document, keys KeyStore) []any {
 			row["credentialError"] = core.ErrorCode(err)
 			row["credentialRecovery"] = "resave-required"
 		}
-		count := 0
-		for _, m := range core.Rows(d["models"]) {
-			if core.Object(m)["connectionId"] == c["id"] {
-				count++
-			}
-		}
-		row["modelCount"] = count
+		row["modelCount"] = modelCounts[core.String(c["id"])]
 		row["legacy"] = false
 		row["apiKeySet"] = key != ""
 		row["environment"] = core.Document{"apiKeySet": key != ""}

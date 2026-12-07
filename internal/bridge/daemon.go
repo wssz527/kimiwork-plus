@@ -49,14 +49,18 @@ func ReadEndpoint(dir string) (Endpoint, error) {
 	return endpoint, nil
 }
 
+var loopbackHTTPClient = &http.Client{
+	Transport:     &http.Transport{IdleConnTimeout: 30 * time.Second},
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
 func health(ctx context.Context, endpoint Endpoint) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.URL+"/api/health", nil)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+endpoint.Key)
-	client := http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	response, err := client.Do(req)
+	response, err := loopbackHTTPClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -118,7 +122,7 @@ func requestStop(ctx context.Context, endpoint Endpoint) error {
 	req.Header.Set("Authorization", "Bearer "+endpoint.Key)
 	req.Header.Set("Origin", endpoint.URL)
 	req.Header.Set("Content-Type", "application/json")
-	response, err := http.DefaultClient.Do(req)
+	response, err := loopbackHTTPClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -152,7 +156,10 @@ func ReplaceDaemon(dir string) error {
 	defer log.Close()
 	cmd.Stdout = log
 	cmd.Stderr = log
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	return cmd.Process.Release()
 }
 
 func daemonLog(dir string) (*os.File, error) {

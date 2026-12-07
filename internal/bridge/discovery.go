@@ -30,13 +30,7 @@ func (s *Service) discover(ctx context.Context, in core.Document) (any, error) {
 	}
 	var saved map[string]any
 	if id != "" {
-		for _, v := range core.Rows(d["connections"]) {
-			c := core.Object(v)
-			if c["id"] == id {
-				saved = c
-				break
-			}
-		}
+		saved = findConnection(d, id)
 		if saved == nil {
 			return nil, errors.New("connection_unavailable")
 		}
@@ -87,13 +81,7 @@ func (s *Service) search(in core.Document) (any, error) {
 		if e != nil {
 			return nil, e
 		}
-		var c map[string]any
-		for _, v := range core.Rows(d["connections"]) {
-			if core.Object(v)["id"] == id {
-				c = core.Object(v)
-				break
-			}
-		}
+		c := findConnection(d, id)
 		if c == nil {
 			return nil, errors.New("connection_unavailable")
 		}

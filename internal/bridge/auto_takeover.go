@@ -82,6 +82,7 @@ func (c *autoTakeoverCoordinator) setStateLocked(state, reason string) {
 	if state != c.snapshot.State || reason != c.snapshot.Reason {
 		c.snapshot.State, c.snapshot.Reason = state, reason
 		c.snapshot.UpdatedAt = c.now().UnixMilli()
+		c.native.invalidateState("autotakeover")
 	}
 }
 
@@ -117,68 +118,42 @@ func (c *autoTakeoverCoordinator) observe(ctx context.Context, pids []int, known
 	if err != nil {
 		return
 	}
+	enabled := core.AutoTakeover(d)
+	unmanaged := enabled && known && len(pids) != 0 && c.managedPID(ctx) <= 0
+	var sig, waiting string
+	if unmanaged {
+		sig = unmanagedSignature(pids, install)
+		switch {
+		case n.autoSync.isDisconnected():
+			waiting = "disconnected"
+		case n.modelSyncWriteBlocked():
+			waiting = "model_sync_write_blocked"
+		}
+	}
+	now := c.now()
+	if !c.readyToScan(ctx, enabled, unmanaged, sig, waiting, now) {
+		return
+	}
+	waiting = c.busyReason(now)
+	var id string
+	if waiting == "" {
+		var ok bool
+		id, ok = n.tryBeginBackgroundOperation(autoTakeoverAction)
+		if !ok {
+			waiting = "operation_busy"
+		}
+	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.stopped || ctx.Err() != nil {
-		return
-	}
-	c.snapshot.Enabled = core.AutoTakeover(d)
-	if !c.snapshot.Enabled {
-		c.clearUnmanagedLocked()
-		c.setStateLocked("disabled", "")
-		return
-	}
-	if c.cancel != nil {
-		return
-	}
-	if c.managedPID(ctx) > 0 || !known || len(pids) == 0 {
-		c.clearUnmanagedLocked()
-		if c.snapshot.State != "recovered" || c.snapshot.LastSuccessAt == 0 {
-			c.setStateLocked("watching", "")
+	if c.stopped || ctx.Err() != nil || c.cancel != nil || !c.snapshot.Enabled || c.unmanagedSig != sig || c.attemptedSig == sig || (c.snapshot.State == "watching" && c.snapshot.Reason != "") {
+		c.mu.Unlock()
+		if id != "" {
+			n.releaseOperation(id)
 		}
 		return
 	}
-	if n.autoSync.isDisconnected() {
-		c.setStateLocked("watching", "disconnected")
-		return
-	}
-	if n.modelSyncWriteBlocked() {
-		c.setStateLocked("watching", "model_sync_write_blocked")
-		return
-	}
-
-	now := c.now()
-	sig := unmanagedSignature(pids, install)
-	if sig != c.unmanagedSig {
-		c.unmanagedSig, c.unmanagedFirstSeen = sig, now
-	}
-	if sig == c.attemptedSig {
-		return
-	}
-	if now.Sub(c.unmanagedFirstSeen) < c.graceWindow {
-		c.setStateLocked("waiting_idle", "settling")
-		return
-	}
-	if !c.lastAttemptAt.IsZero() && now.Sub(c.lastAttemptAt) < c.cooldown {
-		c.setStateLocked("waiting_idle", "cooldown")
-		return
-	}
-	if n.isOperationRunning() {
-		c.setStateLocked("waiting_idle", "operation_busy")
-		return
-	}
-	if n.gatewayActiveRequests != nil && n.gatewayActiveRequests() > 0 {
-		c.setStateLocked("waiting_idle", "gateway_requests_active")
-		return
-	}
-	workHome, _ := n.controller.WorkHome()
-	if workActivityBusy(workHome, now, 20*time.Second) {
-		c.setStateLocked("waiting_idle", "work_activity_recent")
-		return
-	}
-	id, ok := n.tryBeginBackgroundOperation(autoTakeoverAction)
-	if !ok {
-		c.setStateLocked("waiting_idle", "operation_busy")
+	if waiting != "" {
+		c.setStateLocked("waiting_idle", waiting)
+		c.mu.Unlock()
 		return
 	}
 	c.attemptedSig, c.lastAttemptAt = sig, now
@@ -186,7 +161,69 @@ func (c *autoTakeoverCoordinator) observe(ctx context.Context, pids []int, known
 	ctx, cancel := context.WithCancel(ctx)
 	c.cancel = cancel
 	c.wg.Add(1)
+	c.mu.Unlock()
 	go c.takeOver(ctx, cancel, id)
+}
+
+func (c *autoTakeoverCoordinator) readyToScan(ctx context.Context, enabled, unmanaged bool, sig, waiting string, now time.Time) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopped || ctx.Err() != nil {
+		return false
+	}
+	c.snapshot.Enabled = enabled
+	if !enabled {
+		c.clearUnmanagedLocked()
+		c.setStateLocked("disabled", "")
+		return false
+	}
+	if c.cancel != nil {
+		return false
+	}
+	if !unmanaged {
+		c.clearUnmanagedLocked()
+		if c.snapshot.State != "recovered" || c.snapshot.LastSuccessAt == 0 {
+			c.setStateLocked("watching", "")
+		}
+		return false
+	}
+	if waiting != "" {
+		c.setStateLocked("watching", waiting)
+		return false
+	}
+	if sig != c.unmanagedSig {
+		c.unmanagedSig, c.unmanagedFirstSeen = sig, now
+	}
+	if sig == c.attemptedSig {
+		return false
+	}
+	if now.Sub(c.unmanagedFirstSeen) < c.graceWindow {
+		c.setStateLocked("waiting_idle", "settling")
+		return false
+	}
+	if !c.lastAttemptAt.IsZero() && now.Sub(c.lastAttemptAt) < c.cooldown {
+		c.setStateLocked("waiting_idle", "cooldown")
+		return false
+	}
+	if c.snapshot.State == "watching" && c.snapshot.Reason != "" {
+		c.setStateLocked("waiting_idle", "")
+	}
+	return true
+}
+
+func (c *autoTakeoverCoordinator) busyReason(now time.Time) string {
+	n := c.native
+	if n.isOperationRunning() {
+		return "operation_busy"
+	}
+	if n.gatewayActiveRequests != nil && n.gatewayActiveRequests() > 0 {
+		return "gateway_requests_active"
+	}
+	workHome, _ := n.controller.WorkHome()
+	if workActivityBusy(workHome, now, 20*time.Second) {
+		return "work_activity_recent"
+	}
+	return ""
 }
 
 func (c *autoTakeoverCoordinator) takeOver(ctx context.Context, cancel context.CancelFunc, id string) {
@@ -274,22 +311,28 @@ func recentSessionActivity(root string, cutoff time.Time, depth int, remaining *
 	}
 	defer dir.Close()
 	for *remaining > 0 {
-		entries, _ := dir.ReadDir(1)
+		entries, _ := dir.ReadDir(min(64, *remaining))
 		if len(entries) == 0 {
 			return false
 		}
-		*remaining -= 1
-		entry := entries[0]
-		if entry.IsDir() {
-			if depth > 0 && recentSessionActivity(filepath.Join(root, entry.Name()), cutoff, depth-1, remaining) {
-				return true
+		for _, entry := range entries {
+			if *remaining == 0 {
+				return false
 			}
-			continue
-		}
-		switch entry.Name() {
-		case "conversations.sqlite", "conversations.sqlite-wal", "conversations.sqlite-shm", "wire.jsonl":
-			if recentSessionFile(filepath.Join(root, entry.Name()), cutoff) {
-				return true
+			*remaining -= 1
+			if entry.IsDir() {
+				if depth > 0 && recentSessionActivity(filepath.Join(root, entry.Name()), cutoff, depth-1, remaining) {
+					return true
+				}
+				continue
+			}
+			switch entry.Name() {
+			case "conversations.sqlite", "conversations.sqlite-wal", "conversations.sqlite-shm", "wire.jsonl":
+				if entry.Type().IsRegular() {
+					if info, err := entry.Info(); err == nil && !info.ModTime().Before(cutoff) {
+						return true
+					}
+				}
 			}
 		}
 	}

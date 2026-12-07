@@ -114,7 +114,7 @@ func catalogSurfaceDigest(d core.Document) string {
 			name = core.String(row["upstreamModelId"])
 		}
 		line("model", key, name,
-			strconv.FormatInt(jsonInt(row["contextWindow"]), 10), strconv.FormatInt(jsonInt(row["maxOutputTokens"]), 10),
+			strconv.FormatInt(documentInt64(row["contextWindow"]), 10), strconv.FormatInt(documentInt64(row["maxOutputTokens"]), 10),
 			strconv.FormatBool(row["tools"] == true), strconv.FormatBool(row["reasoning"] == true),
 			digestList(row["inputModalities"]), digestList(row["reasoningEfforts"]), core.String(row["defaultEffort"]))
 	}
@@ -244,6 +244,7 @@ func (c *autoSyncCoordinator) setStateLocked(state, reason string) {
 	}
 	c.state, c.reason = state, reason
 	c.updatedAt = time.Now()
+	c.native.invalidateState("autosync")
 }
 
 // schedule is the save hook. `prev` and `next` are the documents before and
@@ -506,6 +507,7 @@ func (n *Native) settleAutoSyncOperation() {
 	n.operation["state"] = autoSyncSynced
 	delete(n.operation, "reason")
 	n.operation["finishedAt"] = time.Now().UnixMilli()
+	n.invalidateState("operation")
 }
 
 func (c *autoSyncCoordinator) stopTimerLocked() {
@@ -948,7 +950,7 @@ func (c *autoSyncCoordinator) kickIfReady() {
 }
 
 func (c *autoSyncCoordinator) canKickLocked() bool {
-	return !c.stopped && c.pending && !c.running && !c.disconnected && (!c.repairOnly || (c.timer == nil && !c.blocked))
+	return !c.stopped && c.pending && !c.running && !c.disconnected && c.timer == nil && !c.blocked
 }
 
 // abandon ends the queued generation without a retry: the document itself
@@ -1034,6 +1036,7 @@ func (n *Native) beginAutoSyncOperation() (string, bool) {
 	}
 	id := RandomKey()[:16]
 	n.operation = core.Document{"id": id, "action": "auto-sync", "state": "running", "startedAt": time.Now().UnixMilli()}
+	n.invalidateState("operation")
 	return id, true
 }
 

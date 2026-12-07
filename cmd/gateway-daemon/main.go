@@ -166,35 +166,37 @@ func run() error {
 	if e != nil {
 		return e
 	}
+	service := &bridge.Service{Store: store, StateDir: *dir, Keys: keys, Migration: migration, Updates: updates, Gateway: gateway, OnConfig: gateway.Apply, Extra: gateway.Action}
 	var patches *hotpatch.Manager
 	patches, e = hotpatch.NewManager(hotpatch.Options{
 		StateDir:       *dir,
 		CurrentVersion: bridge.Version,
 		CurrentChannel: func() string { return core.String(updates.State()["channel"]) },
-		OnApplied: func(_ []string) {
-			bridge.SyncHotpatchOverrides(patches)
-		},
+		OnApplied:      service.HotpatchApplied,
 	})
 	if e != nil {
 		updates.Close()
 		return e
 	}
-	bridge.SyncHotpatchOverrides(patches)
+	service.Hotpatch = patches
+	if err := bridge.SyncHotpatchOverrides(patches); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+	}
 	defer bridge.SyncHotpatchOverrides(nil)
-	service := &bridge.Service{Store: store, StateDir: *dir, Keys: keys, Migration: migration, Updates: updates, Hotpatch: patches, Gateway: gateway, OnConfig: gateway.Apply, Extra: gateway.Action}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	service.SetStop(stop)
 	if e = service.Start(*port, func() error {
-		native, err := bridge.AttachNative(ctx, service, gateway)
+		native, err := bridge.AttachNative(context.WithoutCancel(ctx), service, gateway)
 		if err == nil && native != nil {
 			native.SetRecoveryCheckHook(bridge.HotpatchRecoveryCheckHook(patches))
 			nativeRef.Store(native)
 		}
 		return err
 	}); e != nil {
-		updates.Close()
-		return e
+		deadline, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return errors.Join(e, service.Close(deadline))
 	}
 	fmt.Println(formatDaemonReadyLine(time.Now(), service.Endpoint))
 	<-ctx.Done()
