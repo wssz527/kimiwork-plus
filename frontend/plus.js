@@ -58,7 +58,7 @@
   /* ---------- 额度：Kimi Code 三来源 ---------- */
 
   const CODE_REASON = {
-    credential_missing: '没有可用的凭据，未发出请求',
+    credential_missing: '尚未填写 API Key，未发起查询',
     auth_rejected: 'Key 被拒绝或已过期',
     usage_endpoint_unavailable: '这个 Key 不是 Kimi Code Key',
     rate_limited: '官方限流，稍后再读',
@@ -66,7 +66,7 @@
     timeout: '读取超时',
     network_error: '网络不可达',
     response_too_large: '回复超过允许大小',
-    invalid_response: '回复格式与已确认接口不符',
+    invalid_response: '回复格式与官方接口不符',
     age: '读数已超过新鲜期',
     throttled: '刚读过，等一会儿再读',
     selection_changed: '读取期间换了来源，这次结果已作废',
@@ -76,11 +76,9 @@
     code_local_needs_adoption: '需要先采用本机 Kimi Code 登录',
   };
 
-  /* 有明确失败原因时它就是这次尝试的结论；`reading_superseded` 只说明手上这份
-     读数属于别的来源，不能盖掉「Key 被拒绝」这类用户必须处理的原因。 */
   function codeReasonText(code, notes = []) {
     if (code && CODE_REASON[code]) return CODE_REASON[code];
-    if (notes.includes('reading_superseded')) return '这份读数属于另一个来源或账号，不作数';
+    if (notes.includes('reading_superseded')) return '这条余额属于其他账号，已自动忽略';
     return code || '';
   }
 
@@ -120,6 +118,9 @@
     const body = $('plus-code-body');
     if (!body) return;
     const state = code.state;
+    const sig = JSON.stringify([state, code.form.open]);
+    if (!code.form.open && body.dataset && body.dataset.signature === sig) return;
+    if (body.dataset) body.dataset.signature = sig;
     if (!state) {
       body.replaceChildren(node('p', 'empty', '正在读取 Kimi Code 额度。'));
       return;
@@ -139,7 +140,7 @@
       stale: '上次成功读数 · 已过期',
       error: '读取失败',
       not_read: '尚未读取',
-      not_configured: '没有可用凭据',
+      not_configured: '尚未填写 API Key',
       throttled: '刚读过，稍后再读',
       superseded: '读取期间换了来源',
     };
@@ -245,7 +246,7 @@
       input.placeholder = '粘贴官方 Kimi Code Key';
       input.value = code.form.key;
       input.addEventListener('input', () => { code.form.key = input.value; });
-      label.append(input, node('span', 'field__hint', '只写入本机加密凭据存储，不会回显明文。'));
+      label.append(input, node('span', 'field__hint', '仅加密保存在本机，保存后不显示原文。'));
       const line = node('div', 'action-line action-line--start');
       line.append(
         button('保存并改用这个 Key', { className: 'btn btn--primary btn--sm', onClick: () => saveManual(input) }),
@@ -266,7 +267,7 @@
   }
 
   function availabilityText(value) {
-    return ({ available: '凭据就绪', missing: '未配置', unadopted: '已检测到，尚未采用', unavailable: '不可用' })[textOf(value)] || textOf(value) || '未知';
+    return ({ available: '已就绪', missing: '未配置', unadopted: '已检测到，尚未采用', unavailable: '不可用' })[textOf(value)] || textOf(value) || '未知';
   }
 
   async function adopt(source) {
@@ -352,9 +353,14 @@
     const body = $('plus-magpie-body');
     if (!body) return;
     const state = magpie.state;
-    if (card) card.hidden = !magpie.form.open && state?.configured !== true;
+    const cardHidden = !magpie.form.open && state?.configured !== true;
+    if (card && card.hidden !== cardHidden) card.hidden = cardHidden;
     const add = $('plus-magpie-add');
-    if (add) add.hidden = magpie.form.open || state?.configured === true;
+    const addHidden = magpie.form.open || state?.configured === true;
+    if (add && add.hidden !== addHidden) add.hidden = addHidden;
+    const sig = JSON.stringify([state, magpie.form.open]);
+    if (!magpie.form.open && body.dataset && body.dataset.signature === sig) return;
+    if (body.dataset) body.dataset.signature = sig;
     if (!state) {
       body.replaceChildren(...(magpie.form.open ? [renderMagpieForm()] : [node('p', 'empty', '正在读取 Magpie 额度。')]));
       return;
@@ -482,7 +488,7 @@
     input.placeholder = 'http://127.0.0.1:3425';
     input.value = magpie.form.baseUrl;
     input.addEventListener('input', () => { magpie.form.baseUrl = input.value; });
-    direct.append(input, node('span', 'field__hint', '只接受 HTTPS，或本机回环上的 HTTP。直接填地址时不带密钥。'));
+    direct.append(input, node('span', 'field__hint', '请填写 https:// 网址（本机服务可用 http://127.0.0.1），直接填地址时不带 API Key。'));
     grid.append(direct);
     form.append(grid);
 
@@ -530,7 +536,7 @@
     ready: '可用', unavailable: '账号切换不可用',
   };
 
-  const account = { busy: null, confirm: null, error: null };
+  const account = { busy: null, confirm: null, error: null, opWaiter: null };
   let openAccounts = () => {};
 
   function accountsOf(data) {
@@ -631,7 +637,7 @@
       book ? textOf(book.activation?.accountId) : '',
       book ? book.adding : false,
       book ? book.restoreAccountId : '',
-      book ? book.accounts.map(row => [textOf(row.id), accountName(row)]) : [],
+      book ? book.accounts.map(row => [textOf(row.id), accountName(row), row.needsLogin === true]) : [],
       accountCompatBlocked,
       account.busy,
     ]);
@@ -662,7 +668,7 @@
       for (const row of book.accounts) {
         const option = doc().createElement('option');
         option.value = textOf(row.id);
-        option.textContent = accountName(row);
+        option.textContent = row.needsLogin === true ? accountName(row) + '（需重新登录）' : accountName(row);
         select.append(option);
       }
       select.value = current ? textOf(current.id) : '';
@@ -684,7 +690,7 @@
         onClick: () => runAccount('account-cancel-add'),
       }));
     } else if (offlinePending) {
-      parts.push(node('span', 'plus-account-bar__hint', account.busy ? '正在切换…' : '下次打开 Kimi Work 自动同步'));
+      parts.push(node('span', 'plus-account-bar__hint', account.busy ? '正在切换…' : '下次打开 Kimi Work 自动登录'));
     } else if (book.accounts.length > 1 || account.busy) {
       parts.push(node('span', 'plus-account-bar__hint', account.busy ? '正在切换…' : workNotRunning ? '可离线切换默认账号' : '必要时重启 Work'));
     }
@@ -696,11 +702,9 @@
     const data = stateData();
     const book = accountsOf(data);
     if (!id || id === effectiveAccountId(book)) return;
-    /* 切换前的提示是信息而不是第二次危险确认：Work 里的任务会被检查，必要时
-       正常重启。用户已经在下拉里选择了，就不再弹一个确认框拦一道。 */
     notify(isWorkNotRunning(data, book)
-      ? '正在切换默认账号凭据，下次打开 Kimi Work 时将自动同步登录态。'
-      : '正在切换到所选账号。Work 里的任务会先被检查，必要时正常重启 Kimi 以应用登录。', 'ok');
+      ? '正在设为下次启动的默认账号，打开 Kimi Work 后会自动登录。'
+      : '正在切换到所选账号。会先检查 Kimi Work 是否有进行中的任务，必要时正常重启以应用登录。', 'ok');
     void runAccount('account-switch', { accountId: id });
   }
 
@@ -748,18 +752,32 @@
     }
   }
 
-  /* 账号动作是异步 operation：面板已有轮询机制，这里用同一份状态等它结束，
-     而不是自己起一个独立的轮询循环。 */
+  function waitAccountTick(id, ms) {
+    return new Promise(resolve => {
+      let settled = false;
+      const done = (pushedData) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (account.opWaiter && account.opWaiter.id === id) account.opWaiter = null;
+        resolve(pushedData || null);
+      };
+      const timer = setTimeout(() => done(null), ms);
+      account.opWaiter = { id, resolve: done };
+    });
+  }
+
   async function followAccountOperation(id, action) {
     const deadline = Date.now() + 100000;
     try {
       while (Date.now() < deadline) {
-        await new Promise(resolve => setTimeout(resolve, 900));
-        let data = null;
-        try {
-          data = await request('/api/state');
-        } catch { /* 一次读取失败不终止等待 */ }
-        if (data) stateSet(data, { external: true });
+        let data = await waitAccountTick(id, 900);
+        if (!data) {
+          try {
+            data = await request('/api/state');
+          } catch { /* 一次读取失败不终止等待 */ }
+          if (data) stateSet(data, { external: true });
+        }
         const op = data && data.operation;
         if (!op || op.id !== id) continue;
         if (op.state === 'running' || op.state === 'pending') continue;
@@ -772,6 +790,7 @@
       notify(account.error.message, 'error');
       return null;
     } finally {
+      if (account.opWaiter && account.opWaiter.id === id) account.opWaiter = null;
       account.busy = null;
       renderAccountsAll();
     }
@@ -794,7 +813,7 @@
     }
     account.error = null;
     if (action === 'account-switch' && isOfflinePending(accountsOf(stateData()))) {
-      notify('已切换默认账号凭据，下次打开 Kimi Work 时将自动同步登录态。', 'ok');
+      notify('已设为下次启动的默认账号，打开 Kimi Work 后会自动登录。', 'ok');
       return;
     }
     notify(ACTION_WORD[action] || '账号操作', 'ok');
@@ -824,16 +843,16 @@
     account_login_unchanged: '登录的还是同一个账号，没有新账号可保存',
     account_switch_unavailable: '这台机器上没有可用的账号切换接口',
     account_switch_restore_failed: '切换失败且恢复原账号也失败了，请按下方恢复入口处理。',
-    account_credentials_rejected: '所选账号的登录凭据已失效，已恢复原账号并标记该账号需要重新登录。',
-    account_session_expired: '所选账号的登录凭据已过期，请重新登录后再保存。',
-    account_credentials_unavailable: '无法读取所选账号的已保存凭据，请重新登录后再保存。',
+    account_credentials_rejected: '所选账号的登录状态已失效，已恢复原账号并标记该账号需要重新登录。',
+    account_session_expired: '所选账号的登录状态已过期，请重新登录后再保存。',
+    account_credentials_unavailable: '无法读取所选账号的已保存登录信息，请重新登录后再保存。',
     account_session_restart_failed: '切换时重启 Kimi 未完成，请点击下方按钮恢复原账号或正常重启后恢复。',
     account_session_rollback_unverified: '切换未完成，且暂未确认原账号登录状态。请点击「恢复原账号」或「正常重启 Kimi 并恢复原账号」解除锁定。',
     account_session_identity_mismatch: '切换后读到的账号与所选不一致，已恢复原账号',
     account_identity_mismatch: '切换后读到的账号与所选不一致，已恢复原账号',
     operation_busy: '已有操作在进行，等它结束再试',
-    credentials_unavailable: '加密凭据存储不可用',
-    credential_master_key_invalid: '本机凭据主密钥缺失或无效，请保留应用数据并从备份恢复。',
+    credentials_unavailable: '本机加密存储暂不可用，请检查系统钥匙串权限。',
+    credential_master_key_invalid: '本机加密主密钥缺失或无效，请保留应用数据并从备份恢复。',
     compat_account_switch_blocked: '当前官方 Kimi 版本未通过账号接口检查，已停止账号切换写入；其余功能照常运行。',
     account_operation_timeout: '账号操作超时，请刷新状态确认。',
     account_service_unavailable: '本机账号服务暂时不可用，请刷新状态后重试。',
@@ -858,13 +877,24 @@
     const slot = $('plus-overview-account');
     if (!slot) return;
     const book = accountsOf(data);
+    const activeId = effectiveAccountId(book);
+    const current = book ? book.accounts.find(row => textOf(row.id) === activeId) : null;
+    const overviewSig = JSON.stringify([
+      book ? book.state : null,
+      book ? book.reason : '',
+      activeId,
+      book ? book.pendingAccountId : '',
+      book ? book.accounts.length : 0,
+      current ? [textOf(current.id), accountName(current), current.lastUsedAt || 0, accountTokenNotice(current)] : null,
+      book ? book.activation : null,
+    ]);
+    if (slot.dataset && slot.dataset.signature === overviewSig) return;
+    if (slot.dataset) slot.dataset.signature = overviewSig;
     if (!book) { slot.replaceChildren(node('p', 'hint', '账号状态尚未读取。')); return; }
     if (book.state !== 'ready' && !book.accounts.length) {
       slot.replaceChildren(node('p', 'hint', '账号切换不可用' + (book.reason ? '（' + accountReasonText(book.reason) + '）' : '') + '。'));
       return;
     }
-    const activeId = effectiveAccountId(book);
-    const current = book.accounts.find(row => textOf(row.id) === activeId);
     const wrap = node('div', 'plus-overview');
     if (current) {
       wrap.append(node('strong', 'plus-overview__value', accountName(current)));
@@ -887,7 +917,7 @@
     }
     const activation = book.activation || {};
     if (textOf(activation.state)) wrap.append(activationLine(activation));
-    else if (book.pendingAccountId) wrap.append(node('small', 'plus-overview__meta', '已切换默认账号凭据，下次打开 Kimi Work 时将自动同步登录态'));
+    else if (book.pendingAccountId) wrap.append(node('small', 'plus-overview__meta', '已设为下次启动的默认账号，打开 Kimi Work 后会自动登录'));
     slot.replaceChildren(wrap);
   }
 
@@ -897,7 +927,7 @@
     const words = {
       hot: '已切换生效',
       restarted: '已切换生效',
-      offline: '已切换默认账号凭据，下次打开 Kimi Work 时将自动同步登录态',
+      offline: '已设为下次启动的默认账号，打开 Kimi Work 后会自动登录',
       'needs-login': '需要重新登录',
       restored: '已恢复原账号',
       failed: '应用失败',
@@ -951,10 +981,12 @@
     const book = accountsOf(data);
     const accountCompatBlocked = data?.compatibility?.guards?.accountSwitchWriteBlocked === true;
     const offlinePending = isOfflinePending(book);
+    const workNotRunning = isWorkNotRunning(data, book);
     const pendingTargetId = book ? (book.pendingAccountId || (textOf(book.activation?.state) === 'offline' ? textOf(book.activation?.accountId) || book.currentId : '')) : '';
     const activeId = effectiveAccountId(book);
     const mgmtSig = JSON.stringify([
       book ? book.state : null,
+      workNotRunning,
       book ? book.reason : '',
       book ? book.currentId : '',
       book ? book.pendingAccountId : '',
@@ -989,9 +1021,9 @@
     if (offlinePending) {
       const pendingRow = pendingTargetId ? book.accounts.find(entry => textOf(entry.id) === pendingTargetId) : null;
       const prefix = pendingRow ? '「' + accountName(pendingRow) + '」' : '';
-      wrap.append(node('p', 'note', prefix + '已切换默认账号凭据，下次打开 Kimi Work 时将自动同步登录态。'));
-    } else if (book.state !== 'ready') {
-      wrap.append(node('p', 'note', 'Kimi Work 当前未运行，已保存账号仍可直接切换默认凭据，下次打开时将自动同步登录态。'));
+      wrap.append(node('p', 'note', prefix + '已设为下次启动的默认账号，打开 Kimi Work 后会自动登录。'));
+    } else if (workNotRunning) {
+      wrap.append(node('p', 'note', 'Kimi Work 当前未运行，已保存账号仍可提前切换默认账号，下次打开后会自动登录。'));
     }
     appendAccountError(wrap);
 
@@ -1041,8 +1073,7 @@
       if (row.capturedAt) meta.push('保存于 ' + stamp(row.capturedAt));
       if (row.lastUsedAt) meta.push('上次使用 ' + stamp(row.lastUsedAt));
       main.append(node('small', null, meta.join(' · ')));
-      if (isPendingRow) main.append(node('span', 'plus-tag', '已切换默认账号凭据，下次打开 Kimi Work 时将自动同步登录态'));
-      /* needsLogin 只描述这一行：别的账号要登录，不能变成整页的警告。 */
+      if (isPendingRow) main.append(node('span', 'plus-tag', '已设为下次启动的默认账号，打开 Kimi Work 后会自动登录'));
       if (row.needsLogin === true) main.append(node('span', 'plus-tag plus-tag--warn', '需要重新登录'));
       const tokenNotice = accountTokenNotice(row);
       if (tokenNotice) {
@@ -1069,8 +1100,10 @@
       const targetId = account.confirm.id;
       const row = book.accounts.find(entry => textOf(entry.id) === targetId);
       const box = node('div', 'plus-pending plus-pending--warn');
+      box.setAttribute('role', 'region');
+      box.setAttribute('aria-label', '确认移除账号');
       box.append(node('strong', null, '移除「' + (row ? accountName(row) : '这个账号') + '」？'));
-      box.append(node('p', 'hint', '本机保存的这份登录会被删除；官方账号本身不受影响，之后仍可重新添加。'));
+      box.append(node('p', 'hint', '本机保存的这份登录会被删除；官方账号本身不受影响，之后仍可重新添加（按 Esc 取消）。'));
       const line = node('div', 'action-line action-line--start');
       line.append(
         button('确认移除', {
@@ -1185,11 +1218,11 @@
       return box;
     }
     if (!textOf(status.currency)) {
-      box.append(node('p', 'hint', '还没有启用预算保护。这里的花费是按本机账本和自填定价估算的，不是供应商账单。'));
+      box.append(node('p', 'hint', '还没有启用预算保护。费用按本机用量记录和参考单价估算，实际费用以服务商账单为准。'));
       return box;
     }
     if (enforcement === 'estimate_from_ledger') {
-      box.append(node('p', 'plus-verdict__note', '保护依据是本机请求账本与模型定价的估算，不是供应商的硬上限；供应商侧仍可能按它自己的计费继续放行。'));
+      box.append(node('p', 'plus-verdict__note', '保护依据是本机用量记录与模型参考单价的估算，不是服务商的硬上限；服务商侧仍可能按自身计费继续放行。'));
     }
     for (const name of ['daily', 'monthly']) {
       const row = status.spend && status.spend[name];
@@ -1208,7 +1241,7 @@
       const inflight = integer(row.inflightRequests);
       if (priced !== null) bits.push(priced + ' 次已定价');
       if (unpriced) bits.push(unpriced + ' 次未定价（未计入金额）');
-      if (inflight) bits.push(inflight + ' 次在途（可能超出）');
+      if (inflight) bits.push('另有 ' + inflight + ' 次对话正在进行，完成后费用可能略高于当前数字');
       if (row.partial === true) bits.push('金额不完整');
       if (status.enabled === true && row.reached === true) bits.push(textOf(row.action) === 'block' ? '已达上限，新请求会被拒绝' : '已达上限，仅提醒');
       const reset = time(row.resetsAt);
@@ -1386,6 +1419,9 @@
     const slot = $('plus-capabilities-body');
     if (!slot) return;
     const caps = data && data.workCapabilities;
+    const capSig = JSON.stringify(caps && typeof caps === 'object' ? caps : null);
+    if (slot.dataset && slot.dataset.signature === capSig) return;
+    if (slot.dataset) slot.dataset.signature = capSig;
     if (!caps || typeof caps !== 'object') {
       slot.replaceChildren(node('p', 'hint', '还没有读到 Work 能力信息。'));
       return;
@@ -1435,19 +1471,32 @@
     mountAccountsManagement();
     mountCapabilities();
 
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && account.confirm) {
+          event.preventDefault?.();
+          account.confirm = null;
+          renderAccountsAll();
+        }
+      });
+    }
+
     if (!$('plus-usage-panel') && !$('plus-account-bar') && !$('plus-accounts-panel')) return { render() {}, refresh() {} };
     return {
       render(data, { view } = {}) {
         const current = data || stateData();
+        if (account.opWaiter && current?.operation?.id === account.opWaiter.id
+          && !['running', 'pending'].includes(textOf(current.operation.state))) {
+          account.opWaiter.resolve(current);
+        }
         renderAccountsBar(current);
         if (!view || view === 'overview') renderAccountsOverview(current);
         if (!view || view === 'accounts' || view === 'maintenance') renderAccountsManagement(current);
-        if (data && (!view || view === 'subagents' || view === 'maintenance')) renderCapabilities(data);
-        if (data?.budget && (!view || view === 'usage') && budget.view?.status?.state !== 'error') renderBudgetSummary(data.budget);
+        if (current && (!view || view === 'subagents' || view === 'work' || view === 'maintenance')) renderCapabilities(current);
+        if (current?.budget && (!view || view === 'usage') && budget.view?.status?.state !== 'error') renderBudgetSummary(current.budget);
       },
       async refresh(options = {}) {
         const { live = false } = options;
-        /* 顶栏实时刷新只查询明确配置过的来源，不能把默认地址当成已接入。 */
         if (live) {
           await Promise.all([refreshCode(false), refreshMagpieIfConfigured(), loadBudget()]);
         } else {
@@ -1467,7 +1516,7 @@
     const head = node('div', 'band__head');
     head.append(node('div'));
     head.firstChild.append(node('h2', null, 'Kimi Code 额度'));
-    head.firstChild.append(node('p', null, '这里显示官方 Kimi Code 订阅窗口与加速包。其他额度只在你明确添加后展示，不跨来源求和，也不会把失败显示成 0。'));
+    head.firstChild.append(node('p', null, '这里显示官方 Kimi Code 订阅窗口与加速包。其他额度仅在你手动添加后展示，不跨来源求和，也不会把失败显示成 0。'));
     const actions = node('div', 'action-line');
     const add = button('添加其他网关额度', { onClick: () => {
       magpie.form.open = true;
@@ -1503,7 +1552,7 @@
     const budgetHead = node('div', 'band__head');
     budgetHead.append(node('div'));
     budgetHead.firstChild.append(node('h2', null, '预算保护'));
-    budgetHead.firstChild.append(node('p', null, '按本机账本和模型定价估算费用。达到上限时，可在 KimiWork + 面板提醒或拒绝新请求。实际费用以供应商账单为准。'));
+    budgetHead.firstChild.append(node('p', null, '按本机用量记录和参考单价估算费用；达到上限时，可在 KimiWork + 面板提醒或拒绝新请求（实际费用以服务商账单为准）。'));
     budgetSection.append(budgetHead);
     const budgetBody = node('div');
     budgetBody.id = 'plus-budget-body';
@@ -1540,7 +1589,7 @@
     const head = node('div', 'band__head');
     head.append(node('div'));
     head.firstChild.append(node('h2', null, '多账号管理'));
-    head.firstChild.append(node('p', null, '保存多个 Work 账号并按需切换；登录凭据只保存在本机加密存储。Work 未运行时可直接离线切换默认凭据，下次打开自动同步。'));
+    head.firstChild.append(node('p', null, '保存多个 Kimi Work 账号并随时切换，登录信息仅加密保存在本机。Kimi Work 未运行时也可提前选好默认账号，下次打开自动登录。'));
     section.append(head);
     const body = node('div');
     body.id = 'plus-accounts-body';

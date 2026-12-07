@@ -1,32 +1,50 @@
 const $ = id => document.getElementById(id);
-const text = (id, value) => { const node = $(id); if (node) node.textContent = value; };
-const hidden = (id, value) => { const node = $(id); if (node) node.hidden = value; };
-const showError = (id, error) => { const node = $(id); if (!node) return; node.hidden = !error; node.textContent = error || ''; };
+const text = (id, value) => {
+  const node = $(id);
+  const next = value ?? '';
+  if (node && node.textContent !== next) node.textContent = next;
+};
+const hidden = (id, value) => {
+  const node = $(id);
+  const next = Boolean(value);
+  if (node && node.hidden !== next) node.hidden = next;
+};
+const showError = (id, error) => {
+  const node = $(id);
+  if (!node) return;
+  const nextHidden = !error;
+  const nextText = error || '';
+  if (node.hidden !== nextHidden) node.hidden = nextHidden;
+  if (node.textContent !== nextText) node.textContent = nextText;
+};
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const escapeMap = {
-  translation_connection_responses_only: '这个连接只支持 Responses，不能作为 Chat 翻译端点。',
-  translation_connection_anthropic_only: '这个连接使用 Anthropic Messages，不能作为 Chat 翻译端点。',
-  translation_connection_chat_undeclared: '该连接尚未声明 Chat Completions 支持，不能据此生成翻译端点。',
-  translation_connection_key_missing: '该连接的 API Key 尚未就绪，请先在模型页应用该连接后再复制。',
-  translation_connection_endpoint_not_base: '该连接地址已经是推理端点，不是可追加 Chat 路径的基础地址。',
-  translation_connection_unavailable: '请选择一个已生效、有上游连接的模型。',
-  translation_invalid_config: '翻译配置无效，请检查目标语言、接口地址和 API Key。',
-  invalid_translation_config: '翻译配置无效，请检查目标语言、接口地址和 API Key。',
+  translation_connection_responses_only: '这家服务商当前仅支持 Responses 接口，暂不能用于思考翻译。请换一家支持 Chat 接口的服务商。',
+  translation_connection_anthropic_only: '这家服务商使用 Anthropic 接口，暂不能用于思考翻译。请换一家支持 Chat 接口的服务商。',
+  translation_connection_chat_undeclared: '这家服务商暂未配置 Chat 接口，思考翻译需要 Chat 接口。请换一家支持 Chat 接口的服务商。',
+  translation_connection_key_missing: '这家服务商的 API Key 还没保存好，请先在「模型」页保存并生效后再选用。',
+  translation_connection_endpoint_not_base: '这个服务商地址已经是具体推理路径，无法自动补全翻译地址，请手动填写完整地址。',
+  translation_connection_unavailable: '请先选择一个已保存且可用的服务商模型。',
+  translation_invalid_config: '翻译设置不完整，请检查目标语言、接口地址和 API Key。',
+  invalid_translation_config: '翻译设置不完整，请检查目标语言、接口地址和 API Key。',
   translation_endpoint_required: '请填写自定义翻译接口地址后再保存。',
-  invalid_translation_endpoint: '自定义翻译接口地址格式无效，请使用完整的 HTTPS 地址。',
-  translation_preview_failed: '试译未完成，原文保持不变。请检查翻译服务与目标语言。',
-  translation_timeout: '翻译服务超时，原文保持不变。',
-  translation_http_error: '翻译服务返回错误，请检查地址、Key 和模型。',
-  native_mcp_timeout: '原生 MCP 操作超时，未自动重试。',
+  invalid_translation_endpoint: '自定义翻译接口地址格式不正确，请使用以 https:// 开头的完整地址。',
+  translation_preview_failed: '试译未完成，原文保持不变。请检查翻译服务、模型和目标语言。',
+  translation_timeout: '翻译服务响应超时，原文保持不变，请稍后重试。',
+  translation_http_error: '翻译服务返回错误，请检查接口地址、API Key 和模型名称。',
+  translation_network_error: '无法连接翻译服务，请检查网络或代理设置。',
+  translation_unavailable: '翻译服务当前不可用，请先确认 KimiWork + 后台服务正在运行。',
+  translation_busy: '翻译请求排队较多，请稍后再试。',
+  native_mcp_timeout: 'MCP 操作超时，未自动重试，请稍后再试。',
+  NO_KEY: '缺少面板会话密钥，请重新打开面板。',
+  unauthorized: '面板会话密钥已失效，请重新打开面板。',
 };
 
-/* 翻译运行状态来自内核，state 与 reason 都是英文内部值；面向用户只说结论，
-   原始码留在 title 里供排查。 */
-const translationStateWords = { inactive: '未启用', active: '已生效', attaching: '正在接入页面', failed: '接入失败' };
+const translationStateWords = { inactive: '未启用', active: '已生效', attaching: '正在连接页面', failed: '启用失败' };
 const translationStateReasons = {
-  translation_disabled: '翻译已在设置里关闭，Kimi 页面不会被注入。',
+  translation_disabled: '思考翻译已关闭，不会改动 Kimi 页面内容。',
   no_managed_child: '重启一次 Kimi 即可启用页面翻译。',
-  translation_waiting_view: '已准备好，等待 Work 页面出现后接入。',
+  translation_waiting_view: '已准备好，打开 Kimi Work 对话页后会自动生效。',
 };
 const mcpTransportWords = {
   stdio: '本地命令（stdio）',
@@ -78,7 +96,7 @@ function mountLegacy() {
   summaryRole.textContent = '角色默认模型说明';
   const body = document.createElement('div');
   body.className = 'growth-disclosure__body';
-  body.innerHTML = '<p>当前 Kimi Work 内核中，plan / coder / explore 等子代理角色不提供单独的模型硬锁字段；上方「按角色分配」保存时会自动生成标准 <code>[secondary_model]</code> 模型池并写入对应角色用途说明，由主模型按角色选用，已有会话继续保留原模型。</p>';
+  body.innerHTML = '<p>当前 Kimi Work 中，plan / coder / explore 等子代理角色暂不提供单独的模型硬锁字段；上方「按角色分配」保存时会自动生成标准 <code>[secondary_model]</code> 模型池并写入对应角色用途说明，由主模型按角色选用，已有会话继续保留原模型。</p>';
   roles.append(summaryRole, body);
   diagnostics.append(roles);
 }
@@ -149,25 +167,32 @@ function providerDocument(selectId, hintId, providers, openExternalUrl) {
   const select = $(selectId);
   const hint = $(hintId);
   if (!select) return;
-  const preset = providers?.presets?.find(row => row.id === select.value);
+  const preset = providers?.presets?.find(row => row.id === select.value) || null;
   const id = 'provider-document-' + selectId;
   let note = $(id);
+  const keyUrl = typeof preset?.keyUrl === 'string' ? preset.keyUrl : '';
+  const modelCount = Array.isArray(preset?.models) ? preset.models.length : 0;
+  const sig = preset
+    ? `${preset.id}|${preset.familyName || preset.name || ''}|${preset.region || ''}|${preset.kind || ''}|${modelCount}|${keyUrl}`
+    : 'none';
   if (!note) {
-    if (!hint) return;
+    if (!preset || !hint) return;
     note = document.createElement('p');
     note.id = id;
     note.className = 'hint provider-document';
     hint.after(note);
   }
+  if (note.dataset && note.dataset.docSig === sig) return;
+  if (note.dataset) note.dataset.docSig = sig;
   note.replaceChildren();
   note.hidden = !preset;
   if (!preset) return;
   const region = preset.region === 'cn' ? '国内' : preset.region === 'global' ? '海外' : '';
   const plan = preset.kind === 'coding' ? 'Coding Plan' : '按量 API';
-  note.append(document.createTextNode(`${preset.familyName || preset.name} · ${[region, plan].filter(Boolean).join(' · ')} · ${preset.models.length} 个有来源的推荐模型。`));
-  if (typeof preset.keyUrl === 'string') {
+  note.append(document.createTextNode(`${preset.familyName || preset.name} · ${[region, plan].filter(Boolean).join(' · ')} · ${modelCount} 个有来源的推荐模型。`));
+  if (keyUrl) {
     try {
-      const url = new URL(preset.keyUrl);
+      const url = new URL(keyUrl);
       if (url.protocol !== 'https:') return;
       const link = document.createElement('a');
       link.href = url.href;
@@ -185,12 +210,13 @@ function providerDocument(selectId, hintId, providers, openExternalUrl) {
 function mountGrowth({ request, getState, getProviders = () => null, refresh, notify, runAction }) {
   mountLegacy();
   const local = {
-    trKey: '', trDraft: null, trCopyKey: '', trCustomVisible: false,
+    trKey: '', trDraft: null, trCopyKey: '', trCustomVisible: false, trCopiedNoteActive: false,
     trCopiedApiKeyEnv: '', trCopiedEndpoint: '',
     trSaveSeq: 0, trSaving: false, trQueuedSave: null, trSavePromise: null,
     trRestartBtn: null, trRestartBound: false, trRestarting: false,
-    mcp: null, mcpConfirm: null, mcpConfirmTimer: null, busy: false,
-    webDraft: null, webResult: null, webSaveSeq: 0, webSaving: false, webQueuedSave: null, webSavePromise: null,
+    mcp: null, mcpConfirm: null, mcpConfirmTimer: null, mcpConfirmTrigger: null, busy: false,
+    webDraft: null, webResult: null, webRenderSig: '',
+    webSaveSeq: 0, webSaving: false, webQueuedSave: null, webSavePromise: null,
   };
   const trBody = $('tr-body');
   const trErrors = $('tr-errors');
@@ -224,7 +250,7 @@ function mountGrowth({ request, getState, getProviders = () => null, refresh, no
   copyLabel.htmlFor = 'tr-copy-model';
   const copyText = document.createElement('span');
   copyText.className = 'field__label';
-  copyText.textContent = '复制来源模型';
+  copyText.textContent = '选用已有服务商模型';
   const copySelect = document.createElement('select');
   copySelect.id = 'tr-copy-model';
   copyLabel.append(copyText, copySelect);
@@ -323,6 +349,9 @@ function mountGrowth({ request, getState, getProviders = () => null, refresh, no
     } else if (local.trSaving) {
       hidden('tr-draft', false);
       text('tr-draft', '正在保存…');
+    } else if (draft.provider === 'custom' && !draft.customEndpoint) {
+      hidden('tr-draft', false);
+      text('tr-draft', '请先填写自定义接口地址，或点击上方一键选用已有服务商');
     } else if (dirty) {
       hidden('tr-draft', false);
       text('tr-draft', '有未保存的修改');
@@ -370,11 +399,12 @@ function mountGrowth({ request, getState, getProviders = () => null, refresh, no
     const runtime = data.translation.runtime || {};
     const stateWord = translationStateWords[runtime.state] || '状态未报告';
     const stateNote = runtime.warning || translationStateReasons[runtime.reason]
-      || (runtime.reason ? '翻译服务返回了未识别的状态，详见诊断信息。' : '保存设置与运行采用是分开的状态。');
-    text('tr-runtime', '运行状态：' + stateWord + '。' + stateNote);
+      || (runtime.reason ? '翻译服务返回了未识别的状态，请查看诊断信息。' : '设置保存后会在此显示实际生效状态。');
+    text('tr-runtime', '思考翻译状态：' + stateWord + '。' + stateNote);
     const runtimeNode = $('tr-runtime');
     if (runtimeNode) {
-      runtimeNode.title = [runtime.state, runtime.reason].filter(Boolean).join(' · ');
+      const nextTitle = [runtime.state, runtime.reason].filter(Boolean).join(' · ');
+      if (runtimeNode.title !== nextTitle) runtimeNode.title = nextTitle;
     }
     const trCopyBtn = $('tr-copy');
     if (trCopyBtn) trCopyBtn.disabled = !copySelect.value;
@@ -382,14 +412,24 @@ function mountGrowth({ request, getState, getProviders = () => null, refresh, no
     const modelKey = JSON.stringify(models.map(row => [row.id, row.name, row.connectionId, row.protocol]));
     if (local.trCopyKey !== modelKey) {
       local.trCopyKey = modelKey;
+      const previousValue = copySelect.value;
+      const eligible = models.filter(row => row.connectionId);
       copySelect.replaceChildren();
-      for (const model of models.filter(row => row.connectionId)) {
+      for (const model of eligible) {
         const option = document.createElement('option');
         option.value = model.id;
         option.textContent = `${model.name || model.id} · ${model.id}`;
         copySelect.append(option);
       }
+      if (previousValue && eligible.some(row => row.id === previousValue)) {
+        copySelect.value = previousValue;
+      }
       if (trCopyBtn) trCopyBtn.disabled = !copySelect.value;
+      if (!local.trCopiedNoteActive) {
+        text('tr-copy-note', eligible.length
+          ? '一键填入所选服务商的地址和模型，并沿用其 API Key（后续修改服务商不会自动同步）。'
+          : '暂无可复用的服务商模型，请先在「模型」页添加服务商，或直接使用内置的 Bing / Google 翻译。');
+      }
     }
     syncTranslationUI(data);
   }
@@ -457,7 +497,7 @@ function mountGrowth({ request, getState, getProviders = () => null, refresh, no
               if (latest) renderTranslation(latest);
               else syncTranslationUI(null);
               if (!job.silentSuccess) {
-                notify(job.auto ? '翻译设置已自动保存。' : '翻译设置已保存；请按运行状态确认采用情况。', 'ok');
+                notify(job.auto ? '翻译设置已自动保存。' : '翻译设置已保存，可在下方查看生效状态。', 'ok');
               }
             }
           } catch (error) {
@@ -525,9 +565,9 @@ function mountGrowth({ request, getState, getProviders = () => null, refresh, no
       const res = await request('/api/translation/preview', { method: 'POST', body: { settings } });
       text('tr-preview-original', res.preview.original);
       text('tr-preview-result', res.preview.translated);
-      notify('固定示例已返回译文。Kimi 内的显示范围仍以运行状态为准。', 'ok');
+      notify('示例试译成功，实际显示效果请以 Kimi 页面为准。', 'ok');
     } catch (error) {
-      text('tr-preview-result', '试译未成功；没有替换原文。');
+      text('tr-preview-result', '试译失败，原文保持不变。');
       showError('tr-errors', errorText(error));
     } finally { if (testBtn) testBtn.disabled = false; }
   }
@@ -550,23 +590,29 @@ function mountGrowth({ request, getState, getProviders = () => null, refresh, no
       } else {
         clearCopiedTranslationKey();
       }
-      text('tr-copy-note', `已从 ${res.source.connectionName || res.source.connectionId} 的 ${res.source.modelId} 复制一次。连接以后修改不会自动跟随；请点击保存后应用。`);
+      local.trCopiedNoteActive = true;
+      text('tr-copy-note', `已填入 ${res.source.connectionName || res.source.connectionId} 的 ${res.source.modelId}，并沿用其 API Key（后续修改服务商配置不会自动同步），请点击「保存翻译设置」生效。`);
       syncTranslationUI(getState());
     } catch (error) { showError('tr-errors', errorText(error)); }
   }
 
-  function clearMcpConfirm() {
+  function clearMcpConfirm({ restoreFocus = false } = {}) {
     if (local.mcpConfirmTimer) {
       clearTimeout(local.mcpConfirmTimer);
       local.mcpConfirmTimer = null;
     }
+    const trigger = local.mcpConfirmTrigger;
     local.mcpConfirm = null;
+    local.mcpConfirmTrigger = null;
+    if (restoreFocus && trigger && typeof trigger.focus === 'function') {
+      try { trigger.focus(); } catch {}
+    }
   }
 
   function renderMcp(data) {
     const tools = data.tools || { available: false, servers: [] };
-    text('mcp-state', tools.available ? `原生接口可用，共 ${tools.servers.length} 个服务。读取列表不会启动服务。`
-      : `MCP 配置当前不可读取：${tools.reason ? errorText({ code: tools.reason }) : '等待原生接口'}。其他功能不受影响。`);
+    text('mcp-state', tools.available ? `MCP 服务列表已读取，共 ${tools.servers.length} 个服务（仅查看列表，不会启动服务）。`
+      : `暂无法读取 MCP 配置：${tools.reason ? errorText({ code: tools.reason }) : '等待 Kimi 就绪'}。其他功能不受影响。`);
     const list = $('mcp-list');
     if (!list) return;
     const signature = JSON.stringify([tools.available, tools.reason, tools.servers, local.busy, local.mcpConfirm]);
@@ -580,10 +626,10 @@ function mountGrowth({ request, getState, getProviders = () => null, refresh, no
       title.textContent = server.name;
       const detail = document.createElement('p');
       const transportLabel = mcpTransportWords[server.transport] || server.transport || '未知方式';
-      detail.textContent = `${transportLabel} · ${server.enabled ? '已启用' : '已停用'} · ${server.command || server.url || '未公开连接细节'}`;
+      detail.textContent = `${transportLabel} · ${server.enabled ? '已启用' : '已停用'} · ${server.command || server.url || '未提供连接信息'}`;
       const meta = document.createElement('p');
       meta.className = 'hint';
-      meta.textContent = `参数 ${server.argsCount ?? '—'} 项；环境变量 ${(server.envNames || []).join('、') || '无／未公开'}；请求头 ${(server.headerNames || []).join('、') || '无／未公开'}`;
+      meta.textContent = `参数 ${server.argsCount ?? '—'} 项 · 环境变量 ${(server.envNames || []).join('、') || '无'} · 请求头 ${(server.headerNames || []).join('、') || '无'}`;
       const actions = document.createElement('div');
       actions.className = 'action-line action-line--start';
       for (const [label, action] of [['编辑', 'edit'], [server.enabled ? '停用' : '启用', 'toggle'], ['删除', 'remove']]) {
@@ -600,10 +646,12 @@ function mountGrowth({ request, getState, getProviders = () => null, refresh, no
       if (local.mcpConfirm === server.name) {
         const confirmBar = document.createElement('div');
         confirmBar.className = 'inline-confirm';
+        confirmBar.setAttribute('role', 'region');
+        confirmBar.setAttribute('aria-label', '确认移除 MCP 服务');
         confirmBar.dataset.mcpConfirmRow = server.name;
         const prompt = document.createElement('p');
         prompt.className = 'inline-confirm__text';
-        prompt.textContent = `确认从 Kimi 全局 MCP 配置中移除 ${server.name}？此操作不会卸载软件包。`;
+        prompt.textContent = `确认从 Kimi 全局 MCP 配置中移除「${server.name}」？此操作不会卸载本地软件包（按 Esc 或 10 秒后自动取消）。`;
         const confirmActions = document.createElement('div');
         confirmActions.className = 'inline-confirm__actions';
         const confirmBtn = document.createElement('button');
@@ -641,8 +689,8 @@ function mountGrowth({ request, getState, getProviders = () => null, refresh, no
     $('mcp-secrets').value = '';
     const secretNames = server ? (server.transport === 'stdio' ? server.envNames : server.headerNames) || [] : [];
     text('mcp-secrets-hint', server
-      ? `已有名称：${secretNames.join('、') || '无'}。完整留空会保留原值；填写会整组替换，必须包含所有已有名称的非空值，缺项会拒绝保存。秘密值不会回显。`
-      : '每行一个 NAME=value。秘密值不会回显；已有服务的空字段不会清空旧值。');
+      ? `已有名称：${secretNames.join('、') || '无'}。留空会保留现有配置；若需修改请一次填完整组（不能遗漏已有项），保存后不会再显示原文。`
+      : '每行一个 NAME=value。保存后不会再显示原文；编辑已有服务时留空会保留原值。');
     $('mcp-enabled').checked = server?.enabled !== false;
     showError('mcp-errors', '');
     syncMcpTransport();
@@ -657,17 +705,19 @@ function mountGrowth({ request, getState, getProviders = () => null, refresh, no
     text('mcp-secrets-label', stdio ? '环境变量（可选）' : '请求头（可选）');
   }
 
-  async function mcpAction(action, name) {
+  async function mcpAction(action, name, trigger = null) {
     if (local.busy) return;
     const server = getState()?.tools?.servers?.find(row => row.name === name);
     if (action === 'edit') { clearMcpConfirm(); renderMcp(getState()); editMcp(server); return; }
     if (action === 'remove') {
       clearMcpConfirm();
       local.mcpConfirm = name;
+      local.mcpConfirmTrigger = trigger;
       local.mcpConfirmTimer = setTimeout(() => {
         if (local.mcpConfirm === name) {
           local.mcpConfirm = null;
           local.mcpConfirmTimer = null;
+          local.mcpConfirmTrigger = null;
           const data = getState();
           if (data) renderMcp(data);
         }
@@ -676,11 +726,10 @@ function mountGrowth({ request, getState, getProviders = () => null, refresh, no
       return;
     }
     if (action === 'remove-cancel') {
-      clearMcpConfirm();
+      clearMcpConfirm({ restoreFocus: true });
       renderMcp(getState());
       return;
     }
-    if (action === 'test') return;
     clearMcpConfirm();
     const apiAction = action === 'remove-confirm' ? 'remove' : action;
     local.busy = true;
@@ -731,32 +780,39 @@ function mountGrowth({ request, getState, getProviders = () => null, refresh, no
         const existingNames = previous ? (stdio ? previous.envNames : previous.headerNames) || [] : [];
         const missing = existingNames.filter(name => !Object.hasOwn(values, name) || values[name] === '');
         if (missing.length) {
-          throw Error(`为避免误删已有秘密，本次保存必须填写所有已有名称的非空值：${missing.join('、')}。若不准备整组替换，请清空此输入框后保存，原有秘密会保留。`);
+          throw Error(`为避免误删已有配置，填写时必须包含所有已有名称的非空值：${missing.join('、')}。如果不想修改，请清空此输入框后保存，原值会保留。`);
         }
         payload[stdio ? 'env' : 'headers'] = values;
       }
       if (!previous && stdio) payload.args ||= [];
       const res = await request('/api/tools', { method: 'POST', body: previous
         ? { action: 'update', name: previous.name, patch: payload } : { action: 'add', server: payload } });
-      if (!res.result?.ok) throw Error(res.result?.reason || '原生 MCP 未接受此设置。');
+      if (!res.result?.ok) throw Error(res.result?.reason || 'Kimi 未接受这份 MCP 设置，请检查字段格式。');
       const data = getState();
       if (data && res.tools) data.tools = res.tools;
       hidden('mcp-form', true);
       local.mcp = null;
       renderMcp(getState());
-      notify('MCP 设置已保存，尚未启动服务。', 'ok');
+      notify('MCP 设置已保存（尚未启动服务）。', 'ok');
     } catch (error) { showError('mcp-errors', errorText(error)); }
   }
 
   function renderWeb(data) {
     const web = data?.webTools;
-    if (!web) { text('web-state', '本机适配服务尚未接入，请刷新面板状态。'); return; }
+    if (!web) { text('web-state', '联网搜索状态尚未读取，请刷新面板。'); return; }
     const providerSelect = $('web-provider');
     if (!providerSelect) return;
-    const providerWords = { official: '沿用 Kimi 官方服务', tavily: 'Tavily（本机适配）' };
+    const providerWords = { official: '沿用 Kimi 官方搜索', tavily: 'Tavily 联网搜索' };
     const probeWords = { passed: '正常', ok: '正常', ready: '就绪', failed: '失败', error: '失败', timeout: '超时', unavailable: '不可用', unsupported: '不支持', not_configured: '未配置', skipped: '已跳过' };
     const savedProvider = web.provider === 'tavily' ? 'tavily' : 'official';
     const activeProvider = local.webDraft === 'tavily' ? 'tavily' : local.webDraft === 'official' ? 'official' : savedProvider;
+    const sig = JSON.stringify([
+      savedProvider, activeProvider, providerSelect.value,
+      Boolean(web.keySet), web.message || '', Boolean(web.pendingRestart),
+      Boolean(local.webSaving), local.webResult || null,
+    ]);
+    if (local.webRenderSig === sig) return;
+    local.webRenderSig = sig;
     providerSelect.value = activeProvider;
     const isTavily = activeProvider === 'tavily';
     hidden('web-key-field', !isTavily);
@@ -770,13 +826,13 @@ function mountGrowth({ request, getState, getProviders = () => null, refresh, no
     if (local.webSaving) {
       draftNote = '正在保存…';
     } else if (local.webResult) {
-      draftNote = `搜索：${searchWord}；正文读取：${fetchWord}。这不是当前会话已重新加载的证明。`;
+      draftNote = `测试结果：搜索 ${searchWord}，网页读取 ${fetchWord}（仅验证服务连通性，已打开的对话需重新进入后生效）。`;
     } else if (isTavily && !web.keySet) {
       draftNote = '请填写 Tavily API Key 后点击「保存服务方式」。';
     } else if (local.webDraft && local.webDraft !== savedProvider) {
-      draftNote = '服务方式有未保存修改。';
+      draftNote = '有未保存的修改，请点击「保存服务方式」。';
     } else if (web.pendingRestart) {
-      draftNote = '已保存；重新打开 Kimi 会话后生效。';
+      draftNote = '已保存，重新打开 Kimi 对话后生效。';
     }
     hidden('web-draft', !draftNote);
     text('web-draft', draftNote);
@@ -829,7 +885,7 @@ function mountGrowth({ request, getState, getProviders = () => null, refresh, no
               local.webDraft = null;
               local.webResult = null;
               renderWeb(getState());
-              notify(job.auto ? '联网搜索服务已自动保存。' : '服务方式已保存；测试和当前会话采用请分别查看。', 'ok');
+              notify(job.auto ? '联网搜索服务已自动保存。' : '联网搜索设置已保存，可点击测试或重新打开对话体验。', 'ok');
             }
           } catch (error) {
             ok = false;
@@ -893,8 +949,26 @@ function mountGrowth({ request, getState, getProviders = () => null, refresh, no
   $('mcp-form')?.addEventListener('submit', saveMcp);
   $('mcp-list')?.addEventListener('click', event => {
     const button = event.target.closest('[data-mcp-action]');
-    if (button) void mcpAction(button.dataset.mcpAction, button.dataset.mcpName);
+    if (button) void mcpAction(button.dataset.mcpAction, button.dataset.mcpName, button);
   });
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('keydown', event => {
+      if (event.key !== 'Escape') return;
+      if (local.mcpConfirm && !local.busy) {
+        event.preventDefault?.();
+        clearMcpConfirm({ restoreFocus: true });
+        const data = getState();
+        if (data) renderMcp(data);
+        return;
+      }
+      const mcpForm = $('mcp-form');
+      if (mcpForm && !mcpForm.hidden) {
+        event.preventDefault?.();
+        hidden('mcp-form', true);
+        local.mcp = null;
+      }
+    });
+  }
   $('web-provider')?.addEventListener('change', () => {
     const nextProvider = $('web-provider')?.value === 'tavily' ? 'tavily' : 'official';
     local.webDraft = nextProvider;
@@ -913,6 +987,9 @@ function mountGrowth({ request, getState, getProviders = () => null, refresh, no
   for (const [select, hint] of providerDocPairs) {
     $(select)?.addEventListener('change', () => providerDocument(select, hint, getProviders(), openExternalUrl));
   }
+  $('ob-preset-chips')?.addEventListener('click', () => {
+    queueMicrotask(() => providerDocument('ob-preset', 'ob-preset-hint', getProviders(), openExternalUrl));
+  });
 
   return function render(data, { view } = {}) {
     if (!data) return;

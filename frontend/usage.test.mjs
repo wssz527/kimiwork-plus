@@ -146,14 +146,15 @@ test('quota source editor only exposes built-in official balance adapters withou
    图表在单点、多点与缺失值下的几何行为，以及 viewBox 是否随数据自适应。 */
 function chartEnv() {
   const created = [];
+  const selected = [];
   const makeElement = (ns, tag) => {
     const element = {
-      tag, attrs: {}, children: [], textContent: '', className: '',
+      tag, attrs: {}, children: [], textContent: '', className: '', listeners: {},
       setAttribute(name, value) { this.attrs[name] = String(value); },
       getAttribute(name) { return this.attrs[name]; },
       append(...nodes) { this.children.push(...nodes); },
       replaceChildren(...nodes) { this.children = nodes; },
-      addEventListener() {},
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
     };
     created.push(element);
     return element;
@@ -179,10 +180,10 @@ function chartEnv() {
     },
     value => Number.isSafeInteger(value) ? new Intl.NumberFormat('zh-CN').format(value) : '未提供',
     bucket => bucket.label,
-    () => {},
+    row => { selected.push(row); },
     Intl, Number, Math,
   );
-  return { renderChart: chart.renderChart, roots, created };
+  return { renderChart: chart.renderChart, roots, created, selected };
 }
 
 const svgOf = (env) => env.roots['usage-chart-body'].children[0];
@@ -230,23 +231,44 @@ test('the chart width follows the number of buckets instead of one fixed viewBox
   assert.equal(svgOf(narrow).attrs.preserveAspectRatio, 'xMidYMid meet');
 });
 
-test('every point of both series is keyboard reachable', () => {
+test('every point of both series has a >=24px transparent hit target and is keyboard reachable', () => {
   const env = chartEnv();
   env.renderChart([{ label: 'a', requests: 1, input: 10, output: 5 }, { label: 'b', requests: 1, input: 20, output: 8 }]);
-  const points = svgOf(env).children.filter(node => node.tag === 'circle');
-  assert.equal(points.length, 4);
-  for (const point of points) {
-    assert.equal(point.attrs.tabindex, '0');
-    assert.equal(point.attrs.role, 'button');
-    assert.match(point.attrs['aria-label'], /输入|输出/);
+  const circles = svgOf(env).children.filter(node => node.tag === 'circle');
+  const visualDots = circles.filter(node => (node.attrs.class || '').includes('usage-chart__point'));
+  const hitTargets = circles.filter(node => (node.attrs.class || '').includes('usage-chart__hit'));
+  assert.equal(visualDots.length, 4);
+  assert.equal(hitTargets.length, 4);
+  for (const dot of visualDots) {
+    assert.equal(dot.attrs['pointer-events'], 'none');
+    assert.equal(dot.attrs['aria-hidden'], 'true');
   }
+  for (const hit of hitTargets) {
+    assert.ok(Number(hit.attrs.r) * 2 >= 24, 'transparent hit circle diameter must be at least 24px');
+    assert.equal(hit.attrs.fill, 'transparent');
+    assert.equal(hit.attrs['pointer-events'], 'all');
+    assert.equal(hit.attrs.tabindex, '0');
+    assert.equal(hit.attrs.role, 'button');
+    assert.match(hit.attrs['aria-label'], /输入|输出/);
+  }
+  // Hover/focus enlarges paired visual dot, and Enter selects the bucket.
+  hitTargets[0].listeners.mouseenter[0]();
+  assert.equal(visualDots[0].attrs.r, '6.5');
+  hitTargets[0].listeners.mouseleave[0]();
+  assert.equal(visualDots[0].attrs.r, '4.5');
+  let prevented = false;
+  hitTargets[1].listeners.keydown[0]({ key: 'Enter', preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(env.selected.length, 1);
+  assert.equal(env.selected[0].label, 'b');
 });
 
 test('usage export uses POST /api/usage/export, official quota links use POST /api/open-url, and quota boundary copy is present', async () => {
   assert.equal(source.includes('createObjectURL'), false);
   assert.equal(source.includes("target = '_blank'"), false);
   assert.equal(source.includes('target="_blank"'), false);
-  assert.match(source, /联网搜索、调用 Kimi 资料库，以及 PPT、3D、图片生成、视频生成等能力仍走 Kimi Work 官方自身额度；KimiWork \+ 仅接管对话与子代理模型请求/);
+  assert.match(source, /联网搜索、调用 Kimi 资料库，以及 PPT、3D、图片生成、视频生成等能力仍走 Kimi Work 官方自身额度；KimiWork \+ 仅转发对话与子代理模型请求/);
+  assert.doesNotMatch(source, /有 usage 的|本机用量账本|复用连接凭据|凭据未配置/);
 
   const nodes = new Map();
   const makeEl = (tag = 'div', id = '') => {
@@ -1144,4 +1166,195 @@ test('growth.js preserves copied apiKeyEnv across preview and save, unbinds on m
   await flush();
   assert.deepEqual(runActions, ['restart-kimi']);
   assert.equal(calls.filter(c => c.path === '/api/actions').length, actionCountBefore);
+});
+
+test('usage.js filter selects only bind change (no duplicate input), debounce rapid switches, and ignore out-of-order responses', async () => {
+  const nodes = new Map();
+  const docListeners = {};
+  const makeNode = (id = '', tag = 'div') => {
+    const node = {
+      id, tagName: tag.toUpperCase(), textContent: '', hidden: false, value: '', disabled: false, open: false,
+      className: '', innerHTML: '', children: [], dataset: {}, style: {}, listeners: {}, attrs: {},
+      replaceChildren(...children) { node.replaceChildrenCount = (node.replaceChildrenCount || 0) + 1; node.children = children; },
+      append(...children) { node.children.push(...children); },
+      addEventListener(type, fn) { (node.listeners[type] ||= []).push(fn); },
+      setAttribute(name, value) { node.attrs[name] = String(value); },
+      getAttribute(name) { return node.attrs[name] || ''; },
+      querySelector() { return makeNode(); },
+      querySelectorAll() { return []; },
+      focus() {},
+    };
+    if (id) nodes.set(id, node);
+    return node;
+  };
+  const providerSelect = makeNode('usage-filter-provider', 'select');
+  providerSelect.dataset.usageFilter = 'providerId';
+  const connectionSelect = makeNode('usage-filter-connection', 'select');
+  connectionSelect.dataset.usageFilter = 'connectionId';
+  const filterSelects = [providerSelect, connectionSelect];
+  for (const id of [
+    'usage-root', 'usage-error', 'usage-custom-form', 'usage-from', 'usage-to',
+    'usage-filter-model', 'usage-model-options', 'usage-model-current',
+    'usage-filter-account', 'usage-filter-conversation', 'usage-filter-conversation-wrap',
+    'usage-export', 'usage-clear', 'usage-clear-confirm', 'usage-clear-confirm-btn', 'usage-clear-cancel-btn',
+    'quota-refresh', 'quota-add', 'quota-list', 'quota-empty', 'quota-source-list', 'quota-source-editor',
+    'usage-chart-body', 'usage-records-body', 'usage-records-empty', 'usage-records-limit',
+    'usage-stat-input', 'usage-stat-output', 'usage-stat-total', 'usage-stat-cache-read',
+    'usage-stat-cache-write', 'usage-stat-requests', 'usage-stat-errors', 'usage-stat-observed',
+    'usage-stat-cost', 'usage-coverage', 'usage-pane-requests', 'usage-pane-quotas', 'usage-pane-budget',
+  ]) makeNode(id);
+  nodes.get('usage-clear-confirm').hidden = true;
+
+  const document = {
+    getElementById: id => nodes.get(id) || null,
+    createElement: tag => makeNode('', tag),
+    createElementNS: (_ns, tag) => makeNode('', tag),
+    querySelectorAll: sel => sel === '[data-usage-filter]' ? filterSelects : [],
+    addEventListener: (type, fn) => { (docListeners[type] ||= []).push(fn); },
+  };
+  const runtime = {};
+  new Function('document', 'globalThis', source)(document, runtime);
+
+  const pending = [];
+  const panel = runtime.KimiWorkUsage.mount({
+    request: (path, options) => new Promise((resolve, reject) => pending.push({ path, options, resolve, reject })),
+    notify() {},
+  });
+
+  // Select must bind change ONLY, never input (prevents double concurrent queries).
+  assert.equal((providerSelect.listeners.change || []).length, 1);
+  assert.equal((providerSelect.listeners.input || []).length, 0);
+
+  panel.show();
+  pending.shift().resolve({ summary: { inputTokens: 10 }, records: [], buckets: [], filters: { providers: ['ds', 'kimi'] } });
+  pending.shift().resolve({ records: [], sources: [] });
+  await flush();
+  assert.equal(nodes.get('usage-stat-input').textContent, '10');
+
+  // Rapid switches within debounce window coalesce into a single /api/usage/query for the final value.
+  providerSelect.value = 'ds';
+  providerSelect.listeners.change[0]();
+  providerSelect.value = 'kimi';
+  providerSelect.listeners.change[0]();
+  assert.equal(pending.length, 0, 'filter queries must debounce rapid switches');
+  await new Promise(resolve => setTimeout(resolve, 110));
+  assert.equal(pending.length, 1, 'rapid switches must fire only one coalesced request');
+  assert.equal(pending[0].options.body.filters.providerId, 'kimi');
+
+  // Out-of-order response guard: launch a newer query before the previous one settles.
+  const firstReq = pending.shift();
+  providerSelect.value = 'ds';
+  providerSelect.listeners.change[0]();
+  await new Promise(resolve => setTimeout(resolve, 110));
+  assert.equal(pending.length, 1);
+  const secondReq = pending.shift();
+  secondReq.resolve({ summary: { inputTokens: 200 }, records: [], buckets: [], filters: { providers: ['ds', 'kimi'] } });
+  await flush();
+  assert.equal(nodes.get('usage-stat-input').textContent, '200');
+  // Late stale reply arrives afterward and must NOT overwrite 200.
+  firstReq.resolve({ summary: { inputTokens: 99 }, records: [], buckets: [], filters: { providers: ['ds', 'kimi'] } });
+  await flush();
+  assert.equal(nodes.get('usage-stat-input').textContent, '200');
+
+  // Clear confirmation opens inline and Escape dismisses it cleanly.
+  nodes.get('usage-clear').listeners.click[0]();
+  assert.equal(nodes.get('usage-clear-confirm').hidden, false);
+  docListeners.keydown[0]({ key: 'Escape', preventDefault() {} });
+  assert.equal(nodes.get('usage-clear-confirm').hidden, true);
+  assert.equal(pending.length, 0);
+});
+
+test('growth.js providerDocument preserves official API key link DOM across unchanged polls and MCP confirm cancels on Escape', async () => {
+  const nodes = new Map();
+  const docListeners = {};
+  const makeNode = (tag = 'div', id = '') => {
+    const node = {
+      tagName: tag.toUpperCase(), id, className: '', textContent: '', value: '', checked: false,
+      hidden: false, disabled: false, open: false, href: '', rel: '', title: '', dataset: {},
+      children: [], listeners: {}, parentNode: null, replaceCount: 0,
+      append(...items) { for (const n of items) { if (n && typeof n === 'object') { n.parentNode = this; if (n.id) nodes.set(n.id, n); } this.children.push(n); } },
+      replaceChildren(...items) { this.replaceCount += 1; this.children = []; this.append(...items); },
+      before(...items) { for (const n of items) { if (n && typeof n === 'object' && n.id) nodes.set(n.id, n); } },
+      after(...items) { for (const n of items) { if (n && typeof n === 'object' && n.id) nodes.set(n.id, n); } },
+      insertBefore(n) { if (n && typeof n === 'object' && n.id) nodes.set(n.id, n); },
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+      setAttribute() {},
+      closest() { return null; },
+      focus() {},
+    };
+    if (id) nodes.set(id, node);
+    return node;
+  };
+  const getEl = id => {
+    if (nodes.has(id)) return nodes.get(id);
+    if (String(id).startsWith('provider-document-')) return null;
+    return makeNode('div', id);
+  };
+  getEl('ob-preset').value = 'deepseek';
+  getEl('ob-preset-hint');
+
+  const prevDoc = globalThis.document;
+  globalThis.document = {
+    getElementById: getEl,
+    createElement: tag => makeNode(tag),
+    createTextNode: value => ({ textContent: value }),
+    addEventListener: (type, fn) => { (docListeners[type] ||= []).push(fn); },
+  };
+  try {
+    const mod = {};
+    new Function('globalThis', growthSource)(mod);
+    const data = {
+      models: [],
+      tools: { available: true, servers: [{ name: 'fs', transport: 'stdio', enabled: true, command: 'npx' }] },
+      webTools: { provider: 'official' },
+    };
+    const providers = {
+      presets: [
+        { id: 'deepseek', name: 'DeepSeek', models: [{ id: 'ds-chat' }], keyUrl: 'https://platform.deepseek.com/api_keys' },
+        { id: 'moonshot', name: 'Moonshot', models: [{ id: 'k2' }], keyUrl: 'https://platform.moonshot.cn/console/api-keys' },
+      ],
+    };
+    const render = mod.KimiWorkGrowth.mountGrowth({
+      request: async () => ({ ok: true }),
+      getState: () => data,
+      getProviders: () => providers,
+      refresh: async () => {},
+      notify() {},
+    });
+
+    render(data, { view: 'models' });
+    const docNote = nodes.get('provider-document-ob-preset');
+    assert.ok(docNote);
+    const firstLink = docNote.children.find(n => n.tagName === 'A');
+    assert.ok(firstLink);
+    assert.equal(docNote.replaceCount, 1);
+
+    // Repeated poll with identical preset must NOT rebuild link DOM.
+    render(data, { view: 'models' });
+    render(data, { view: 'models' });
+    assert.equal(docNote.replaceCount, 1);
+    assert.strictEqual(docNote.children.find(n => n.tagName === 'A'), firstLink);
+
+    // Changing preset updates the link.
+    getEl('ob-preset').value = 'moonshot';
+    render(data, { view: 'models' });
+    assert.equal(docNote.replaceCount, 2);
+    assert.equal(docNote.children.find(n => n.tagName === 'A').href, 'https://platform.moonshot.cn/console/api-keys');
+
+    // MCP inline confirm cancels on Escape.
+    render(data, { view: 'maintenance' });
+    const findBy = (root, pred) => {
+      if (!root) return null;
+      if (pred(root)) return root;
+      for (const c of root.children || []) { const hit = findBy(c, pred); if (hit) return hit; }
+      return null;
+    };
+    const removeBtn = findBy(nodes.get('mcp-list'), n => n.dataset?.mcpAction === 'remove');
+    await nodes.get('mcp-list').listeners.click[0]({ target: { closest: () => removeBtn } });
+    assert.ok(findBy(nodes.get('mcp-list'), n => n.dataset?.mcpAction === 'remove-confirm'));
+    docListeners.keydown[0]({ key: 'Escape', preventDefault() {} });
+    assert.equal(findBy(nodes.get('mcp-list'), n => n.dataset?.mcpAction === 'remove-confirm'), null);
+  } finally {
+    globalThis.document = prevDoc;
+  }
 });

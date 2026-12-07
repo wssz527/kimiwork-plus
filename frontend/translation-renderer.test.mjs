@@ -549,10 +549,20 @@ test('localized Chinese labels render for translation_busy, translation_disabled
   const retryBtn = bar.querySelectorAll('button')[2];
 
   const expected = [
-    ['translation_busy', '翻译队列繁忙'],
+    ['translation_busy', '翻译队列繁忙，请稍候'],
     ['translation_disabled', '翻译已关闭'],
-    ['translation_input_invalid', '思考内容格式无效'],
+    ['translation_input_invalid', '暂无法翻译此段内容'],
+    ['translation_endpoint_required', '未设置翻译模型'],
+    ['translation_invalid_config', '请检查翻译设置'],
   ];
+
+  const noteEl = bar.querySelector('.kwg-note');
+  assert.equal(noteEl?.textContent, 'KimiWork + 翻译');
+  const styleEl = h.doc.getElementById('kwg-style');
+  assert.ok(styleEl);
+  assert.match(styleEl.textContent, /min-height:28px/);
+  assert.match(styleEl.textContent, /padding:0 10px/);
+  assert.match(styleEl.textContent, /gap:6px/);
 
   for (let i = 0; i < expected.length; i += 1) {
     const [code, label] = expected[i];
@@ -678,4 +688,98 @@ test('async think-body mount after expand keeps busy status without flashing emp
   assert.equal(emptyStatus.textContent, '正在展开…');
   await h.clock.advance(400);
   assert.equal(emptyStatus.textContent, '暂无可翻译内容');
+});
+
+test('onMutations skips answer-body streaming outside thinking blocks and freezes completed blocks across new scans', async () => {
+  const h = createHarness();
+  const first = h.makeWorkBlock({
+    expanded: true,
+    labelText: '思考已完成',
+    shimmer: false,
+    bodyText: 'Completed reasoning block one.',
+    bodyClass: 'markdown',
+  });
+
+  h.boot();
+  await h.clock.advance(100);
+  assert.equal(h.requests.length, 1);
+  h.contextObj.__kwgTranslationReceive(h.requests[0].id, { id: h.requests[0].id, text: '已完成的思考块一。' });
+  await h.clock.advance(20);
+  assert.equal(first.block.querySelector('.kwg-translated')?.textContent, '已完成的思考块一。');
+
+  // Spy on doc.querySelectorAll and on reads of the already-frozen first block.
+  let docQsaCount = 0;
+  const origDocQsa = h.doc.querySelectorAll.bind(h.doc);
+  h.doc.querySelectorAll = (sel) => {
+    docQsaCount += 1;
+    return origDocQsa(sel);
+  };
+  let firstBlockQsaCount = 0;
+  const origFirstQsa = first.block.querySelectorAll.bind(first.block);
+  first.block.querySelectorAll = (sel) => {
+    firstBlockQsaCount += 1;
+    return origFirstQsa(sel);
+  };
+
+  // Simulate 50 answer-body streaming mutations outside .think-block.
+  const answer = h.doc.createElement('div');
+  answer.className = 'answer-body';
+  h.doc.body.appendChild(answer);
+  for (let i = 0; i < 50; i += 1) {
+    const tokenSpan = h.doc.createElement('span');
+    tokenSpan.textContent = `tok-${i} `;
+    answer.appendChild(tokenSpan);
+    h.notifyMutations([
+      { type: 'childList', target: answer, addedNodes: [tokenSpan], removedNodes: [] },
+      { type: 'characterData', target: tokenSpan },
+    ]);
+  }
+  await h.clock.advance(1000);
+  assert.equal(docQsaCount, 0, 'answer-body streaming must never trigger full-document querySelectorAll');
+  assert.equal(firstBlockQsaCount, 0, 'answer-body streaming must never inspect frozen thinking blocks');
+
+  // Now append a second thinking block; full scan mounts & translates it, while first frozen block is NOT re-read.
+  const second = h.makeWorkBlock({
+    expanded: true,
+    labelText: '思考已完成',
+    shimmer: false,
+    bodyText: 'Second reasoning block.',
+    bodyClass: 'markdown',
+  });
+  h.notifyMutations([
+    { type: 'childList', target: h.doc.body, addedNodes: [second.block], removedNodes: [] },
+  ]);
+  await h.clock.advance(1500);
+  assert.equal(h.requests.length, 2);
+  assert.equal(h.requests[1].text, 'Second reasoning block.');
+  assert.equal(firstBlockQsaCount, 0, 'frozen completed block must be skipped during structural scan');
+});
+
+test('toolbar pointer/click events stop propagation so clicking controls never collapses the thinking block', () => {
+  const h = createHarness();
+  const item = h.makeWorkBlock({
+    expanded: true,
+    labelText: '思考已完成',
+    bodyText: 'Some thinking text.',
+  });
+  h.boot();
+  const bar = item.block.querySelector('.kwg-bar');
+  const translatedBtn = bar.querySelectorAll('button')[0];
+
+  for (const type of ['click', 'mousedown', 'pointerdown']) {
+    let stopped = false;
+    for (const fn of bar.listeners.get(type) || []) {
+      fn({ stopPropagation() { stopped = true; }, preventDefault() {} });
+    }
+    assert.equal(stopped, true, `bar ${type} must stop propagation`);
+  }
+  for (const type of ['mousedown', 'pointerdown', 'click']) {
+    let stopped = false;
+    let prevented = false;
+    for (const fn of translatedBtn.listeners.get(type) || []) {
+      fn({ stopPropagation() { stopped = true; }, preventDefault() { prevented = true; } });
+    }
+    assert.equal(stopped, true, `button ${type} must stop propagation`);
+    assert.equal(prevented, true, `button ${type} must prevent default`);
+  }
 });
