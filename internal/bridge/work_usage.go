@@ -335,6 +335,14 @@ type gatewayDedupRecord struct {
 	total      *int64
 }
 
+func cloneInt64Ptr(v *int64) *int64 {
+	if v == nil {
+		return nil
+	}
+	copyVal := *v
+	return &copyVal
+}
+
 func snapshotGatewayRecords(l *ledger.Ledger) []gatewayDedupRecord {
 	if l == nil {
 		return nil
@@ -344,9 +352,13 @@ func snapshotGatewayRecords(l *ledger.Ledger) []gatewayDedupRecord {
 		if rec == nil || rec.Source == workUsageSource {
 			return true
 		}
-		at, ok := parseRFC3339MillisFast(rec.At)
-		if !ok {
-			return true
+		at := rec.AtMillis()
+		if at == 0 && rec.At != "" {
+			parsed, ok := parseRFC3339MillisFast(rec.At)
+			if !ok {
+				return true
+			}
+			at = parsed
 		}
 		var modelID, modelAlias string
 		if rec.ModelID != nil {
@@ -365,9 +377,9 @@ func snapshotGatewayRecords(l *ledger.Ledger) []gatewayDedupRecord {
 			inFlight:   rec.Status == "started",
 			modelID:    modelID,
 			modelAlias: modelAlias,
-			input:      rec.InputTokens,
-			output:     rec.OutputTokens,
-			total:      rec.TotalTokens,
+			input:      cloneInt64Ptr(rec.InputTokens),
+			output:     cloneInt64Ptr(rec.OutputTokens),
+			total:      cloneInt64Ptr(rec.TotalTokens),
 		})
 		return true
 	})

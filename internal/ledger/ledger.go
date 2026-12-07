@@ -362,6 +362,19 @@ func (l *Ledger) sinceIndex(sinceMS int64) int {
 	return sort.Search(len(l.records), func(i int) bool { return l.records[i].AtMillis() >= sinceMS })
 }
 
+// ForEachSince visits records at or after sinceMS, oldest first, without
+// cloning. Callers must treat each record as read-only and must not call back
+// into the ledger while the callback runs.
+func (l *Ledger) ForEachSince(sinceMS int64, fn func(*Record) bool) {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	for _, record := range l.records[l.sinceIndex(sinceMS):] {
+		if !fn(record) {
+			return
+		}
+	}
+}
+
 // VisitSince delivers detached records at or after sinceMS, oldest first.
 // The callback runs with the history read-locked and must not call the ledger.
 func (l *Ledger) VisitSince(sinceMS int64, fn func(*Record)) {

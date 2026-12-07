@@ -124,7 +124,7 @@ func (s *Service) Start(port string, setup ...func() error) error {
 		l.Close()
 		return e
 	}
-	s.invalidateServiceStatus()
+	s.resetServiceStatusCache()
 	go s.http.Serve(l)
 	return nil
 }
@@ -159,9 +159,7 @@ func (s *Service) closeNewConnections() {
 func (s *Service) Close(ctx context.Context) error {
 	s.events.Close()
 	s.closeNewConnections()
-	s.serviceCache.mu.Lock()
-	s.serviceCache.closed = true
-	s.serviceCache.mu.Unlock()
+	s.closeServiceStatusCache()
 	var err error
 	if s.http != nil {
 		err = s.http.Shutdown(ctx)

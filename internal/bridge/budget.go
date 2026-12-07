@@ -172,17 +172,7 @@ func equalLedgerStamps(left, right ledgerVersion, a, b os.FileInfo) bool {
 }
 
 func visitLedgerSince(l *ledger.Ledger, since int64, visit func(*ledger.Record) bool) {
-	if source, ok := any(l).(interface {
-		VisitSince(int64, func(*ledger.Record) bool)
-	}); ok {
-		source.VisitSince(since, visit)
-		return
-	}
-	for _, record := range l.Records() {
-		if !visit(record) {
-			return
-		}
-	}
+	l.ForEachSince(since, visit)
 }
 
 type spendWindow struct {
@@ -232,7 +222,10 @@ func (g *budgetGate) spendTotals(now time.Time, location *time.Location, source 
 		if record.Source == workUsageSource {
 			return true
 		}
-		at := parseLedgerInstant(record.At)
+		at := record.AtMillis()
+		if at == 0 && record.At != "" {
+			at = parseLedgerInstant(record.At)
+		}
 		if at < monthStart {
 			return true
 		}

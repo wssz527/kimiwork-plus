@@ -43,6 +43,9 @@ func (s *Service) serviceController() (platform.Controller, error) {
 
 type serviceStatusCache struct {
 	mu         sync.Mutex
+	wg         sync.WaitGroup
+	ctx        context.Context
+	cancel     context.CancelFunc
 	doc        core.Document
 	at         time.Time
 	generation uint64
@@ -50,6 +53,34 @@ type serviceStatusCache struct {
 	closed     bool
 	manager    uintptr
 	controller uintptr
+}
+
+func (c *serviceStatusCache) contextLocked() context.Context {
+	if c.ctx == nil {
+		c.ctx, c.cancel = context.WithCancel(context.Background())
+	}
+	return c.ctx
+}
+
+func (s *Service) resetServiceStatusCache() {
+	cache := &s.serviceCache
+	cache.mu.Lock()
+	cache.generation++
+	cache.doc = nil
+	cache.at = time.Time{}
+	cache.mu.Unlock()
+}
+
+func (s *Service) closeServiceStatusCache() {
+	cache := &s.serviceCache
+	cache.mu.Lock()
+	cache.closed = true
+	cancel := cache.cancel
+	cache.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	cache.wg.Wait()
 }
 
 func defaultServiceStatus() core.Document {
@@ -78,12 +109,18 @@ func (s *Service) serviceStatus() core.Document {
 	}
 	if !cache.closed && !refreshing && (doc == nil || time.Since(at) >= ttl) {
 		generation := cache.generation
+		ctx := cache.contextLocked()
 		cache.refreshing = true
-		cache.mu.Unlock()
 		if doc == nil {
-			return cloneDocument(s.refreshServiceStatus(generation, manager, controller))
+			cache.mu.Unlock()
+			return cloneDocument(s.refreshServiceStatus(ctx, generation, manager, controller))
 		}
-		go s.refreshServiceStatus(generation, manager, controller)
+		cache.wg.Add(1)
+		cache.mu.Unlock()
+		go func() {
+			defer cache.wg.Done()
+			s.refreshServiceStatus(ctx, generation, manager, controller)
+		}()
 		return cloneDocument(doc)
 	}
 	cache.mu.Unlock()
@@ -111,13 +148,18 @@ func (s *Service) invalidateServiceStatus() {
 	cache.controller = reflect.ValueOf(controller).Pointer()
 	cache.refreshing = true
 	generation := cache.generation
+	ctx := cache.contextLocked()
+	cache.wg.Add(1)
 	cache.mu.Unlock()
-	go s.refreshServiceStatus(generation, manager, controller)
+	go func() {
+		defer cache.wg.Done()
+		s.refreshServiceStatus(ctx, generation, manager, controller)
+	}()
 }
 
-func (s *Service) refreshServiceStatus(generation uint64, manager func(platform.ManagerOptions) (platform.Manager, error),
+func (s *Service) refreshServiceStatus(parentCtx context.Context, generation uint64, manager func(platform.ManagerOptions) (platform.Manager, error),
 	controller func(platform.ControllerOptions) (platform.Controller, error)) core.Document {
-	doc := s.probeServiceStatus(manager, controller)
+	doc := s.probeServiceStatus(parentCtx, manager, controller)
 	cache := &s.serviceCache
 	cache.mu.Lock()
 	cache.refreshing = false
@@ -133,7 +175,7 @@ func (s *Service) refreshServiceStatus(generation uint64, manager func(platform.
 	return doc
 }
 
-func (s *Service) probeServiceStatus(openManager func(platform.ManagerOptions) (platform.Manager, error),
+func (s *Service) probeServiceStatus(parentCtx context.Context, openManager func(platform.ManagerOptions) (platform.Manager, error),
 	openController func(platform.ControllerOptions) (platform.Controller, error)) core.Document {
 	state := defaultServiceStatus()
 	options, err := s.serviceOptions()
@@ -148,7 +190,10 @@ func (s *Service) probeServiceStatus(openManager func(platform.ManagerOptions) (
 		state["registrationReason"] = core.ErrorCode(err)
 		return state
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 2*time.Second)
 	defer cancel()
 	registered, err := manager.Status(ctx)
 	state["registered"] = registered.Registered
