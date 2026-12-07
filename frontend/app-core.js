@@ -1,5 +1,17 @@
+import {
+  $,
+  fmtCount,
+  fmtTime,
+  iconUse,
+  setDot,
+  setHidden,
+  setText,
+  syncSelectOptions,
+} from './ui-primitives.js';
+
 const API = {
   state: '/api/state',
+  events: '/api/events',
   workspace: '/api/workspace',
   models: '/api/models',
   connection: '/api/connection',
@@ -37,28 +49,26 @@ const VIEW_STORE = 'kwg.panel.view';
 const SUBTAB_STORE = 'kwg.panel.subtabs';
 const GUIDE_DISMISSED_STORE = 'kwg.panel.guide.dismissed';
 const MODEL_ALIAS_PREFIXES = ['byok-kth-kimi/', 'byok-kth-resp/'];
-/* Kimi 3.2.28 的自定义源别名是 `byok-<uuid>/<modelId>`；UUID 每台机器不同，
-   所以只能按形状匹配，不能写死成一个值。 */
 const MODEL_ALIAS_UUID_PREFIX = /^byok-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\//i;
 const INTEGRATION_MODES = ['gateway', 'direct'];
+
 const DIRECT_SKIP_REASON = {
-  tools_required: '未声明工具调用',
-  missing_connection: '未绑定连接',
-  invalid_base_url: '地址不支持直连',
-  invalid_context_window: '上下文窗口无效',
-  missing_api_key: '未配置密钥',
-  duplicate_endpoint: '端点与协议重复',
-  unsupported_protocol: '协议不支持直连',
-};
-const DIRECT_BYPASS_WORD = {
-  budget: '预算限制',
-  failover: '备用故障转移',
-  shared_instructions: '共享指令',
-  web_tools: '网关侧联网搜索',
+  tools_required: '暂未开启工具调用能力',
+  missing_connection: '未关联服务商',
+  invalid_base_url: '接口地址不支持直连',
+  invalid_context_window: '最大对话长度设置无效',
+  missing_api_key: '缺少 API Key',
+  duplicate_endpoint: '接口地址与协议重复',
+  unsupported_protocol: '接口协议不支持直连',
 };
 
-/* 别名（`byok-kth-kimi/x`、`byok-<uuid>/x`）在显示与查找时都应还原成路由 ID；
-   其他 `byok-` 开头的名字（例如 `byok-custom/`）属于用户自己的命名，原样保留。 */
+const DIRECT_BYPASS_WORD = {
+  budget: '费用上限保护',
+  failover: '备用模型自动切换',
+  shared_instructions: '共享指令',
+  web_tools: '网关联网搜索',
+};
+
 function stripModelAliasPrefix(value) {
   if (typeof value !== 'string' || !value) return value;
   for (const prefix of MODEL_ALIAS_PREFIXES) {
@@ -69,13 +79,11 @@ function stripModelAliasPrefix(value) {
   }
   return value.replace(MODEL_ALIAS_UUID_PREFIX, '');
 }
+
 const EFFORT_PATTERN = /^[a-z][a-z0-9_-]{0,31}$/;
-const ENV_PATTERN = /^[A-Z_][A-Z0-9_]*$/;
 const CONNECTION_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const LOOPBACK = new Set(['127.0.0.1', '[::1]', 'localhost', '::1']);
 
-/* 上下文窗口预设：256K/350K/600K 是固定 token 数，"完整"取已知真实上限。
-   任何预设都不得把套餐上限抬高，因此上限未知时只作手填起点并明确标注。 */
 const BUDGET_PRESETS = [
   { id: '256k', label: '256K', tokens: 262144 },
   { id: '350k', label: '350K', tokens: 350000 },
@@ -84,33 +92,30 @@ const BUDGET_PRESETS = [
 ];
 
 const DISCOVERY_REASON = {
-  discovery_unavailable: '无法连接该上游，请检查地址与网络。',
-  discovery_timeout: '读取上游目录超时。',
-  discovery_http_error: '上游 /models 返回了错误状态。',
-  discovery_too_large: '上游目录超出允许大小，已中止。',
-  discovery_invalid_catalog: '上游返回的目录格式不被接受。',
-  connection_unavailable: '该连接已不在配置中。',
-  discovery_busy: '上一次读取仍在进行，请稍候。',
+  discovery_unavailable: '连不上这家服务商，请检查接口地址和网络后重试。',
+  discovery_timeout: '获取服务商模型列表超时，请检查网络或直接手动添加模型。',
+  discovery_http_error: '服务商拒绝了模型列表查询，请核对 API Key 或手动添加模型。',
+  discovery_too_large: '服务商返回的模型列表过大，请手动输入你想用的模型名称。',
+  discovery_invalid_catalog: '服务商返回的列表格式无法识别，请手动输入你想用的模型名称。',
+  connection_unavailable: '这项服务商配置已不存在，请刷新页面后重试。',
+  discovery_busy: '正在获取模型列表，请稍候片刻。',
 };
 
-/* check-upstream 失败原因与 discovery 共用同一族错误码；这里补齐它自己的
-   连接级拒绝，避免把「连接不在当前配置」显示成原始代码。 */
 const UPSTREAM_REASON = {
   ...DISCOVERY_REASON,
-  connection_unavailable: '该连接不在当前已配置的连接中；检查按行进行，不会隐式挑选。',
-  probe_missing_key: '当前连接缺少 API Key，请填写后再测试连接。',
+  connection_unavailable: '这项服务商配置已不在列表中，请刷新页面后重新选择。',
+  probe_missing_key: '还没有填写 API Key，请先填入后再测试连接。',
 };
-
 
 const VIEWS = ['overview', 'models', 'conversations', 'accounts', 'usage', 'maintenance'];
 
 const VIEW_COPY = {
-  overview: { title: '总览', lede: '网关与 Kimi Work 接入状态、当前账号、子代理与今日用量。' },
-  models: { title: '模型', lede: '管理服务商连接、已启用模型与子代理角色分配；保存后立即生效并自动同步到 Kimi Work。' },
-  conversations: { title: '会话', lede: '查看 Kimi Work 本地会话，直接为已有对话切换模型或批量迁移历史模型记录。' },
-  accounts: { title: '账号', lede: '保存、切换与管理本机官方 Kimi 多账号凭据。' },
-  usage: { title: '用量', lede: '查看本机网关与 Kimi Work 会话用量、服务商余额与预算保护。' },
-  maintenance: { title: '设置', lede: 'Kimi 接入模式、扩展增强、版本更新与诊断排障。' },
+  overview: { title: '总览', lede: '查看连接状态、当前账号、子代理与今日用量，一键打开 Kimi Work。' },
+  models: { title: '模型', lede: '添加 AI 服务商、勾选想用的模型并分配子代理角色，保存后自动同步到 Kimi Work。' },
+  conversations: { title: '会话', lede: '查看 Kimi Work 本地对话，一键为已有会话更换模型或升级旧版本记录。' },
+  accounts: { title: '账号', lede: '保存多个 Kimi 账号并随时一键切换，所有登录信息加密保存在本机。' },
+  usage: { title: '用量', lede: '查看本机用量统计、服务商余额与费用上限保护。' },
+  maintenance: { title: '设置', lede: '切换工作模式、思考翻译与扩展工具、软件更新和故障排查。' },
 };
 
 const VIEW_ALIASES = {
@@ -134,8 +139,6 @@ const VIEW_ALIASES = {
   settings: 'maintenance',
 };
 
-/* 用量面板整体重写 #usage-root，因此「最近请求」只能在面板 mount 之后
-   移入它的请求页；按父节点判断，重复调用不会产生第二份表。 */
 function mountUsageRequests() {
   const pane = $('usage-pane-requests');
   const section = $('recent-table')?.closest('section');
@@ -143,8 +146,7 @@ function mountUsageRequests() {
   pane.append(section);
 }
 
-/* 显式滚动 .main 容器，禁止调用 scrollIntoView()，避免 macOS WKWebView 将外层视口
-   连同顶栏 .masthead 一起向上滚出视野。 */
+/* 显式滚动 .main 容器，禁止调用 scrollIntoView()，避免 macOS WKWebView 将顶栏滚出视野。 */
 function scrollMainToElement(target) {
   const main = $('main');
   if (!main || !target) return;
@@ -176,15 +178,11 @@ function setSubtab(group, tab, { persist = true } = {}) {
   if (persist) {
     try {
       sessionStorage.setItem(SUBTAB_STORE, JSON.stringify(state.subtabs));
-    } catch {
-      /* 忽略 */
-    }
+    } catch { /* ignore */ }
   }
 }
 
-/* 跨区块定位：若目标位于某个二级标签页或折叠区中，先激活对应二级页签并展开所有祖先
-   details，再只滚动 .main 内部容器。 */
-function revealWorkspaceSection(id) {
+function revealWorkspaceSection(id, { focusId = '' } = {}) {
   const target = id ? $(id) : null;
   if (!target) return null;
   for (let node = target; node; node = node.parentElement) {
@@ -194,12 +192,14 @@ function revealWorkspaceSection(id) {
     if (node.tagName === 'DETAILS') node.open = true;
   }
   scrollMainToElement(target);
-  const heading = (typeof target.querySelector === 'function' && target.querySelector('h2, h3, summary')) || target;
-  if (typeof heading.focus === 'function') {
-    if (typeof heading.hasAttribute === 'function' && !heading.hasAttribute('tabindex')) {
-      heading.setAttribute('tabindex', '-1');
+  const focusNode = (focusId && $(focusId))
+    || (typeof target.querySelector === 'function' && target.querySelector('h2, h3, summary'))
+    || target;
+  if (focusNode && typeof focusNode.focus === 'function') {
+    if (focusNode !== $(focusId) && typeof focusNode.hasAttribute === 'function' && !focusNode.hasAttribute('tabindex')) {
+      focusNode.setAttribute('tabindex', '-1');
     }
-    heading.focus({ preventScroll: true });
+    focusNode.focus({ preventScroll: true });
   }
   return target;
 }
@@ -207,13 +207,13 @@ function revealWorkspaceSection(id) {
 const ACTION_LABEL = {
   'launch-kimi': '启动 Kimi Work',
   'open-work': '打开 Kimi Work',
-  'restart-kimi': '正常退出并重启 Kimi',
-  'prepare-native': '准备原生设置',
-  'remove-dns': '移除单域名 DNS',
-  'connect-kimi': '重新准备接入',
-  'disconnect-models': '移除接管并还原',
-  'check-upstream': '上游检查',
-  'apply-connections': '应用连接',
+  'restart-kimi': '重启并连接 Kimi',
+  'prepare-native': '准备连接环境',
+  'remove-dns': '清理域名解析设置',
+  'connect-kimi': '重新同步模型',
+  'disconnect-models': '断开连接并还原',
+  'check-upstream': '测试服务商连接',
+  'apply-connections': '应用服务商配置',
   'account-capture': '保存当前账号',
   'account-begin-add': '添加账号',
   'account-complete-add': '保存新账号',
@@ -221,24 +221,24 @@ const ACTION_LABEL = {
   'account-switch': '切换账号',
   'account-remove': '移除账号',
   'set-swarm': '设置并行模式',
-  'rebind-conversations': '改绑旧会话模型',
-  'auto-sync': '自动同步模型目录',
-  'auto-takeover': '自动重新接管 Kimi',
-  'check-compatibility': '官方版本自检',
-  'recover-integration': '一键恢复接入',
+  'rebind-conversations': '更换会话模型',
+  'auto-sync': '自动同步模型',
+  'auto-takeover': '自动保持连接',
+  'check-compatibility': 'Kimi 版本兼容检查',
+  'recover-integration': '一键恢复连接',
 };
 
 const ACTION_STAGE_LABEL = {
-  'redetect-install': '重新定位官方 Kimi',
-  redetect_install: '重新定位官方 Kimi',
-  'check-compatibility': '执行兼容自检',
-  check_compatibility: '执行兼容自检',
-  'prepare-byok': '准备本机接入环境',
-  prepare_byok: '准备本机接入环境',
-  'takeover-kimi': '接管官方 Kimi 进程',
-  takeover_kimi: '接管官方 Kimi 进程',
-  'import-models': '导入并校验第三方模型',
-  import_models: '导入并校验第三方模型',
+  'redetect-install': '查找本机官方 Kimi',
+  redetect_install: '查找本机官方 Kimi',
+  'check-compatibility': '检查版本兼容性',
+  check_compatibility: '检查版本兼容性',
+  'prepare-byok': '准备本机连接环境',
+  prepare_byok: '准备本机连接环境',
+  'takeover-kimi': '连接官方 Kimi 窗口',
+  takeover_kimi: '连接官方 Kimi 窗口',
+  'import-models': '同步并确认第三方模型',
+  import_models: '同步并确认第三方模型',
   'import-direct': '写入直连模型配置',
   import_direct: '写入直连模型配置',
 };
@@ -246,222 +246,215 @@ const ACTION_STAGE_LABEL = {
 const ACTION_STATE = {
   running: '进行中',
   prepared: '已准备',
-  starting: '启动请求已发出',
-  'redetect-install': '重新定位官方 Kimi',
-  'check-compatibility': '执行兼容自检',
-  'prepare-byok': '准备本机接入环境',
-  'takeover-kimi': '接管官方 Kimi 进程',
-  'import-models': '导入并校验第三方模型',
-  'import-direct': '写入直连模型配置',
+  starting: '正在启动',
+  'redetect-install': '正在查找官方 Kimi',
+  'check-compatibility': '正在检查兼容性',
+  'prepare-byok': '正在准备连接环境',
+  'takeover-kimi': '正在连接官方 Kimi',
+  'import-models': '正在同步第三方模型',
+  'import-direct': '正在写入直连配置',
   'waiting-kimi-exit': '等待 Kimi 退出',
   'waiting-idle': '等待 Kimi 空闲',
   'waiting-quit': '等待 Kimi 正常退出',
   'waiting-login': '等待登录 Kimi',
   waiting_login: '等待登录 Kimi',
   'waiting-work': '等待 Kimi Work 就绪',
-  'waiting-settings': '等待 Kimi 设置页',
-  'waiting-unmanaged': '待重启接管后同步',
-  waiting_unmanaged: '待重启接管后同步',
-  'requires-restart': '需正常重启 Kimi',
-  requires_restart: '待重启 Kimi 生效',
-  /* 后台 auto-sync 的收敛态：完成后 action 仍是 auto-sync，状态是这些值。 */
+  'waiting-settings': '等待 Kimi 设置页打开',
+  'waiting-unmanaged': '待重启并连接后同步',
+  waiting_unmanaged: '待重启并连接后同步',
+  'requires-restart': '需要重启 Kimi 生效',
+  requires_restart: '需要重启 Kimi 生效',
   synced: '已同步',
   scheduled: '等待同步',
   syncing: '正在同步',
-  deferred_offline: '待打开 Kimi 时同步',
+  deferred_offline: '打开 Kimi 时自动同步',
   idle: '已就绪',
   active: '已连接',
   inactive: '等待 Kimi 启动',
   cancelled: '已取消',
   done: '已完成',
-  removed: '已移除',
+  removed: '已断开',
   copied: '已复制',
   passed: '通过',
   verified: '兼容',
   incompatible: '不兼容',
   unavailable: '不可用',
-  unverified: '未验证',
-  failed: '失败',
+  unverified: '未确认',
+  failed: '未完成',
   interrupted: '已中断',
   'not-checked': '尚未检查',
 };
 
 const CONFIG_STATE = {
-  ready: { tone: 'ok', word: '就绪', note: '' },
-  changed: { tone: 'warn', word: '已变更，待重启', note: '配置文件已被修改，当前进程仍在使用启动时读取的连接。' },
-  unavailable: { tone: 'bad', word: '不可读', note: '无法读取配置文件，保存已禁用。' },
+  ready: { tone: 'ok', word: '正常', note: '' },
+  changed: { tone: 'warn', word: '已更改，等待重启生效', note: '配置文件已更新，当前后台仍在使用启动时的配置，重启后台即可生效。' },
+  unavailable: { tone: 'bad', word: '无法读取', note: '暂时无法读取本地配置文件，已暂停保存以防丢失数据。' },
 };
 
 const RUNTIME_STATE = {
-  'not-prepared': { tone: 'neutral', word: '待准备', note: '还没有本机运行时副本。' },
-  'waiting-launch': { tone: 'warn', word: '待启动', note: '副本已准备，等待 Kimi 用该副本启动。' },
-  'pending-policy': { tone: 'warn', word: '待采用', note: '运行时尚未加载当前策略。' },
-  loaded: { tone: 'ok', word: '已加载', note: '运行时已加载策略。' },
-  'heartbeat-stale': { tone: 'warn', word: '心跳过期', note: '运行时曾加载策略，但心跳已过期。' },
-  'policy-unavailable': { tone: 'bad', word: '策略不可用', note: '运行时无法读取策略，子代理请求会被拒绝。' },
-  unavailable: { tone: 'bad', word: '不可用', note: '运行时当前不可用。' },
-  unsupported: { tone: 'bad', word: '启动接口不支持', note: '当前应用无法确认适配副本的加载能力；主模型 BYOK 与普通翻译可独立使用。' },
-  'scope-conflict': { tone: 'bad', word: '作用域不匹配', note: '实际运行时与策略所属的 Kimi 目录不一致。' },
-  outdated: { tone: 'warn', word: '版本过旧', note: '当前 Kimi 版本与已保存配置不兼容。' },
-  conflict: { tone: 'bad', word: '冲突', note: '运行时与配置存在冲突，未被覆盖。' },
-  'file-applied': { tone: 'ok', word: '配置已写入', note: '子代理配置文件已更新，等待 Kimi 重新载入；是否采用以 Kimi 为准。' },
-  'waiting-config': { tone: 'warn', word: '配置待写入', note: '当前目标尚未写入本机配置文件。' },
-  restored: { tone: 'neutral', word: '已恢复原状', note: '本面板管理的配置已撤销，Kimi 恢复自身配置。' },
-  inherit: { tone: 'neutral', word: '未接管', note: '子代理模型未被接管，Kimi 使用自己的配置。' },
-  blocked: { tone: 'bad', word: '已阻止', note: '子代理策略处于阻止状态，子代理请求会被拒绝。' },
-  unverified: { tone: 'warn', word: '未验证', note: '无法确认当前 Kimi 版本支持模型池配置；尚未写入任何配置。' },
+  'not-prepared': { tone: 'neutral', word: '等待初始化', note: '尚未准备子代理运行环境，打开一次 Kimi Work 后会自动完成。' },
+  'waiting-launch': { tone: 'warn', word: '等待启动 Kimi', note: '配置已准备好，启动 Kimi Work 后就会生效。' },
+  'pending-policy': { tone: 'warn', word: '等待加载', note: '新配置尚未被 Kimi Work 读取，新建对话后会生效。' },
+  loaded: { tone: 'ok', word: '已生效', note: 'Kimi Work 已采用当前子代理配置。' },
+  'heartbeat-stale': { tone: 'warn', word: '连接已超时', note: 'Kimi Work 长时间未响应，重开 Kimi Work 即可恢复。' },
+  'policy-unavailable': { tone: 'bad', word: '配置读取失败', note: '无法读取子代理配置，请重新保存一次。' },
+  unavailable: { tone: 'bad', word: '暂不可用', note: '当前无法连接到子代理运行状态，请稍后刷新。' },
+  unsupported: { tone: 'bad', word: '当前 Kimi 版本暂不支持此项扩展', note: '无法在当前版本启用自动子代理配置；第三方主模型和思考翻译仍可正常使用。' },
+  'scope-conflict': { tone: 'bad', word: '目录不匹配', note: '检测到 Kimi 数据目录不一致，请先关闭 Kimi 再从本软件启动。' },
+  outdated: { tone: 'warn', word: 'Kimi 版本较旧', note: '当前 Kimi 版本较旧，建议升级到最新版 Kimi Work。' },
+  conflict: { tone: 'bad', word: '存在配置冲突', note: '检测到其他配置文件冲突，未自动覆盖。请检查后重试。' },
+  'file-applied': { tone: 'ok', word: '已写入配置', note: '已写入 Kimi Work 配置文件，在 Kimi Work 新建对话即可生效。' },
+  'waiting-config': { tone: 'warn', word: '等待写入', note: '当前设置还未写入 Kimi Work 配置文件，请点击「保存设置」。' },
+  restored: { tone: 'neutral', word: '已恢复默认', note: '已撤销子代理覆盖，Kimi Work 将使用默认设置。' },
+  inherit: { tone: 'neutral', word: '跟随主模型', note: '子代理自动跟随当前聊天模型，无需额外设置。' },
+  blocked: { tone: 'bad', word: '已暂停', note: '子代理配置处于暂停状态，请检查设置后重新保存。' },
+  unverified: { tone: 'warn', word: '暂未确认支持', note: '无法确认当前 Kimi 版本是否支持多模型池，尚未修改配置。' },
 };
 
 const DIAG_REASON = {
-  account_session_unavailable: '未连接到 Kimi 登录窗口，请在账号管理中正常重启并继续。',
-  account_session_page_timeout: 'Kimi 登录窗口没有及时响应，请在账号管理中重试。',
-  account_session_unsupported: '当前 Kimi 登录接口未能确认账号，请在账号管理中恢复原账号。',
-  account_session_sign_out_incomplete: '尚未确认 Kimi 已打开登录页，请先恢复原账号。',
-  account_switch_restore_failed: '添加或切换未完成，原账号仍待恢复，请在账号管理中继续。',
-  account_identity_unverified: '尚未确认当前登录，请在 Kimi 窗口完成登录后重试。',
-  account_session_work_busy: 'Work 正在执行任务，请结束任务后再操作账号。',
-  account_work_busy: 'Work 正在执行任务，请结束任务后再操作账号。',
-  account_login_pending: '已有账号添加流程，请先完成或取消。',
-  account_login_unchanged: '当前仍是原账号，请登录另一个账号后再保存。',
-  configuration_unavailable: '尚未读取到本机配置，请刷新状态后重试。',
-  upstream_http_error: '上游返回了错误状态。',
-  upstream_connection_failed: '无法连接上游地址。',
-  upstream_catalog_invalid: '上游 /models 返回的格式不被接受。',
-  catalog_parser_missing: '本机目录解析器未找到。',
-  bundle_unavailable: '本机 Kimi 目录不可读。',
-  probe_failed: '兼容检查未能执行。',
-  native_byok_dns_unavailable: '单域名 DNS 不可用，请检查端口占用。',
-  native_byok_dns_stop_failed: '单域名 DNS 未能正常停止。',
-  native_byok_intranet_unavailable: '指定域名的私网解析尚未通过。',
-  native_byok_reveal_failed: '官方功能标记未能写入或读回。',
-  setup_timeout: '原生接入准备超时；请检查系统授权窗口后重试。',
-  setup_authorization_failed: '系统管理员授权失败；尚未写入新的接入配置。',
-  setup_cancelled: '系统授权已取消；尚未继续原生接入。',
-  invalid_setup_flag: '官方功能标记文件不可读或格式无效。',
-  kimi_data_missing: '未找到官方 Kimi 数据目录，请先正常启动官方 Kimi。',
-  setup_report_missing: '系统解析操作没有返回可验证的结果。',
-  unsupported_hosts_encoding: '系统 hosts 文件编码不受支持，未修改原文件。',
-  hosts_verify_failed: '系统 hosts 文件写入后校验失败。',
-  resolver_conflict: '解析配置存在冲突，未覆盖外来内容。',
-  native_setup_failed: '系统解析准备未完成。',
-  kimi_quit_refused: 'Kimi 未接受退出请求。请在官方窗口处理确认提示，然后重新启动。',
-  kimi_quit_unavailable: '系统无法发送正常退出请求。请先手动正常退出 Kimi，再从面板启动。',
-  kimi_quit_timeout: '等待 Kimi 正常退出超时。请检查官方窗口是否有任务或确认提示，再重试。',
-  process_identity_unknown: '无法确认当前 Kimi 进程身份。请先正常退出 Kimi，再从面板启动。',
-  official_profile_mismatch: '当前数据目录与官方 Kimi 目录不一致，启动已暂停。请检查诊断信息。',
-  work_storage_restore_conflict: 'Work 数据位置已被其他操作改动，未覆盖。请正常退出 Kimi，并核对数据位置。',
-  profile_mode_change_requires_exit: '切换登录方式前，请先正常退出当前 Kimi，再选择所需方式启动。',
-  kimi_application_missing: '未找到官方 Kimi 应用。请安装官方桌面版后重试。',
-  not_installed: '尚未安装官方 Kimi。请先安装并正常打开官方 Kimi，再回到本面板继续。',
-  application_not_found: '官方 Kimi 应用入口不可用。请重新安装官方 Kimi 后再试。',
-  base_url_changed: '检测到本机网关地址变化，正在通过官方接口恢复已有接入。',
-  existing_login_profile_invalid: '官方登录目录不可用。请先正常打开官方 Kimi，再从面板重新启动。',
-  existing_login_profile_unavailable: '未找到官方登录目录。请先正常打开官方 Kimi。',
-  compat_model_sync_blocked: '当前官方 Kimi 版本未通过模型同步兼容性检查，已停止写入模型配置；本机网关和其他功能照常运行。',
-  compat_account_switch_blocked: '当前官方 Kimi 版本未通过账号接口检查，已停止账号切换写入；本机网关和其他功能照常运行。',
-  invalid_integration_mode: '接入模式不被接受，只支持本机网关或零网关直连；当前模式未更改。',
-  model_disconnect_failed: '模型来源未能移除，请刷新状态后重试。',
-  model_disconnect_feature_disabled: '官方 Kimi 的自定义模型入口当前未就绪，暂时无法读取官方模型来源。请先点「重新同步模型目录」准备本机解析，或重启官方 Kimi 后再试。',
-  model_disconnect_no_account: '官方 Kimi 当前尚未确认登录账号，未继续移除模型来源。请先在官方窗口完成登录后重试。',
-  model_disconnect_byok_not_ready: '官方 Kimi 的模型来源服务尚未就绪，请稍候或正常重启官方 Kimi 后再试。',
-  model_disconnect_unsupported: '当前官方 Kimi 不支持移除模型来源；请升级官方 Kimi 后重试。',
-  model_disconnect_contract_changed: '官方模型来源接口返回了无法确认的结果，未继续操作。请查看诊断信息。',
-  model_disconnect_source_conflict: '接管记录对应的模型来源已被其他配置替换，未移除。请先核对官方模型来源。',
-  model_disconnect_not_verified: '移除请求已发出，但读回仍发现本产品接管的来源。请刷新状态后重试。',
-  model_disconnect_local_state_failed: '官方来源已处理，但本地接管记录未能完成更新。请重试以完成还原。',
-  model_disconnect_deferred: '官方模型来源已提交移除，但 Kimi Work 正在处理任务，尚未生效。请等任务结束或正常重启 Kimi 后，再点一次「移除接管并还原」完成确认。',
-  model_disconnect_apply_failed: '官方模型来源已从列表移除，但写入 Kimi 配置失败。请刷新状态或正常重启 Kimi 后重试。',
-  model_disconnect_byok_source_stale: '官方模型来源状态已变化，未继续移除。请刷新状态后重试。',
-  unmanaged_kimi_running: '检测到另一个未受托管的官方 Kimi 正在运行。请点击「正常退出并重启 Kimi」，由产品正常退出并完成受管重启后再试。',
-  official_kimi_already_running: '检测到另一个未受托管的官方 Kimi 正在运行。请点击「正常退出并重启 Kimi」，由产品正常退出并完成受管重启后再试。',
-  native_bridge_unavailable: '未连接到受管 Kimi 通道。请重试操作，或点击「正常退出并重启 Kimi」重新建立受管连接。',
-  native_bridge_waiting_work: '官方 Kimi 已运行，但 Work 页面尚未就绪。请确认 Kimi 已登录并切换到 Work 视图，或点击「打开 Kimi Work」后重试。',
-  native_bridge_waiting_settings: 'Kimi Work 设置页面未能及时就绪。请确认 Kimi 窗口无阻塞弹窗后重试。',
-  native_bridge_settings_open_refused: '官方 Kimi 拒绝打开 Work 设置页。请确认 Kimi 窗口已就绪且无阻塞提示后重试。',
-  native_bridge_activation_refused: '未能自动唤起 Kimi Work 视图。请手动切到官方 Kimi 的 Work 页面后重试。',
-  native_bridge_timeout: '等待官方 Kimi 页面响应超时。请确认 Kimi 窗口正常运行且未卡在登录或弹窗后重试。',
-  native_bridge_busy: 'Kimi 正在处理其他同步或页面操作，请稍候再试。',
-  native_bridge_cancelled: '本次 Kimi 页面操作已取消。',
-  native_bridge_contract_changed: '官方 Kimi 页面接口与预期不一致，未继续写入。请检查官方版本兼容性或更新本软件。',
-  native_prepare_required: '本机原生接入解析尚未准备，需要一次系统授权。请点击「准备并同步模型」或到「设置」页手动重新同步完成准备。',
-  native_import_waiting_login: '尚未在官方 Kimi 确认登录账号。请先在打开的 Kimi 窗口完成登录，再重试操作。',
-  native_import_no_account: '官方 Kimi 当前尚未确认登录账号，未继续导入模型目录。请先在官方窗口完成登录，再点「重新同步模型目录」。',
-  native_import_byok_not_ready: '官方 Kimi 的模型来源服务尚未就绪，未继续导入模型目录。请稍候或正常重启官方 Kimi 后再点「重新同步模型目录」。',
-  waiting_login: '尚未在官方 Kimi 确认登录账号。请先在打开的 Kimi 窗口完成登录，再重试操作。',
-  account_changed: '当前官方 Kimi 登录账号已变化。请核对账号并刷新状态后重试。',
-  native_import_account_changed: '当前官方 Kimi 登录账号已变化。请核对账号并刷新状态后重试。',
-  native_import_failed: '模型目录同步未能写入官方 Kimi，请稍后重试或查看诊断信息。',
-  'native_import_feature-disabled': '官方 Kimi 的自定义模型入口尚未就绪（本机解析未生效或官方进程仍保留旧缓存）。请点击「重新准备并同步」自动准备解析并同步。',
-  native_import_feature_disabled: '官方 Kimi 的自定义模型入口尚未就绪（本机解析未生效或官方进程仍保留旧缓存）。请点击「重新准备并同步」自动准备解析并同步。',
-  native_import_account_unverified: '无法确认当前官方 Kimi 账号身份。请先在官方窗口完成登录后重试。',
-  native_import_page_reloaded: 'Kimi Work 页面在操作期间重新加载，请重试。',
-  native_import_busy: '已有模型同步或移除操作正在进行，请稍候再试。',
-  native_import_not_verified: '请求已发出，但未从官方配置读回确认。请刷新状态后重试。',
-  native_import_requires_restart: '模型配置已写入，请等当前任务结束后正常重启 Kimi 以生效。',
-  native_import_store_changed: '官方模型配置在你操作的同时被其他进程改写，本次未继续写入；稍后会自动重试。',
-  native_import_foreign_source: '官方模型来源不属于本产品，未断开也未改写；请先到官方 Kimi 核对模型来源。',
-  native_import_provider_reset_failed: '官方模型来源在修复过程中发生变化，本次未继续写入；请重试一次，仍失败请查看诊断信息。',
-  native_import_non_canonical_provider: '官方 Kimi 仍保留旧的随机模型来源 ID，原位切换修复未完成；本次未写入重复来源。请稍后重新同步，仍失败请查看诊断信息。',
-  native_import_apply_failed: '模型配置已提交，但官方 Kimi 未完成生效操作；请稍后重新同步，仍失败请正常重启 Kimi。',
-  model_provider_reset_pending: '官方模型来源已提交重建，但 Kimi Work 正在处理任务，尚未生效；请正常重启 Kimi 完成修复。',
-  kimi_process_state_unknown: '无法确认官方 Kimi 当前运行状态。请先手动退出官方 Kimi，再从面板重试。',
-  kimi_not_running: '官方 Kimi 当前未运行。请先打开 Kimi Work 后再继续。',
-  kimi_start_failed: '未能自动启动官方 Kimi。请确认官方 Kimi 安装正常，或手动打开后再试。',
-  conversation_rollback_failed: '会话绑定恢复尚未完成。请在「设置」页的会话维护区刷新。',
-  conversation_kimi_restart_failed: 'Kimi 未能自动重新打开，请手动打开 Kimi Work 后继续。',
-  model_sync_write_blocked: '当前官方 Kimi 版本未通过模型同步兼容性检查，已暂停自动写入模型配置。',
-  disconnected: '本产品接管的模型来源已从官方 Kimi 移除；本地服务商与模型仍保留，可随时重新同步接管。',
-  kimi_start_cancelled: '自动启动官方 Kimi 已取消。',
-  kimi_stop_failed: '未能正常停止当前受管 Kimi 进程，请先在官方窗口退出后再试。',
-  kimi_user_data_dir_invalid: '官方 Kimi 数据目录路径无效，请检查诊断信息。',
-  kimi_user_data_dir_unavailable: '无法访问官方 Kimi 数据目录，请检查目录权限后重试。',
-  platform_cannot_manage_child: '当前系统环境不支持自动托管启动官方 Kimi，请手动打开官方 Kimi。',
-  translation_attach_failed: '官方 Kimi 启动后未能连接页面通道，请重试或重启 Kimi。',
-  injection_payload_unavailable: '页面注入资源不可用，请重新安装或重启本软件后重试。',
-  managed_child_unattached: '当前 Kimi 进程未建立受管连接。请点击「正常退出并重启 Kimi」后重试。',
-  native_bridge_failed: '与官方 Kimi 的受管通信未完成，请确认 Kimi 正常运行后重试。',
-  native_bridge_invalid_request: '发送给官方 Kimi 的操作请求无效，请刷新状态后重试。',
-  native_bridge_unauthorized: '受管 Kimi 通道会话校验未通过，请点击「正常退出并重启 Kimi」重建连接。',
-  work_activity_recent: 'Kimi Work 刚有活跃写入，等待空闲',
-  gateway_requests_active: '网关仍有活跃请求，等待完成',
-  settling: '等待官方 Kimi 启动稳定',
-  cooldown: '冷却中，稍后再试',
-  invalid_auto_takeover: '自动重新接管开关参数无效',
-  operation_failed: '操作未能完成，请刷新状态或查看诊断信息后重试。',
+  account_session_unavailable: '还没有连上 Kimi 登录窗口，请去「账号」页重启 Kimi 后再试。',
+  account_session_page_timeout: 'Kimi 登录窗口响应超时，请去「账号」页重试一次。',
+  account_session_unsupported: '当前 Kimi 登录页未能确认账号，请去「账号」页点「恢复原账号」。',
+  account_session_sign_out_incomplete: '还没看到 Kimi 打开登录页，请先恢复原账号后再试。',
+  account_switch_restore_failed: '上次切换未完成，原账号还未恢复，请前往「账号」页继续处理。',
+  account_identity_unverified: '还没确认当前登录状态，请先在 Kimi 窗口完成登录再重试。',
+  account_session_work_busy: 'Kimi Work 正在处理对话，请等当前回复结束后再操作账号。',
+  account_work_busy: 'Kimi Work 正在处理对话，请等当前回复结束后再操作账号。',
+  account_login_pending: '当前有正在添加的账号流程，请先完成保存或取消。',
+  account_login_unchanged: '你当前登录的还是原来的账号，请在 Kimi 窗口换另一个账号后再保存。',
+  configuration_unavailable: '暂时无法读取本地配置，请点击右上角「刷新」后重试。',
+  upstream_http_error: '服务商返回了错误状态，请核对 API Key 与服务商额度。',
+  upstream_connection_failed: '无法连接到服务商接口，请检查接口地址与网络连接。',
+  upstream_catalog_invalid: '服务商返回的模型列表格式无法识别，请手动输入模型名称。',
+  catalog_parser_missing: '缺少本机模型列表解析组件，请重启本软件后重试。',
+  bundle_unavailable: '本机 Kimi 安装目录不可读，请确认已正确安装官方 Kimi。',
+  probe_failed: '版本兼容检查未能完成，请点击「重新检查」再试一次。',
+  native_byok_dns_unavailable: '本机辅助解析端口被占用，请重启后台服务或检查本机端口。',
+  native_byok_dns_stop_failed: '本机辅助解析未能正常停止，可前往「设置 → 诊断排障」重启后台服务。',
+  native_byok_intranet_unavailable: '本机域名解析尚未就绪，请点「重新同步模型」完成配置。',
+  native_byok_reveal_failed: '自定义模型开关未能写入，请点「重新同步模型」重试。',
+  setup_timeout: '等待系统授权超时，请在弹出的系统窗口完成授权后重试。',
+  setup_authorization_failed: '系统管理员授权未通过，当前配置未被改动，请重试并允许授权。',
+  setup_cancelled: '你取消了系统授权，当前配置保持不变，随时可点击重试。',
+  invalid_setup_flag: '本地标记文件损坏，请点「重新同步模型」自动修复。',
+  kimi_data_missing: '还没找到 Kimi 数据目录，请先打开一次官方 Kimi 并登录后再试。',
+  setup_report_missing: '系统配置未返回确认结果，请刷新状态后重试。',
+  unsupported_hosts_encoding: '系统 hosts 文件编码不受支持，未改动原文件。',
+  hosts_verify_failed: '系统 hosts 写入后校验未通过，请重试或改用本机网关模式。',
+  resolver_conflict: '检测到本机已有其他解析规则，未覆盖原设置，请检查后重试。',
+  native_setup_failed: '连接环境准备未完成，请点击「一键恢复连接」重试。',
+  kimi_quit_refused: 'Kimi 拒绝了自动退出请求。请先在 Kimi 窗口处理弹窗提示，再回来重试。',
+  kimi_quit_unavailable: '未能自动退出 Kimi，请先手动关闭 Kimi 窗口，再点「启动 Kimi Work」。',
+  kimi_quit_timeout: '等待 Kimi 退出超时，请确认 Kimi 窗口没有未关闭的弹窗后再试。',
+  process_identity_unknown: '无法确认当前 Kimi 窗口状态，请先手动关闭 Kimi，再从这里启动。',
+  official_profile_mismatch: '检测到 Kimi 数据目录与安装路径不一致，已暂停启动。请去「设置 → 诊断排障」检查。',
+  work_storage_restore_conflict: 'Kimi Work 数据位置已被其他操作修改，已暂停覆盖，请先关闭 Kimi 后重试。',
+  profile_mode_change_requires_exit: '切换运行方式前请先关闭当前 Kimi 窗口，再重新启动。',
+  kimi_application_missing: '本机未找到官方 Kimi 桌面版，请先安装官方 Kimi 后再重试。',
+  not_installed: '还没安装官方 Kimi 桌面版。请先安装并打开一次官方 Kimi，再回到这里连接。',
+  application_not_found: '找不到官方 Kimi 启动入口，请重新安装官方 Kimi 后再试。',
+  base_url_changed: '检测到本机网关地址变化，正在自动恢复与 Kimi 的连接。',
+  existing_login_profile_invalid: '官方 Kimi 登录目录不可用，请先手动打开一次 Kimi 登录后再试。',
+  existing_login_profile_unavailable: '未找到官方 Kimi 登录目录，请先打开一次官方 Kimi。',
+  compat_model_sync_blocked: '当前 Kimi 版本暂未通过兼容检查，已暂停同步写入以防损坏配置，其他功能不受影响。请去「设置 → 更新与自启」检查兼容更新。',
+  compat_account_switch_blocked: '当前 Kimi 版本暂未通过账号接口检查，已暂停切换写入，其他功能不受影响。请去「设置 → 更新与自启」检查兼容更新。',
+  invalid_integration_mode: '请选择「本机网关模式」或「零网关直连模式」，当前模式未更改。',
+  model_disconnect_failed: '断开连接未完成，请刷新状态后重试。',
+  model_disconnect_feature_disabled: 'Kimi 自定义模型入口尚未就绪，请先点「重新同步模型」或重启 Kimi 后再试。',
+  model_disconnect_no_account: '请先在 Kimi 窗口完成账号登录，再点击「断开连接并还原」。',
+  model_disconnect_byok_not_ready: 'Kimi 模型服务尚未就绪，请稍等几秒或重启 Kimi 后再试。',
+  model_disconnect_unsupported: '当前 Kimi 版本不支持自动断开，请升级官方 Kimi 后重试。',
+  model_disconnect_contract_changed: 'Kimi 返回了未预期的接口结果，已暂停操作。请去「设置 → 诊断排障」导出诊断信息。',
+  model_disconnect_source_conflict: 'Kimi 中的模型来源已被其他配置替换，已跳过以免误删。请先在 Kimi 设置中确认。',
+  model_disconnect_not_verified: '已提交断开请求，但检查发现配置尚未完全清除，请刷新状态后重试。',
+  model_disconnect_local_state_failed: 'Kimi 侧已清理，但本地记录尚未更新完成，请再点一次完成还原。',
+  model_disconnect_deferred: '已提交断开请求，但 Kimi Work 正在处理对话。请等对话结束或重启 Kimi 后再点一次确认。',
+  model_disconnect_apply_failed: '已从列表移除，但写入 Kimi 配置失败，请重启 Kimi 后重试。',
+  model_disconnect_byok_source_stale: 'Kimi 模型配置状态已变化，请刷新页面后重试。',
+  unmanaged_kimi_running: '检测到你是从桌面直接打开的 Kimi，尚未连接 KimiWork +。点击「重启并连接 Kimi」即可恢复使用。',
+  official_kimi_already_running: '检测到你是从桌面直接打开的 Kimi，尚未连接 KimiWork +。点击「重启并连接 Kimi」即可恢复使用。',
+  native_bridge_unavailable: '尚未与 Kimi 窗口建立连接，请点击「重启并连接 Kimi」重新连接。',
+  native_bridge_waiting_work: 'Kimi 已打开，但 Work 页面还未加载完成。请在 Kimi 窗口切换到 Work 页面后再试。',
+  native_bridge_waiting_settings: 'Kimi 设置页面加载超时，请确认 Kimi 窗口没有遮挡弹窗后重试。',
+  native_bridge_settings_open_refused: '未能自动打开 Kimi 设置页，请确认 Kimi 窗口已登录且无弹窗后重试。',
+  native_bridge_activation_refused: '未能自动切换到 Kimi Work 页面，请手动切到 Work 页面后重试。',
+  native_bridge_timeout: '等待 Kimi 页面响应超时，请确认 Kimi 运行正常且未停留在登录弹窗后重试。',
+  native_bridge_busy: 'Kimi 正在处理其他同步操作，请稍等几秒再试。',
+  native_bridge_cancelled: '本次操作已取消。',
+  native_bridge_contract_changed: '当前 Kimi 版本页面接口已更新，为保护数据已暂停写入。请去「设置 → 更新与自启」检查更新。',
+  native_prepare_required: '首次连接需要一次系统授权。请点击「重新同步模型」并按提示允许。',
+  native_import_waiting_login: '请先在打开的 Kimi 窗口完成账号登录，再点击重试。',
+  native_import_no_account: '请先在 Kimi 窗口完成账号登录，再点击「重新同步模型」。',
+  native_import_byok_not_ready: 'Kimi 模型服务正在初始化，请稍候或重启 Kimi 后点「重新同步模型」。',
+  waiting_login: '请先在打开的 Kimi 窗口完成账号登录，再继续操作。',
+  account_changed: '检测到 Kimi 切换了登录账号，请点击「重新同步模型」把模型带入新账号。',
+  native_import_account_changed: '检测到 Kimi 切换了登录账号，请点击「重新同步模型」把模型带入新账号。',
+  native_import_failed: '模型同步未能写入 Kimi，请稍后点「一键恢复连接」重试。',
+  'native_import_feature-disabled': 'Kimi 的自定义模型入口尚未就绪，点击「一键恢复连接」即可自动修复并同步。',
+  native_import_feature_disabled: 'Kimi 的自定义模型入口尚未就绪，点击「一键恢复连接」即可自动修复并同步。',
+  native_import_account_unverified: '暂时无法确认当前 Kimi 登录账号，请先在 Kimi 窗口登录再重试。',
+  native_import_page_reloaded: '操作期间 Kimi 页面发生了刷新，请重试一次即可。',
+  native_import_busy: '已有模型同步正在进行，请稍候片刻。',
+  native_import_not_verified: '同步请求已发出，但尚未确认生效，请刷新状态后重试。',
+  native_import_requires_restart: '模型配置已写入，等当前对话结束后重启一次 Kimi 即可看到新模型。',
+  native_import_store_changed: 'Kimi 配置在同步期间发生了变化，稍后会自动重试。',
+  native_import_foreign_source: '检测到 Kimi 中已有其他来源的自定义模型，为防覆盖已暂停同步，请先在 Kimi 中核对。',
+  native_import_provider_reset_failed: '修复期间 Kimi 配置发生了变化，请再点一次「重新同步模型」。',
+  native_import_non_canonical_provider: '模型切换配置尚未修复完成，请点击「重新同步模型」重试。',
+  native_import_apply_failed: '模型已提交但尚未完全生效，请稍后重试或重启一次 Kimi。',
+  model_provider_reset_pending: '修复配置已提交，请等当前对话结束后重启一次 Kimi 完成生效。',
+  kimi_process_state_unknown: '暂时无法确认 Kimi 的运行状态，请先手动关闭 Kimi，再从这里启动。',
+  kimi_not_running: '官方 Kimi 当前未打开，请先点击「启动 Kimi Work」。',
+  kimi_start_failed: '未能自动打开官方 Kimi，请检查 Kimi 是否安装完整，或手动打开后再重试。',
+  conversation_rollback_failed: '会话恢复尚未完成，请前往顶部「会话」页刷新后重试。',
+  conversation_kimi_restart_failed: 'Kimi 未能自动重开，请手动打开 Kimi Work 继续使用。',
+  model_sync_write_blocked: '当前 Kimi 版本兼容检查未通过，已暂停模型写入，请前往「设置 → 更新与自启」检查更新。',
+  disconnected: '已断开与 Kimi 的连接并恢复默认；你在本软件保存的服务商和模型仍保留，随时可重新同步。',
+  kimi_start_cancelled: '已取消启动 Kimi。',
+  kimi_stop_failed: '未能自动关闭当前 Kimi 窗口，请手动退出 Kimi 后再试。',
+  kimi_user_data_dir_invalid: '官方 Kimi 数据目录路径无效，请前往「设置 → 诊断排障」检查。',
+  kimi_user_data_dir_unavailable: '无法访问官方 Kimi 数据目录，请检查系统文件夹权限后重试。',
+  platform_cannot_manage_child: '当前系统环境不支持自动拉起 Kimi，请先手动打开 Kimi。',
+  translation_attach_failed: 'Kimi 启动后未能连接页面增强功能，请重试或重启 Kimi。',
+  injection_payload_unavailable: '页面增强资源缺失，请重启本软件或重新安装后重试。',
+  managed_child_unattached: '当前 Kimi 窗口尚未与 KimiWork + 建立连接，请点击「重启并连接 Kimi」。',
+  native_bridge_failed: '与 Kimi 窗口通信中断，请确认 Kimi 运行正常后重试。',
+  native_bridge_invalid_request: '操作请求参数已过期，请刷新页面后重试。',
+  native_bridge_unauthorized: '与 Kimi 窗口的连接已过期，请点击「重启并连接 Kimi」重新建立连接。',
+  work_activity_recent: 'Kimi Work 正在处理对话，等待空闲',
+  gateway_requests_active: '当前仍有模型对话在进行，等待完成',
+  settling: '正在等待 Kimi 启动完成',
+  cooldown: '稍候片刻会自动重试',
+  invalid_auto_takeover: '自动保持连接开关参数无效，请刷新后重试。',
+  operation_failed: '操作未能完成，请刷新状态或前往「设置 → 诊断排障」查看原因。',
 };
 
-/* 直连失败码有三个来源：官方页面给连字符代码，Go 侧再包一层
-   native_import_/native_ 前缀，主程序自己用下划线代码。三者指向同一张表，
-   归一化后查一次，文案才不会按调用路径变来变去。 */
 const DIRECT_REASON = {
-  direct_import_required: '直连配置已保存，等待后台写入官方 Kimi。',
-  direct_prepare_required: '直连模式需要先完成一次静态 hosts 系统授权；请在设置页点击「重新同步模型目录」完成授权。',
-  direct_mode_unsupported: '当前官方 Kimi 版本不支持原生直连（需要 3.2.28+ 的 byokSources v3 存储）；可改用本机网关模式。',
-  direct_preview_refused: '官方 Kimi 拒绝了这次直连写入，现有配置未被改动；请确认官方窗口没有正在同步或编辑模型源，再重新同步。',
-  direct_no_eligible_models: '没有可直连的模型：至少需要一个已声明工具调用、已绑定连接且有密钥的模型。',
-  direct_duplicate_endpoint: '多个模型与同一个服务商端点重复，直连模式只保留其中一个；请检查服务商地址后重新同步。',
-  direct_missing_api_key: '有模型缺少可用的 API Key，直连模式无法写入；请在模型页补齐密钥后重新同步。',
-  direct_import_failed: '官方 Kimi 没有接受这次直连写入，现有配置未被改动；请稍后重新同步，仍失败时查看诊断信息。',
-  direct_gateway_disconnect_failed: '没能断开旧的网关接入源，官方 Kimi 可能仍指向本机网关；请重新同步，确认直连已生效后再退出后台服务。',
-  direct_disconnect_failed: '没能断开旧的接入源，官方 Kimi 可能仍走原来的路由；请重新同步，并在官方窗口确认模型来源。',
-  direct_foreign_source: '官方 Kimi 中已有不是本产品写入的模型源，未覆盖；请先核对现有来源后再同步。',
-  direct_catalog_too_large: '这次要导入的模型目录超过了官方 Kimi 单次接受的上限，本次未写入；请减少单次导入的模型，或拆分连接后分批同步。',
-  models_removed: '官方 Kimi 里已经没有这次要导入的部分模型，可能是官方更新或来源被改动；请点「重新同步模型目录」重试。',
-  route_cleanup_pending: '新的直连配置已写入并读回，但旧的服务商来源还没清理，切换收尾未完成；点「重新同步模型目录」可重试清理。在此之前不要退出后台服务，也不要当作旧路由已清理。',
-  direct_spec_missing: '当前没有可直连的模型或连接；请在模型页补齐后重新同步。',
-  /* 旧 Go 版本与页面直接给出的代码；归一化后和上面的下划线代码指向同一句。 */
-  foreign_source: '官方 Kimi 中已有不是本产品写入的模型源，未覆盖；请先核对现有来源后再同步。',
-  gateway_disconnect_failed: '没能断开旧的网关接入源，官方 Kimi 可能仍指向本机网关；请重新同步，确认直连已生效后再退出后台服务。',
-  import_failed: '官方 Kimi 没有接受这次直连写入，现有配置未被改动；请稍后重新同步，仍失败时查看诊断信息。',
-  models_missing: '官方 Kimi 里还缺这次要导入的模型；请点「重新同步模型目录」重试，仍失败时查看诊断信息。',
-  contract_changed: '官方 Kimi 的模型源接口与预期不同，本次未写入任何内容；请更新官方 Kimi 或本软件后重试。',
-  byok_source_stale: '官方 Kimi 的模型源在写入期间被更新，本次未继续；请重新同步。',
-  native_import_direct_mode: '直连模式会把服务商地址与密钥直接写入官方 Kimi，不再经过本机网关。',
-  native_import_gateway_mode: '已恢复本机网关模式，同步会把官方 Kimi 改回通过本机网关访问模型。',
+  direct_import_required: '直连设置已保存，正在等待后台同步到 Kimi。',
+  direct_prepare_required: '直连模式需要先完成一次系统域名配置授权；请前往「设置 → 接入模式」点击「重新同步模型」。',
+  direct_mode_unsupported: '当前 Kimi 版本较旧，不支持直连模式（需 3.2.28 及以上的新版自定义模型接口）。请升级 Kimi，或改用本机网关模式。',
+  direct_preview_refused: 'Kimi 拒绝了本次直连写入，原有配置未被改动。请确认 Kimi 没有正在编辑模型，再点「重新同步模型」。',
+  direct_no_eligible_models: '没有可用于直连的模型：请去「模型」页确保至少有一个已开启工具调用且已填 API Key 的模型。',
+  direct_duplicate_endpoint: '多个模型使用了相同的服务商地址，直连模式只会保留其中一个；请去「模型」页核对后重新同步。',
+  direct_missing_api_key: '有模型缺少 API Key，无法写入直连模式；请去「模型」页补齐后重新同步。',
+  direct_import_failed: '本次直连配置未能写入 Kimi，现有配置未受影响；请稍后重试或去「设置 → 诊断排障」查看详情。',
+  direct_gateway_disconnect_failed: '旧的网关配置尚未清理完成，请点「重新同步模型」完成收尾，完成前先不要退出后台服务。',
+  direct_disconnect_failed: '旧的模型配置尚未清理完成，请点「重新同步模型」重试，并在 Kimi 窗口确认模型列表。',
+  direct_foreign_source: 'Kimi 中已有其他来源的自定义模型，为避免覆盖已暂停同步，请先在 Kimi 中核对。',
+  direct_catalog_too_large: '要同步的模型数量超过了 Kimi 单次上限，本次未写入；请减少勾选模型数量后重试。',
+  models_removed: '检测到 Kimi 中缺少部分已勾选模型（可能因版本升级），请点击「重新同步模型」补齐。',
+  route_cleanup_pending: '直连配置已生效，但旧的服务商配置尚未清理完成；请点「重新同步模型」完成收尾，完成前请保持后台运行。',
+  direct_spec_missing: '当前没有可用于直连的模型，请前往「模型」页添加后重新同步。',
+  foreign_source: 'Kimi 中已有其他来源的自定义模型，为避免覆盖已暂停同步，请先在 Kimi 中核对。',
+  gateway_disconnect_failed: '旧的网关配置尚未清理完成，请点「重新同步模型」完成收尾，完成前先不要退出后台服务。',
+  import_failed: 'Kimi 未接受本次直连写入，原有配置未被改动；请稍后重新同步。',
+  models_missing: 'Kimi 中还缺少部分模型，请点击「重新同步模型」补齐。',
+  contract_changed: '当前 Kimi 模型接口已变化，为保护数据未写入任何内容；请去「设置 → 更新与自启」检查更新。',
+  byok_source_stale: '写入期间 Kimi 配置发生了变化，请点击「重新同步模型」重试。',
+  native_import_direct_mode: '直连模式会把服务商地址和 API Key 写入 Kimi，对话请求不再经过本机网关。',
+  native_import_gateway_mode: '已切回本机网关模式，后台会自动把 Kimi 恢复为通过本机网关调用模型。',
 };
 
-/* `native_import_` 前缀后面可能还是连字符形式（`direct-preview-refused`），
-   所以先剥前缀，再把连字符还原成统一的下划线代码。 */
 function normalizeReasonCode(code) {
   if (typeof code !== 'string' || !code) return '';
   let value = code;
@@ -478,77 +471,72 @@ function directReasonText(code) {
 }
 
 const ERROR_HINT = {
-  configuration_conflict: '配置在别处被修改，已刷新状态；你的编辑仍然保留，请确认后重新保存。',
-  configuration_changed: '配置已在外部修改，模型保存已禁用，请重启面板。',
-  configuration_unavailable: '尚未读取到本机配置，请刷新状态后重试。',
-  configuration_apply_failed: '目录已保存，但运行策略未能更新，请检查状态后重启。',
-  invalid_models: '模型声明无效：请检查 ID、上下文窗口、能力与思考档位。',
-  protocol_conflict: '模型 ID 末段以 kimi- 开头时必须使用 Chat，其他必须使用 Responses。',
-  invalid_base_url: '上游地址需使用 HTTPS（本机回环可用 HTTP），且不能包含账号、查询参数或片段。',
-  invalid_config: '配置无效，请检查端口和环境变量名称。',
-  invalid_connection_config: '连接配置不完整或包含不支持的字段。密钥由加密凭据存储保存，配置文件只记录引用。',
-  credentials_unavailable: '加密凭据存储未接受保存，配置未提交。请检查应用数据目录权限后重试；不会写入明文。',
-  credentials_readback_failed: '新密钥未能从加密凭据存储读回，未切换现有引用。请重试。',
-  credential_keychain_locked: '登录钥匙串已锁定，请在 macOS 中解锁后从本窗口重新保存；密钥未写入。',
-  credential_keychain_unavailable: '当前登录会话无法使用系统钥匙串，请检查应用签名和会话权限；密钥未写入。',
-  credential_session_unavailable: '当前后台会话不能显示授权窗口，请从应用窗口重新保存。',
-  credential_authorization_required: '此条目需要系统授权；请从应用窗口响应系统提示。若在读取已保存 Key，可到模型页点「重新授权并应用连接」。',
-  credential_authorization_cancelled: '系统授权已取消，密钥未保存；原配置仍保留。',
-  credential_authorization_failed: '系统未接受授权，密钥未保存；原配置仍保留。',
-  credential_store_corrupt: '凭据条目内容无法识别，请从应用窗口重新输入并保存。',
-  credential_master_key_invalid: '本机凭据主密钥缺失或无效，原文件未被覆盖。请保留应用数据并从备份恢复；不要删除后重建，否则已有凭据无法恢复。',
-  credential_readback_mismatch: '新凭据写入后未通过读回验证，未验证的值已清理。请重试；若仍失败，请重启后台服务。',
-  credential_interaction_not_restored: '系统凭据交互状态未能恢复，请重启后台服务后重试。',
-  credential_store_failed: '系统凭据操作未完成，请查看诊断状态；密钥未保存。',
-  panel_action_busy: '上一次操作仍在执行，请等待结果。',
-  operation_busy: '上一次操作仍在进行，请稍后重试。',
-  panel_action_conflict: '操作标识已被使用，请刷新后重试。',
-  panel_action_limit: '短时间内操作过多，请稍后再试。',
-  panel_receipt_conflict: '操作记录有冲突，请检查状态目录。',
-  panel_stopping: '面板正在停止。',
-  origin_refused: '请求来源不匹配，请从本机面板链接操作。',
-  json_required: '请求格式不被接受。',
-  request_too_large: '请求过大，请减少一次提交的模型数量。',
-  invalid_panel_action: '操作请求格式不被接受，请刷新后重试。',
-  apply_connections_unavailable: '当前后端不支持自动应用连接；连接已保存，但网关尚未应用。',
-  apply_unavailable: '当前后端不支持自动应用连接；连接已保存，但网关尚未应用。',
-  service_unavailable: '没有可用于自动应用的后台服务。连接已保存，但网关尚未应用。',
-  unmanaged_service: '当前面板不是由受管后台服务运行，无法自动应用连接。',
-  invalid_subagent_policy: '提交的目标格式不被接受，请重新选择模式与模型。',
-  invalid_subagent_pool: '模型池需要 1–32 个不重复、均已声明用途说明的候选模型。',
-  invalid_subagent_roles: '角色模型分配无效，请确认所选模型均支持工具调用且在候选池中。',
-  invalid_subagent_description: '用途说明必须是单行文本，最长 1000 字符。',
-  subagent_pool_default_required: '默认模型必须在候选列表中。',
-  subagent_model_unavailable: '所选模型已不在目录中，请重新选择。',
-  subagent_model_tools_required: '此模型未声明工具调用，不能作为子代理。',
-  subagent_model_in_use: '当前子代理仍在使用此模型或档位，请先在「模型」页底部的子代理设置中更改目标，再修改模型能力。',
-  subagent_policy_owner_conflict: '另一实例已接管子代理策略，请停止重复运行的服务。',
-  subagent_policy_unavailable: '无法读取当前子代理策略或配置归属存在冲突，请检查状态目录后重启面板。',
-  subagent_policy_apply_failed: '目标已保存，但当前策略未能应用，请查看运行时状态。',
-  invalid_subagent_effort: '此模型未声明所选思考档位，请重新选择。',
-  invalid_integration_mode: '接入模式不被接受，只支持本机网关或零网关直连；当前模式未更改。',
-  invalid_auto_takeover: '自动重新接管开关参数无效',
-  model_disconnect_failed: '模型来源未能移除，请刷新状态后重试。',
-  model_disconnect_feature_disabled: '官方 Kimi 的自定义模型入口当前未就绪，暂时无法读取官方模型来源。请先点「重新同步模型目录」准备本机解析，或重启官方 Kimi 后再试。',
-  model_disconnect_no_account: '官方 Kimi 当前尚未确认登录账号，未继续移除模型来源。请先在官方窗口完成登录后重试。',
-  model_disconnect_byok_not_ready: '官方 Kimi 的模型来源服务尚未就绪，请稍候或正常重启官方 Kimi 后再试。',
-  model_disconnect_unsupported: '当前官方 Kimi 不支持移除模型来源；请升级官方 Kimi 后重试。',
-  model_disconnect_contract_changed: '官方模型来源接口返回了无法确认的结果，未继续操作。请查看诊断信息。',
-  model_disconnect_source_conflict: '接管记录对应的模型来源已被其他配置替换，未移除。请先核对官方模型来源。',
-  model_disconnect_not_verified: '移除请求已发出，但读回仍发现本产品接管的来源。请刷新状态后重试。',
-  model_disconnect_local_state_failed: '官方来源已处理，但本地接管记录未能完成更新。请重试以完成还原。',
-  model_disconnect_deferred: '官方模型来源已提交移除，但 Kimi Work 正在处理任务，尚未生效。请等任务结束或正常重启 Kimi 后，再点一次「移除接管并还原」完成确认。',
-  model_disconnect_apply_failed: '官方模型来源已从列表移除，但写入 Kimi 配置失败。请刷新状态或正常重启 Kimi 后重试。',
-  model_disconnect_byok_source_stale: '官方模型来源状态已变化，未继续移除。请刷新状态后重试。',
+  configuration_conflict: '配置刚刚在其他地方被更新，已自动刷新；你正在编辑的内容已保留，核对后再点保存即可。',
+  configuration_changed: '配置文件已在外部被修改，请重启应用后继续保存。',
+  configuration_unavailable: '暂时无法读取本机配置，请点击右上角「刷新」后重试。',
+  configuration_apply_failed: '模型已保存，但后台运行配置未及时更新，请前往「设置 → 诊断排障」重启后台服务。',
+  invalid_models: '模型参数填写有误，请检查模型名称、最大对话长度和思考档位。',
+  protocol_conflict: '该模型名称与当前服务商的接口协议不匹配，请检查服务商协议设置。',
+  invalid_base_url: '请填写以 https:// 开头的纯净网址（本机服务如 Ollama 可用 http://127.0.0.1），不要带账号密码或 ? 参数。',
+  invalid_config: '配置格式有误，请检查端口与环境变量名称。',
+  invalid_connection_config: '服务商配置不完整或包含不支持的字段，请核对后重新保存。',
+  credentials_unavailable: '系统安全加密存储暂不可用，本次未保存。请检查应用数据目录权限后重试。',
+  credentials_readback_failed: '新 API Key 保存后校验未通过，原配置已保留，请重试一次。',
+  credential_keychain_locked: '系统钥匙串已锁定，请先在 macOS 中解锁钥匙串，再回来重新保存 API Key。',
+  credential_keychain_unavailable: '当前系统会话无法访问钥匙串，请检查应用权限后重新保存。',
+  credential_session_unavailable: '后台服务无法弹出系统授权窗口，请从 KimiWork + 主窗口重新保存。',
+  credential_authorization_required: '读取已保存的 API Key 需要系统授权，请去「模型」页点击「授权并迁移旧密钥」。',
+  credential_authorization_cancelled: '你取消了系统授权，API Key 未保存，原有配置不受影响。',
+  credential_authorization_failed: '系统未通过授权，API Key 未保存，原有配置不受影响。',
+  credential_store_corrupt: '这条已保存的 API Key 数据损坏，请重新输入 API Key 并保存。',
+  credential_master_key_invalid: '本机加密主密钥缺失或无效，原文件已保留未覆盖。请勿删除数据目录，尝试从备份恢复。',
+  credential_readback_mismatch: '新 API Key 保存后验证不一致，未生效数据已清理。请重试，若仍失败请重启后台服务。',
+  credential_interaction_not_restored: '系统安全存储状态未恢复，请去「设置 → 诊断排障」重启后台服务后重试。',
+  credential_store_failed: '系统安全加密存储操作未完成，API Key 未保存，请稍后重试。',
+  panel_action_busy: '上一项操作还在进行中，请等它完成后再试。',
+  operation_busy: '上一项操作还在进行中，请稍候再试。',
+  panel_action_conflict: '这条操作已提交过，请刷新页面查看最新状态。',
+  panel_action_limit: '操作过于频繁，请稍等几秒后再试。',
+  panel_receipt_conflict: '状态记录出现冲突，请刷新页面后重试。',
+  panel_stopping: '后台服务正在停止，请稍候。',
+  origin_refused: '页面来源校验未通过，请从 KimiWork + 应用窗口或菜单栏托盘重新打开。',
+  json_required: '提交的数据格式不被接受，请刷新页面后重试。',
+  request_too_large: '一次提交的模型数量过多，请减少单次保存数量后重试。',
+  invalid_panel_action: '操作请求已失效，请刷新页面后重试。',
+  apply_connections_unavailable: '服务商配置已保存，但当前后台暂不支持自动生效，请重启后台服务。',
+  apply_unavailable: '服务商配置已保存，但当前后台暂不支持自动生效，请重启后台服务。',
+  service_unavailable: '后台服务当前未运行，配置已保存但尚未生效。请前往「设置 → 诊断排障」重启后台服务。',
+  unmanaged_service: '当前后台服务非自动管理模式，无法热重载配置，请手动重启后台服务。',
+  invalid_subagent_policy: '子代理设置格式有误，请重新选择模式与模型。',
+  invalid_subagent_pool: '多模型池需要 1–32 个不重复的模型，且每个模型需填写单行用途说明。',
+  invalid_subagent_roles: '角色分配无效，请确认所选模型均已开启工具调用且在候选池中。',
+  invalid_subagent_description: '用途说明需为单行文字，且不超过 1000 字。',
+  subagent_pool_default_required: '默认子代理模型必须位于候选池列表中。',
+  subagent_model_unavailable: '所选模型已不在当前启用列表中，请重新选择一个模型。',
+  subagent_model_tools_required: '这个模型暂未开启工具调用能力，无法担任子代理。请先在「模型」页编辑开启。',
+  subagent_model_in_use: '子代理正在使用这个模型，请先到「模型 → 子代理角色」更换目标，再来修改。',
+  subagent_policy_owner_conflict: '检测到有重复运行的实例，请关闭多余窗口或重启后台服务。',
+  subagent_policy_unavailable: '暂时无法读取子代理配置，请前往「设置 → 诊断排障」重启后台服务。',
+  subagent_policy_apply_failed: '子代理设置已保存，但尚未同步到 Kimi，请稍后刷新检查。',
+  invalid_subagent_effort: '这个模型暂不支持你选择的思考深度，请换一个档位或选「自动」。',
+  invalid_integration_mode: '请选择「本机网关模式」或「零网关直连模式」，当前模式未更改。',
+  invalid_auto_takeover: '自动保持连接开关参数无效，请刷新页面后重试。',
+  model_disconnect_failed: '断开连接未完成，请刷新状态后重试。',
+  model_disconnect_feature_disabled: 'Kimi 自定义模型入口尚未就绪，请先点「重新同步模型」或重启 Kimi 后再试。',
+  model_disconnect_no_account: '请先在 Kimi 窗口完成账号登录，再点击「断开连接并还原」。',
+  model_disconnect_byok_not_ready: 'Kimi 模型服务尚未就绪，请稍候或重启 Kimi 后再试。',
+  model_disconnect_unsupported: '当前 Kimi 版本不支持自动断开，请升级官方 Kimi 后重试。',
+  model_disconnect_contract_changed: 'Kimi 返回了未预期的接口结果，已暂停操作。请去「设置 → 诊断排障」导出诊断信息。',
+  model_disconnect_source_conflict: 'Kimi 中的模型来源已被其他配置替换，未自动删除，请先在 Kimi 设置中核对。',
+  model_disconnect_not_verified: '已提交断开请求，但检查发现配置尚未完全清除，请刷新状态后重试。',
+  model_disconnect_local_state_failed: 'Kimi 侧已清理，但本地记录尚未更新完成，请再点一次完成还原。',
+  model_disconnect_deferred: '已提交断开请求，但 Kimi Work 正在处理对话。请等对话结束或重启 Kimi 后再点一次确认。',
+  model_disconnect_apply_failed: '已从列表移除，但写入 Kimi 配置失败，请重启 Kimi 后重试。',
+  model_disconnect_byok_source_stale: 'Kimi 模型配置状态已变化，请刷新页面后重试。',
 };
 
-/* configured（已保存）/ policy（文件与策略）/ runtime（内核运行时）三层，
-   加上 observed-schema 真实观察，各自用词不能互相冒充。 */
-const POLICY_MODE_WORD = { inherit: '继承主模型', force: '固定一个模型', pool: '模型池', blocked: '已阻止' };
-/* 传输标识是内部值，用户可见处只写中文；原始值留在 title 里供排查。 */
-const POLICY_TRANSPORT_WORD = { 'native-config': '原生配置文件' };
-
-const $ = (id) => document.getElementById(id);
+const POLICY_MODE_WORD = { inherit: '跟随主模型', force: '固定一个模型', pool: '按角色 / 模型池', blocked: '已暂停' };
+const POLICY_TRANSPORT_WORD = { 'native-config': '本地配置文件' };
 
 const dom = {
   shell: $('shell'),
@@ -571,10 +559,12 @@ const dom = {
   updateBannerText: $('update-banner-text'),
   updateBannerPrimary: $('update-banner-primary'),
   updateBannerNotes: $('update-banner-notes'),
+  updateBannerDismiss: $('update-banner-dismiss'),
   hotpatchBanner: $('hotpatch-banner'),
   hotpatchBannerText: $('hotpatch-banner-text'),
   hotpatchBannerApply: $('hotpatch-banner-apply'),
   hotpatchBannerOpen: $('hotpatch-banner-open'),
+  hotpatchBannerDismiss: $('hotpatch-banner-dismiss'),
   compatCheckUpdates: $('compat-check-updates'),
   compatCopyFingerprint: $('compat-copy-fingerprint'),
 
@@ -644,7 +634,6 @@ const dom = {
   factTools: $('fact-tools'),
   factToolsSub: $('fact-tools-sub'),
 
-
   metricRequests: $('metric-requests'),
   metricFailures: $('metric-failures'),
   metricUptime: $('metric-uptime'),
@@ -704,7 +693,6 @@ const dom = {
   modelCancel: $('model-cancel'),
   modelSave: $('model-save'),
   modelSaveNote: $('model-save-note'),
-
 
   restartPanel: $('restart-panel'),
   restartState: $('restart-state'),
@@ -767,12 +755,8 @@ const dom = {
   connsUnavailable: $('conns-unavailable'),
   connsList: $('conns-list'),
   connsEmpty: $('conns-empty'),
-  connsDiff: $('conns-diff'),
   connsErrors: $('conns-errors'),
-  connsDraft: $('conns-draft'),
   connsAdd: $('conns-add'),
-  connsReset: $('conns-reset'),
-  connsSave: $('conns-save'),
   connEditor: $('conn-editor'),
   connEditorTitle: $('conn-editor-title'),
   connEditorClose: $('conn-editor-close'),
@@ -919,6 +903,7 @@ const dom = {
 
 const state = {
   key: null,
+  etag: '',
   data: null,
   view: 'overview',
   subtabs: {},
@@ -934,20 +919,13 @@ const state = {
   connPicker: { connectionId: null, loading: false, saving: false, query: '', models: [], selectedIds: [], baseSavedIds: [], error: '', sourceNote: '', seq: 0 },
   connChecks: {},
   connUpstreamProtocols: {},
-  picker: { open: false, models: null, query: '', state: null, checkedAt: null, source: null, reason: null,
-    busy: false, seq: 0, hint: null, scope: null },
-  /* 接入向导：连接字段、上游目录候选与被勾选的模型留在本地草稿里，
-     直到用户点「保存」才写配置；轮询不得覆盖正在输入的 Key。 */
+  picker: { open: false, models: null, query: '', state: null, checkedAt: null, source: null, reason: null, busy: false, seq: 0, hint: null, scope: null },
   onboard: { discovery: null, discoveryFor: null, seq: 0, busy: false, saving: false, touched: false, query: '', presetQuery: '', saveErrors: [], protocol: null, protocolMode: 'auto', upstreamProtocol: '', protocolTouched: false, probeResult: null },
-  /* 后端明确拒绝过 apply-connections 后记住结论：轮询不得把“自动应用不可用”
-     改回“等待应用”，否则界面会在两份互相矛盾的结论之间来回跳。 */
   applyUnsupported: false,
   applyRefusal: null,
   providers: null,
   modelsSaving: false,
   connsSaving: false,
-  /* 子代理目标草稿只在用户显式操作时改变；轮询不覆盖、默认继承不自动保存。
-     保存错误留在本地，直到下一次显式编辑或成功保存才清除。 */
   draft: null,
   draftDirty: false,
   draftBaseRevision: null,
@@ -966,6 +944,8 @@ const state = {
   pendingService: null,
   composing: false,
   disconnectConfirm: null,
+  dismissedBanners: {},
+  dirtyViews: new Set(),
   timer: null,
   stateReadSeq: 0,
   stateReadEpoch: 0,
@@ -977,18 +957,13 @@ const state = {
   toastTimer: null,
   started: false,
   actionButtons: [],
-  /* 窗口聚焦时的更新复查：60 秒内不重复发请求，30 分钟内的检查结果直接复用。 */
   lastFocusUpdateCheckAt: 0,
   initialUpdateCheckDone: false,
   conversations: {
     list: null, loading: false, error: '', query: '', stale: false, pending: false,
-    targets: {}, efforts: {}, selected: [], noConfirm: false, result: '', confirm: null,
-    /* 展开中的行内确认条（会话键）：轮询据此暂停自动重刷。 */
-    rowConfirm: null,
+    targets: {}, efforts: {}, selected: [], noConfirm: false, result: '', confirm: null, rowConfirm: null,
   },
 };
-
-
 
 /* ---------- key ---------- */
 
@@ -1000,11 +975,7 @@ function readKey() {
     key = params.get('key');
   }
   if (key) {
-    try {
-      sessionStorage.setItem(KEY_STORE, key);
-    } catch {
-      /* 无存储时仅本次会话可用 */
-    }
+    try { sessionStorage.setItem(KEY_STORE, key); } catch { /* ignore */ }
     history.replaceState(null, '', window.location.pathname + window.location.search);
     return key;
   }
@@ -1016,12 +987,9 @@ function readKey() {
 }
 
 function clearKey() {
-  try {
-    sessionStorage.removeItem(KEY_STORE);
-  } catch {
-    /* 忽略 */
-  }
+  try { sessionStorage.removeItem(KEY_STORE); } catch { /* ignore */ }
   state.key = null;
+  state.etag = '';
   state.stateReadEpoch++;
 }
 
@@ -1035,9 +1003,25 @@ class ApiError extends Error {
   }
 }
 
-async function request(path, { method = 'GET', body } = {}) {
-  if (!state.key) throw new ApiError('缺少面板会话密钥', 'NO_KEY', 0);
-  const headers = { Authorization: 'Bearer ' + state.key };
+async function parseErrorResponse(res) {
+  let payload = null;
+  const type = res.headers?.get?.('content-type') || '';
+  if (type.includes('application/json')) {
+    try { payload = await res.json(); } catch { payload = null; }
+  }
+  const code = payload && payload.error && payload.error.code;
+  const message = payload && payload.error && payload.error.message;
+  const error = new ApiError(ERROR_HINT[code] || directReasonText(code) || message || '请求未能完成，请稍后重试。', code || 'http_' + res.status, res.status);
+  error.saved = Boolean(payload && payload.error && payload.error.saved);
+  error.reason = payload && payload.error && payload.error.reason;
+  if (Array.isArray(payload && payload.error && payload.error.models)) error.models = payload.error.models;
+  if (payload && payload.error && typeof payload.error.detail === 'string') error.detail = payload.error.detail;
+  return error;
+}
+
+async function request(path, { method = 'GET', body, headers: extraHeaders, signal } = {}) {
+  if (!state.key) throw new ApiError('缺少面板访问授权，请从应用窗口重新打开。', 'NO_KEY', 0);
+  const headers = { Authorization: 'Bearer ' + state.key, ...(extraHeaders || {}) };
   if (body !== undefined) headers['Content-Type'] = 'application/json';
 
   let res;
@@ -1049,62 +1033,77 @@ async function request(path, { method = 'GET', body } = {}) {
       cache: 'no-store',
       credentials: 'omit',
       redirect: 'error',
+      ...(signal ? { signal } : {}),
     });
-  } catch {
-    throw new ApiError('无法连接本机面板服务', 'NETWORK', 0);
+  } catch (err) {
+    if (err && err.name === 'AbortError') throw new ApiError('请求已取消', 'ABORTED', 0);
+    throw new ApiError('暂未连上 KimiWork + 后台服务，请稍后重试。', 'NETWORK', 0);
   }
 
-  if (res.status === 401) throw new ApiError('面板会话密钥无效或已过期', 'unauthorized', 401);
+  if (res.status === 401) throw new ApiError('页面会话已过期，请从托盘重新打开窗口。', 'unauthorized', 401);
+  if (!res.ok) throw await parseErrorResponse(res);
 
   let payload = null;
-  const type = res.headers.get('content-type') || '';
+  const type = res.headers?.get?.('content-type') || '';
   if (type.includes('application/json')) {
-    try {
-      payload = await res.json();
-    } catch {
-      payload = null;
-    }
+    try { payload = await res.json(); } catch { payload = null; }
   }
-
-  if (!res.ok) {
-    const code = payload && payload.error && payload.error.code;
-    const message = payload && payload.error && payload.error.message;
-    const error = new ApiError(ERROR_HINT[code] || directReasonText(code) || message || '请求失败，请稍后重试。', code || 'http_' + res.status, res.status);
-    error.saved = Boolean(payload && payload.error && payload.error.saved);
-    error.reason = payload && payload.error && payload.error.reason;
-    if (Array.isArray(payload && payload.error && payload.error.models)) error.models = payload.error.models;
-    if (payload && payload.error && typeof payload.error.detail === 'string') error.detail = payload.error.detail;
-    throw error;
-  }
-
   return payload;
 }
 
-/* ---------- theme and view ---------- */
+/* 条件状态拉取：携带 If-None-Match，命中 304 Not Modified 时零解析、零渲染。 */
+async function fetchStateSnapshot({ etag = state.etag, signal } = {}) {
+  if (!state.key) throw new ApiError('缺少面板访问授权，请从应用窗口重新打开。', 'NO_KEY', 0);
+  const headers = { Authorization: 'Bearer ' + state.key };
+  if (etag) headers['If-None-Match'] = etag;
+
+  let res;
+  try {
+    res = await fetch(API.state, {
+      method: 'GET',
+      headers,
+      cache: 'no-store',
+      credentials: 'omit',
+      redirect: 'error',
+      ...(signal ? { signal } : {}),
+    });
+  } catch (err) {
+    if (err && err.name === 'AbortError') throw new ApiError('请求已取消', 'ABORTED', 0);
+    throw new ApiError('暂未连上 KimiWork + 后台服务，请稍后重试。', 'NETWORK', 0);
+  }
+
+  if (res.status === 401) throw new ApiError('页面会话已过期，请从托盘重新打开窗口。', 'unauthorized', 401);
+  const nextEtag = res.headers?.get?.('etag') || res.headers?.get?.('ETag') || '';
+  if (res.status === 304) {
+    return { notModified: true, etag: nextEtag || etag, data: null };
+  }
+  if (!res.ok) throw await parseErrorResponse(res);
+
+  let payload = null;
+  const type = res.headers?.get?.('content-type') || '';
+  if (type.includes('application/json')) {
+    try { payload = await res.json(); } catch { payload = null; }
+  }
+  return { notModified: false, etag: nextEtag, data: payload };
+}
+
+/* ---------- theme and window chrome ---------- */
 
 const THEME_PREFIX = 'kimi-work-plus:theme:';
 const THEME_TOKENS = Object.freeze({ light: 'light', dark: 'dark', auto: 'auto' });
 
-/* The desktop shell reads one fixed token from the document title. The title is
-   already suppressed by the shell, so this costs no visible text, no IPC, no
-   preload and no extra renderer capability; anything else leaves the title
-   exactly as the product wrote it. `auto` stays a distinct token so the shell
-   can follow its own nativeTheme when the OS scheme changes. */
 function postWailsMessage(message) {
   if (typeof message !== 'string' || !message) return false;
   try {
-    if (globalThis.webkit && globalThis.webkit.messageHandlers && globalThis.webkit.messageHandlers.external
-      && typeof globalThis.webkit.messageHandlers.external.postMessage === 'function') {
+    if (globalThis.webkit?.messageHandlers?.external?.postMessage) {
       globalThis.webkit.messageHandlers.external.postMessage(message);
       return true;
     }
-    if (globalThis.chrome && globalThis.chrome.webview && typeof globalThis.chrome.webview.postMessage === 'function') {
+    if (globalThis.chrome?.webview?.postMessage) {
       globalThis.chrome.webview.postMessage(message);
       return true;
     }
-  } catch {
-    /* ignore */
-  }
+  } catch { /* ignore */ }
   return false;
 }
 
@@ -1152,11 +1151,7 @@ function applyTheme(value) {
   document.documentElement.dataset.theme = mode;
   if (dom.theme) dom.theme.value = mode;
   reportTheme(mode);
-  try {
-    localStorage.setItem(THEME_STORE, mode);
-  } catch {
-    /* 忽略 */
-  }
+  try { localStorage.setItem(THEME_STORE, mode); } catch { /* ignore */ }
 }
 
 function syncMastheadHeight() {
@@ -1165,9 +1160,10 @@ function syncMastheadHeight() {
   if (!masthead || typeof masthead.getBoundingClientRect !== 'function') return;
   const height = Math.round(masthead.getBoundingClientRect().height);
   if (!Number.isFinite(height) || height <= 0) return;
-  const style = document.documentElement && document.documentElement.style;
-  if (!style || typeof style.setProperty !== 'function') return;
-  style.setProperty('--kwg-masthead-height', height + 'px');
+  const style = document.documentElement?.style;
+  if (style && typeof style.setProperty === 'function') {
+    style.setProperty('--kwg-masthead-height', height + 'px');
+  }
 }
 
 let mastheadObserver = null;
@@ -1184,16 +1180,11 @@ function observeMasthead() {
 
 function initTheme() {
   let stored = null;
-  try {
-    stored = localStorage.getItem(THEME_STORE);
-  } catch {
-    stored = null;
-  }
+  try { stored = localStorage.getItem(THEME_STORE); } catch { stored = null; }
   applyTheme(stored || 'light');
 }
 
-
-/* ---------- format ---------- */
+/* ---------- format & dom helpers ---------- */
 
 function isInputActive(el) {
   if (!el) return false;
@@ -1201,23 +1192,6 @@ function isInputActive(el) {
   return typeof document !== 'undefined' && document.activeElement === el;
 }
 
-function setText(el, value) {
-  if (!el) return;
-  const label = typeof el.querySelector === 'function' ? el.querySelector('.btn__label') : null;
-  const target = label || el;
-  if (target.textContent !== value) target.textContent = value;
-}
-
-function setDot(el, tone) {
-  if (el) el.dataset.tone = tone || 'neutral';
-}
-
-function setHidden(el, hidden) {
-  if (el) el.hidden = Boolean(hidden);
-}
-
-/* 错误列表是界面里唯一展示后端拒绝原因的位置；空列表即隐藏，
-   避免留下上一次的过期错误被误读成当前状态。 */
 function renderErrorList(el, messages) {
   if (!el) return;
   const list = (messages || []).filter((message) => typeof message === 'string' && message);
@@ -1229,16 +1203,9 @@ function renderErrorList(el, messages) {
   }));
 }
 
-/* 连接区的提示必须活过轮询重渲染：把它存进会话状态再画，
-   只画不存会导致下一次 state 刷新把用户的错误提示悄悄抹掉。 */
 function setConnErrors(messages) {
   state.conns.errors = (messages || []).filter((message) => typeof message === 'string' && message);
   renderErrorList(dom.connsErrors, state.conns.errors);
-}
-
-function fmtCount(n) {
-  if (typeof n !== 'number' || !Number.isFinite(n)) return '—';
-  return n.toLocaleString('zh-CN');
 }
 
 function fmtK(n) {
@@ -1247,8 +1214,6 @@ function fmtK(n) {
   return String(n);
 }
 
-/* token 预算按真实数值展示；不四舍五入到「看起来像整 K」的数，
-   避免把一个手填的 262000 显示成 262K 而掩盖实际值。 */
 function fmtTokens(n) {
   if (typeof n !== 'number' || !Number.isFinite(n) || n < 0) return '未知';
   if (n === 0) return '0';
@@ -1259,14 +1224,6 @@ function fmtMs(ms) {
   if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '—';
   if (ms < 1000) return Math.round(ms) + ' ms';
   return (ms / 1000).toLocaleString('zh-CN', { maximumFractionDigits: 2 }) + ' s';
-}
-
-function fmtTime(value) {
-  if (value === null || value === undefined || value === '') return '—';
-  const d = new Date(value);
-  if (Number.isNaN(d.getTime())) return '—';
-  const pad = (v) => String(v).padStart(2, '0');
-  return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
 }
 
 function fmtDuration(ms) {
@@ -1315,78 +1272,36 @@ function reasonText(code) {
   return DIAG_REASON[code] || directReasonText(code) || code;
 }
 
-
-function iconUse(name) {
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.setAttribute('class', 'icon');
-  svg.setAttribute('aria-hidden', 'true');
-  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
-  use.setAttribute('href', '#' + name);
-  svg.append(use);
-  return svg;
-}
-
-
-function syncSelectOptions(select, options, current) {
-  if (!select) return;
-  const signature = JSON.stringify(options) + '#' + (current || '');
-  if (select.dataset.signature === signature) {
-    select.value = current || '';
-    return;
-  }
-  select.dataset.signature = signature;
-  select.replaceChildren(...options.map((option) => {
-    const node = document.createElement('option');
-    node.value = option.value;
-    node.textContent = option.label;
-    return node;
-  }));
-  select.value = current || '';
-}
-
 function syncDefaultOptions(list, current) {
   if (!dom.mDefault) return;
   const options = [{ value: '', label: '自动' }].concat(list.map((value) => ({ value, label: value })));
-  if (current && !list.includes(current)) options.push({ value: current, label: current + '（未声明）' });
-  const signature = JSON.stringify(options) + '#' + current;
-  if (dom.mDefault.dataset.signature === signature) {
-    dom.mDefault.value = current || '';
-    return;
-  }
-  dom.mDefault.dataset.signature = signature;
-  dom.mDefault.replaceChildren(...options.map((option) => {
-    const node = document.createElement('option');
-    node.value = option.value;
-    node.textContent = option.label;
-    return node;
-  }));
-  dom.mDefault.value = current || '';
+  if (current && !list.includes(current)) options.push({ value: current, label: current + '（暂不支持）' });
+  syncSelectOptions(dom.mDefault, options, current || '');
 }
 
-
-/* ---------- gate ---------- */
+/* ---------- gate & toast ---------- */
 
 const GATE_COPY = {
   checking: {
-    title: '正在读取会话',
-    lede: '正在确认面板会话密钥并读取网关状态。',
+    title: '正在连接后台服务',
+    lede: '正在确认访问授权并读取当前状态，请稍候…',
     note: '',
     retry: false,
   },
   missing: {
     title: '请从应用窗口重新打开',
-    lede: '请使用 KimiWork + 桌面应用或菜单栏托盘打开面板；应用会自动读取当前本机地址和会话密钥。',
-    note: '如果窗口已打开但会话缺失，请从托盘选择「打开 KimiWork +」刷新入口。',
+    lede: '请通过 KimiWork + 桌面应用或菜单栏托盘打开页面，系统会自动填入当前访问授权。',
+    note: '如果窗口已打开但提示未连接，请从托盘点击「打开 KimiWork +」刷新入口。',
   },
   expired: {
-    title: '会话密钥已失效',
-    lede: '后台重启后旧会话会失效。请从菜单栏托盘选择「打开 KimiWork +」，应用会读取最新入口。',
-    note: '不要手动猜测或复制其他会话的密钥。',
+    title: '当前页面会话已过期',
+    lede: '后台服务重启后旧页面会失效。请从菜单栏托盘重新点击「打开 KimiWork +」。',
+    note: '无需手动填写任何密钥。',
   },
   refused: {
-    title: '无法确认面板会话',
-    lede: '服务拒绝了这次请求，可能是页面来源不正确，或后台服务已停止。',
-    note: '请从托盘重新打开；若持续出现，请在设置页检查后台服务和诊断信息。',
+    title: '无法确认页面访问权限',
+    lede: '后台服务拒绝了本次访问，可能是页面地址已变化或后台服务已停止。',
+    note: '请从托盘重新打开；若持续出现，可在「设置 → 诊断排障」重启后台服务。',
   },
 };
 
@@ -1401,9 +1316,6 @@ function showGate(kind) {
   setHidden(dom.gateActions, copy.retry === false);
   if (copy.retry !== false && dom.gateRetry) dom.gateRetry.focus({ preventScroll: true });
 }
-
-
-/* ---------- toast ---------- */
 
 function showToast(message, tone) {
   if (state.toastTimer !== null) {
@@ -1428,8 +1340,6 @@ function showToast(message, tone) {
     }, 220);
   }, tone === 'error' ? 6000 : 3200);
 }
-
-/* ---------- actions ---------- */
 
 function actionUUID() {
   if (typeof crypto !== 'undefined' && crypto && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
@@ -1476,6 +1386,7 @@ export {
   displayModelId,
   directReasonText,
   dom,
+  fetchStateSnapshot,
   fmtCount,
   fmtDuration,
   fmtK,

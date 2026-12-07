@@ -80,6 +80,7 @@ function createStateSync(options = {}) {
     getEtag,
     isEditingBusy = () => false,
     loadState,
+    onEvent = null,
     onAuthFailure = () => {},
     fetchImpl = () => (typeof fetch === 'function' ? fetch : null),
     eventsPath = EVENTS_PATH,
@@ -159,7 +160,11 @@ function createStateSync(options = {}) {
     if (!running) return;
     if (frame.id) lastEventId = frame.id;
     const type = frame.event;
-    if (type !== 'hello' && type !== 'state' && type !== 'change' && type !== 'operation') return;
+    if (typeof onEvent === 'function') {
+      try { onEvent(frame); } catch { /* ignore */ }
+    }
+    if (type !== 'hello' && type !== 'state' && type !== 'change' && type !== 'operation' && type !== 'usage') return;
+    if (type === 'usage') return;
     const payload = frame.data && typeof frame.data === 'object' ? frame.data : {};
     const remoteEtag = typeof payload.etag === 'string' ? payload.etag : '';
     const localEtag = typeof getEtag === 'function' ? (getEtag() || '') : '';

@@ -8,8 +8,10 @@ function $(id) {
 
 function setText(node, value) {
   if (!node) return;
+  const label = typeof node.querySelector === 'function' ? node.querySelector('.btn__label') : null;
+  const target = label || node;
   const next = value === null || value === undefined ? '' : String(value);
-  if (node.textContent !== next) node.textContent = next;
+  if (target.textContent !== next) target.textContent = next;
 }
 
 function setHidden(node, value) {

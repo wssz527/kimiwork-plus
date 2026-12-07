@@ -161,6 +161,7 @@ function integrationModeSyncText(data) {
 }
 
 function directModeState(data) {
+  if (savedIntegrationMode(data) !== 'direct') return null;
   const info = data?.integration || {};
   const direct = directModeOf(data);
   const reason = direct?.reason || info.reason || '';
@@ -173,7 +174,9 @@ function directModeState(data) {
     };
   }
   if (directHasNoEligibleModels(data)) {
-    const skipped = Array.isArray(direct?.skipped) ? direct.skipped.length : 0;
+    const skippedList = Array.isArray(direct?.skippedModels) ? direct.skippedModels
+      : (Array.isArray(direct?.skipped) ? direct.skipped : []);
+    const skipped = skippedList.length;
     return {
       code: 'empty', tone: 'warn', word: '没有可用于直连的模型',
       note: (skipped ? '当前 ' + fmtCount(skipped) + ' 个模型均不满足直连条件' : '当前没有满足直连条件的模型')
@@ -237,10 +240,13 @@ function syncState(data) {
     };
   }
 
-  const reasons = [info.stage, info.reason, info.nativeImport?.reason, info.state].filter(Boolean);
+  const reasons = [
+    info.stage, info.reason, info.nativeImport?.reason, info.onboarding?.reason, info.desktop?.reason,
+    info.onboarding?.state, info.onboarding?.stage, info.state,
+  ].filter(Boolean);
   const has = (...keys) => keys.some((key) => reasons.includes(key));
 
-  if (info.appInstalled === false || has('kimi_app_missing')) {
+  if (info.appInstalled === false || has('kimi_app_missing', 'not_installed', 'application_not_found', 'kimi_application_missing')) {
     return {
       code: 'missing', tone: 'bad', word: '未找到 Kimi',
       note: '本机还没有安装官方 Kimi 桌面版。请先安装官方 Kimi，再回到这里一键连接。',
@@ -250,6 +256,24 @@ function syncState(data) {
   if (directSaved) {
     const directVerdict = directModeState(data);
     if (directVerdict) return directVerdict;
+  }
+
+  const preparation = info.preparation || {};
+  if (preparation.state === 'preparing') {
+    return { code: 'authorizing', tone: 'warn', word: '等待系统授权', note: '正在准备首次连接，请在弹出的系统窗口中完成授权。' };
+  }
+  if (preparation.state === 'cancelled') {
+    return { code: 'authorization', tone: 'warn', word: '需要系统授权', note: '上次系统授权已取消。点击「启动 Kimi Work」或「重新同步模型」即可继续，不会反复弹窗。' };
+  }
+  if (preparation.state === 'failed' || preparation.state === 'interrupted') {
+    return { code: 'authorization', tone: 'bad', word: '连接准备未完成', note: '连接环境准备中断。检查系统授权后可重试，已保存的服务商配置不受影响。' };
+  }
+
+  if (info.desktop?.state === 'needs_user_close') {
+    return {
+      code: 'manual-exit', tone: 'warn', word: '重启 Kimi 使配置生效',
+      note: '点击「重启并连接 Kimi」即可安全退出并重开 Kimi，原有登录和历史对话都会保留。',
+    };
   }
 
   if (nativeAccountSyncPending(data)) {
@@ -350,7 +374,7 @@ function syncState(data) {
   };
 }
 
-function restartBannerState(data) {
+function restartBannerState(data, { credentialPending = false } = {}) {
   const auto = autoSyncOf(data);
   const models = Array.isArray(data?.models) ? data.models : [];
   const running = data?.kimiProcess?.running === true;
@@ -378,9 +402,12 @@ function restartBannerState(data) {
       };
     }
 
+    const unadopted = running && managed && data?.integration?.applied === true
+      && data?.integration?.adopted !== true
+      && !['idle', 'scheduled', 'syncing', 'deferred_offline', 'waiting_unmanaged', 'failed', 'waiting_login'].includes(auto.state || '');
     const needRestart = direct
       ? directRestartRequired(data)
-      : (nativeRestartReceipt(data) && auto.state !== 'failed' && auto.state !== 'waiting_login');
+      : (auto.state === 'requires_restart' || unadopted || (nativeRestartReceipt(data) && auto.state !== 'failed' && auto.state !== 'waiting_login'));
     if (needRestart) {
       return {
         action: 'restart-kimi',
@@ -391,8 +418,9 @@ function restartBannerState(data) {
   }
 
   const credState = data?.connections?.apply?.state;
-  const credBlocked = ['authorization_required', 'authorization_cancelled', 'authorization_denied', 'keychain_locked']
-    .includes(credState)
+  const credBlocked = Boolean(credentialPending)
+    || ['authorization_required', 'authorization_cancelled', 'authorization_denied', 'keychain_locked']
+      .includes(credState)
     || (Array.isArray(data?.connections?.saved) && data.connections.saved.some((row) => row && [
       'credential_authorization_required', 'credential_authorization_cancelled',
       'credential_authorization_denied', 'credential_keychain_locked',
@@ -400,8 +428,8 @@ function restartBannerState(data) {
   if (credBlocked) {
     return {
       action: 'models',
-      label: '前往授权迁移',
-      text: '部分旧版本保存的 API Key 需要系统授权迁移。请前往「模型」页点「授权并迁移旧密钥」（弹窗选择「始终允许」即可一次完成）。',
+      label: '前往模型页处理',
+      text: '部分已保存的服务商 API Key 需要系统授权迁移。请前往「模型」页点「授权并迁移旧密钥」（弹窗选择「始终允许」即可一次完成）。',
     };
   }
   return null;
@@ -496,6 +524,20 @@ function overviewState(data) {
       code: 'attention', tone: 'bad', word: '模型同步未完成',
       note: (why ? endSentence(why) + ' ' : '') + '可以点击「重新同步模型」再试一次。',
       launch: 'connect-kimi', launchLabel: '重新同步模型',
+    };
+  }
+  if (data?.kimiK3State === 'provider_mismatch') {
+    return {
+      code: 'repair', tone: 'warn', word: '需要修复原对话切换',
+      note: '模型已导入，但当前从下拉框切换模型可能会新建空白对话。点一下「重新同步修复」即可恢复原对话内直接切换。',
+      launch: 'connect-kimi', launchLabel: '重新同步修复',
+    };
+  }
+  if (auto.state === 'deferred_offline' || (!running && !direct && syncNeedsImport(data))) {
+    return {
+      code: 'deferred', tone: 'neutral', word: '已保存，打开 Kimi 时自动同步',
+      note: '你的第三方模型已保存，启动 Kimi Work 后会自动完成同步，无需手动点同步。',
+      ...base,
     };
   }
   if (synced.code === 'synced') {
@@ -615,6 +657,24 @@ function computeOverviewIssue(data, { apply = null, requestErrorText = null } = 
       note: verdict.note,
       actionLabel: '前往设置切换模式',
       action: { type: 'section', view: 'maintenance', section: 'native-panel' },
+    };
+  }
+  if (verdict.code === 'manual-exit' || verdict.code === 'restart') {
+    return {
+      tone: verdict.tone || 'warn',
+      title: verdict.word,
+      note: verdict.note,
+      actionLabel: '重启 Kimi 生效',
+      action: { type: 'action', action: 'restart-kimi' },
+    };
+  }
+  if (data?.kimiK3State === 'provider_mismatch') {
+    return {
+      tone: 'warn',
+      title: '需要修复原对话切换',
+      note: '模型已导入，但当前切换模型可能会新建空白对话。点一下即可自动修复。',
+      actionLabel: '重新同步修复',
+      action: { type: 'action', action: 'connect-kimi' },
     };
   }
   if (['conflict', 'feature-disabled', 'account-sync', 'authorization'].includes(verdict.code)) {

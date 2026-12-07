@@ -1,14 +1,179 @@
-import { addConnectionPickerCustomModel, addOnboardCustomModel, applyConnections, applyOnboardBatchContext, applyOnboardPreset, applyProviderPreset, cancelConnectionDelete, closeConnectionEditor, closeConnectionModelPicker, configReady, confirmConnectionDelete, connectionDefaultUpstreamProtocol, connectionDraftFrom, connectionsDirty, discoverConnectionEditorModels, discoverOnboardModels, draftConnectionProtocol, fillOnboardForm, fillOnboardPresets, formatApiErrorWithModels, openConnectionEditor, onboardEditingText, openOnboardWizard, readConnectionEditor, reloadConnectionModelPicker, renderConnection, renderConnectionEditor, renderConnections, renderOnboard, requestConnectionDelete, saveConnectionModelPicker, saveConnections, saveOnboard, savedConnectionsSignature, savedOnboardTarget, selectFeaturedOnboardModels, setConnectionPickerQuery, setOnboardPresetQuery, setOnboardProtocol, toggleConnectionModelPicker, toggleConnectionPickerItem, toggleConnectionPickerSelectAll, toggleFilteredOnboardModels, useRecommendedOnboardModels } from './app-connections.js';
-import { $, ACTION_LABEL, ACTION_STATE, API, ApiError, KEY_STORE, POLL_MS, SUBTAB_STORE, VIEWS, VIEW_ALIASES, VIEW_COPY, VIEW_STORE, actionUUID, applyTheme, clearKey, dom, fmtTime, initTheme, initWindowChrome, mountUsageRequests, observeMasthead, postWailsMessage, readKey, reasonText, renderErrorList, request, revealWorkspaceSection, scrollMainToElement, setConnErrors, setHidden, setSubtab, setText, showGate, showToast, state } from './app-core.js';
-import { applyBudgetPreset, applyInferredModelDefaults, catalogueWith, chooseUpstreamProtocol, clearModelQuery, closeEditor, closePicker, diffValue, findModel, modelThreeWayDiff, onModelFilter, openEditor, openPicker, pickCandidate, pickerScope, readEditorFields, renderEditor, renderFailoverRows, renderModels, renderPicker, resetModelSignature, runConnectionCheck, runDiscovery, saveCatalogue, scheduleSearch, searchCandidates, suggestedRouteId, toggleEffortChoice, validateEditor } from './app-models.js';
-import { cancelIntegrationModeConfirm, checkCompatUpdates, confirmIntegrationMode, copyCompatFingerprint, requestIntegrationModeConfirm, dismissQuickstartGuide, exportDiagnostics, hotpatchAction, isInFlight, previewServiceAction, refreshOverviewToday, renderActions, renderAutoTakeover, renderHotpatch, renderIntegrationMode, renderOperation, renderOverview, renderPreviewLifecycle, renderShell, renderUpdates, renderWorkspaceSync, reopenQuickstartGuide, resetIntegrationModeSignature, resetRecentSignature, runOverviewIssueAction, toggleQuickstartGuide, updateAction } from './app-overview.js';
-import { appendPoolModel, discardDraft, draftFromSaved, pickEffort, pickModel, pickPoolDefault, pickRoleDefault, pickRoleModel, recomputeDraftDirty, removePoolModel, renderSubagents, resetSubagentSignatures, saveSubagentTarget, setMode } from './app-work.js';
+import {
+  addConnectionPickerCustomModel,
+  addOnboardCustomModel,
+  applyConnections,
+  applyOnboardBatchContext,
+  applyOnboardPreset,
+  applyProviderPreset,
+  cancelConnectionDelete,
+  closeConnectionEditor,
+  closeConnectionModelPicker,
+  configReady,
+  confirmConnectionDelete,
+  connectionDefaultUpstreamProtocol,
+  connectionDraftFrom,
+  connectionsDirty,
+  discoverConnectionEditorModels,
+  discoverOnboardModels,
+  draftConnectionProtocol,
+  fillOnboardForm,
+  fillOnboardPresets,
+  formatApiErrorWithModels,
+  onboardEditingText,
+  openConnectionEditor,
+  openOnboardWizard,
+  readConnectionEditor,
+  reloadConnectionModelPicker,
+  renderConnection,
+  renderConnectionEditor,
+  renderConnections,
+  renderOnboard,
+  requestConnectionDelete,
+  saveConnectionModelPicker,
+  saveConnections,
+  saveOnboard,
+  savedConnectionsSignature,
+  savedOnboardTarget,
+  selectFeaturedOnboardModels,
+  setConnectionPickerQuery,
+  setOnboardPresetQuery,
+  setOnboardProtocol,
+  toggleConnectionModelPicker,
+  toggleConnectionPickerItem,
+  toggleConnectionPickerSelectAll,
+  toggleFilteredOnboardModels,
+  useRecommendedOnboardModels,
+} from './app-connections.js';
+import {
+  $,
+  ACTION_LABEL,
+  ACTION_STATE,
+  API,
+  ApiError,
+  KEY_STORE,
+  SUBTAB_STORE,
+  VIEWS,
+  VIEW_ALIASES,
+  VIEW_COPY,
+  VIEW_STORE,
+  actionUUID,
+  applyTheme,
+  clearKey,
+  dom,
+  fetchStateSnapshot,
+  fmtTime,
+  initTheme,
+  initWindowChrome,
+  mountUsageRequests,
+  observeMasthead,
+  postWailsMessage,
+  readKey,
+  reasonText,
+  renderErrorList,
+  request,
+  revealWorkspaceSection,
+  scrollMainToElement,
+  setConnErrors,
+  setHidden,
+  setSubtab,
+  setText,
+  showGate,
+  showToast,
+  state,
+} from './app-core.js';
+import {
+  applyBudgetPreset,
+  applyInferredModelDefaults,
+  catalogueWith,
+  chooseUpstreamProtocol,
+  clearModelQuery,
+  closeEditor,
+  closePicker,
+  diffValue,
+  findModel,
+  modelThreeWayDiff,
+  onModelFilter,
+  openEditor,
+  openPicker,
+  pickCandidate,
+  pickerScope,
+  readEditorFields,
+  renderEditor,
+  renderFailoverRows,
+  renderModels,
+  renderPicker,
+  resetModelSignature,
+  runConnectionCheck,
+  runDiscovery,
+  saveCatalogue,
+  scheduleSearch,
+  searchCandidates,
+  suggestedRouteId,
+  toggleEffortChoice,
+  validateEditor,
+} from './app-models.js';
+import {
+  cancelIntegrationModeConfirm,
+  checkCompatUpdates,
+  confirmIntegrationMode,
+  copyCompatFingerprint,
+  dismissBanner,
+  dismissQuickstartGuide,
+  exportDiagnostics,
+  hotpatchAction,
+  isInFlight,
+  previewServiceAction,
+  reconcileGlobalBanners,
+  refreshOverviewToday,
+  renderActions,
+  renderAutoTakeover,
+  renderHotpatch,
+  renderIntegrationMode,
+  renderOperation,
+  renderOverview,
+  renderPreviewLifecycle,
+  renderShell,
+  renderUpdates,
+  renderWorkspaceSync,
+  reopenQuickstartGuide,
+  requestIntegrationModeConfirm,
+  resetIntegrationModeSignature,
+  resetRecentSignature,
+  runOverviewIssueAction,
+  toggleQuickstartGuide,
+  updateAction,
+} from './app-overview.js';
+import {
+  appendPoolModel,
+  discardDraft,
+  draftFromSaved,
+  pickEffort,
+  pickModel,
+  pickPoolDefault,
+  pickRoleDefault,
+  pickRoleModel,
+  recomputeDraftDirty,
+  removePoolModel,
+  renderSubagents,
+  resetSubagentSignatures,
+  saveSubagentTarget,
+  setMode,
+} from './app-work.js';
 import { mountConversationsPage } from './app-conversations.js';
+import { createStateSync } from './state-sync.js';
+import {
+  closeConfirm,
+  isComposingEnter,
+  openConfirm,
+  resetSectionSignatures,
+} from './ui-primitives.js';
 
 let renderGrowth = () => {};
 let usagePanel = { show() {}, reload: async () => {}, reset() {} };
 let plusPanel = { render() {}, refresh: async () => {} };
 let conversationsPanel = { show() {}, refresh: async () => {}, onState() {} };
+
+/* ---------- 视图与二级页签调度（按激活视图惰性渲染，彻底消除双渲染） ---------- */
 
 function initSubtabs() {
   let stored = {};
@@ -16,9 +181,7 @@ function initSubtabs() {
     const raw = sessionStorage.getItem(SUBTAB_STORE);
     const parsed = raw ? JSON.parse(raw) : null;
     if (parsed && typeof parsed === 'object') stored = parsed;
-  } catch {
-    stored = {};
-  }
+  } catch { stored = {}; }
   state.subtabs = { ...(state.subtabs || {}), ...stored };
   if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
   const groups = new Map();
@@ -38,82 +201,77 @@ function initSubtabs() {
 
 function initView() {
   let stored = null;
-  try {
-    stored = sessionStorage.getItem(VIEW_STORE);
-  } catch {
-    stored = null;
-  }
+  try { stored = sessionStorage.getItem(VIEW_STORE); } catch { stored = null; }
   const resolved = VIEW_ALIASES[stored] || stored;
   setView(VIEWS.includes(resolved) ? resolved : 'overview', { persist: false });
+}
+
+function renderActiveView(view, data, { switching = false } = {}) {
+  state.dirtyViews.delete(view);
+  if (view === 'overview') {
+    if (data) renderOverview(data, { view: 'overview' });
+  } else if (view === 'models') {
+    if (data) {
+      renderWorkspaceSync(data);
+      if (!state.onboard?.busy && !state.onboard?.saving) renderOnboard();
+    }
+    renderModels();
+    renderConnection();
+    renderPicker();
+    renderSubagents();
+    if (data) renderGrowth(data, { view: 'models' });
+  } else if (view === 'conversations') {
+    if (state.key) conversationsPanel.show();
+  } else if (view === 'usage') {
+    if (switching && state.key) {
+      usagePanel.show();
+      void plusPanel.refresh();
+    }
+  } else if (view === 'maintenance') {
+    if (data) {
+      renderOverview(data, { view: 'maintenance' });
+      renderIntegrationMode(data);
+      renderGrowth(data, { view: 'maintenance' });
+    }
+  }
+  /* 顶栏账号选择与账号/额度区块统一只调用一次 plusPanel.render（修复 B14 双渲染）。 */
+  if (data) plusPanel.render(data, { view });
 }
 
 function setView(view, { persist = true } = {}) {
   view = VIEW_ALIASES[view] || view;
   if (!VIEWS.includes(view)) view = 'overview';
-  const apply = () => {
-    if (state.integrationModeConfirm && view !== 'maintenance') cancelIntegrationModeConfirm();
-    state.view = view;
-    if (document.body) document.body.dataset.view = view;
-    VIEWS.forEach((name) => {
-      const section = $('view-' + name);
-      if (section) { section.hidden = name !== view; if (name === view) section.scrollTop = 0; }
-      const nav = $('nav-' + name);
-      if (nav) nav.setAttribute('aria-current', name === view ? 'page' : 'false');
-    });
-    const main = $('main');
-    if (main) main.scrollTop = 0;
-    if (dom.viewTitle) dom.viewTitle.textContent = VIEW_COPY[view].title;
-    if (dom.viewLede) dom.viewLede.textContent = VIEW_COPY[view].lede;
-    if (persist) {
-      try {
-        sessionStorage.setItem(VIEW_STORE, view);
-      } catch {
-        /* 忽略 */
-      }
+  if (state.integrationModeConfirm && view !== 'maintenance') cancelIntegrationModeConfirm();
+  state.view = view;
+  if (document.body) document.body.dataset.view = view;
+  VIEWS.forEach((name) => {
+    const section = $('view-' + name);
+    if (section) {
+      section.hidden = name !== view;
+      if (name === view) section.scrollTop = 0;
     }
-    state.composing = false;
-    clearDisconnectConfirm();
-    if (state.data && view === 'overview') renderOverview(state.data, { view: 'overview' });
-    if (view === 'models') {
-      if (state.data) {
-        renderWorkspaceSync(state.data);
-        if (!state.onboard?.busy && !state.onboard?.saving) renderOnboard();
-      }
-      renderModels();
-      renderConnection();
-      renderPicker();
-      renderSubagents();
-      if (state.data) renderGrowth(state.data, { view: 'models' });
-    }
-    if (view === 'conversations') {
-      if (state.key) conversationsPanel.show();
-    }
-    if (view === 'accounts') {
-      if (state.data) plusPanel.render(state.data, { view: 'accounts' });
-    }
-    if (view === 'maintenance') {
-      if (state.data) {
-        renderOverview(state.data, { view: 'maintenance' });
-        renderIntegrationMode(state.data);
-        renderGrowth(state.data, { view: 'maintenance' });
-      }
-    }
-    /* 门禁页没有会话密钥：此时再展示用量面板，挂载期那笔请求只会带空密钥失败。 */
-    if (view === 'usage') { if (state.key) usagePanel.show(); void plusPanel.refresh(); }
-    if (state.data) {
-      plusPanel.render(state.data, { view });
-      renderUpdates(state.data);
-    }
-  };
-  apply();
+    const nav = $('nav-' + name);
+    if (nav) nav.setAttribute('aria-current', name === view ? 'page' : 'false');
+  });
+  const main = $('main');
+  if (main) main.scrollTop = 0;
+  if (dom.viewTitle) dom.viewTitle.textContent = VIEW_COPY[view].title;
+  if (dom.viewLede) dom.viewLede.textContent = VIEW_COPY[view].lede;
+  if (persist) {
+    try { sessionStorage.setItem(VIEW_STORE, view); } catch { /* ignore */ }
+  }
+  state.composing = false;
+  clearDisconnectConfirm();
+  renderActiveView(view, state.data, { switching: true });
+  if (state.data) {
+    renderUpdates(state.data);
+    renderHotpatch(state.data);
+  }
 }
 
-
-/* ---------- state ---------- */
+/* ---------- 状态采纳与单次按视图渲染 ---------- */
 
 function adoptState(next, { initial = false, external = false } = {}) {
-  /* A save's returned state is newer than any poll that started before it.
-     Otherwise a late response could roll the view back to the pre-save revision. */
   if (state.pendingService && next && typeof next === 'object') {
     next = {
       ...next,
@@ -122,10 +280,11 @@ function adoptState(next, { initial = false, external = false } = {}) {
     state.pendingService = null;
   }
   state.data = next;
+  for (const v of VIEWS) {
+    if (v !== state.view) state.dirtyViews.add(v);
+  }
   state.conversationsStateChanged?.(next);
 
-  /* 子代理草稿同一规则：默认继承只用于展示，绝不自动提交；轮询不覆盖
-     正在编辑的草稿，非脏时才用已保存值回填。 */
   if (initial || !state.draft || !state.draftDirty) {
     state.draft = draftFromSaved(next);
     state.draftBaseEntity = draftFromSaved(next);
@@ -135,8 +294,6 @@ function adoptState(next, { initial = false, external = false } = {}) {
     recomputeDraftDirty();
   }
 
-  /* 轮询只更新 live snapshot；编辑中的 revision 与比较基线保持不变。 */
-  /* An open drawer owns the old group revision even before it changes a field. */
   if (initial || (!state.conns.dirty && !state.conns.editing)) {
     state.conns.base = savedConnectionsSignature(next);
     state.conns.baseRevision = next.revision ?? null;
@@ -147,19 +304,17 @@ function adoptState(next, { initial = false, external = false } = {}) {
     state.conns.dirty = connectionsDirty();
   }
 
-  /* 接入向导同一规则：已保存的连接第一次出现时回填一次，之后保留用户已输入的地址与勾选。 */
   if (initial || !onboardTouched()) fillOnboardForm();
 
   if (external && !initial) state.stateReadSeq++;
   settlePending(next);
+  stateSync.notifySnapshot(next);
 }
 
 function onboardTouched() {
   return state.onboard?.touched === true;
 }
 
-/* 向导的保存错误由 handleSaveFailure 写进会话状态，用户改过输入就清掉：
-   同一条后端拒绝在改完字段后继续挂着，会被读成「刚才那次修改也没用」。 */
 function clearOnboardSaveErrors() {
   if (!state.onboard || !Array.isArray(state.onboard.saveErrors) || !state.onboard.saveErrors.length) return;
   state.onboard.saveErrors = [];
@@ -175,36 +330,28 @@ function settlePending(next) {
   void confirmActionResult(action, op.id);
 }
 
+function isBusySyncNeeded(data) {
+  if (!data) return false;
+  if (isInFlight(data.operation)) return true;
+  if (['checking', 'downloading', 'verifying', 'waiting_idle', 'applying', 'rolling_back'].includes(data.updates?.state)) return true;
+  if (['checking', 'applying'].includes(data.hotpatch?.state)) return true;
+  if (['pending', 'running'].includes(data.service?.operation?.phase)) return true;
+  if (['syncing', 'scheduled'].includes(data.integration?.autoSync?.state)) return true;
+  return false;
+}
+
 function renderAll() {
   if (!state.data) return;
   const view = state.view || 'overview';
   renderShell(state.data);
   renderOperation(state.data);
   renderActions(state.data);
-  plusPanel.render(state.data, { view });
   renderPreviewLifecycle(state.data);
-  if (view === 'overview') {
-    renderOverview(state.data, { view: 'overview' });
-  } else if (view === 'models') {
-    renderWorkspaceSync(state.data);
-    renderModels();
-    renderConnection();
-    renderPicker();
-    renderSubagents();
-    renderGrowth(state.data, { view: 'models' });
-  } else if (view === 'conversations') {
-    conversationsPanel.show();
-  } else if (view === 'accounts') {
-    plusPanel.render(state.data, { view: 'accounts' });
-  } else if (view === 'maintenance') {
-    renderOverview(state.data, { view: 'maintenance' });
-    renderIntegrationMode(state.data);
-    renderGrowth(state.data, { view: 'maintenance' });
-  }
+  renderActiveView(view, state.data, { switching: false });
+  reconcileGlobalBanners();
 }
 
-
-async function loadState({ silent = false } = {}) {
+async function loadState({ silent = false, force = false } = {}) {
   if (!state.key) {
     showGate('missing');
     return false;
@@ -216,9 +363,21 @@ async function loadState({ silent = false } = {}) {
   if (!silent && !state.started) renderLoading();
 
   try {
-    const next = await request(API.state);
+    const snap = await fetchStateSnapshot({ etag: force || !state.data ? '' : state.etag });
     if (!current()) return false;
-    if (!next || next.schemaVersion !== 1) throw new ApiError('面板返回了无法识别的状态格式', 'SCHEMA', 200);
+    if (snap.etag) state.etag = snap.etag;
+
+    if (snap.notModified && state.data) {
+      state.reachable = true;
+      state.lastSync = Date.now();
+      setHidden(dom.conn, true);
+      setText(dom.sync, '已同步 ' + fmtTime(state.lastSync));
+      reconcileGlobalBanners();
+      return true;
+    }
+
+    const next = snap.data;
+    if (!next || next.schemaVersion !== 1) throw new ApiError('后台返回了无法识别的状态数据', 'SCHEMA', 200);
     if (current()) adoptState(next, { initial: !state.data });
     state.reachable = true;
     state.lastSync = Date.now();
@@ -228,6 +387,7 @@ async function loadState({ silent = false } = {}) {
       dom.shell.hidden = false;
       dom.gate.hidden = true;
     }
+    stateSync.setBusyMode(isBusySyncNeeded(state.data));
     renderAll();
     flushPendingUpdatesPanelReveal();
     if (!state.initialUpdateCheckDone) {
@@ -236,6 +396,7 @@ async function loadState({ silent = false } = {}) {
     }
     return true;
   } catch (error) {
+    if (error && error.code === 'ABORTED') return false;
     if (!current()) return false;
     state.reachable = false;
     handleApiFailure(error);
@@ -249,7 +410,7 @@ function renderLoading() {
     const td = document.createElement('td');
     td.colSpan = 7;
     td.className = 'muted';
-    td.textContent = '正在读取模型目录…';
+    td.textContent = '正在读取已启用模型…';
     tr.append(td);
     dom.modelBody.replaceChildren(tr);
   }
@@ -274,9 +435,10 @@ function handleApiFailure(error) {
   }
   setHidden(dom.conn, false);
   setText(dom.connText, error.code === 'NETWORK'
-    ? '无法连接本机面板服务。服务可能已停止或端口已变化，页面上的状态停留在最后一次读取。'
-    : error.message || '读取状态失败，页面上的状态停留在最后一次读取。');
-  setText(dom.sync, state.lastSync ? '最后同步 ' + fmtTime(state.lastSync) + ' · 连接中断' : '尚未连接');
+    ? '暂未连上 KimiWork + 后台服务，服务可能已停止或正在重启，当前显示为最近一次状态。'
+    : error.message || '读取状态失败，当前显示为最近一次状态。');
+  setText(dom.sync, state.lastSync ? '上次同步 ' + fmtTime(state.lastSync) + ' · 连接中断' : '尚未连接');
+  reconcileGlobalBanners();
   if (!state.data) {
     renderLoading();
     if (!state.started) {
@@ -286,20 +448,8 @@ function handleApiFailure(error) {
   }
 }
 
+/* ---------- 100x 实时同步引擎（Bearer SSE + ETag/304 + 自适应降级轮询） ---------- */
 
-/* ---------- polling ---------- */
-
-function startPolling() {
-  stopPolling();
-  state.timer = window.setInterval(() => {
-    if (document.hidden) return;
-    if (editingBusy()) return;
-    loadState({ silent: true });
-  }, POLL_MS);
-}
-
-/* 任何正在进行的保存或向导请求都拥有输入焦点：状态轮询只该刷新快照，
-   不能让一次 2 秒后的读取覆盖用户刚敲进去的连接或模型。 */
 function editingBusy() {
   const active = typeof document !== 'undefined' ? document.activeElement : null;
   const connEditing = Boolean(state.conns && state.conns.editing && active
@@ -316,20 +466,60 @@ function editingBusy() {
     || (state.conns && state.conns.editing && (state.conns.editing.discovering || connEditing)));
 }
 
+function handleSSEEvent(frame) {
+  if (!frame) return;
+  if (frame.event === 'usage') {
+    if (state.view === 'overview' && (typeof document === 'undefined' || !document.hidden)) {
+      void refreshOverviewToday({ force: true });
+    }
+    return;
+  }
+  if (frame.event === 'operation' && frame.data && typeof frame.data === 'object' && frame.data.operation && state.data) {
+    const op = frame.data.operation;
+    state.data = { ...state.data, operation: op };
+    renderOperation(state.data);
+    renderActions(state.data);
+    stateSync.setBusyMode(isBusySyncNeeded(state.data));
+    settlePending(state.data);
+  }
+}
+
+const stateSync = createStateSync({
+  getKey: () => state.key,
+  getEtag: () => state.etag,
+  isEditingBusy: editingBusy,
+  loadState: (opts) => loadState(opts),
+  onEvent: handleSSEEvent,
+  onAuthFailure: (code) => {
+    if (code === 'origin_refused') {
+      showGate('refused');
+    } else {
+      clearKey();
+      showGate('expired');
+    }
+  },
+});
+
+function startPolling() {
+  stateSync.start();
+}
+
 function stopPolling() {
+  stateSync.stop();
   if (state.timer !== null) {
     window.clearInterval(state.timer);
     state.timer = null;
   }
 }
 
+/* ---------- 动作执行与结果提示 ---------- */
 
 async function runAction(action, profileMode) {
   clearDisconnectConfirm();
   const data = state.data;
   if (!data || state.pendingAction) return;
   if (isInFlight(data.operation)) {
-    showToast('已有操作正在进行，等待它结束后再试。', 'error');
+    showToast('当前已有操作正在进行，请等完成后再试。', 'error');
     return;
   }
 
@@ -352,26 +542,26 @@ async function runAction(action, profileMode) {
       adoptState({ ...state.data, operation: op }, { external: true });
       renderOperation(state.data);
       renderActions(state.data);
+      stateSync.setBusyMode(isBusySyncNeeded(state.data));
     }
     const needsAutoLaunch = data?.integration?.desktop?.managed !== true && data?.kimiProcess?.running !== true;
     const submitted = action === 'launch-kimi'
-      ? '启动请求已提交，等待运行时状态。'
+      ? '正在打开 Kimi Work，请稍候…'
       : action === 'restart-kimi'
-        ? '已请求正常退出 Kimi，等待退出完成后受管重启。'
+        ? '正在安全退出并重新打开 Kimi Work，约 2–3 秒…'
         : action === 'disconnect-models'
           ? (needsAutoLaunch
-            ? '正在自动启动 Kimi Work 并移除本产品接管的模型来源，请稍候。'
-            : '正在通过官方接口移除本产品接管的模型来源。')
+            ? '正在打开 Kimi Work 并断开连接恢复默认，请稍候…'
+            : '正在断开与 Kimi 的连接并恢复默认…')
           : (action === 'connect-kimi' || action === 'prepare-native')
             ? (needsAutoLaunch
-              ? '正在自动启动 Kimi Work 并同步模型配置，请稍候。'
-              : '正在同步模型配置到 Kimi Work，请稍候。')
+              ? '正在打开 Kimi Work 并同步你的模型，请稍候…'
+              : '正在把你的模型同步到 Kimi Work，请稍候…')
             : action === 'recover-integration'
-              ? '正在执行一键恢复接入，将按序定位官方 Kimi、自检、接管并补导模型…'
-              : '操作已提交，等待结果。';
+              ? '正在一键恢复连接：检查官方 Kimi、恢复环境并补齐第三方模型…'
+              : '操作已提交，请稍候…';
     showToast(submitted, 'ok');
-    /* 终态由 settlePending 在轮询读取到匹配 operation 时确认，避免重复提示。 */
-    await loadState({ silent: true });
+    await loadState({ silent: true, force: true });
   } catch (error) {
     if (error.code === 'NO_KEY' || error.code === 'unauthorized') {
       clearKey();
@@ -386,12 +576,13 @@ async function runAction(action, profileMode) {
     }
     if (error.status === 0) {
       setHidden(dom.conn, false);
-      setText(dom.connText, '无法连接本机面板服务，操作结果尚未确认。请先刷新状态再决定是否重试。');
-      showToast('操作结果尚未确认，请先刷新状态；本面板不会自动重试。', 'error');
+      setText(dom.connText, '暂未连上后台服务，操作结果尚未确认。请点击右上角「刷新」确认状态。');
+      reconcileGlobalBanners();
+      showToast('操作结果尚未确认，请先刷新页面确认状态。', 'error');
       return;
     }
-    showToast(error.message || '操作失败，请重试。', 'error');
-    await loadState({ silent: true });
+    showToast(error.message || '操作未能完成，请重试。', 'error');
+    await loadState({ silent: true, force: true });
   } finally {
     if (state.pendingAction === action) state.pendingAction = null;
     if (state.data) renderActions(state.data);
@@ -401,75 +592,68 @@ async function runAction(action, profileMode) {
 async function confirmActionResult(action, opId) {
   if (!opId) return;
   const op = state.data && state.data.operation;
-  if (!op || op.id !== opId) return;
-  if (isInFlight(op)) return;
+  if (!op || op.id !== opId || isInFlight(op)) return;
 
   const failed = op.state === 'failed' || op.state === 'unavailable' || op.state === 'interrupted';
 
   if (action === 'copy-token') {
-    if (op.state === 'copied') showToast('Token 已由服务端写入系统剪贴板。', 'ok');
-    else if (failed) showToast('Token 未复制：' + (ACTION_STATE[op.state] || op.state) + (op.reason ? '（' + reasonText(op.reason) + '）' : ''), 'error');
+    if (op.state === 'copied') showToast('已复制到剪贴板。', 'ok');
+    else if (failed) showToast('复制未完成：' + (ACTION_STATE[op.state] || op.state) + (op.reason ? '（' + reasonText(op.reason) + '）' : ''), 'error');
     return;
   }
 
   if (action === 'check-upstream') {
     if (op.state === 'passed') {
       const diag = (state.data.diagnostics && state.data.diagnostics.upstream) || {};
-      showToast('上游检查通过'
-        + (typeof diag.modelCount === 'number' ? '，读到 ' + diag.modelCount + ' 个模型' : '') + '。', 'ok');
+      showToast('连接测试通过' + (typeof diag.modelCount === 'number' ? '，获取到 ' + diag.modelCount + ' 个模型' : '') + '。', 'ok');
     } else if (op.state === 'failed') {
-      showToast('上游检查未通过：' + (reasonText(op.reason) || '无法连接上游') + '。', 'error');
+      showToast('连接测试失败：' + (reasonText(op.reason) || '无法连接到服务商') + '。', 'error');
     }
     return;
   }
 
   if (action === 'check-compat') {
-    if (op.state === 'verified') showToast('兼容检查通过：当前目录可被本机 Kimi 解析。', 'ok');
-    else if (op.state === 'incompatible') showToast('兼容检查未通过：当前目录不被本机 Kimi 接受。', 'error');
-    else if (op.state === 'unverified' || op.state === 'unavailable') showToast('兼容检查未能完成：' + (reasonText(op.reason) || '本机目录不可读') + '。', 'error');
+    if (op.state === 'verified') showToast('兼容检查通过：当前 Kimi 版本可正常使用。', 'ok');
+    else if (op.state === 'incompatible') showToast('兼容检查未通过：当前 Kimi 版本暂不兼容，请检查更新。', 'error');
+    else if (op.state === 'unverified' || op.state === 'unavailable') showToast('兼容检查未完成：' + (reasonText(op.reason) || '未找到 Kimi 安装目录') + '。', 'error');
     return;
   }
 
   if (failed && action === 'open-work') {
-    showToast('未能打开 Work，请从 Kimi 窗口进入 Work，或在「接入与恢复」检查连接。', 'error');
+    showToast('未能自动打开 Work 页面，请手动切到 Kimi 窗口的 Work 视图，或在「设置 → 接入模式」检查连接。', 'error');
     return;
   }
+
   if (action === 'disconnect-models' && op.state === 'removed') {
-    /* 移除模型成功但本机解析记录没清干净：不能报成完全成功，也不能沿用
-       「尚未继续原生接入」这类面向接入方向的原文案。 */
     const dnsWarning = op.result && op.result.dnsWarning;
     if (dnsWarning === 'setup_cancelled') {
-      showToast('已移除本产品接管的模型来源；系统授权已取消，本机域名解析记录未一并清理。服务商与模型仍保留，可随时重新同步接管。', 'warn');
+      showToast('已断开与 Kimi 的连接并恢复默认；系统授权已取消，本机域名规则保留未清理。你的服务商配置仍安全保留。', 'warn');
     } else if (dnsWarning) {
-      showToast('已移除本产品接管的模型来源；本机域名解析记录未一并清理（'
-        + (reasonText(dnsWarning) || dnsWarning) + '）。服务商与模型仍保留，可随时重新同步接管。', 'warn');
+      showToast('已断开与 Kimi 的连接并恢复默认；本机域名规则未完全清理（' + (reasonText(dnsWarning) || dnsWarning) + '）。你的服务商配置仍保留。', 'warn');
     } else {
-      showToast('已移除本产品接管的模型来源。服务商与模型仍保留，可随时重新同步接管。', 'ok');
+      showToast('已断开与 Kimi 的连接并恢复默认，你在本软件保存的服务商和模型仍保留。', 'ok');
     }
     return;
   }
+
   if (action === 'recover-integration' && ['prepared', 'applied', 'done', 'synced', 'ready'].includes(op.state)) {
-    showToast('一键恢复接入已完成，模型目录已恢复就绪。', 'ok');
+    showToast('一键恢复连接已完成，现在可以在 Kimi Work 中使用第三方模型。', 'ok');
     return;
   }
+
   if (failed) {
     showToast((ACTION_LABEL[action] || action) + '未完成：' + (ACTION_STATE[op.state] || op.state) + (op.reason ? '（' + reasonText(op.reason) + '）' : ''), 'error');
     return;
   }
 
   if (op.state === 'waiting-kimi-exit') {
-    showToast('检测到另一个未受托管的官方 Kimi 实例。请点击「正常退出并重启 Kimi」，由产品正常退出并完成受管重启后再试。', 'error');
-    return;
-  }
-  if (op.state === 'waiting-login') {
-    showToast('已打开官方 Kimi，但尚未确认登录账号。请先在官方窗口完成登录，再重新操作。', 'warn');
-    return;
-  }
-  if (op.state === 'requires-restart') {
-    showToast('模型配置已写入，请等当前任务结束后点击「正常退出并重启 Kimi」使配置生效。', 'warn');
+    showToast('检测到你是从桌面直接打开的 Kimi，点击「重启并连接 Kimi」即可同步模型。', 'error');
+  } else if (op.state === 'waiting-login') {
+    showToast('Kimi 已打开，请先在 Kimi 窗口完成账号登录再继续。', 'warn');
+  } else if (op.state === 'requires-restart') {
+    showToast('模型配置已写入，等当前对话结束后点「重启并连接 Kimi」即可生效。', 'warn');
   }
 }
-
 
 async function handleSaveFailure(error, context) {
   if (error.code === 'NO_KEY' || error.code === 'unauthorized') {
@@ -485,23 +669,24 @@ async function handleSaveFailure(error, context) {
   }
   if (error.status === 0) {
     setHidden(dom.conn, false);
-    setText(dom.connText, '无法连接本机面板服务，修改结果尚未确认。请先刷新状态再决定是否重试。');
-    showToast('修改结果尚未确认，请先刷新状态；本面板不会自动重试。', 'error');
+    setText(dom.connText, '暂未连上后台服务，修改结果尚未确认。请先点击右上角「刷新」查看状态。');
+    reconcileGlobalBanners();
+    showToast('修改结果尚未确认，请先刷新页面查看状态。', 'error');
     return;
   }
 
   if (error.status === 409 && (error.code === 'configuration_conflict' || error.code === 'configuration_changed' || error.code === 'configuration_unavailable')) {
-    await loadState({ silent: true });
+    await loadState({ silent: true, force: true });
     if (error.code === 'configuration_conflict') {
       if (context === 'models' && state.editor) {
         const differences = modelThreeWayDiff(state.editor);
         state.editor.conflict = { differences };
-        state.editor.serverErrors = ['配置已在别处更新。请核对下面字段，再选择是否按最新配置重新应用你的修改。',
-          ...differences.map(row => row.label + '：原值 ' + diffValue(row.base)
-            + '；最新值 ' + diffValue(row.live) + '；你的草稿 ' + diffValue(row.draft))];
+        state.editor.serverErrors = ['配置刚刚在其他地方被修改，请核对下方差异后再重新保存。',
+          ...differences.map((row) => row.label + '：原值 ' + diffValue(row.base)
+            + '；最新值 ' + diffValue(row.live) + '；你的修改 ' + diffValue(row.draft))];
         renderEditor();
       }
-      showToast('配置在别处被修改，已刷新状态；你的编辑仍然保留，请确认后重新保存。', 'error');
+      showToast('配置刚刚在其他地方被修改，已刷新最新状态；你正在编辑的内容已保留。', 'error');
       return;
     }
     showToast(error.message, 'error');
@@ -510,8 +695,6 @@ async function handleSaveFailure(error, context) {
 
   if (error.status === 400 || (error.status === 409 && Array.isArray(error.models) && error.models.length)) {
     if (context === 'subagents') {
-      /* 后端拒绝（池非法、模型缺失、档位未声明等）保留用户草稿与
-         已填的用途说明，只把真实错误码的中文回读显示在本视图。 */
       state.subagentErrors = [error.message];
       renderSubagents();
       showToast(error.message, 'error');
@@ -523,8 +706,6 @@ async function handleSaveFailure(error, context) {
       return;
     }
     if (context === 'connections' && dom.connsErrors) {
-      /* 后端拒绝（连接标识冲突、Key 缺失、协议变更冲突等）要留在连接页，草稿与已填的 Key
-         都不能因为一次 400/409 被清掉。 */
       const msg = formatApiErrorWithModels(error);
       setConnErrors([msg]);
       renderConnections();
@@ -532,22 +713,10 @@ async function handleSaveFailure(error, context) {
       return;
     }
     if (context === 'onboard') {
-      /* 向导同理：错误显示在向导自己的保存错误区，连接草稿与勾选保持原样，
-         用户改完还能直接重试。renderOnboard 会重画 ob-errors，所以保存类的
-         错误必须放在它不会覆盖的位置，并存进会话状态活过状态轮询。 */
       const msg = formatApiErrorWithModels(error);
       state.onboard.saveErrors = [msg];
       renderErrorList(dom.onboardSaveErrors, state.onboard.saveErrors);
       showToast(msg, 'error');
-      return;
-    }
-    if (context === 'connection' && dom.connErrors) {
-      setHidden(dom.connErrors, false);
-      dom.connErrors.replaceChildren(...[formatApiErrorWithModels(error)].map((message) => {
-        const p = document.createElement('p');
-        p.textContent = message;
-        return p;
-      }));
       return;
     }
     showToast(formatApiErrorWithModels(error), 'error');
@@ -555,13 +724,13 @@ async function handleSaveFailure(error, context) {
   }
 
   if (error.saved) {
-    await loadState({ silent: true });
+    await loadState({ silent: true, force: true });
     showToast(error.message + '（修改已保存）', 'error');
     return;
   }
 
   showToast(error.message || '保存失败，请重试。', 'error');
-  await loadState({ silent: true });
+  await loadState({ silent: true, force: true });
 }
 
 async function saveAutoTakeover(enabled) {
@@ -588,35 +757,26 @@ async function saveAutoTakeover(enabled) {
     } else {
       renderAutoTakeover(state.data);
     }
-    showToast(nextEnabled ? '已开启自动重新接管' : '已关闭自动重新接管', 'ok');
+    showToast(nextEnabled ? '已开启自动保持连接' : '已关闭自动保持连接', 'ok');
     return true;
   } catch (error) {
     if (state.key !== reqKey) return false;
     state.autoTakeoverSaving = false;
     if (dom.autoTakeoverEnabled) dom.autoTakeoverEnabled.checked = previous;
     renderAutoTakeover(state.data);
-    await handleSaveFailure(error, '保存自动重新接管设置失败');
+    await handleSaveFailure(error, 'auto-takeover');
     return false;
   }
 }
 
+/* ---------- 统一断开确认（使用 ui-primitives InlineConfirm） ---------- */
 
 function clearDisconnectConfirm() {
-  const active = state.disconnectConfirm;
-  if (active && active.timer != null) window.clearTimeout(active.timer);
   state.disconnectConfirm = null;
-  const targets = new Set(['workspace-disconnect-confirm', 'native-disconnect-confirm']);
-  if (active && active.targetId) targets.add(active.targetId);
-  for (const id of targets) {
+  closeConfirm('disconnect-models', { restoreFocus: false, silent: true });
+  for (const id of ['workspace-disconnect-confirm', 'native-disconnect-confirm']) {
     const box = $(id);
-    if (!box) continue;
-    setHidden(box, true);
-    if (typeof box.replaceChildren === 'function') box.replaceChildren();
-  }
-  if (typeof document !== 'undefined' && typeof document.querySelectorAll === 'function') {
-    document.querySelectorAll('[data-action="disconnect-models"]').forEach((btn) => {
-      if (typeof btn.setAttribute === 'function') btn.setAttribute('aria-expanded', 'false');
-    });
+    if (box) setHidden(box, true);
   }
 }
 
@@ -625,35 +785,29 @@ function requestDisconnectConfirm(button) {
   const box = $(targetId);
   clearDisconnectConfirm();
   if (!box) return false;
-  const directNote = state.data?.integrationMode === 'direct' ? '直连模式下的静态 hosts 也会保留。' : '';
-  const text = document.createElement('p');
-  text.className = 'inline-confirm__text';
-  text.textContent = '确定移除 KimiWork + 接管的模型来源吗？这会从官方 Kimi 移除本产品同步的模型，保留登录、对话、其他模型来源以及本软件中的服务商配置。' + directNote + '之后可随时重新同步接管。';
-  const actions = document.createElement('div');
-  actions.className = 'inline-confirm__actions';
-  const confirmBtn = document.createElement('button');
-  confirmBtn.type = 'button';
-  confirmBtn.className = 'btn btn--danger btn--sm';
-  confirmBtn.dataset.disconnectConfirm = 'confirm';
-  confirmBtn.textContent = '确认移除接管';
-  confirmBtn.addEventListener('click', () => {
-    const profileMode = button?.dataset?.profileMode;
-    clearDisconnectConfirm();
-    void runAction('disconnect-models', profileMode);
+  const directNote = state.data?.integrationMode === 'direct' ? '直连模式写入的本机域名规则会保留。' : '';
+  const profileMode = button?.dataset?.profileMode;
+  state.disconnectConfirm = { targetId };
+  openConfirm({
+    host: box,
+    key: 'disconnect-models',
+    trigger: button,
+    tone: 'danger',
+    title: '确定要断开连接并还原 Kimi 吗？',
+    body: '这会把 Kimi 恢复为未连接时的原始状态，不会影响你的官方登录、历史对话，也不会删除你在本软件保存的服务商和模型。' + directNote + '随时可以一键重新连接。',
+    confirmLabel: '确认断开并还原',
+    cancelLabel: '取消',
+    confirmDataset: { disconnectConfirm: 'confirm' },
+    cancelDataset: { disconnectConfirm: 'cancel' },
+    timeoutMs: 10_000,
+    onConfirm: () => {
+      state.disconnectConfirm = null;
+      return runAction('disconnect-models', profileMode);
+    },
+    onCancel: () => {
+      state.disconnectConfirm = null;
+    },
   });
-  const cancelBtn = document.createElement('button');
-  cancelBtn.type = 'button';
-  cancelBtn.className = 'btn btn--quiet btn--sm';
-  cancelBtn.dataset.disconnectConfirm = 'cancel';
-  cancelBtn.textContent = '取消';
-  cancelBtn.addEventListener('click', () => clearDisconnectConfirm());
-  actions.append(confirmBtn, cancelBtn);
-  box.replaceChildren(text, actions);
-  setHidden(box, false);
-  if (button && typeof button.setAttribute === 'function') button.setAttribute('aria-expanded', 'true');
-  const timer = window.setTimeout(() => clearDisconnectConfirm(), 10000);
-  state.disconnectConfirm = { targetId, timer };
-  if (typeof cancelBtn.focus === 'function') cancelBtn.focus({ preventScroll: true });
   return true;
 }
 
@@ -661,7 +815,7 @@ function refreshServiceStatus() {
   if (!state.key) return;
   const epoch = state.stateReadEpoch;
   const key = state.key;
-  request('/api/service').then(result => {
+  request('/api/service').then((result) => {
     if (!result?.service || epoch !== state.stateReadEpoch || key !== state.key) return;
     if (!state.data) {
       state.pendingService = result.service;
@@ -673,11 +827,8 @@ function refreshServiceStatus() {
   }).catch(() => {});
 }
 
-/* ---------- 更新：窗口聚焦时的静默过期复查 ---------- */
+/* ---------- 窗口聚焦静默更新检查 ---------- */
 
-/* 后台守护进程每 2 小时自动检查一次；用户把窗口切回前台时，如果距上次成功
-   检查已超过 30 分钟，就静默补查一次。60 秒内不重复发请求，避免频繁切焦点
-   造成成串检查；检查失败不弹打扰式 Toast，设置页的手动检查仍保留明确反馈。 */
 const FOCUS_UPDATE_MIN_INTERVAL_MS = 60_000;
 const FOCUS_UPDATE_STALE_MS = 30 * 60 * 1000;
 const FOCUS_UPDATE_BUSY_STATES = ['checking', 'downloading', 'verifying', 'downloaded', 'applying', 'rolling_back', 'waiting_idle'];
@@ -685,8 +836,6 @@ const FOCUS_UPDATE_BUSY_STATES = ['checking', 'downloading', 'verifying', 'downl
 function focusUpdateDue(updates, now) {
   if (!updates || typeof updates !== 'object') return false;
   if (updates.autoCheck === false) return false;
-  /* 'local' 是没有更新器的本地构建：后端对每次检查都回 503，
-     每 60 秒聚焦就发一次只会制造失败日志。 */
   if (updates.state === 'local') return false;
   if (FOCUS_UPDATE_BUSY_STATES.includes(updates.state)) return false;
   if (now - Number(state.lastFocusUpdateCheckAt || 0) <= FOCUS_UPDATE_MIN_INTERVAL_MS) return false;
@@ -702,10 +851,8 @@ async function runFocusUpdateCheck() {
       state.data.updates = result.updates;
       renderUpdates(state.data);
     }
-    await loadState({ silent: true });
-  } catch {
-    /* 静默检查不打扰用户：网络或更新源失败只在设置页手动检查时提示。 */
-  }
+    await loadState({ silent: true, force: true });
+  } catch { /* 静默检查不打扰用户 */ }
 }
 
 function maybeCheckUpdatesOnFocus({ now = Date.now() } = {}) {
@@ -716,14 +863,11 @@ function maybeCheckUpdatesOnFocus({ now = Date.now() } = {}) {
   return true;
 }
 
-/* 托盘「前往更新」与总览「查看更新说明」共用的定位入口：切到设置 → 接入与更新，
-   展开折叠区，只滚动 .main 并聚焦手动检查按钮，绝不调用 scrollIntoView。
-   首次 #shell 揭开前布局还不能滚动：记下挂起标记，等 shell 显示后补做一次。 */
 let pendingUpdatesPanelReveal = false;
 
 function openUpdatesPanel() {
   setView('maintenance');
-  if (typeof setSubtab === 'function') setSubtab('maintenance', 'updates');
+  setSubtab('maintenance', 'updates');
   const revealed = typeof dom.shell === 'undefined' || !dom.shell || dom.shell.hidden !== true;
   if (!revealed) {
     pendingUpdatesPanelReveal = true;
@@ -732,7 +876,7 @@ function openUpdatesPanel() {
   const panel = $('update-panel');
   if (panel) {
     for (let node = panel; node; node = node.parentElement) {
-      if (node.dataset && node.dataset.subtabGroup && node.dataset.subtabPane && typeof setSubtab === 'function') {
+      if (node.dataset && node.dataset.subtabGroup && node.dataset.subtabPane) {
         setSubtab(node.dataset.subtabGroup, node.dataset.subtabPane);
       }
       if (node.tagName === 'DETAILS') node.open = true;
@@ -743,7 +887,6 @@ function openUpdatesPanel() {
   if (check && typeof check.focus === 'function') check.focus({ preventScroll: true });
 }
 
-/* #shell 揭开后补做挂起的那次定位，保证托盘入口在冷启动时不丢。 */
 function flushPendingUpdatesPanelReveal() {
   if (!pendingUpdatesPanelReveal) return;
   if (!dom.shell || dom.shell.hidden === true) return;
@@ -751,18 +894,20 @@ function flushPendingUpdatesPanelReveal() {
   openUpdatesPanel();
 }
 
+/* ---------- 事件绑定 ---------- */
+
 function bindEvents() {
   conversationsPanel = mountConversationsPage();
   state.conversationsStateChanged = conversationsPanel.onState;
   if (state.view === 'conversations' && state.key) conversationsPanel.show();
-  VIEWS.forEach(view => {
+
+  VIEWS.forEach((view) => {
     const button = $('nav-' + view);
     if (button) button.addEventListener('click', () => setView(view));
   });
+
   document.querySelectorAll('[data-subtab-group][data-subtab]').forEach((button) => {
-    button.addEventListener('click', () => {
-      setSubtab(button.dataset.subtabGroup, button.dataset.subtab);
-    });
+    button.addEventListener('click', () => setSubtab(button.dataset.subtabGroup, button.dataset.subtab));
     button.addEventListener('keydown', (event) => {
       const group = button.dataset.subtabGroup;
       const tabs = Array.from(document.querySelectorAll(`[data-subtab-group="${group}"][data-subtab]`));
@@ -781,7 +926,7 @@ function bindEvents() {
     });
   });
 
-  if (dom.restartBannerLink) dom.restartBannerLink.addEventListener('click', () => {
+  dom.restartBannerLink?.addEventListener('click', () => {
     const action = dom.restartBannerLink.dataset.bannerAction || 'restart-kimi';
     if (action === 'models') {
       setView('models');
@@ -790,46 +935,42 @@ function bindEvents() {
     }
     void runAction('restart-kimi');
   });
+
   $('budget-banner-link')?.addEventListener('click', () => {
     setView('usage');
     const tab = $('usage-tab-budget');
     tab?.click();
     tab?.focus();
   });
-  $('overview-details')?.addEventListener('click', () => {
-    setView('maintenance');
-    revealWorkspaceSection('native-panel');
-  });
-  dom.overviewSwitchMode?.addEventListener('click', () => {
-    setView('maintenance');
-    revealWorkspaceSection('native-panel');
-  });
+
+  $('overview-details')?.addEventListener('click', () => { setView('maintenance'); revealWorkspaceSection('native-panel'); });
+  dom.overviewSwitchMode?.addEventListener('click', () => { setView('maintenance'); revealWorkspaceSection('native-panel'); });
   $('diagnostics-export')?.addEventListener('click', () => { void exportDiagnostics(); });
-  $('compat-details-link')?.addEventListener('click', () => {
-    setView('maintenance');
-    revealWorkspaceSection('compat-diagnostics-panel');
-  });
+  $('compat-details-link')?.addEventListener('click', () => { setView('maintenance'); revealWorkspaceSection('compat-diagnostics-panel'); });
   dom.compatCheckUpdates?.addEventListener('click', () => { void checkCompatUpdates(); });
   dom.compatCopyFingerprint?.addEventListener('click', () => { void copyCompatFingerprint(state.data); });
   $('diag-compat-check-updates')?.addEventListener('click', () => { void checkCompatUpdates(); });
   $('diag-compat-copy-fingerprint')?.addEventListener('click', () => { void copyCompatFingerprint(state.data); });
+
   dom.hotpatchBannerApply?.addEventListener('click', () => {
-    void hotpatchAction('apply').catch((error) => showToast(error.message || '应用热更包失败，当前运行未受影响。', 'error'));
+    void hotpatchAction('apply').catch((error) => showToast(error.message || '应用补丁失败，当前版本不受影响。', 'error'));
   });
-  dom.hotpatchBannerOpen?.addEventListener('click', () => {
-    setView('maintenance');
-    revealWorkspaceSection('hotpatch-panel');
+  dom.hotpatchBannerOpen?.addEventListener('click', () => { setView('maintenance'); revealWorkspaceSection('hotpatch-panel'); });
+  dom.hotpatchBannerDismiss?.addEventListener('click', () => {
+    dismissBanner('hotpatch', state.data?.hotpatch?.available?.bundleVersion || '*');
   });
+  dom.updateBannerDismiss?.addEventListener('click', () => {
+    dismissBanner('update', state.data?.updates?.available?.version || '*');
+  });
+
   dom.overviewOpenModels?.addEventListener('click', () => setView('models'));
-  dom.overviewOpenSubagents?.addEventListener('click', () => {
-    setView('models');
-    revealWorkspaceSection('sa-target-panel');
-  });
+  dom.overviewOpenSubagents?.addEventListener('click', () => { setView('models'); revealWorkspaceSection('sa-target-panel'); });
   dom.overviewOpenUsage?.addEventListener('click', () => setView('usage'));
   dom.overviewIssueAction?.addEventListener('click', () => runOverviewIssueAction(state.overviewIssueAction));
   dom.overviewIssueSecondary?.addEventListener('click', () => runOverviewIssueAction(state.overviewIssueSecondaryAction));
   dom.quickstartToggle?.addEventListener('click', toggleQuickstartGuide);
   dom.quickstartDismiss?.addEventListener('click', dismissQuickstartGuide);
+
   $('quickstart-step-1-action')?.addEventListener('click', () => {
     const hasModels = Array.isArray(state.data?.models) && state.data.models.length > 0;
     if (hasModels) {
@@ -839,35 +980,19 @@ function bindEvents() {
       openOnboardWizard();
     }
   });
-  $('quickstart-step-2-action')?.addEventListener('click', () => {
-    setView('maintenance');
-    revealWorkspaceSection('native-panel');
-  });
-  $('quickstart-step-2-mode')?.addEventListener('click', () => {
-    setView('maintenance');
-    revealWorkspaceSection('native-panel');
-  });
-  $('quickstart-step-3-action')?.addEventListener('click', () => {
-    setView('models');
-    revealWorkspaceSection('sa-target-panel');
-  });
-  $('settings-reopen-guide')?.addEventListener('click', () => {
-    reopenQuickstartGuide();
-    setView('overview');
-  });
-  $('conns-usage')?.addEventListener('click', () => setView('usage'));
-  document.querySelectorAll('[data-section]').forEach(button => {
+  $('quickstart-step-2-action')?.addEventListener('click', () => { setView('maintenance'); revealWorkspaceSection('native-panel'); });
+  $('quickstart-step-2-mode')?.addEventListener('click', () => { setView('maintenance'); revealWorkspaceSection('native-panel'); });
+  $('quickstart-step-3-action')?.addEventListener('click', () => { setView('models'); revealWorkspaceSection('sa-target-panel'); });
+  $('settings-reopen-guide')?.addEventListener('click', () => { reopenQuickstartGuide(); setView('overview'); });
+  document.querySelectorAll('[data-section]').forEach((button) => {
     button.addEventListener('click', () => revealWorkspaceSection(button.dataset.section));
   });
-  const brandHome = $('brand-home');
-  if (brandHome) brandHome.addEventListener('click', () => setView('overview'));
+  $('brand-home')?.addEventListener('click', () => setView('overview'));
 
-  if (dom.refresh) dom.refresh.addEventListener('click', async () => {
+  dom.refresh?.addEventListener('click', async () => {
     dom.refresh.disabled = true;
-    /* 顶栏刷新是用户明确要求「现在就是最新的」：Kimi Code、已配置的可选额度与
-       用量一起重读，否则停在用量页时点刷新仍会保留上一轮读数。 */
     try {
-      const tasks = [loadState(), refreshOverviewToday({ force: true })];
+      const tasks = [loadState({ force: true }), refreshOverviewToday({ force: true })];
       if (state.view === 'usage') tasks.push(usagePanel.reload());
       if (state.view === 'conversations') tasks.push(conversationsPanel.refresh());
       if (plusPanel && typeof plusPanel.refresh === 'function') tasks.push(plusPanel.refresh({ live: state.view === 'usage' }));
@@ -877,19 +1002,19 @@ function bindEvents() {
     }
   });
 
-  if (dom.connRetry) dom.connRetry.addEventListener('click', async () => {
+  dom.connRetry?.addEventListener('click', async () => {
     dom.connRetry.disabled = true;
-    const ok = await loadState();
-    if (ok && !state.timer) startPolling();
+    const ok = await loadState({ force: true });
+    if (ok && !stateSync.isRunning()) startPolling();
     dom.connRetry.disabled = false;
   });
 
-  if (dom.gateRetry) dom.gateRetry.addEventListener('click', async () => {
+  dom.gateRetry?.addEventListener('click', async () => {
     dom.gateRetry.disabled = true;
     const key = readKey();
     if (key) {
       state.key = key;
-      const ok = await loadState();
+      const ok = await loadState({ force: true });
       if (ok) startPolling();
       else showGate(state.reachable === false ? 'missing' : 'expired');
     } else {
@@ -899,117 +1024,99 @@ function bindEvents() {
   });
 
   for (const [id, action] of Object.entries({
-    'daemon-restart': 'restart-daemon', 'service-register': 'register-service',
-    'service-enable': 'enable-login-service', 'service-disable': 'disable-login-service',
-    'service-stop': 'stop-service', 'service-uninstall': 'uninstall-service',
+    'daemon-restart': 'restart-daemon',
+    'service-register': 'register-service',
+    'service-enable': 'enable-login-service',
+    'service-disable': 'disable-login-service',
+    'service-stop': 'stop-service',
+    'service-uninstall': 'uninstall-service',
   })) {
     const button = $(id);
     if (button) button.addEventListener('click', async () => {
       button.disabled = true;
       try { await previewServiceAction(action); }
-      catch (error) { showToast(error.message || '后台服务操作未完成，原运行状态未替换。', 'error'); }
+      catch (error) { showToast(error.message || '后台服务操作未完成，当前运行状态未改变。', 'error'); }
       finally {
         if (state.data) renderPreviewLifecycle(state.data);
         else button.disabled = false;
       }
     });
   }
-  const migrationTopLink = $('migration-top-banner-link');
-  if (migrationTopLink) migrationTopLink.addEventListener('click', () => {
-    setView('maintenance');
-    revealWorkspaceSection('migration-banner');
-  });
-  const openUpdateSection = () => openUpdatesPanel();
-  const updTopLink = $('update-top-banner-link');
-  if (updTopLink) updTopLink.addEventListener('click', openUpdateSection);
-  if (dom.updateBannerPrimary) dom.updateBannerPrimary.addEventListener('click', async () => {
+
+  $('migration-top-banner-link')?.addEventListener('click', () => { setView('maintenance'); revealWorkspaceSection('migration-banner'); });
+  $('update-top-banner-link')?.addEventListener('click', () => openUpdatesPanel());
+  dom.updateBannerPrimary?.addEventListener('click', async () => {
     const action = dom.updateBannerPrimary.dataset.updateAction || 'download';
     dom.updateBannerPrimary.disabled = true;
     try { await updateAction(action, {}); }
-    catch (error) { showToast(error.message || '更新操作未能启动，当前运行未受影响。', 'error'); }
+    catch (error) { showToast(error.message || '更新操作未能启动，当前版本不受影响。', 'error'); }
     finally {
       if (state.data) renderUpdates(state.data);
       else dom.updateBannerPrimary.disabled = false;
     }
   });
-  if (dom.updateBannerNotes) dom.updateBannerNotes.addEventListener('click', () => {
+  dom.updateBannerNotes?.addEventListener('click', () => {
     if (typeof window.__kwpOpenUpdates === 'function') window.__kwpOpenUpdates();
     else openUpdatesPanel();
   });
+
   const updReleaseLink = $('upd-release-link');
-  if (updReleaseLink) updReleaseLink.addEventListener('click', async (event) => {
+  updReleaseLink?.addEventListener('click', async (event) => {
     event.preventDefault();
     if (updReleaseLink.dataset.busy === 'true') return;
     updReleaseLink.dataset.busy = 'true';
     try {
       await request('/api/updates/open-release', { method: 'POST', body: {} });
     } catch (error) {
-      showToast(error.message || '无法调起系统默认浏览器，请手动访问发布页。', 'error');
+      showToast(error.message || '未能打开系统默认浏览器，请手动访问更新说明页。', 'error');
     } finally {
       delete updReleaseLink.dataset.busy;
     }
   });
-  const updCheck = $('upd-check');
-  if (updCheck) updCheck.addEventListener('click', async () => {
-    updCheck.disabled = true;
-    try { await updateAction('/api/updates/check', {}); }
-    catch (error) { showToast(error.message || '检查更新失败，当前运行未受影响。', 'error'); }
-    finally {
-      if (state.data) renderUpdates(state.data);
-      else updCheck.disabled = false;
-    }
-  });
-  const updDownload = $('upd-download');
-  if (updDownload) updDownload.addEventListener('click', async () => {
-    updDownload.disabled = true;
-    try { await updateAction('/api/updates/download', {}); }
-    catch (error) { showToast(error.message || '未能启动更新下载。', 'error'); }
-    finally {
-      if (state.data) renderUpdates(state.data);
-      else updDownload.disabled = false;
-    }
-  });
-  const updCancel = $('upd-cancel');
-  if (updCancel) updCancel.addEventListener('click', async () => {
-    updCancel.disabled = true;
-    try { await updateAction('/api/updates/cancel', {}, '已取消当前更新操作。'); }
-    catch (error) { showToast(error.message || '取消更新未成功。', 'error'); }
-    finally {
-      if (state.data) renderUpdates(state.data);
-      else updCancel.disabled = false;
-    }
-  });
-  const updRollback = $('upd-rollback');
-  if (updRollback) updRollback.addEventListener('click', async () => {
-    updRollback.disabled = true;
-    try { await updateAction('/api/updates/rollback', {}); }
-    catch (error) { showToast(error.message || '未能启动版本回退。', 'error'); }
-    finally {
-      if (state.data) renderUpdates(state.data);
-      else updRollback.disabled = false;
-    }
-  });
+
+  const bindUpdateBtn = (id, endpoint, okMsg, failMsg) => {
+    const btn = $(id);
+    if (!btn) return;
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      try { await updateAction(endpoint, {}, okMsg); }
+      catch (error) { showToast(error.message || failMsg, 'error'); }
+      finally {
+        if (state.data) renderUpdates(state.data);
+        else btn.disabled = false;
+      }
+    });
+  };
+  bindUpdateBtn('upd-check', '/api/updates/check', '', '检查更新失败，当前版本不受影响。');
+  bindUpdateBtn('upd-download', '/api/updates/download', '', '未能启动更新下载。');
+  bindUpdateBtn('upd-cancel', '/api/updates/cancel', '已取消当前更新。', '取消更新未成功。');
+  bindUpdateBtn('upd-rollback', '/api/updates/rollback', '', '未能启动版本恢复。');
+
   const updChannel = $('upd-channel');
-  if (updChannel) updChannel.addEventListener('change', async () => {
+  updChannel?.addEventListener('change', async () => {
     try { await updateAction('/api/updates/settings', { channel: updChannel.value }, '更新渠道已保存。'); }
     catch (error) { showToast(error.message || '保存更新渠道失败。', 'error'); }
   });
   const updAutoCheck = $('upd-auto-check');
-  if (updAutoCheck) updAutoCheck.addEventListener('change', async () => {
-    try { await updateAction('/api/updates/settings', { autoCheck: updAutoCheck.checked }, updAutoCheck.checked ? '已开启自动检查更新。' : '已关闭自动检查更新。'); }
-    catch (error) { showToast(error.message || '保存自动检查设置失败。', 'error'); }
+  updAutoCheck?.addEventListener('change', async () => {
+    try {
+      await updateAction('/api/updates/settings', { autoCheck: updAutoCheck.checked },
+        updAutoCheck.checked ? '已开启自动检查更新。' : '已关闭自动检查更新。');
+    } catch (error) { showToast(error.message || '保存自动检查设置失败。', 'error'); }
   });
+
   dom.hpCheck?.addEventListener('click', () => {
-    void hotpatchAction('check').catch((error) => showToast(error.message || '检查热更新失败，当前运行未受影响。', 'error'));
+    void hotpatchAction('check').catch((error) => showToast(error.message || '检查补丁更新失败，当前运行不受影响。', 'error'));
   });
   dom.hpApply?.addEventListener('click', () => {
-    void hotpatchAction('apply').catch((error) => showToast(error.message || '应用热更包失败，当前运行未受影响。', 'error'));
+    void hotpatchAction('apply').catch((error) => showToast(error.message || '应用补丁失败，当前运行不受影响。', 'error'));
   });
   dom.hpRollback?.addEventListener('click', () => {
-    void hotpatchAction('rollback').catch((error) => showToast(error.message || '回退热更包失败，当前运行未受影响。', 'error'));
+    void hotpatchAction('rollback').catch((error) => showToast(error.message || '恢复内置默认失败，当前运行不受影响。', 'error'));
   });
+
   const migrationResume = $('migration-resume');
-  if (migrationResume) migrationResume.addEventListener('click', async () => {
+  migrationResume?.addEventListener('click', async () => {
     migrationResume.disabled = true;
     try {
       const result = await request('/api/migration/resume', { method: 'POST', body: {} });
@@ -1017,115 +1124,95 @@ function bindEvents() {
         adoptState(result.state, { external: true });
         renderAll();
       } else {
-        await loadState({ silent: true });
+        await loadState({ silent: true, force: true });
       }
-      const status = result.migration?.status;
-      if (status === 'completed') showToast('旧凭据已迁移并核对完成。', 'ok');
-      else showToast('部分旧凭据仍需系统授权，请响应系统提示后重试。', 'error');
+      if (result.migration?.status === 'completed') showToast('旧版本密钥已迁移并确认完成。', 'ok');
+      else showToast('仍有部分旧密钥需要系统授权，请在系统弹窗点允许后重试。', 'error');
     } catch (error) {
-      showToast(error.message || '凭据迁移未能完成，原条目保持不变。', 'error');
+      showToast(error.message || '密钥迁移未能完成，原数据不受影响。', 'error');
     } finally {
       migrationResume.disabled = false;
     }
   });
 
-  if (dom.theme) dom.theme.addEventListener('change', () => applyTheme(dom.theme.value));
-  dom.autoTakeoverEnabled?.addEventListener('change', () => {
-    void saveAutoTakeover(dom.autoTakeoverEnabled.checked);
-  });
+  dom.theme?.addEventListener('change', () => applyTheme(dom.theme.value));
+  dom.autoTakeoverEnabled?.addEventListener('change', () => { void saveAutoTakeover(dom.autoTakeoverEnabled.checked); });
 
-  /* 选择卡片只请求确认，确认后的保存回执使旧轮询结果失效。 */
+  const onIntegrationModeSaved = (next) => {
+    adoptState(next, { external: true });
+    renderAll();
+  };
   dom.integrationModeGroup?.addEventListener('change', (event) => {
     const target = event.target;
-    if (target?.name === 'integration-mode') requestIntegrationModeConfirm(target.value);
+    if (target?.name === 'integration-mode') requestIntegrationModeConfirm(target.value, { onSaved: onIntegrationModeSaved });
   });
-  const cancelModeChange = () => cancelIntegrationModeConfirm({ restoreFocus: true });
-  const cancelModeOnEscape = (event) => {
-    if (event.key !== 'Escape' || !state.integrationModeConfirm) return;
-    event.preventDefault();
-    event.stopPropagation();
-    cancelModeChange();
-  };
-  dom.integrationModeGroup?.addEventListener('keydown', cancelModeOnEscape);
-  dom.integrationModeConfirm?.addEventListener('keydown', cancelModeOnEscape);
-  dom.integrationModeCancel?.addEventListener('click', cancelModeChange);
-  dom.integrationModeSubmit?.addEventListener('click', () => {
-    void confirmIntegrationMode({
-      onSaved: (next) => {
-        adoptState(next, { external: true });
-        renderAll();
-      },
-    });
-  });
+  dom.integrationModeCancel?.addEventListener('click', () => cancelIntegrationModeConfirm({ restoreFocus: true }));
+  dom.integrationModeSubmit?.addEventListener('click', () => { void confirmIntegrationMode({ onSaved: onIntegrationModeSaved }); });
 
-  /* 子代理目标 */
-  if (dom.saModes) dom.saModes.addEventListener('change', (event) => {
+  /* 子代理设置 */
+  dom.saModes?.addEventListener('change', (event) => {
     const target = event.target;
     if (!target || target.name !== 'mode') return;
     setMode(['force', 'pool'].includes(target.value) ? target.value : 'inherit');
   });
-  if (dom.saModel) dom.saModel.addEventListener('change', () => pickModel(dom.saModel.value));
-  if (dom.saEffort) dom.saEffort.addEventListener('change', () => pickEffort(dom.saEffort.value));
-  if (dom.saRoleDefault) dom.saRoleDefault.addEventListener('change', () => pickRoleDefault(dom.saRoleDefault.value));
-  if (dom.saRolePlan) dom.saRolePlan.addEventListener('change', () => pickRoleModel('plan', dom.saRolePlan.value));
-  if (dom.saRoleCoder) dom.saRoleCoder.addEventListener('change', () => pickRoleModel('coder', dom.saRoleCoder.value));
-  if (dom.saRoleExplore) dom.saRoleExplore.addEventListener('change', () => pickRoleModel('explore', dom.saRoleExplore.value));
-  if (dom.saPoolDefault) dom.saPoolDefault.addEventListener('change', () => pickPoolDefault(dom.saPoolDefault.value));
-  if (dom.saPoolAdd) dom.saPoolAdd.addEventListener('change', () => {
+  dom.saModel?.addEventListener('change', () => pickModel(dom.saModel.value));
+  dom.saEffort?.addEventListener('change', () => pickEffort(dom.saEffort.value));
+  dom.saRoleDefault?.addEventListener('change', () => pickRoleDefault(dom.saRoleDefault.value));
+  dom.saRolePlan?.addEventListener('change', () => pickRoleModel('plan', dom.saRolePlan.value));
+  dom.saRoleCoder?.addEventListener('change', () => pickRoleModel('coder', dom.saRoleCoder.value));
+  dom.saRoleExplore?.addEventListener('change', () => pickRoleModel('explore', dom.saRoleExplore.value));
+  dom.saPoolDefault?.addEventListener('change', () => pickPoolDefault(dom.saPoolDefault.value));
+  dom.saPoolAdd?.addEventListener('change', () => {
     const usable = Boolean(state.data && configReady(state.data)) && !isInFlight(state.data.operation);
     if (dom.saPoolAppend) dom.saPoolAppend.disabled = !usable || !dom.saPoolAdd.value || state.subagentSaving;
   });
-  if (dom.saPoolAppend) dom.saPoolAppend.addEventListener('click', () => {
+  dom.saPoolAppend?.addEventListener('click', () => {
     const id = dom.saPoolAdd ? dom.saPoolAdd.value : '';
     const description = dom.saPoolDesc ? dom.saPoolDesc.value : '';
     if (!id) return;
     appendPoolModel(id, description);
     if (dom.saPoolDesc) dom.saPoolDesc.value = '';
   });
-  if (dom.saPoolList) dom.saPoolList.addEventListener('click', (event) => {
-    const node = event.target && event.target.closest ? event.target.closest('[data-pool-remove]') : null;
-    if (!node) return;
-    removePoolModel(node.dataset.poolRemove);
+  dom.saPoolList?.addEventListener('click', (event) => {
+    const node = event.target?.closest?.('[data-pool-remove]');
+    if (node) removePoolModel(node.dataset.poolRemove);
   });
-  if (dom.saReset) dom.saReset.addEventListener('click', discardDraft);
-  if (dom.saSave) dom.saSave.addEventListener('click', saveSubagentTarget);
-  if (dom.saCapabilityNext) dom.saCapabilityNext.addEventListener('click', () => {
-    setView('models');
-    revealWorkspaceSection('catalog-panel');
-  });
+  dom.saReset?.addEventListener('click', discardDraft);
+  dom.saSave?.addEventListener('click', saveSubagentTarget);
+  dom.saCapabilityNext?.addEventListener('click', () => { setView('models'); revealWorkspaceSection('catalog-panel'); });
 
-  /* 模型目录 */
-  if (dom.modelQ) dom.modelQ.addEventListener('input', () => {
+  /* 模型列表与编辑器 */
+  dom.modelQ?.addEventListener('input', () => {
     state.query = dom.modelQ.value;
     setHidden(dom.modelQClear, !state.query);
     renderModels();
   });
-  if (dom.modelQ) dom.modelQ.addEventListener('keydown', (event) => {
+  dom.modelQ?.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && state.query) {
       event.stopPropagation();
       clearModelQuery();
     }
   });
-  if (dom.modelQClear) dom.modelQClear.addEventListener('click', clearModelQuery);
-  if (dom.filterAll) dom.filterAll.addEventListener('click', () => onModelFilter('all'));
-  if (dom.filterVision) dom.filterVision.addEventListener('click', () => onModelFilter('vision'));
-  if (dom.filterTools) dom.filterTools.addEventListener('click', () => onModelFilter('tools'));
-  if (dom.filterReasoning) dom.filterReasoning.addEventListener('click', () => onModelFilter('reasoning'));
-  if (dom.modelEmptyReset) dom.modelEmptyReset.addEventListener('click', () => {
+  dom.modelQClear?.addEventListener('click', clearModelQuery);
+  dom.filterAll?.addEventListener('click', () => onModelFilter('all'));
+  dom.filterVision?.addEventListener('click', () => onModelFilter('vision'));
+  dom.filterTools?.addEventListener('click', () => onModelFilter('tools'));
+  dom.filterReasoning?.addEventListener('click', () => onModelFilter('reasoning'));
+  dom.modelEmptyReset?.addEventListener('click', () => {
     state.query = '';
     if (dom.modelQ) dom.modelQ.value = '';
     setHidden(dom.modelQClear, true);
     onModelFilter('all');
-    if (dom.modelQ && dom.modelQ.focus) dom.modelQ.focus();
+    dom.modelQ?.focus?.();
   });
-  if (dom.modelNew) dom.modelNew.addEventListener('click', () => {
+  dom.modelNew?.addEventListener('click', () => {
     const named = (state.conns?.draft || []).filter((row) => row && !row.legacy);
     if (named.length) openEditor(null);
     else openOnboardWizard();
   });
 
-  if (dom.modelBody) dom.modelBody.addEventListener('click', (event) => {
-    const node = event.target && event.target.closest ? event.target.closest('button') : null;
+  dom.modelBody?.addEventListener('click', (event) => {
+    const node = event.target?.closest?.('button');
     if (!node) return;
     if (node.dataset.rowEdit) {
       const model = findModel(node.dataset.rowEdit);
@@ -1147,12 +1234,12 @@ function bindEvents() {
       const target = ((state.data && state.data.models) || []).find((model) => model.id === id);
       const label = target ? (target.name || target.upstreamModelId || '该模型') : '该模型';
       const models = ((state.data && state.data.models) || []).filter((model) => model.id !== id);
-      saveCatalogue(models, { close: false, message: '模型「' + label + '」已从目录删除并应用。' });
+      saveCatalogue(models, { close: false, message: '已移除模型「' + label + '」并立即生效。' });
     }
   });
 
-  if (dom.inspectorClose) dom.inspectorClose.addEventListener('click', () => closeEditor(false));
-  if (dom.modelCancel) dom.modelCancel.addEventListener('click', () => {
+  dom.inspectorClose?.addEventListener('click', () => closeEditor(false));
+  dom.modelCancel?.addEventListener('click', () => {
     if (state.editor && state.editor.confirmClose) {
       state.editor.confirmClose = false;
       renderEditor();
@@ -1160,59 +1247,48 @@ function bindEvents() {
     }
     closeEditor(false);
   });
-  if (dom.mFailoverAdd) {
-    dom.mFailoverAdd.addEventListener('click', () => {
-      const editor = state.editor;
-      if (!editor) return;
-      const rows = editor.draft.failover;
-      if (rows.length >= 8) return;
-      rows.push({ connectionId: '', upstreamModelId: '', upstreamProtocol: '' });
-      editor.draft.touched.add('failover');
-      renderFailoverRows(editor);
-      renderEditor();
-      const last = dom.mFailoverRows && dom.mFailoverRows.querySelector('.failover-row:last-child select');
-      if (last && last.focus) last.focus();
-    });
-  }
-  if (dom.mFailoverRows) {
-    dom.mFailoverRows.addEventListener('change', (event) => {
-      const control = event.target;
-      if (!control || !control.dataset || !control.dataset.failoverField) return;
-      const editor = state.editor;
-      if (!editor) return;
-      const host = control.closest('[data-failover-index]');
-      if (!host) return;
-      const index = Number(host.dataset.failoverIndex);
-      const row = editor.draft.failover[index];
-      if (!row) return;
-      row[control.dataset.failoverField] = control.value;
-      editor.draft.touched.add('failover');
-      renderEditor();
-    });
-    dom.mFailoverRows.addEventListener('input', (event) => {
-      const control = event.target;
-      if (!control || !control.dataset || control.dataset.failoverField !== 'upstreamModelId') return;
-      const editor = state.editor;
-      if (!editor) return;
-      const host = control.closest('[data-failover-index]');
-      if (!host) return;
-      const row = editor.draft.failover[Number(host.dataset.failoverIndex)];
-      if (row) {
-        row.upstreamModelId = control.value;
-        editor.draft.touched.add('failover');
-      }
-    });
-    dom.mFailoverRows.addEventListener('click', (event) => {
-      const remove = event.target && event.target.closest ? event.target.closest('[data-failover-remove]') : null;
-      if (!remove) return;
-      const editor = state.editor;
-      if (!editor) return;
-      editor.draft.failover.splice(Number(remove.dataset.failoverRemove), 1);
-      editor.draft.touched.add('failover');
-      renderFailoverRows(editor);
-      renderEditor();
-    });
-  }
+
+  dom.mFailoverAdd?.addEventListener('click', () => {
+    const editor = state.editor;
+    if (!editor) return;
+    const rows = editor.draft.failover;
+    if (rows.length >= 8) return;
+    rows.push({ connectionId: '', upstreamModelId: '', upstreamProtocol: '' });
+    editor.draft.touched.add('failover');
+    renderFailoverRows(editor);
+    renderEditor();
+    dom.mFailoverRows?.querySelector('.failover-row:last-child select')?.focus?.();
+  });
+
+  dom.mFailoverRows?.addEventListener('change', (event) => {
+    const control = event.target;
+    if (!control?.dataset?.failoverField || !state.editor) return;
+    const host = control.closest('[data-failover-index]');
+    const row = host && state.editor.draft.failover[Number(host.dataset.failoverIndex)];
+    if (!row) return;
+    row[control.dataset.failoverField] = control.value;
+    state.editor.draft.touched.add('failover');
+    renderEditor();
+  });
+  dom.mFailoverRows?.addEventListener('input', (event) => {
+    const control = event.target;
+    if (!control?.dataset || control.dataset.failoverField !== 'upstreamModelId' || !state.editor) return;
+    const host = control.closest('[data-failover-index]');
+    const row = host && state.editor.draft.failover[Number(host.dataset.failoverIndex)];
+    if (row) {
+      row.upstreamModelId = control.value;
+      state.editor.draft.touched.add('failover');
+    }
+  });
+  dom.mFailoverRows?.addEventListener('click', (event) => {
+    const remove = event.target?.closest?.('[data-failover-remove]');
+    if (!remove || !state.editor) return;
+    state.editor.draft.failover.splice(Number(remove.dataset.failoverRemove), 1);
+    state.editor.draft.touched.add('failover');
+    renderFailoverRows(state.editor);
+    renderEditor();
+  });
+
   if (dom.modelForm) {
     const fields = {
       mName: 'name', mContext: 'contextWindow', mOutput: 'maxOutputTokens',
@@ -1227,31 +1303,28 @@ function bindEvents() {
       element.addEventListener('input', touch);
       element.addEventListener('change', touch);
     }
-    dom.modelForm.addEventListener('input', () => {
+    const onModelFormEdit = () => {
       if (!state.editor) return;
       state.editor.serverErrors = [];
       readEditorFields();
       renderEditor();
-    });
-    dom.modelForm.addEventListener('change', () => {
-      if (!state.editor) return;
-      state.editor.serverErrors = [];
-      readEditorFields();
-      renderEditor();
-    });
+    };
+    dom.modelForm.addEventListener('input', onModelFormEdit);
+    dom.modelForm.addEventListener('change', onModelFormEdit);
     dom.modelForm.addEventListener('keydown', (event) => {
+      if (isComposingEnter(event)) return;
       if (event.key === 'Escape' && state.editor) {
         event.preventDefault();
         closeEditor(false);
       }
       if (event.key === 'Enter' && (event.metaKey || event.ctrlKey) && dom.modelSave && !dom.modelSave.disabled) {
         event.preventDefault();
-        const models = catalogueWith(state.editor, state.data.models);
-        saveCatalogue(models);
+        saveCatalogue(catalogueWith(state.editor, state.data.models));
       }
     });
   }
-  if (dom.modelSave) dom.modelSave.addEventListener('click', () => {
+
+  dom.modelSave?.addEventListener('click', () => {
     if (!state.editor || dom.modelSave.disabled) return;
     const { errors } = validateEditor(state.editor);
     if (errors.length) {
@@ -1261,58 +1334,25 @@ function bindEvents() {
     saveCatalogue(catalogueWith(state.editor, state.data.models));
   });
 
-  /* 命名连接 */
-  if (dom.connsAdd) dom.connsAdd.addEventListener('click', openOnboardWizard);
-  if (dom.connsReset) dom.connsReset.addEventListener('click', () => {
-    state.conns.draft = connectionDraftFrom(state.data);
-    state.conns.base = savedConnectionsSignature(state.data);
-    state.conns.baseRevision = state.data.revision ?? null;
-    state.conns.baseEntity = connectionDraftFrom(state.data);
-    state.conns.editing = null;
-    renderConnections();
-  });
-  if (dom.connsSave) dom.connsSave.addEventListener('click', saveConnections);
+  /* 服务商列表与行内勾选器 */
+  dom.connsAdd?.addEventListener('click', openOnboardWizard);
   if (dom.connsList) {
     dom.connsList.addEventListener('click', (event) => {
-      const node = event.target && event.target.closest ? event.target.closest('button') : null;
+      const node = event.target?.closest?.('button');
       if (!node) return;
-      if (node.dataset.connectionCheck) {
-        void runConnectionCheck(node.dataset.connectionCheck);
-        return;
-      }
-      if (node.dataset.connectionModels) {
-        toggleConnectionModelPicker(node.dataset.connectionModels);
-        return;
-      }
+      if (node.dataset.connectionCheck) { void runConnectionCheck(node.dataset.connectionCheck); return; }
+      if (node.dataset.connectionModels) { toggleConnectionModelPicker(node.dataset.connectionModels); return; }
       if (node.dataset.connectionEdit) {
         const row = (state.conns.draft || []).find((entry) => entry.id === node.dataset.connectionEdit);
         if (row) openConnectionEditor(row);
         return;
       }
-      if (node.dataset.connectionRemove) {
-        requestConnectionDelete(node.dataset.connectionRemove);
-        return;
-      }
-      if (node.dataset.connectionRemoveConfirm) {
-        void confirmConnectionDelete(node.dataset.connectionRemoveConfirm);
-        return;
-      }
-      if (node.dataset.connectionRemoveCancel) {
-        cancelConnectionDelete();
-        return;
-      }
-      if (node.dataset.connPickerReload) {
-        reloadConnectionModelPicker(node.dataset.connPickerReload);
-        return;
-      }
-      if (node.dataset.connPickerClose) {
-        closeConnectionModelPicker();
-        return;
-      }
-      if (node.dataset.connPickerSelectAll) {
-        toggleConnectionPickerSelectAll();
-        return;
-      }
+      if (node.dataset.connectionRemove) { requestConnectionDelete(node.dataset.connectionRemove); return; }
+      if (node.dataset.connectionRemoveConfirm) { void confirmConnectionDelete(node.dataset.connectionRemoveConfirm); return; }
+      if (node.dataset.connectionRemoveCancel) { cancelConnectionDelete(); return; }
+      if (node.dataset.connPickerReload) { reloadConnectionModelPicker(node.dataset.connPickerReload); return; }
+      if (node.dataset.connPickerClose) { closeConnectionModelPicker(); return; }
+      if (node.dataset.connPickerSelectAll) { toggleConnectionPickerSelectAll(); return; }
       if (node.dataset.connPickerCustomAdd) {
         const cid = node.dataset.connPickerCustomAdd;
         const host = dom.connsList.querySelector(`[data-conn-picker="${cid}"]`);
@@ -1320,54 +1360,47 @@ function bindEvents() {
         addConnectionPickerCustomModel(cid, input?.value || '');
         return;
       }
-      if (node.dataset.connPickerSave) {
-        void saveConnectionModelPicker();
-      }
+      if (node.dataset.connPickerSave) { void saveConnectionModelPicker(); }
     });
     dom.connsList.addEventListener('input', (event) => {
-      const target = event.target;
-      if (target && target.dataset && 'connPickerQuery' in target.dataset) {
-        setConnectionPickerQuery(target.value);
+      if (event.target?.dataset && 'connPickerQuery' in event.target.dataset) {
+        setConnectionPickerQuery(event.target.value);
       }
     });
+    /* B6 修复：拦截中文输入法组合态回车，避免拼音选词误提交半成品模型 ID。 */
     dom.connsList.addEventListener('keydown', (event) => {
       const target = event.target;
-      if (event.key === 'Enter' && target && target.dataset && target.dataset.connPickerCustomInput) {
+      if (event.key === 'Enter' && !isComposingEnter(event) && target?.dataset?.connPickerCustomInput) {
         event.preventDefault();
         addConnectionPickerCustomModel(target.dataset.connPickerCustomInput, target.value);
       }
     });
     dom.connsList.addEventListener('change', (event) => {
-      const target = event.target;
-      if (target && target.dataset && target.dataset.connPickerItem) {
-        toggleConnectionPickerItem(target.dataset.connPickerItem, target.checked === true);
+      if (event.target?.dataset?.connPickerItem) {
+        toggleConnectionPickerItem(event.target.dataset.connPickerItem, event.target.checked === true);
       }
     });
   }
-  if (dom.connEditorClose) dom.connEditorClose.addEventListener('click', closeConnectionEditor);
-  if (dom.connEditorCancel) dom.connEditorCancel.addEventListener('click', closeConnectionEditor);
-  if (dom.connEditorApply) dom.connEditorApply.addEventListener('click', saveConnections);
-  if (dom.connEditorTest) dom.connEditorTest.addEventListener('click', () => { void discoverConnectionEditorModels(); });
-  if (dom.cePreset) dom.cePreset.addEventListener('change', () => {
-    if (!state.conns.editing) return;
-    applyProviderPreset(dom.cePreset.value);
-  });
+
+  dom.connEditorClose?.addEventListener('click', closeConnectionEditor);
+  dom.connEditorCancel?.addEventListener('click', closeConnectionEditor);
+  dom.connEditorApply?.addEventListener('click', saveConnections);
+  dom.connEditorTest?.addEventListener('click', () => { void discoverConnectionEditorModels(); });
+  dom.cePreset?.addEventListener('change', () => { if (state.conns.editing) applyProviderPreset(dom.cePreset.value); });
   [dom.ceName, dom.ceId, dom.ceBase, dom.ceKey, dom.ceKeyEnv].forEach((field) => {
-    if (!field) return;
-    field.addEventListener('input', () => {
+    field?.addEventListener('input', () => {
       if (!state.conns.editing) return;
       if (field === dom.ceKey) state.conns.editing.keyEdited = true;
       readConnectionEditor();
       if (field === dom.ceBase) renderConnectionEditor();
-      if (state.conns.editing.errors && state.conns.editing.errors.length) {
+      if (state.conns.editing.errors?.length) {
         state.conns.editing.errors = [];
         setConnErrors([]);
       }
     });
   });
   [dom.ceProtoAuto, dom.ceChat, dom.ceResponses, dom.ceAnthropic].forEach((field) => {
-    if (!field) return;
-    field.addEventListener('change', () => {
+    field?.addEventListener('change', () => {
       if (!state.conns.editing) return;
       readConnectionEditor();
       renderConnections();
@@ -1375,34 +1408,28 @@ function bindEvents() {
     });
   });
 
-  /* 候选选择器 */
-  if (dom.mCandidates) dom.mCandidates.addEventListener('click', openPicker);
-  if (dom.pickerClose) dom.pickerClose.addEventListener('click', closePicker);
-  if (dom.pickerQ) dom.pickerQ.addEventListener('input', () => {
+  /* 候选选择器与模型编辑器字段联动 */
+  dom.mCandidates?.addEventListener('click', openPicker);
+  dom.pickerClose?.addEventListener('click', closePicker);
+  dom.pickerQ?.addEventListener('input', () => {
     state.picker.query = dom.pickerQ.value;
     renderPicker();
     scheduleSearch();
   });
-  if (dom.pickerScan) dom.pickerScan.addEventListener('click', () => {
-    const editor = state.editor;
-    if (!editor) return;
-    void runDiscovery(editor.draft.connectionId);
+  dom.pickerScan?.addEventListener('click', () => { if (state.editor) void runDiscovery(state.editor.draft.connectionId); });
+  dom.pickerList?.addEventListener('click', (event) => {
+    const node = event.target?.closest?.('[data-candidate-id]');
+    if (node) pickCandidate(node.dataset.candidateId);
   });
-  if (dom.pickerList) dom.pickerList.addEventListener('click', (event) => {
-    const node = event.target && event.target.closest ? event.target.closest('[data-candidate-id]') : null;
-    if (!node) return;
-    pickCandidate(node.dataset.candidateId);
-  });
-  if (dom.mConnection) dom.mConnection.addEventListener('change', () => {
+
+  dom.mConnection?.addEventListener('change', () => {
     const editor = state.editor;
     if (!editor) return;
     editor.draft.connectionId = dom.mConnection.value;
     editor.draft.metadataSource = null;
-    /* 旧连接的上限不属于新连接：留着会让预算预设按错误的上限禁用或放行。 */
     editor.draft.contextLimit = '';
     editor.budgetNote = null;
     if (!editor.originalId) {
-      /* 新模型的协议与 ID 跟随连接的当前草稿，包括尚未保存的协议修改。 */
       editor.draft.protocol = draftConnectionProtocol(editor.draft.connectionId);
       editor.draft.id = suggestedRouteId(editor.draft);
       if (!editor.draft.touched?.has('upstreamProtocol')) {
@@ -1418,65 +1445,67 @@ function bindEvents() {
     state.picker.scope = pickerScope();
     renderEditor();
     renderPicker();
-    /* A saved connection already has a catalog, so changing the connection with
-       the picker open reloads it instead of leaving an empty list. */
     if (state.picker.open) void searchCandidates(state.picker.query);
   });
-  if (dom.mUpstream) dom.mUpstream.addEventListener('input', () => {
+
+  dom.mUpstream?.addEventListener('input', () => {
     const editor = state.editor;
     if (!editor) return;
     editor.draft.upstreamModelId = dom.mUpstream.value;
     editor.draft.metadataSource = null;
-    /* 换了上游模型，旧模型声明的上限就不再成立。 */
     editor.draft.contextLimit = '';
     editor.budgetNote = null;
-    /* 已保存模型保持原 ID；新模型按连接协议重新生成内部 ID，并自动推断默认能力。 */
     if (!editor.originalId) {
       editor.draft.id = suggestedRouteId(editor.draft);
       applyInferredModelDefaults(editor);
     }
     renderEditor();
   });
-  if (dom.mBudgetGroup) dom.mBudgetGroup.addEventListener('click', (event) => {
-    const button = event.target && event.target.closest ? event.target.closest('[data-budget]') : null;
-    if (!button || button.disabled) return;
-    applyBudgetPreset(button.dataset.budget);
+
+  dom.mBudgetGroup?.addEventListener('click', (event) => {
+    const button = event.target?.closest?.('[data-budget]');
+    if (button && !button.disabled) applyBudgetPreset(button.dataset.budget);
   });
-  if (dom.mUpstreamProtocolGroup) dom.mUpstreamProtocolGroup.addEventListener('click', (event) => {
-    const button = event.target && event.target.closest ? event.target.closest('[data-upstream-protocol]') : null;
-    if (!button || button.disabled) return;
-    chooseUpstreamProtocol(button.dataset.upstreamProtocol);
+  dom.mUpstreamProtocolGroup?.addEventListener('click', (event) => {
+    const button = event.target?.closest?.('[data-upstream-protocol]');
+    if (button && !button.disabled) chooseUpstreamProtocol(button.dataset.upstreamProtocol);
   });
-  if (dom.mEffortGroup) dom.mEffortGroup.addEventListener('click', (event) => {
-    const button = event.target && event.target.closest ? event.target.closest('[data-effort-choice]') : null;
-    if (!button || button.disabled) return;
-    toggleEffortChoice(button.dataset.effortChoice);
+  dom.mEffortGroup?.addEventListener('click', (event) => {
+    const button = event.target?.closest?.('[data-effort-choice]');
+    if (button && !button.disabled) toggleEffortChoice(button.dataset.effortChoice);
   });
 
-  /* 接入向导：字段变化只更新本地提示，不改配置；两个主按钮才发请求。 */
-  if (dom.onboardPresetQuery) dom.onboardPresetQuery.addEventListener('input', () => {
-    setOnboardPresetQuery(dom.onboardPresetQuery.value);
-  });
-  if (dom.onboardPresetChips) dom.onboardPresetChips.addEventListener('click', (event) => {
-    const chip = event.target && event.target.closest ? event.target.closest('[data-onboard-preset-chip]') : null;
+  /* 三步添加服务商向导 */
+  dom.onboardPresetQuery?.addEventListener('input', () => setOnboardPresetQuery(dom.onboardPresetQuery.value));
+  dom.onboardPresetChips?.addEventListener('click', (event) => {
+    const chip = event.target?.closest?.('[data-onboard-preset-chip]');
     if (!chip) return;
     const presetId = chip.dataset.onboardPresetChip || '';
-    if (dom.onboardPreset) dom.onboardPreset.value = presetId;
-    applyOnboardPreset(presetId);
+    if (dom.onboardPreset) {
+      dom.onboardPreset.value = presetId;
+      /* B8 修复：同步通知依赖预设下拉变化的服务商官网指引立即刷新。 */
+      if (typeof Event === 'function' && typeof dom.onboardPreset.dispatchEvent === 'function') {
+        dom.onboardPreset.dispatchEvent(new Event('change', { bubbles: true }));
+      } else {
+        applyOnboardPreset(presetId);
+      }
+    } else {
+      applyOnboardPreset(presetId);
+    }
   });
-  if (dom.onboardPreset) dom.onboardPreset.addEventListener('change', () => {
+  dom.onboardPreset?.addEventListener('change', () => {
     applyOnboardPreset(dom.onboardPreset.value);
+    if (state.data && state.view === 'models') renderGrowth(state.data, { view: 'models' });
   });
   [dom.onboardBase, dom.onboardId, dom.onboardName].forEach((field) => {
-    if (!field) return;
-    field.addEventListener('input', () => {
+    field?.addEventListener('input', () => {
       state.onboard.touched = true;
       clearOnboardSaveErrors();
       setHidden(dom.onboardErrors, true);
       renderOnboard();
     });
   });
-  if (dom.onboardKey) dom.onboardKey.addEventListener('input', () => {
+  dom.onboardKey?.addEventListener('input', () => {
     state.onboard.touched = true;
     if (dom.onboardId && !dom.onboardId.value) {
       const saved = savedOnboardTarget();
@@ -1486,91 +1515,72 @@ function bindEvents() {
     setHidden(dom.onboardErrors, true);
     renderOnboard();
   });
-  if (dom.onboardDiscover) dom.onboardDiscover.addEventListener('click', () => { void discoverOnboardModels(); });
-  if (dom.onboardRecommended) dom.onboardRecommended.addEventListener('click', useRecommendedOnboardModels);
-  if (dom.onboardModelQuery) dom.onboardModelQuery.addEventListener('input', () => {
+  dom.onboardDiscover?.addEventListener('click', () => { void discoverOnboardModels(); });
+  dom.onboardRecommended?.addEventListener('click', useRecommendedOnboardModels);
+  dom.onboardModelQuery?.addEventListener('input', () => {
     state.onboard.query = dom.onboardModelQuery.value;
     renderOnboard();
   });
-  if (dom.onboardCustomModelAdd) dom.onboardCustomModelAdd.addEventListener('click', () => {
-    addOnboardCustomModel(dom.onboardCustomModelId?.value || '');
-  });
-  if (dom.onboardCustomModelId) dom.onboardCustomModelId.addEventListener('keydown', (event) => {
-    if (event.key === 'Enter') {
+  dom.onboardCustomModelAdd?.addEventListener('click', () => addOnboardCustomModel(dom.onboardCustomModelId?.value || ''));
+  /* B6 修复：拦截向导自定义模型输入框的中文输入法选词回车。 */
+  dom.onboardCustomModelId?.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' && !isComposingEnter(event)) {
       event.preventDefault();
       addOnboardCustomModel(dom.onboardCustomModelId.value);
     }
   });
-  if (dom.onboardSelectFeatured) dom.onboardSelectFeatured.addEventListener('click', selectFeaturedOnboardModels);
-  if (dom.onboardSelectAll) dom.onboardSelectAll.addEventListener('click', toggleFilteredOnboardModels);
-  if (dom.onboardProtocolGroup) dom.onboardProtocolGroup.addEventListener('click', (event) => {
-    const button = event.target && event.target.closest ? event.target.closest('[data-onboard-protocol]') : null;
-    if (!button || button.disabled) return;
-    setOnboardProtocol(button.dataset.onboardProtocol);
+  dom.onboardSelectFeatured?.addEventListener('click', selectFeaturedOnboardModels);
+  dom.onboardSelectAll?.addEventListener('click', toggleFilteredOnboardModels);
+  dom.onboardProtocolGroup?.addEventListener('click', (event) => {
+    const button = event.target?.closest?.('[data-onboard-protocol]');
+    if (button && !button.disabled) setOnboardProtocol(button.dataset.onboardProtocol);
   });
-  if (dom.onboardBatchContextApply) dom.onboardBatchContextApply.addEventListener('click', applyOnboardBatchContext);
-  if (dom.onboardSave) dom.onboardSave.addEventListener('click', () => { void saveOnboard(); });
-  if (dom.onboardRetryApply) dom.onboardRetryApply.addEventListener('click', () => { void applyConnections(); });
-  if (dom.applyButton) dom.applyButton.addEventListener('click', () => { void applyConnections(); });
+  dom.onboardBatchContextApply?.addEventListener('click', applyOnboardBatchContext);
+  dom.onboardSave?.addEventListener('click', () => { void saveOnboard(); });
+  dom.onboardRetryApply?.addEventListener('click', () => { void applyConnections(); });
+  dom.applyButton?.addEventListener('click', () => { void applyConnections(); });
 
   document.querySelectorAll('[data-action]').forEach((button) => {
     button.addEventListener('click', () => {
       const action = button.dataset.action;
-      if (action === 'disconnect-models') {
-        requestDisconnectConfirm(button);
-        return;
-      }
-      /* 总览主卡在没有模型或直连不受支持时引导去对应的页面，而不是发一次
-         后端不认识的操作。 */
-      if (action === 'open-models') {
-        setView('models');
-        revealWorkspaceSection('catalog-panel');
-        return;
-      }
-      if (action === 'open-connection') {
-        setView('maintenance');
-        revealWorkspaceSection('native-panel');
-        return;
-      }
+      if (action === 'disconnect-models') { requestDisconnectConfirm(button); return; }
+      if (action === 'open-models') { setView('models'); revealWorkspaceSection('catalog-panel'); return; }
+      if (action === 'open-connection') { setView('maintenance'); revealWorkspaceSection('native-panel'); return; }
       void runAction(action, button.dataset.profileMode);
     });
   });
 
   document.addEventListener('compositionstart', () => { state.composing = true; });
   document.addEventListener('compositionend', () => { state.composing = false; });
-  document.addEventListener('focusout', () => { state.composing = false; });
+  document.addEventListener('focusout', () => {
+    state.composing = false;
+    stateSync.flushPendingRefresh();
+  });
   window.addEventListener('blur', () => { state.composing = false; });
   window.addEventListener('online', () => {
     if (state.key && !editingBusy()) {
-      loadState({ silent: true }).then((ok) => {
-        if (ok && !state.timer) startPolling();
+      void loadState({ silent: true, force: true }).then((ok) => {
+        if (ok && !stateSync.isRunning()) startPolling();
       });
     }
   });
 }
 
-/* ---------- key rotation ---------- */
+/* ---------- 密钥轮换与服务商预设强刷（B1） ---------- */
 
 function adoptLocationKey() {
   let key = null;
   const raw = window.location.hash || '';
   if (raw.length > 1) {
-    try {
-      key = new URLSearchParams(raw.slice(1)).get('key');
-    } catch {
-      key = null;
-    }
+    try { key = new URLSearchParams(raw.slice(1)).get('key'); } catch { key = null; }
   }
   if (!key || key === state.key) return false;
 
-  try {
-    sessionStorage.setItem(KEY_STORE, key);
-  } catch {
-    /* 无存储时仅本次内存使用 */
-  }
+  try { sessionStorage.setItem(KEY_STORE, key); } catch { /* ignore */ }
   history.replaceState(null, '', window.location.pathname + window.location.search);
 
   state.key = key;
+  state.etag = '';
   state.stateReadEpoch++;
   state.data = null;
   state.editor = null;
@@ -1581,8 +1591,6 @@ function adoptLocationKey() {
   state.pendingAction = null;
   state.pendingOpId = null;
   state.lastSync = null;
-  /* 新会话属于另一份配置：旧草稿与已读候选必须丢弃，否则会把上一会话的
-     连接、Key 或上下文设置带进这一份。 */
   state.conns = { base: null, baseRevision: null, baseEntity: null, dirty: false, editing: null, draft: null, errors: [] };
   state.connDeleteId = null;
   state.connDeletingId = null;
@@ -1595,9 +1603,7 @@ function adoptLocationKey() {
   state.subagentModeCache = { force: null, pool: null };
   state.subagentSaving = false;
   state.subagentErrors = [];
-  state.picker = { open: false, models: null, query: '', state: null, checkedAt: null, source: null, reason: null,
-    busy: false, seq: 0, hint: null, scope: null };
-  /* 新会话属于另一份配置：向导里读到的目录与 Key 不能跨会话沿用。 */
+  state.picker = { open: false, models: null, query: '', state: null, checkedAt: null, source: null, reason: null, busy: false, seq: 0, hint: null, scope: null };
   state.onboard = { discovery: null, discoveryFor: null, seq: 0, busy: false, saving: false, touched: false, query: '', presetQuery: '', saveErrors: [], protocol: null, protocolMode: 'auto', upstreamProtocol: '', protocolTouched: false, probeResult: null };
   if (dom.onboardKey) dom.onboardKey.value = '';
   if (dom.onboardModelQuery) dom.onboardModelQuery.value = '';
@@ -1613,39 +1619,40 @@ function adoptLocationKey() {
   state.diagnosticsExportPath = '';
   state.pendingService = null;
   state.composing = false;
+  state.dismissedBanners = {};
+  state.dirtyViews = new Set();
   state.lastFocusUpdateCheckAt = 0;
   state.initialUpdateCheckDone = false;
-  state.conversations = { list: null, loading: false, error: '', query: '', stale: false, pending: false,
-    targets: {}, efforts: {}, selected: [], noConfirm: false, result: '', confirm: null, rowConfirm: null };
+  state.conversations = { list: null, loading: false, error: '', query: '', stale: false, pending: false, targets: {}, efforts: {}, selected: [], noConfirm: false, result: '', confirm: null, rowConfirm: null };
   conversationsPanel?.reset?.();
   clearDisconnectConfirm();
   state.providers = null;
   state.overviewToday = { key: null, requests: null, totalTokens: null, loading: false, fetchedAt: 0, requestCount: -1 };
   state.overviewIssueAction = null;
-  if (typeof usagePanel !== 'undefined' && usagePanel && typeof usagePanel.reset === 'function') usagePanel.reset();
+  usagePanel?.reset?.();
   resetModelSignature();
   resetRecentSignature();
   resetSubagentSignatures();
   resetIntegrationModeSignature();
+  resetSectionSignatures();
   stopPolling();
+  stateSync.resetCapabilities();
   setHidden(dom.conn, true);
   dom.toast.hidden = true;
   dom.shell.hidden = true;
   showGate('checking');
-  void loadProviders();
+  void loadProviders({ force: true });
   refreshServiceStatus();
-  loadState().then((ok) => {
-    if (ok && typeof usagePanel !== 'undefined' && usagePanel && state.view === 'usage') usagePanel.show();
+  loadState({ force: true }).then((ok) => {
+    if (ok && state.view === 'usage') usagePanel.show();
     if (ok || (state.key && dom.gate && dom.gate.hidden === true)) startPolling();
   });
-  return true;}
+  return true;
+}
 
-/* ---------- boot ---------- */
-
-/* 供应商预设只读取一次，用于连接编辑器与首设页的引导。
-   接口不可用时留空数组：表单退回纯手填，不阻塞其它功能。 */
-async function loadProviders() {
-  if (!state.key || state.providers) return;
+/* B1 修复：支持 force: true 强刷服务商预设字典，补丁应用/回退后立即可见新服务商。 */
+async function loadProviders({ force = false } = {}) {
+  if (!state.key || (!force && state.providers)) return;
   try {
     const res = await request(API.providers);
     if (res && Array.isArray(res.presets)) {
@@ -1660,38 +1667,47 @@ async function loadProviders() {
       if (state.data && state.view === 'models') renderGrowth(state.data, { view: 'models' });
     }
   } catch {
-    state.providers = { presets: [] };
+    if (!state.providers) state.providers = { presets: [] };
   }
 }
 
+/* ---------- 启动入口 ---------- */
 
 function boot() {
   initTheme();
   initWindowChrome();
-  const openAccountsTab = () => {
-    setView('accounts');
-  };
+  const openAccountsTab = () => setView('accounts');
   window.__kwpOpenAccounts = openAccountsTab;
   window.__kwpOpenConversations = () => {
     setView('conversations');
     void conversationsPanel.refresh();
   };
   window.__kwpOpenUpdates = () => openUpdatesPanel();
+
   if (typeof globalThis.KimiWorkGrowth?.mountGrowth === 'function') {
-    renderGrowth = globalThis.KimiWorkGrowth.mountGrowth({ request, getState: () => state.data, getProviders: () => state.providers,
-      refresh: loadState, notify: showToast, runAction });
+    renderGrowth = globalThis.KimiWorkGrowth.mountGrowth({
+      request,
+      getState: () => state.data,
+      getProviders: () => state.providers,
+      refresh: loadState,
+      notify: showToast,
+      runAction,
+    });
   }
   if (typeof globalThis.KimiWorkUsage?.mount === 'function') {
     usagePanel = globalThis.KimiWorkUsage.mount({ request, notify: showToast });
   }
   mountUsageRequests();
   if (typeof globalThis.KimiWorkPlus?.mount === 'function') {
-    plusPanel = globalThis.KimiWorkPlus.mount({ request, notify: showToast, getState: () => state.data,
+    plusPanel = globalThis.KimiWorkPlus.mount({
+      request,
+      notify: showToast,
+      getState: () => state.data,
       setState: (data, opts) => adoptState(data, { external: true, ...opts }),
-      onAccounts: openAccountsTab });
+      onAccounts: openAccountsTab,
+    });
   }
-  /* 会话密钥必须先就绪：停留在「用量」等视图时，挂载就会立刻发出第一笔请求，
-     先挂视图再读密钥会让那次请求带着空密钥失败，界面上闪现「缺少面板会话密钥」。 */
+
   state.key = readKey();
   initSubtabs();
   initView();
@@ -1699,25 +1715,17 @@ function boot() {
   observeMasthead();
   state.actionButtons = Array.from(document.querySelectorAll('[data-action]'));
 
-  /* 面板重启后粘贴新链接只改变 hash，浏览器不会重新执行脚本，
-     因此在 hash 变化与页面重新可见时都重新取一次密钥。密钥已更换时
-     adoptLocationKey 会自己重读状态；同一次可见事件不再并发补一次。 */
   window.addEventListener('hashchange', adoptLocationKey);
   window.addEventListener('focus', () => { maybeCheckUpdatesOnFocus(); });
   document.addEventListener('visibilitychange', () => {
+    stateSync.onVisibilityChange(document.hidden);
     if (document.hidden) return;
     maybeCheckUpdatesOnFocus();
     if (adoptLocationKey()) return;
     if (!state.key) return;
     if (!state.started) {
-      loadState().then((ok) => {
-        if (ok && !state.timer) startPolling();
-      });
-      return;
-    }
-    if (!editingBusy()) {
-      loadState({ silent: true }).then((ok) => {
-        if (ok && !state.timer) startPolling();
+      loadState({ force: true }).then((ok) => {
+        if (ok && !stateSync.isRunning()) startPolling();
       });
     }
   });
@@ -1730,13 +1738,12 @@ function boot() {
   void loadProviders();
   refreshServiceStatus();
   showGate('checking');
-  loadState().then((ok) => {
+  loadState({ force: true }).then((ok) => {
     if (ok || (state.key && dom.gate && dom.gate.hidden === true)) startPolling();
   });
 }
 
 boot();
-// Wails queues ExecJS until the document announces that its hooks are ready.
 postWailsMessage('wails:runtime:ready');
 
 export {
@@ -1751,5 +1758,6 @@ export {
   renderAll,
   runAction,
   setView,
+  stateSync,
   stopPolling,
 };
