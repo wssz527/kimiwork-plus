@@ -10,9 +10,12 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
+
+const maxCatalogModels = 500
 
 type ProbeRequest struct {
 	BaseURL                 string
@@ -123,16 +126,16 @@ func Probe(ctx context.Context, in ProbeRequest) (result ProbeResult) {
 			body, readErr := io.ReadAll(io.LimitReader(resp.Body, catalogLimit+1))
 			if rows, ok := DecodeCatalog(body); readErr == nil && len(body) <= catalogLimit && ok {
 				result.Catalog.Supported = true
-				parsed := ParseCatalogModels(rows, in.CatalogProtocols, in.TranslatesAllTextModels)
-				result.Catalog.ModelCount = len(parsed)
-				for i, row := range parsed {
-					id := catalogString(row["id"])
-					if model == "" && !missingInferenceKey {
-						model = id
-					}
+				entries := parseCatalogEntries(rows, in.CatalogProtocols, in.TranslatesAllTextModels)
+				result.Catalog.ModelCount = len(entries)
+				if model == "" && !missingInferenceKey {
+					model = defaultProbeModel(entries)
+				}
+				for i, entry := range entries {
+					id := catalogString(entry.model["id"])
 					result.Catalog.ModelFound = result.Catalog.ModelFound || id == model
-					if i < 50 {
-						result.Catalog.Models = append(result.Catalog.Models, makeProbeModel(row, in.APIKey))
+					if i < maxCatalogModels {
+						result.Catalog.Models = append(result.Catalog.Models, makeProbeModel(entry.model, in.APIKey))
 					}
 				}
 			}
@@ -386,8 +389,37 @@ func DecodeCatalog(body []byte) ([]any, bool) {
 	return rows, ok
 }
 
+type catalogEntry struct {
+	model      map[string]any
+	featured   bool
+	releasedAt int64
+	free       bool
+}
+
+func defaultProbeModel(entries []catalogEntry) string {
+	for _, entry := range entries {
+		if !entry.free {
+			return catalogString(entry.model["id"])
+		}
+	}
+	if len(entries) > 0 {
+		return catalogString(entries[0].model["id"])
+	}
+	return ""
+}
+
 func ParseCatalogModels(rows []any, allowed []string, translates bool) []map[string]any {
-	out := []map[string]any{}
+	entries := parseCatalogEntries(rows, allowed, translates)
+	limit := min(len(entries), maxCatalogModels)
+	out := make([]map[string]any, 0, limit)
+	for _, entry := range entries[:limit] {
+		out = append(out, entry.model)
+	}
+	return out
+}
+
+func parseCatalogEntries(rows []any, allowed []string, translates bool) []catalogEntry {
+	entries := []catalogEntry{}
 	seen := map[string]bool{}
 	for _, value := range rows[:min(len(rows), 2000)] {
 		row := catalogObject(value)
@@ -444,15 +476,91 @@ func ParseCatalogModels(rows []any, allowed []string, translates bool) []map[str
 		if desc := catalogText(row["description"], 1000); desc != "" {
 			model["description"] = desc
 		}
-		if row["featured"] == true || catalogObject(row["go"])["featured"] == true {
+		featured := row["featured"] == true || catalogObject(row["go"])["featured"] == true
+		if featured {
 			model["featured"] = true
 		}
-		out = append(out, model)
-		if len(out) >= 500 {
-			break
+		entries = append(entries, catalogEntry{
+			model:      model,
+			featured:   featured,
+			releasedAt: catalogReleasedAt(row),
+			free:       catalogFreeRow(id, row),
+		})
+	}
+	slices.SortStableFunc(entries, func(a, b catalogEntry) int {
+		if a.featured != b.featured {
+			if a.featured {
+				return -1
+			}
+			return 1
+		}
+		if a.releasedAt != b.releasedAt {
+			if a.releasedAt > b.releasedAt {
+				return -1
+			}
+			return 1
+		}
+		return 0
+	})
+	return entries
+}
+
+func catalogReleasedAt(row map[string]any) int64 {
+	for _, key := range []string{"release_date", "releaseDate"} {
+		s := strings.TrimSpace(catalogString(row[key]))
+		if len(s) == 10 {
+			if t, err := time.Parse("2006-01-02", s); err == nil {
+				return t.Unix()
+			}
 		}
 	}
-	return out
+	if created, ok := row["created"].(float64); ok && created >= 946684800 {
+		if created >= 946684800000 {
+			created /= 1000
+		}
+		if created < 4102444800 {
+			return int64(created)
+		}
+	}
+	return 0
+}
+
+func catalogFreeRow(id string, row map[string]any) bool {
+	lower := strings.ToLower(id)
+	if strings.HasSuffix(lower, "-free") || strings.HasSuffix(lower, ":free") {
+		return true
+	}
+	if textCost := catalogObject(catalogObject(row["cost"])["text"]); textCost != nil {
+		inPrice, inOK := catalogPrice(catalogObject(textCost["input"])["price"])
+		outPrice, outOK := catalogPrice(catalogObject(textCost["output"])["price"])
+		if inOK && outOK && inPrice == 0 && outPrice == 0 {
+			return true
+		}
+	}
+	if pricing := catalogObject(row["pricing"]); pricing != nil {
+		promptPrice, promptOK := catalogPrice(pricing["prompt"])
+		compPrice, compOK := catalogPrice(pricing["completion"])
+		if promptOK && compOK && promptPrice == 0 && compPrice == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func catalogPrice(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case string:
+		s := strings.TrimSpace(n)
+		if s == "" {
+			return 0, false
+		}
+		f, err := strconv.ParseFloat(s, 64)
+		return f, err == nil
+	default:
+		return 0, false
+	}
 }
 
 var catalogEffortPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,31}$`)

@@ -367,6 +367,24 @@ test('B4 rejected API keys block catalogue discovery and preset fallback for bot
       assert.deepEqual(rejected.models, []);
     }
   }
+  const discAuth = await probeAndMergeCatalog({
+    ...options,
+    discoveryBody: { connectionId: 'test' },
+    requestFn: async path => (path === '/probe'
+      ? { ok: true, catalog: { models: [] } }
+      : { discovery: { state: 'failed', reason: 'discovery_http_error', httpStatus: 401, models: [] } }),
+  });
+  assert.equal(discAuth.authBlocked, true);
+  assert.equal(discAuth.usedFallback, false);
+  assert.deepEqual(discAuth.models, []);
+  const credBlocked = await probeAndMergeCatalog({
+    ...options,
+    discoveryBody: { connectionId: 'test' },
+    requestFn: async () => { throw Object.assign(new Error('无法读取已保存的 API Key'), { code: 'credentials_unavailable', status: 500 }); },
+  });
+  assert.equal(credBlocked.authBlocked, true);
+  assert.equal(credBlocked.usedFallback, false);
+  assert.deepEqual(credBlocked.models, []);
 });
 
 test('B6 both modern and WebKit IME flags block Enter without blocking a normal Enter', () => {

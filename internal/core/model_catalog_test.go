@@ -1,7 +1,9 @@
 package core
 
 import (
+	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -228,10 +230,133 @@ func TestLatestModelFamiliesResolveVendorAliases(t *testing.T) {
 		{"anthropic/claude-haiku-5-5-2026-10-07", "claude-haiku-5-5", 128000},
 		{"google/gemini-4-neon-preview", "gemini-4-neon", 65536},
 		{"mistral/mistral-large-4-2610", "mistral-large-4-0", 262144},
+		{"k3.1-pro", "kimi-k3.1-pro", 1048576},
+		{"k3.1-pro-highspeed", "kimi-k3.1-pro", 1048576},
+		{"kimi-k3-1-pro-261024", "kimi-k3.1-pro", 1048576},
+		{"z-ai/glm-5.4", "glm-5.4", 131072},
+		{"glm-5-4-261123", "glm-5.4", 131072},
+		{"minimax/minimax-m4", "minimax-m4", 262144},
+		{"qwen/qwen4-max", "qwen4-max", 262144},
+		{"qwen/qwen4-35b-a3b", "qwen4-35b-a3b", 262144},
+		{"stepfun/step-5", "step-5", 65536},
+		{"tencent/hy4-flash", "hy4-flash", 65536},
+		{"anthropic/claude-fable-5.2", "claude-fable-5-2", 128000},
+		{"anthropic/claude-opus-5.5", "claude-opus-5-5", 128000},
+		{"anthropic/claude-sonnet-5.5", "claude-sonnet-5-5", 128000},
+		{"google/gemini-4-hydrogen", "gemini-4-hydrogen", 65536},
+		{"google/gemini-4-carbon", "gemini-4-carbon", 65536},
+		{"doubao-seed-2-1-pro-260915", "doubao-seed-2-1-pro", 262144},
+		{"deepseek-v4.1-flash-ultra-fast", "deepseek-v4.1-flash", 384000},
+		{"deepseek-v4-1-flash-261017", "deepseek-v4.1-flash", 384000},
+		{"amazon-ergo-1.0", "amazon-ergo-1.0", 131072},
+		{"longcat-2.5", "longcat-2.5", 262144},
 	} {
 		hint := modelCatalogHint(Document{"upstreamModelId": tc.id})
 		if hint == nil || hint.ID != tc.family || hint.MaxOutputTokens != tc.output {
 			t.Errorf("%s: hint = %+v", tc.id, hint)
+		}
+	}
+}
+
+func TestProviderPresetsExposeLatestKimiCodeOpenCodeAndProtocols(t *testing.T) {
+	presetModelIDs := func(presetID string) []string {
+		p := Preset(presetID)
+		if p == nil {
+			t.Fatalf("missing preset %s", presetID)
+		}
+		var out []string
+		for _, v := range Rows(p["models"]) {
+			out = append(out, String(Object(v)["id"]))
+		}
+		return out
+	}
+	for _, pid := range []string{"kimi-code-cn", "kimi-code-global"} {
+		ids := presetModelIDs(pid)
+		if !slices.Contains(ids, "k3.1-pro") || !slices.Contains(ids, "k3.1-pro-highspeed") {
+			t.Fatalf("%s missing K3.1 Pro models: %v", pid, ids)
+		}
+	}
+	goIDs := presetModelIDs("opencode-go")
+	for _, want := range []string{"glm-5.4", "minimax-m4", "qwen4-max", "step-5", "hy4-flash", "kimi-k3.1-pro", "deepseek-v4.1-flash"} {
+		if !slices.Contains(goIDs, want) {
+			t.Errorf("opencode-go missing %s (got %v)", want, goIDs)
+		}
+	}
+	zenIDs := presetModelIDs("opencode-zen")
+	for _, want := range []string{"deepseek-v4.1-flash-ultra-fast", "gpt-6.2-astra", "gpt-6.2-sol", "claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "gemini-4-neon", "kimi-k3.1-pro"} {
+		if !slices.Contains(zenIDs, want) {
+			t.Errorf("opencode-zen missing %s (got %v)", want, zenIDs)
+		}
+	}
+	for _, id := range zenIDs {
+		if id == "big-pickle" || strings.HasSuffix(id, "-free") {
+			t.Errorf("opencode-zen preset should not recommend OpenCode-only free model %s", id)
+		}
+	}
+	for _, pid := range []string{"xai", "volcengine"} {
+		protos := PresetProtocols(Preset(pid))
+		if !slices.Equal(protos, []string{"chat", "responses"}) {
+			t.Errorf("%s protocols = %v; want [chat responses]", pid, protos)
+		}
+	}
+}
+
+func TestProvidersJSONMenuAndDetailsStayInSyncWithPresets(t *testing.T) {
+	var doc Document
+	if err := json.Unmarshal(providersJSON, &doc); err != nil {
+		t.Fatal(err)
+	}
+	presetByID := map[string]map[string]any{}
+	for _, v := range Rows(doc["presets"]) {
+		p := Object(v)
+		presetByID[String(p["id"])] = p
+	}
+	menu := Object(doc["menu"])
+	for _, fv := range Rows(menu["families"]) {
+		for _, rv := range Rows(Object(fv)["regions"]) {
+			for _, pv := range Rows(Object(rv)["plans"]) {
+				for _, vv := range Rows(Object(pv)["variants"]) {
+					v := Object(vv)
+					pid := String(v["presetId"])
+					p := presetByID[pid]
+					if p == nil {
+						t.Fatalf("menu references unknown preset %s", pid)
+					}
+					if String(v["baseURL"]) != String(p["baseURL"]) {
+						t.Errorf("menu %s baseURL = %q; preset = %q", pid, v["baseURL"], p["baseURL"])
+					}
+					if !slices.Equal(PresetProtocols(v), PresetProtocols(p)) {
+						t.Errorf("menu %s protocols = %v; preset = %v", pid, v["protocols"], p["protocols"])
+					}
+					if int(v["modelCount"].(float64)) != len(Rows(p["models"])) {
+						t.Errorf("menu %s modelCount = %v; preset len = %d", pid, v["modelCount"], len(Rows(p["models"])))
+					}
+				}
+			}
+		}
+	}
+	details := Object(doc["details"])
+	for pid, dv := range details {
+		p := presetByID[pid]
+		if p == nil {
+			t.Fatalf("details references unknown preset %s", pid)
+		}
+		d := Object(dv)
+		if String(d["baseURL"]) != String(p["baseURL"]) {
+			t.Errorf("details %s baseURL = %q; preset = %q", pid, d["baseURL"], p["baseURL"])
+		}
+		if !slices.Equal(PresetProtocols(d), PresetProtocols(p)) {
+			t.Errorf("details %s protocols = %v; preset = %v", pid, d["protocols"], p["protocols"])
+		}
+		var detailIDs, presetIDs []string
+		for _, m := range Rows(d["models"]) {
+			detailIDs = append(detailIDs, String(Object(m)["upstreamModelId"]))
+		}
+		for _, m := range Rows(p["models"]) {
+			presetIDs = append(presetIDs, String(Object(m)["id"]))
+		}
+		if !slices.Equal(detailIDs, presetIDs) {
+			t.Errorf("details %s model IDs = %v; preset = %v", pid, detailIDs, presetIDs)
 		}
 	}
 }

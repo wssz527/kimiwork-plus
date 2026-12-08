@@ -1522,7 +1522,7 @@ async function fetchConnectionPickerModels(id, seq, connRow) {
     presetId: connRow.providerPresetId, providers: state.providers, connection: connRow,
     savedModels: state.data.models, connectionId: id, sameEndpoint: true,
     protocolMode: connectionDefaultUpstreamProtocol(id) === 'anthropic' ? 'anthropic' : (connectionProtocol(connRow) || 'auto'),
-    allowPresetFallback: false,
+    allowPresetFallback: true,
   });
   if (!alive()) return;
 
@@ -1551,16 +1551,22 @@ async function fetchConnectionPickerModels(id, seq, connRow) {
   }
   merged.push(...remoteRows);
 
-  const hasRemote = out.models.length > 0;
+  const hasRemote = out.models.length > 0 && !out.usedFallback;
+  const usedPreset = out.models.length > 0 && out.usedFallback;
+  const presetFallbackNote = out.errorMessage
+    ? '在线列表暂不可用（' + out.errorMessage.replace(/[。.]$/, '') + '），已加载 ' + fmtCount(out.models.length) + ' 个内置推荐模型；可点「刷新列表」重试，或直接勾选 / 手动输入添加。'
+    : '未获取到在线列表，已加载 ' + fmtCount(out.models.length) + ' 个内置推荐模型；可点「刷新列表」重试，或直接勾选 / 手动输入添加。';
   Object.assign(state.connPicker, {
     loading: false,
     models: merged,
     detectedProtocol: out.detectedProtocol || connectionProtocol(connRow),
     detectedUpstreamProtocol: out.effectiveUpstream || connectionDefaultUpstreamProtocol(id),
-    error: !hasRemote && out.errorMessage ? out.errorMessage : '',
+    error: !hasRemote && !usedPreset && out.errorMessage ? out.errorMessage : '',
     sourceNote: hasRemote
       ? '已从服务商获取 ' + fmtCount(out.models.length) + ' 个可用模型。'
-      : (merged.length ? '当前显示已启用的 ' + fmtCount(merged.length) + ' 个模型，可点「刷新列表」重试，或直接手动输入添加。' : '暂未获取到模型列表，可直接在上方的输入框手动输入模型名称添加。'),
+      : usedPreset
+        ? presetFallbackNote
+        : (merged.length ? '当前显示已启用的 ' + fmtCount(merged.length) + ' 个模型，可点「刷新列表」重试，或直接手动输入添加。' : '暂未获取到模型列表，可直接在上方的输入框手动输入模型名称添加。'),
   });
   syncConnectionPickerDom();
 }

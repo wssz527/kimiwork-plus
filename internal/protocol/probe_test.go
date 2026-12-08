@@ -183,3 +183,127 @@ func TestProbeRejectsCrossOriginCatalogOverride(t *testing.T) {
 		t.Fatalf("remote key exemption = %+v", result)
 	}
 }
+
+func TestProbeCatalogReturnsFullSortedListAndSkipsFreeDefaultModel(t *testing.T) {
+	var testedModel string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			rows := make([]map[string]any, 0, 85)
+			rows = append(rows, map[string]any{
+				"id":           "big-pickle",
+				"type":         "chat",
+				"release_date": "2025-10-17",
+				"cost":         map[string]any{"text": map[string]any{"input": map[string]any{"price": 0}, "output": map[string]any{"price": 0}}},
+			})
+			for i := 1; i < 80; i++ {
+				rows = append(rows, map[string]any{
+					"id":           fmt.Sprintf("legacy-%02d", i),
+					"type":         "chat",
+					"release_date": "2026-01-15",
+					"cost":         map[string]any{"text": map[string]any{"input": map[string]any{"price": 1.0}, "output": map[string]any{"price": 2.0}}},
+				})
+			}
+			rows = append(rows,
+				map[string]any{
+					"id":           "latest-free",
+					"type":         "chat",
+					"release_date": "2026-12-06",
+					"cost":         map[string]any{"text": map[string]any{"input": map[string]any{"price": 0}, "output": map[string]any{"price": 0}}},
+				},
+				map[string]any{
+					"id":           "latest-paid",
+					"type":         "chat",
+					"release_date": "2026-12-05",
+					"cost":         map[string]any{"text": map[string]any{"input": map[string]any{"price": 1.4}, "output": map[string]any{"price": 4.4}}},
+				},
+				map[string]any{
+					"id":           "featured-free",
+					"type":         "chat",
+					"go":           map[string]any{"featured": true},
+					"release_date": "2026-12-06",
+					"cost":         map[string]any{"text": map[string]any{"input": map[string]any{"price": 0}, "output": map[string]any{"price": 0}}},
+				},
+				map[string]any{
+					"id":           "featured-paid",
+					"type":         "chat",
+					"go":           map[string]any{"featured": true},
+					"release_date": "2026-12-03",
+					"cost":         map[string]any{"text": map[string]any{"input": map[string]any{"price": 1.4}, "output": map[string]any{"price": 4.4}}},
+				},
+				map[string]any{
+					"id":           "featured-older",
+					"type":         "chat",
+					"go":           map[string]any{"featured": true},
+					"release_date": "2026-10-23",
+					"cost":         map[string]any{"text": map[string]any{"input": map[string]any{"price": 2.0}, "output": map[string]any{"price": 10.0}}},
+				},
+			)
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": rows})
+		case "/v1/chat/completions":
+			var payload map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			testedModel, _ = payload["model"].(string)
+			_, _ = fmt.Fprint(w, `{}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	result := Probe(t.Context(), ProbeRequest{BaseURL: server.URL + "/v1", APIKey: "fixture", Protocol: "chat"})
+	if !result.OK || result.Catalog.ModelCount != 85 || len(result.Catalog.Models) != 85 {
+		t.Fatalf("large catalog was truncated or failed: ok=%v count=%d len=%d", result.OK, result.Catalog.ModelCount, len(result.Catalog.Models))
+	}
+	gotTop := []string{
+		result.Catalog.Models[0].ID,
+		result.Catalog.Models[1].ID,
+		result.Catalog.Models[2].ID,
+		result.Catalog.Models[3].ID,
+		result.Catalog.Models[4].ID,
+	}
+	wantTop := []string{"featured-free", "featured-paid", "featured-older", "latest-free", "latest-paid"}
+	if !slices.Equal(gotTop, wantTop) {
+		t.Fatalf("catalog top order = %v; want %v", gotTop, wantTop)
+	}
+	if result.TestedModel != "featured-paid" || testedModel != "featured-paid" || !result.Catalog.ModelFound {
+		t.Fatalf("default probe did not skip free model: tested=%q upstream=%q found=%v", result.TestedModel, testedModel, result.Catalog.ModelFound)
+	}
+}
+
+func TestProbeDefaultModelSkipsOpenRouterZeroPricingAndFallsBackWhenAllFree(t *testing.T) {
+	var tested string
+	onlyFree := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/models":
+			if onlyFree {
+				_, _ = fmt.Fprint(w, `{"data":[{"id":"demo:free","created":1796352012,"pricing":{"prompt":"0","completion":"0"}}]}`)
+				return
+			}
+			_, _ = fmt.Fprint(w, `{"data":[
+				{"id":"older-paid","created":1796000000,"pricing":{"prompt":"0.000001","completion":"0.000002"}},
+				{"id":"stealth/zero-cost","created":1796352012,"pricing":{"prompt":"0","completion":"0"}},
+				{"id":"newer-paid","created":1796350868,"pricing":{"prompt":"0.0000008","completion":"0.0000031"}}
+			]}`)
+		case "/chat/completions":
+			var payload map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			tested, _ = payload["model"].(string)
+			_, _ = fmt.Fprint(w, `{}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	res := Probe(t.Context(), ProbeRequest{BaseURL: server.URL, APIKey: "fixture", Protocol: "chat"})
+	if !res.OK || res.TestedModel != "newer-paid" || tested != "newer-paid" || res.Catalog.Models[0].ID != "stealth/zero-cost" || res.Catalog.Models[1].ID != "newer-paid" {
+		t.Fatalf("openrouter-style probe = %+v, tested=%q", res, tested)
+	}
+	onlyFree = true
+	res = Probe(t.Context(), ProbeRequest{BaseURL: server.URL, APIKey: "fixture", Protocol: "chat"})
+	if !res.OK || res.TestedModel != "demo:free" || tested != "demo:free" {
+		t.Fatalf("all-free fallback probe = %+v, tested=%q", res, tested)
+	}
+}

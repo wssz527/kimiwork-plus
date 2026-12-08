@@ -8050,6 +8050,28 @@ test('inline provider model picker falls back to POST /api/discovery with nested
   assert.deepEqual(state.connPicker.models, []);
   assert.equal(state.connPicker.error, '获取服务商模型列表超时，请稍后再试。');
   assert.equal(state.connPicker.loading, false);
+
+  state.providers = {
+    presets: [{
+      id: 'kimi-code-cn',
+      protocols: ['chat', 'responses'],
+      models: [{ id: 'k3.1-pro', name: 'K3.1 Pro', protocols: ['chat', 'responses'], contextWindow: 1048576, maxOutputTokens: 1048576, tools: true, reasoning: true }],
+    }],
+  };
+  state.conns.draft[0].providerPresetId = 'kimi-code-cn';
+  state.data.connections.saved[0].providerPresetId = 'kimi-code-cn';
+  open('conn-a');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(state.connPicker.models.map((m) => m.upstreamModelId), ['k3.1-pro']);
+  assert.equal(state.connPicker.error, '');
+  assert.match(state.connPicker.sourceNote, /内置推荐模型/);
+  assert.match(state.connPicker.sourceNote, /获取服务商模型列表超时/);
+
+  discoveryResponse = { discovery: { state: 'failed', reason: 'discovery_http_error', httpStatus: 401, models: [] } };
+  open('conn-a');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.deepEqual(state.connPicker.models, [], 'discovery 401 must block preset fallback');
+  assert.match(state.connPicker.error, /API Key|权限/);
 });
 
 test('inline provider model picker preserves concurrently added models and keeps baseline across reload', async () => {

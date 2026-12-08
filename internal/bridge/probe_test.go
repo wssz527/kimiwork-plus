@@ -47,9 +47,9 @@ func TestProbeSavedConnectionReadOnlyAndCatalogLimit(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/v1/models":
-			rows := make([]protocol.ProbeModel, 52)
+			rows := make([]protocol.ProbeModel, 502)
 			for index := range rows {
-				id := fmt.Sprintf("sample-%02d", index)
+				id := fmt.Sprintf("sample-%03d", index)
 				rows[index] = protocol.ProbeModel{ID: id, Name: id}
 			}
 			rows[0].Name = key
@@ -60,7 +60,7 @@ func TestProbeSavedConnectionReadOnlyAndCatalogLimit(t *testing.T) {
 			}
 			var payload map[string]any
 			_ = json.NewDecoder(r.Body).Decode(&payload)
-			if payload["model"] != "sample-51" || payload["max_tokens"] != float64(16) || payload["stream"] != false {
+			if payload["model"] != "sample-501" || payload["max_tokens"] != float64(16) || payload["stream"] != false {
 				t.Errorf("probe payload = %v", payload)
 			}
 			w.WriteHeader(http.StatusCreated)
@@ -93,8 +93,8 @@ func TestProbeSavedConnectionReadOnlyAndCatalogLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	service := &Service{Store: store, Endpoint: Endpoint{URL: "http://127.0.0.1:4242", Key: "panel"}, Keys: CacheKeys(testKeys{core.KeyEnv("saved"): key})}
-	result := probePanel(t, service, `{"connectionId":"saved","model":"sample-51"}`)
-	if !result.OK || result.HTTPStatus != 201 || result.ConnectionProtocol != "chat" || result.TestedModel != "sample-51" || !result.Catalog.ModelFound || result.Catalog.ModelCount != 52 || len(result.Catalog.Models) != 50 || result.Catalog.Models[0].Name != "[redacted]" {
+	result := probePanel(t, service, `{"connectionId":"saved","model":"sample-501"}`)
+	if !result.OK || result.HTTPStatus != 201 || result.ConnectionProtocol != "chat" || result.TestedModel != "sample-501" || !result.Catalog.ModelFound || result.Catalog.ModelCount != 502 || len(result.Catalog.Models) != 500 || result.Catalog.Models[0].Name != "[redacted]" {
 		t.Fatalf("probe = %+v", result)
 	}
 	result = probePanel(t, service, `{"connectionId":"saved","model":"gpt-5","protocol":""}`)

@@ -52,7 +52,9 @@ const CLEAN_UPSTREAM_REASON = {
   ...CLEAN_DISCOVERY_REASON,
   connection_unavailable: '这条服务商不在当前配置中，请刷新后重试。',
   probe_missing_key: '请先填写 API Key，再测试连接。',
+  probe_unauthorized: 'API Key 无效或没有访问权限，请核对后重试。',
   missing_key: '请先填写 API Key，再测试连接。',
+  credentials_unavailable: '已保存的 API Key 暂不可读取，请先完成系统授权或重新填写 API Key。',
   unauthorized: 'API Key 无效或没有访问权限，请核对后重试。',
   upstream_unauthorized: 'API Key 无效或没有访问权限，请核对后重试。',
   forbidden: 'API Key 权限不足或被服务商拒绝，请核对后重试。',
@@ -137,7 +139,7 @@ const allowsOptionalApiKey = (presetOrId, baseURL, providers = null) =>
 function isProbeAuthError(resOrError) {
   if (!resOrError || typeof resOrError !== 'object') return false;
   const reason = String(resOrError.reason || resOrError.code || '').trim().toLowerCase();
-  if (/missing[_-]?key|unauth|forbid|invalid[_-]?key|auth/i.test(reason)) return true;
+  if (/missing[_-]?key|unauth|forbid|invalid[_-]?key|credentials[_-]?unavailable|credential[_-]?keychain|auth/i.test(reason)) return true;
   const status = Number(resOrError.status || resOrError.statusCode || resOrError.httpStatus || resOrError.catalog?.status || 0);
   if (status === 401 || status === 403) return true;
   const msg = String(resOrError.message || '').toLowerCase();
@@ -684,7 +686,7 @@ async function probeAndMergeCatalog({
     error = err;
   }
 
-  const authBlocked = error ? isProbeAuthError(error) : Boolean(!res?.ok && isProbeAuthError(res));
+  let authBlocked = error ? isProbeAuthError(error) : Boolean(!res?.ok && isProbeAuthError(res));
   const isAnthropic = res?.upstreamProtocol === 'anthropic' || protocolMode === 'anthropic' || isAnthropicPreset(preset);
   let detectedProtocol = res?.connectionProtocol === 'chat' || res?.connectionProtocol === 'responses'
     ? res.connectionProtocol : (isAnthropic ? 'chat' : null);
@@ -707,12 +709,31 @@ async function probeAndMergeCatalog({
         ok = true;
         message = '';
       } else if (disc?.state && disc.state !== 'ok') {
-        discoveryError = discoveryReasonText(disc.reason) || '暂时无法获取模型列表。';
-        if (ok || !message) message = discoveryError;
+        if (isProbeAuthError(disc) || isProbeAuthError(discRes)) {
+          authBlocked = true;
+          const discStatus = Number(disc?.httpStatus || disc?.status || discRes?.httpStatus || discRes?.status || 0);
+          discoveryError = (discStatus === 401 || discStatus === 403)
+            ? (upstreamReasonText('probe_unauthorized') || 'API Key 无效或没有访问权限，请核对后重试。')
+            : (upstreamReasonText(disc.reason) || discoveryReasonText(disc.reason) || 'API Key 无效或没有访问权限，请核对后重试。');
+          message = discoveryError;
+        } else {
+          discoveryError = discoveryReasonText(disc.reason) || '暂时无法获取模型列表。';
+          if (ok || !message) message = discoveryError;
+        }
+      } else if (isProbeAuthError(discRes)) {
+        authBlocked = true;
+        discoveryError = upstreamReasonText(discRes.reason || discRes.code) || discRes.message || 'API Key 无效或没有访问权限，请核对后重试。';
+        message = discoveryError;
       }
     } catch (discErr) {
-      discoveryError = discoveryReasonText(discErr?.code) || discErr?.message || '暂时无法获取模型列表。';
-      if (ok || !message) message = discoveryError;
+      if (isProbeAuthError(discErr)) {
+        authBlocked = true;
+        discoveryError = upstreamReasonText(discErr?.code || discErr?.reason) || discErr?.message || 'API Key 无效或没有访问权限，请核对后重试。';
+        message = discoveryError;
+      } else {
+        discoveryError = discoveryReasonText(discErr?.code) || discErr?.message || '暂时无法获取模型列表。';
+        if (ok || !message) message = discoveryError;
+      }
     }
   }
 
