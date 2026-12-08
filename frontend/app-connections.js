@@ -1178,7 +1178,10 @@ function connectionKeyText(row) {
   if (row.apiKey) return '已输入新 API Key（待保存）';
   if (row.apiKeySet) return 'API Key 已就绪';
   const code = row.credentialError;
-  if (!code) return '尚未设置 API Key';
+  if (!code) {
+    const optionalKey = typeof allowsOptionalApiKey === 'function' && allowsOptionalApiKey(row.providerPresetId, row.baseURL, state.providers);
+    return optionalKey ? '本机服务（无需 API Key）' : '尚未设置 API Key';
+  }
   if (CREDENTIAL_VAULT_BLOCKED.includes(code)) return '已保存的 API Key 需要系统授权，请点击下方「重新授权并应用」';
   if (code === 'credential_master_key_invalid') return '本机加密密钥异常，请保留应用数据并按下方提示恢复';
   return '已保存的 API Key 无法读取，请点击编辑重新填写后保存';
@@ -1198,7 +1201,9 @@ function buildConnectionRowBody(row, modelCount) {
   const meta = el('div', 'conn-row__meta');
   const keyState = el('p', 'conn-row__line');
   const dot = el('span', 'dot');
-  dot.dataset.tone = row.apiKeySet || row.apiKey ? 'ok' : 'warn';
+  const optionalKey = !row.credentialError && typeof allowsOptionalApiKey === 'function'
+    && allowsOptionalApiKey(row.providerPresetId, row.baseURL, state.providers);
+  dot.dataset.tone = row.apiKeySet || row.apiKey || optionalKey ? 'ok' : 'warn';
   keyState.append(dot, el('span', '', connectionKeyText(row)));
   meta.append(keyState, el('p', 'conn-row__line muted', (modelCount === null ? '模型数量未知' : modelCount + ' 个模型') + ' · ' + connectionProtocolText(row)));
 

@@ -1745,7 +1745,9 @@ function renderUpdates(data) {
       && state.view !== 'overview' && state.view !== 'maintenance';
     markBannerWanted(topBanner, showTop);
     if (showTop) {
-      const firstLine = String(available.notes || '').split(/\r?\n/).map((line) => line.trim()).find(Boolean) || '';
+      const firstLine = String(available.notes || '').split(/\r?\n/)
+        .map((line) => line.replace(/^\s*(?:#{1,6}\s+|[-*•>]\s+)/, '').replace(/[*`]/g, '').trim())
+        .find(Boolean) || '';
       const brief = firstLine ? '：' + (firstLine.length > 64 ? firstLine.slice(0, 64) + '…' : firstLine) : '';
       setText(topText, `发现新版本 ${updateVer}${brief}`);
     }

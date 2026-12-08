@@ -479,7 +479,7 @@ td[data-tone="bad"] { color: var(--bad); }
 .table--models tbody tr[data-editing="true"] td { background: var(--accent-soft); }
 .table--models tbody tr[data-editing="true"] .cell-id { color: var(--accent); }
 .table--models tbody tr[data-confirm="true"] td { background: var(--bad-soft); }
-.col-actions { min-width: 96px; text-align: right; white-space: nowrap; }
+.table .col-actions, .col-actions { min-width: 96px; text-align: right; white-space: nowrap; }
 .col-actions .iconbtn + .iconbtn { margin-left: 4px; }
 .col-actions .btn + .btn { margin-left: 8px; }
 .confirm__text { margin-right: 8px; color: var(--bad); font-size: 13px; font-weight: 560; }
