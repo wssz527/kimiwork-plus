@@ -151,7 +151,8 @@ Go + Wails 原生桌面应用 · 不修改官方程序包体 · 国内 CNB 镜�
 正式版首次启动会自动检测旧预览版数据与钥匙串凭据并安全迁移至新加密存储，迁移读回确认一致前不删除旧数据。
 
 ### 近期里程碑摘要
-- **v1.1.18（最新）**：极简三步导入向导与 39 家常用服务商预设（含本机 Ollama / LM Studio 免密）；新增基于 Ed25519 验签的轻量热更新资源包（免重装大包）；macOS 发布包拆分为 `arm64` / `amd64` 瘦身；取消官方版本号白名单限制，默认开启升级自动自愈与总览页「一键恢复接入」。
+- **v1.1.19（最新）**：全栈性能架构升级（事件驱动快照 + 强 `ETag / 304` + Bearer SSE 实时推送，面板闲置零轮询；兼容探针、预算准入、2 万条账本与静态资产热路径加速 100x–9,000x）；统一前端共享原语与集成状态视图模型，全仓净精简 9,200+ 行重复与死代码；全站按钮热区升至 `≥40px`、修复窄窗溢出与 IME 回车误触，全面打磨界面与错误提示为通俗中文并通过自动化词表门禁；加固并发竞态、热更回滚、凭据原子写入与服务退出排空。
+- **v1.1.18**：极简三步导入向导与 39 家常用服务商预设（含本机 Ollama / LM Studio 免密）；新增基于 Ed25519 验签的轻量热更新资源包（免重装大包）；macOS 发布包拆分为 `arm64` / `amd64` 瘦身；取消官方版本号白名单限制，默认开启升级自动自愈与总览页「一键恢复接入」。
 - **v1.1.15–v1.1.17**：六入口分层导航（「总览 / 模型 / 会话 / 账号 / 用量 / 设置」）、服务商行内测活/补选/级联移除、带查询参数的 Work 页面增强修复与思考翻译凭据复用。
 - **v1.1.4–v1.1.14**：CNB 国内镜像优先自动更新与 Ed25519 验签、直连子代理模型池配置、只读增量 `wire.jsonl` 用量采集、离线切换默认账号与「移除接管并还原」。
 - **v1.1.0–v1.1.3**：新增可选「零网关直连模式」、macOS 应用内 AES-GCM 加密存储免钥匙串反复弹窗。
@@ -173,10 +174,10 @@ go test -count=1 ./...
 go test -race -count=1 ./...
 
 # 构建 macOS 分架构应用与 DMG（ARCH 可选 arm64 / amd64 / universal）
-VERSION=1.1.18 BUILD_ID=1.1.18-local ARCH=arm64 bash build/macos-dmg.sh
+VERSION=1.1.19 BUILD_ID=1.1.19-local ARCH=arm64 bash build/macos-dmg.sh
 
 # 交叉构建 Windows amd64 便携包与用户级安装程序
-VERSION=1.1.18 BUILD_ID=1.1.18-local bash build/windows.sh
+VERSION=1.1.19 BUILD_ID=1.1.19-local bash build/windows.sh
 ```
 
 更多关于证书管理、签名工具（`cmd/signrelease`）、开发态参数与内部架构契约，请查阅 [BUILDING.md](BUILDING.md) 与 [internal/kimi/INTERFACE.md](internal/kimi/INTERFACE.md)。
