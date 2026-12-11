@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -746,5 +747,50 @@ func TestFailoverDoesNotRetryAfterDisconnectOnReusedKeepAliveConnection(t *testi
 	if record := gateway.Metrics().Recent[0]; record.Attempts != 1 ||
 		record.ConnectionID == nil || *record.ConnectionID != "primary" {
 		t.Fatalf("record = %+v", record)
+	}
+}
+
+func TestSingleCandidateRetriesTransient502Once(t *testing.T) {
+	var calls atomic.Int32
+	primary := newUpstream(t, func(w http.ResponseWriter, r *http.Request, _ []byte) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":"bad_gateway"}`))
+			return
+		}
+		jsonReply("recovered-after-502")(w, r, nil)
+	})
+	primaryID := "primary"
+	model := chatModel("kimi-single")
+	model.ConnectionID = &primaryID
+	gateway, url := failoverGateway(t, model, map[string]*httptest.Server{"primary": primary.server}, nil)
+
+	reply, body := post(t, url, "/chat/completions", map[string]any{"model": "kimi-single", "messages": []any{}}, nil)
+	if reply.StatusCode != http.StatusOK || !strings.Contains(body, "recovered-after-502") {
+		t.Fatalf("status=%d body=%s", reply.StatusCode, body)
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("expected 2 attempts (1 transient retry), got %d", calls.Load())
+	}
+	if record := gateway.Metrics().Recent[0]; record.Attempts != 2 || record.FailoverFrom != nil {
+		t.Fatalf("record = %+v", record)
+	}
+}
+
+func TestVideoModalitySupportedInModelsAndCatalog(t *testing.T) {
+	models, err := protocol.ValidateModelsAny([]any{map[string]any{
+		"id": "kimi-video", "protocol": "chat", "contextWindow": 131072,
+		"tools": true, "reasoning": true, "inputModalities": []any{"text", "image", "video"},
+	}})
+	if err != nil {
+		t.Fatalf("ValidateModelsAny rejected video modality: %v", err)
+	}
+	catalog := string(protocol.NativeCatalog(models, "http://127.0.0.1:43117/v1"))
+	if !strings.Contains(catalog, `"input":["text","image","video"]`) {
+		t.Fatalf("NativeCatalog missing video input modality: %s", catalog)
+	}
+	listed := string(protocol.OpenAIModels(models))
+	if !strings.Contains(listed, `"supports_video_in":true`) {
+		t.Fatalf("OpenAIModels missing supports_video_in: %s", listed)
 	}
 }

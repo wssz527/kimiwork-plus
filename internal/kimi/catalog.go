@@ -52,7 +52,7 @@ func ValidateModels(models []Model) ([]Model, error) {
 			return nil, ErrInvalidModels
 		}
 		for _, value := range row.InputModalities {
-			if value != "text" && value != "image" {
+			if value != "text" && value != "image" && value != "video" {
 				return nil, ErrInvalidModels
 			}
 		}
@@ -151,12 +151,23 @@ func limitOf(row Model) *orderedObject {
 }
 
 func modalitiesOf(declared []string) []any {
+	var image, video bool
 	for _, value := range declared {
-		if value == "image" {
-			return []any{"text", "image"}
+		switch value {
+		case "image":
+			image = true
+		case "video":
+			video = true
 		}
 	}
-	return []any{"text"}
+	out := []any{"text"}
+	if image {
+		out = append(out, "image")
+	}
+	if video {
+		out = append(out, "video")
+	}
+	return out
 }
 
 func firstNonEmpty(values ...string) string {

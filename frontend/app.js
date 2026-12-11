@@ -57,11 +57,13 @@ import {
   VIEW_COPY,
   VIEW_STORE,
   actionUUID,
+  applySkin,
   applyTheme,
   clearKey,
   dom,
   fetchStateSnapshot,
   fmtTime,
+  initSkin,
   initTheme,
   initWindowChrome,
   mountUsageRequests,
@@ -109,6 +111,7 @@ import {
   scheduleSearch,
   searchCandidates,
   suggestedRouteId,
+  testModelSpeed,
   toggleEffortChoice,
   validateEditor,
 } from './app-models.js';
@@ -127,6 +130,7 @@ import {
   refreshOverviewToday,
   renderActions,
   renderAutoTakeover,
+  renderContextPolicy,
   renderHotpatch,
   renderIntegrationMode,
   renderOperation,
@@ -140,6 +144,7 @@ import {
   resetIntegrationModeSignature,
   resetRecentSignature,
   runOverviewIssueAction,
+  saveContextPolicy,
   toggleQuickstartGuide,
   updateAction,
 } from './app-overview.js';
@@ -1139,6 +1144,43 @@ function bindEvents() {
   });
 
   dom.theme?.addEventListener('change', () => applyTheme(dom.theme.value));
+  dom.skinToggleBtn?.addEventListener('click', () => {
+    const next = document.documentElement.dataset.skin === 'classic' ? 'kimi' : 'classic';
+    applySkin(next);
+  });
+  dom.appearanceThemeGroup?.addEventListener('click', (event) => {
+    const btn = event.target?.closest?.('[data-theme-choice]');
+    if (btn) applyTheme(btn.dataset.themeChoice);
+  });
+  dom.appearanceSkinGroup?.addEventListener('click', (event) => {
+    const btn = event.target?.closest?.('[data-skin-choice]');
+    if (btn) applySkin(btn.dataset.skinChoice);
+  });
+  dom.overviewOpenAccounts?.addEventListener('click', () => setView('accounts'));
+  dom.contextPresets?.addEventListener('click', (event) => {
+    const btn = event.target?.closest?.('[data-context-preset]');
+    if (btn && !btn.disabled) void saveContextPolicy(btn.dataset.contextPreset);
+  });
+  dom.modelProviderFilters?.addEventListener('click', (event) => {
+    const chip = event.target?.closest?.('[data-provider-filter]');
+    if (!chip) return;
+    state.providerFilter = chip.dataset.providerFilter || '';
+    renderModels();
+  });
+  dom.onboardModalClose?.addEventListener('click', () => {
+    if (dom.onboardDisclosure) dom.onboardDisclosure.open = false;
+  });
+  dom.onboardDisclosure?.addEventListener('click', (event) => {
+    if (event.target === dom.onboardDisclosure && dom.onboardDisclosure.open) {
+      dom.onboardDisclosure.open = false;
+    }
+  });
+  dom.onboardBatchPresets?.addEventListener('click', (event) => {
+    const btn = event.target?.closest?.('[data-batch-tokens]');
+    if (!btn || !dom.onboardBatchContext) return;
+    dom.onboardBatchContext.value = btn.dataset.batchTokens || '';
+    applyOnboardBatchContext();
+  });
   dom.autoTakeoverEnabled?.addEventListener('change', () => { void saveAutoTakeover(dom.autoTakeoverEnabled.checked); });
 
   const onIntegrationModeSaved = (next) => {
@@ -1217,7 +1259,15 @@ function bindEvents() {
   dom.modelBody?.addEventListener('click', (event) => {
     const node = event.target?.closest?.('button');
     if (!node) return;
+    if (node.dataset.rowSpeed) {
+      void testModelSpeed(node.dataset.rowSpeed);
+      return;
+    }
     if (node.dataset.rowEdit) {
+      if (state.editor?.originalId === node.dataset.rowEdit) {
+        closeEditor(false);
+        return;
+      }
       const model = findModel(node.dataset.rowEdit);
       if (model) openEditor(model);
       return;
@@ -1559,6 +1609,82 @@ function bindEvents() {
     state.composing = false;
     stateSync.flushPendingRefresh();
   });
+
+  /* 全局 ⌘K 快捷指令面板 */
+  const cmdkItems = () => [
+    { label: '前往总览', meta: '页面', run: () => setView('overview') },
+    { label: '前往服务商与模型', meta: '页面', run: () => { setView('models'); setSubtab('models', 'providers'); } },
+    { label: '前往子代理角色', meta: '页面', run: () => { setView('models'); setSubtab('models', 'subagents'); } },
+    { label: '前往会话管理', meta: '页面', run: () => setView('conversations') },
+    { label: '前往多账号管理', meta: '页面', run: () => setView('accounts') },
+    { label: '前往用量与额度', meta: '页面', run: () => setView('usage') },
+    { label: '前往设置', meta: '页面', run: () => setView('maintenance') },
+    { label: '打开 / 启动 Kimi Work', meta: '操作', run: () => void runAction(state.data?.kimiProcess?.running ? 'open-work' : 'launch-kimi') },
+    { label: '添加 AI 服务商', meta: '操作', run: () => openOnboardWizard() },
+    { label: '切换外观明暗模式', meta: '外观', run: () => applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark') },
+    { label: '切换界面皮肤（Kimi 原生 / 经典款）', meta: '外观', run: () => applySkin(document.documentElement.dataset.skin === 'classic' ? 'kimi' : 'classic') },
+    { label: '检查版本更新', meta: '维护', run: () => openUpdatesPanel() },
+  ];
+  let cmdkActive = 0;
+  let cmdkFiltered = [];
+  const closeCmdk = () => { setHidden(dom.cmdkBackdrop, true); };
+  const renderCmdk = () => {
+    if (!dom.cmdkList) return;
+    const q = String(dom.cmdkInput?.value || '').trim().toLowerCase();
+    cmdkFiltered = cmdkItems().filter((it) => !q || it.label.toLowerCase().includes(q) || it.meta.toLowerCase().includes(q));
+    if (cmdkActive >= cmdkFiltered.length) cmdkActive = 0;
+    dom.cmdkList.replaceChildren(...cmdkFiltered.map((it, idx) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cmdk-item';
+      btn.dataset.cmdkIdx = String(idx);
+      btn.dataset.active = String(idx === cmdkActive);
+      const name = document.createElement('span');
+      name.textContent = it.label;
+      const meta = document.createElement('span');
+      meta.className = 'cmdk-item__meta';
+      meta.textContent = it.meta;
+      btn.append(name, meta);
+      return btn;
+    }));
+  };
+  const openCmdk = () => {
+    if (!dom.cmdkBackdrop) return;
+    cmdkActive = 0;
+    if (dom.cmdkInput) dom.cmdkInput.value = '';
+    setHidden(dom.cmdkBackdrop, false);
+    renderCmdk();
+    dom.cmdkInput?.focus?.();
+  };
+  dom.cmdkOpen?.addEventListener('click', openCmdk);
+  dom.cmdkBackdrop?.addEventListener('click', (event) => {
+    if (event.target === dom.cmdkBackdrop) closeCmdk();
+  });
+  dom.cmdkInput?.addEventListener('input', () => { cmdkActive = 0; renderCmdk(); });
+  dom.cmdkList?.addEventListener('click', (event) => {
+    const btn = event.target?.closest?.('[data-cmdk-idx]');
+    if (!btn) return;
+    const item = cmdkFiltered[Number(btn.dataset.cmdkIdx)];
+    closeCmdk();
+    item?.run?.();
+  });
+  document.addEventListener('keydown', (event) => {
+    if ((event.metaKey || event.ctrlKey) && String(event.key || '').toLowerCase() === 'k') {
+      event.preventDefault();
+      if (dom.cmdkBackdrop && !dom.cmdkBackdrop.hidden) closeCmdk();
+      else openCmdk();
+      return;
+    }
+    if (dom.cmdkBackdrop && !dom.cmdkBackdrop.hidden) {
+      if (event.key === 'Escape') { event.preventDefault(); closeCmdk(); return; }
+      if (event.key === 'ArrowDown') { event.preventDefault(); cmdkActive = (cmdkActive + 1) % Math.max(1, cmdkFiltered.length); renderCmdk(); return; }
+      if (event.key === 'ArrowUp') { event.preventDefault(); cmdkActive = (cmdkActive - 1 + Math.max(1, cmdkFiltered.length)) % Math.max(1, cmdkFiltered.length); renderCmdk(); return; }
+      if (event.key === 'Enter' && cmdkFiltered[cmdkActive]) { event.preventDefault(); const item = cmdkFiltered[cmdkActive]; closeCmdk(); item.run(); return; }
+    }
+    if (event.key === 'Escape' && dom.onboardDisclosure?.open) {
+      dom.onboardDisclosure.open = false;
+    }
+  });
   window.addEventListener('blur', () => { state.composing = false; });
   window.addEventListener('online', () => {
     if (state.key && !editingBusy()) {
@@ -1678,6 +1804,7 @@ async function loadProviders({ force = false } = {}) {
 
 function boot() {
   initTheme();
+  initSkin();
   initWindowChrome();
   const openAccountsTab = () => setView('accounts');
   window.__kwpOpenAccounts = openAccountsTab;
@@ -1742,6 +1869,7 @@ function boot() {
   refreshServiceStatus();
   showGate('checking');
   loadState({ force: true }).then((ok) => {
+    if (ok && plusPanel && typeof plusPanel.refresh === 'function') void plusPanel.refresh({ live: false });
     if (ok || (state.key && dom.gate && dom.gate.hidden === true)) startPolling();
   });
 }

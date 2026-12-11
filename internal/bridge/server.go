@@ -831,13 +831,14 @@ func (s *Service) configure(path string, in core.Document) (any, error) {
 			return nil, e
 		}
 	}
+	syncRequired := autoSyncPath(path) && catalogSurfaceDigest(previous) != catalogSurfaceDigest(d)
 	if s.ScheduleAutoSync != nil {
 		// A save that only touches a gateway-side field leaves the Kimi catalog
 		// alone; the coordinator compares the two documents itself.
 		s.ScheduleAutoSync(path, previous, d)
 	}
 	state, e := s.stateWithDoc(d, core.Revision(d))
-	result := core.Document{"ok": true, "state": state}
+	result := core.Document{"ok": true, "state": state, "syncRequired": syncRequired}
 	if removed.ConnectionID != "" {
 		result["removed"] = removed
 	}

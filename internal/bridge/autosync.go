@@ -83,12 +83,15 @@ func catalogSurfaceDigest(d core.Document) string {
 	line("mode", mode)
 	if mode == core.IntegrationModeDirect {
 		line("configured-models", strconv.FormatBool(len(core.Rows(d["models"])) > 0))
-		for _, raw := range core.Rows(d["connections"]) {
-			connection := core.Object(raw)
+		plan := buildDirectPlan(d)
+		// Hash only connections referenced by active Direct providers so adding an
+		// empty/unused provider never triggers a spurious sync.
+		for _, provider := range plan.providers {
+			connection := plan.connections[provider.connectionID]
 			base, _ := core.BaseURL(core.String(connection["baseURL"]))
-			line("connection", core.String(connection["id"]), core.String(connection["name"]), base, credentialReference(connection))
+			line("connection", provider.connectionID, core.String(connection["name"]), base, credentialReference(connection))
 		}
-		if spec := buildDirectSpec(d); spec != nil {
+		if spec := buildDirectSpecForPlan(plan); spec != nil {
 			for _, provider := range spec.Providers {
 				line("provider", provider.ID, provider.DisplayName, provider.Protocol, provider.BaseURL)
 			}
@@ -151,8 +154,10 @@ func digestList(raw any) string {
 // behind Native.operation. It never starts or restarts Kimi: a state that needs
 // that is published for the user to act on.
 type autoSyncCoordinator struct {
-	native   *Native
-	debounce time.Duration
+	native     *Native
+	debounce   time.Duration
+	settleWait time.Duration
+	settleStep time.Duration
 
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -199,7 +204,11 @@ type autoSyncCoordinator struct {
 
 func newAutoSyncCoordinator(ctx context.Context, n *Native) *autoSyncCoordinator {
 	parent, cancel := context.WithCancel(ctx)
-	return &autoSyncCoordinator{native: n, debounce: autoSyncDebounce, ctx: parent, cancel: cancel, state: autoSyncIdle}
+	return &autoSyncCoordinator{
+		native: n, debounce: autoSyncDebounce,
+		settleWait: 2500 * time.Millisecond, settleStep: 250 * time.Millisecond,
+		ctx: parent, cancel: cancel, state: autoSyncIdle,
+	}
 }
 
 func (c *autoSyncCoordinator) stop() {
@@ -291,8 +300,9 @@ func (c *autoSyncCoordinator) schedule(path string, prev, next core.Document) {
 			return
 		}
 		c.pending, c.target = true, target
-	} else if !c.pending {
-		// Nothing about this save reaches Kimi, and nothing older is waiting.
+	} else {
+		// Nothing about this save reaches Kimi; leave any existing timer or
+		// idle state alone instead of flashing "scheduled" or delaying a burst.
 		c.mu.Unlock()
 		return
 	}
@@ -332,6 +342,33 @@ func (c *autoSyncCoordinator) isDisconnected() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.disconnected
+}
+
+func (c *autoSyncCoordinator) hasPending() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.pending
+}
+
+func (c *autoSyncCoordinator) waitForAdoption(ctx context.Context, initial kimi.IntegrationResult) kimi.IntegrationResult {
+	step := c.settleStep
+	if step <= 0 {
+		step = 250 * time.Millisecond
+	}
+	deadline := time.Now().Add(c.settleWait)
+	current := initial
+	for current.Applied && !current.Adopted && time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return current
+		case <-time.After(step):
+		}
+		current = c.reconcile(ctx)
+	}
+	return current
 }
 
 // reset ends everything queued when the user removes the managed models.
@@ -742,6 +779,9 @@ func (c *autoSyncCoordinator) sync() (string, string, any, error) {
 		return autoSyncFailed, reason, imported, err
 	}
 	current := c.reconcile(ctx)
+	if imported.Applied && !imported.RequiresRestart && current.Applied && !current.Adopted && c.settleWait > 0 {
+		current = c.waitForAdoption(ctx, current)
+	}
 	state, reason := autoSyncOutcome(imported, current)
 	applied := current.Applied || imported.Applied
 	if repair.GatewayProviderMismatch != "" && current.GatewayProviderMismatch != "" {
@@ -1035,7 +1075,7 @@ func (n *Native) beginAutoSyncOperation() (string, bool) {
 		}
 	}
 	id := RandomKey()[:16]
-	n.operation = core.Document{"id": id, "action": "auto-sync", "state": "running", "startedAt": time.Now().UnixMilli()}
+	n.operation = core.Document{"id": id, "action": "auto-sync", "state": "running", "background": true, "startedAt": time.Now().UnixMilli()}
 	n.invalidateState("operation")
 	return id, true
 }

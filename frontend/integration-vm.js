@@ -489,9 +489,9 @@ function overviewState(data) {
 
   if (modelTakeoverRemoved(data)) {
     return {
-      code: 'restored', tone: 'neutral', word: '已断开 Kimi 连接',
-      note: '官方 Kimi 已恢复原始模型来源；本地服务商与模型仍保留，可随时重新同步恢复。',
-      ...base,
+      code: 'restored', tone: 'warn', word: '已断开 Kimi Work 连接',
+      note: '官方 Kimi 已恢复原始状态；你在 KimiWork + 添加的服务商与模型仍完整保留，随时点右侧按钮一键恢复。',
+      launch: 'recover-integration', launchLabel: '恢复接入 Kimi Work',
     };
   }
   if (data?.compatibility?.guards?.modelSyncWriteBlocked === true) {
@@ -654,6 +654,13 @@ function overviewState(data) {
       code: 'repair', tone: 'warn', word: '需修复原位切换',
       note: '模型已导入，但官方使用了临时来源标识，下拉框直切会新建空白会话；点一次「重新同步修复」即可自动恢复原位直切。',
       ...base, launch: 'connect-kimi', launchLabel: '重新同步修复',
+    };
+  }
+  if (running && !managed && info.applied === true && !auto.pending && !syncNeedsImport(data)) {
+    return {
+      code: 'ready', tone: 'ok', word: '第三方模型正常 · Kimi 独立运行中',
+      note: '官方 Kimi 正在独立运行且已加载全部第三方模型，无需重启或打扰；点右侧按钮可直接切回 Kimi Work。',
+      launch: 'open-work', launchLabel: '打开 Kimi Work',
     };
   }
   if (auto.state === 'synced' || info.adopted === true || (info.applied === true && info.desktop?.managed === false)) {

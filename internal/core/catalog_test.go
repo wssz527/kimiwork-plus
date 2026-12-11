@@ -82,7 +82,7 @@ func TestOpenCodeDirectoryNestedCapabilities(t *testing.T) {
 	if first["id"] != "repeat" || first["tools"] != true || first["reasoning"] != true || first["featured"] != true || first["contextWindow"] != float64(1000000) || first["maxOutputTokens"] != float64(384000) {
 		t.Fatalf("nested capabilities = %v", first)
 	}
-	if !slices.Equal(Rows(first["protocols"]), []any{"chat", "responses"}) || !slices.Equal(Rows(first["inputModalities"]), []any{"text", "image"}) || !slices.Equal(Rows(first["reasoningEfforts"]), []any{"low", "max"}) || Object(first["source"])["url"] != endpoint {
+	if !slices.Equal(Rows(first["protocols"]), []any{"chat", "responses"}) || !slices.Equal(Rows(first["inputModalities"]), []any{"text", "image", "video"}) || !slices.Equal(Rows(first["reasoningEfforts"]), []any{"low", "max"}) || Object(first["source"])["url"] != endpoint {
 		t.Fatalf("protocols, modalities, efforts or source = %v", first)
 	}
 	second := Object(models[1])

@@ -284,7 +284,8 @@ function normalizeModalities(input) {
     const token = String(entry || '').trim().toLowerCase();
     if (!token) continue;
     const mapped = (token === 'image' || token === 'vision' || token.startsWith('image/')) ? 'image'
-      : (token === 'text' || token.startsWith('text/')) ? 'text' : token;
+      : (token === 'video' || token.startsWith('video/')) ? 'video'
+        : (token === 'text' || token.startsWith('text/')) ? 'text' : token;
     if (!out.includes(mapped)) out.push(mapped);
   }
   return out;
@@ -300,6 +301,7 @@ function extractModalities(row) {
 }
 
 const hasImageModality = (mods) => Array.isArray(mods) && normalizeModalities(mods).includes('image');
+const hasVideoModality = (mods) => Array.isArray(mods) && normalizeModalities(mods).includes('video');
 const extractContextWindow = (row) => (Number(row?.contextWindow) > 0 ? Number(row.contextWindow) : (Number(row?.limit?.context) > 0 ? Number(row.limit.context) : undefined));
 const extractMaxOutputTokens = (row) => (Number(row?.maxOutputTokens) > 0 ? Number(row.maxOutputTokens) : (Number(row?.limit?.output) > 0 ? Number(row.limit.output) : undefined));
 
@@ -429,6 +431,7 @@ function onboardRowFrom(candidate, { connection = null } = {}) {
     tools: typeof candidate.tools === 'boolean' ? candidate.tools : undefined,
     reasoning: typeof candidate.reasoning === 'boolean' ? candidate.reasoning : undefined,
     vision: mods ? hasImageModality(mods) : undefined,
+    video: mods ? hasVideoModality(mods) : undefined,
     efforts: Array.isArray(candidate.reasoningEfforts) ? candidate.reasoningEfforts : [],
     ...(candidate.featured === true ? { featured: true } : {}),
     ...(candidate.manualAdded === true ? { manualAdded: true } : {}),
@@ -452,6 +455,7 @@ function savedOnboardModelRow(model) {
     tools: typeof model.tools === 'boolean' ? model.tools : undefined,
     reasoning: typeof model.reasoning === 'boolean' ? model.reasoning : undefined,
     vision: Array.isArray(model.inputModalities) ? model.inputModalities.includes('image') : undefined,
+    video: Array.isArray(model.inputModalities) ? model.inputModalities.includes('video') : undefined,
     efforts: Array.isArray(model.reasoningEfforts) ? model.reasoningEfforts : [],
     defaultEffort: typeof model.defaultEffort === 'string' && model.defaultEffort ? model.defaultEffort : undefined,
     contextLimit: positiveInteger(model.contextLimit),
@@ -543,7 +547,7 @@ function buildOnboardModelRecord(row, { existing = false, previousLimit = undefi
     ...opt('maxOutputTokens', output),
     ...(row.tools === true ? { tools: true } : row.tools === false ? { tools: false } : (existing ? { tools: null } : {})),
     ...(typeof row.reasoning === 'boolean' ? { reasoning: row.reasoning } : (existing ? { reasoning: null } : {})),
-    inputModalities: row.vision === true ? ['text', 'image'] : ['text'],
+    inputModalities: ['text', ...(row.vision === true ? ['image'] : []), ...(row.video === true ? ['video'] : [])],
     ...opt('reasoningEfforts', efforts.length ? efforts : undefined),
     ...opt('defaultEffort', defaultEffort || undefined),
     connectionId: row.connectionId,
@@ -808,7 +812,7 @@ export {
   allowsOptionalApiKey, buildOnboardModelRecord, buildProbeBody, connectionProtocol,
   connectionProtocolText, createCustomModelRow, discoveryReasonText, enrichCatalogRow,
   extractContextWindow, extractMaxOutputTokens, extractModalities, findProviderPreset,
-  hasImageModality, inferModelDefaults, isAnthropicPreset, isLoopbackBaseURL,
+  hasImageModality, hasVideoModality, inferModelDefaults, isAnthropicPreset, isLoopbackBaseURL,
   isProbeAuthError, matchCatalogHint, mergeOnboardModels, mergePresetMetadata,
   normalizeBaseURL, normalizeModalities, onboardRowFrom, positiveInteger,
   preserveOnboardModelNames, presetMatchesFilter, presetMetadataSource, presetModelsOf,

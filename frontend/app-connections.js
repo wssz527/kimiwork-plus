@@ -613,6 +613,10 @@ function fillOnboardPresets() {
   if (!dom.onboardPreset) return;
   syncGroupedPresetOptions(dom.onboardPreset, dom.onboardPreset.value || '', { filter: String(state.onboard?.presetQuery || '').trim() });
   renderOnboardPresetChips();
+  const activePreset = String(dom.onboardPreset?.value || '').toLowerCase();
+  if (dom.onboardKimiCodeHint) {
+    setHidden(dom.onboardKimiCodeHint, !(activePreset.includes('kimi') && activePreset.includes('code')));
+  }
   const count = providerPresets().length;
   setText(dom.onboardPresetHint, count ? '内置 ' + fmtCount(count) + ' 家常用服务商；选好后自动填好地址，也可选择自定义服务商。' : '预设列表暂未加载，可选择自定义服务商手动填写地址。');
 }
@@ -732,6 +736,10 @@ function renderOnboard() {
   }
 
   renderProbeNote(dom.onboardProbeResult, draft.probeResult || null);
+  if (dom.onboardKimiCodeHint) {
+    const activePreset = String(dom.onboardPreset?.value || '').toLowerCase();
+    setHidden(dom.onboardKimiCodeHint, !(activePreset.includes('kimi') && activePreset.includes('code')));
+  }
   if (dom.onboardBatchContext) dom.onboardBatchContext.disabled = busy || !selected.length;
   if (dom.onboardBatchContextApply) dom.onboardBatchContextApply.disabled = busy || !selected.length;
   refreshOnboardSaveState({ selected });

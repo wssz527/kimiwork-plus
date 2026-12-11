@@ -307,7 +307,7 @@ function renderOnboardModelsList(container, rows, { connectionId, attachedIds, r
     const capWord = (v) => (typeof v === 'boolean' ? (v ? '支持' : '不支持') : '待确认');
     const provenance = row.metadataKind === 'manual' ? '手动设置'
       : row.metadataKind === 'preset' ? '官方预设（自动补全模型参数）' : '服务商返回';
-    budget.append(document.createTextNode(`参数来源：${provenance}。工具${capWord(row.tools)}，思考${capWord(row.reasoning)}，图片${capWord(row.vision)}。`));
+    budget.append(document.createTextNode(`参数来源：${provenance}。工具${capWord(row.tools)}，思考${capWord(row.reasoning)}，图片${capWord(row.vision)}，视频${capWord(row.video)}。`));
     for (const [field, labelText] of [['contextWindow', '上下文长度'], ['maxOutputTokens', '最大输出（可选）']]) {
       const wrap = el('label', 'field field--inline');
       const input = document.createElement('input');
@@ -383,7 +383,7 @@ function renderOnboardModelsList(container, rows, { connectionId, attachedIds, r
     }
 
     const caps = el('div', 'onboard__caps');
-    for (const [cap, text] of [['tools', '工具调用'], ['reasoning', '深度思考'], ['vision', '图片输入']]) {
+    for (const [cap, text] of [['tools', '工具调用'], ['reasoning', '深度思考'], ['vision', '图片输入'], ['video', '视频输入']]) {
       const capLabel = el('label', 'check');
       const input = document.createElement('input');
       input.type = 'checkbox';

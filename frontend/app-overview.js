@@ -218,7 +218,8 @@ function renderOverviewStatus(data) {
 
   const hasModels = Array.isArray(data?.models) && data.models.length > 0;
   const blocked = data?.compatibility?.guards?.modelSyncWriteBlocked === true;
-  const recoverable = hasModels && !blocked && (
+  const launchAction = overviewLaunchAction(data, info);
+  const recoverable = hasModels && !blocked && launchAction !== 'recover-integration' && (
     ['takeover', 'attention', 'failed', 'feature-disabled', 'prepare', 'repair', 'account-sync', 'restored', 'authorization'].includes(info.code)
     || (info.code === 'pending' && syncNeedsImport(data))
   );
@@ -288,7 +289,9 @@ function renderAutoTakeover(data) {
   const info = data?.integration?.autoTakeover || {};
   let text = '';
   if (enabled) {
-    if (info.state === 'waiting_idle') {
+    if (info.reason === 'healthy_unmanaged') {
+      text = '检测到 Kimi 正在独立运行且第三方模型均正常，不会打扰或重启。';
+    } else if (info.state === 'waiting_idle') {
       text = `检测到从桌面直接打开的 Kimi，${info.reason ? reasonText(info.reason) : '正在等待当前对话结束'}，空闲后会自动平滑重连。`;
     } else if (info.state === 'taking_over') {
       text = '正在平滑重启并重新连接 Kimi Work…';
@@ -311,6 +314,7 @@ function renderOverview(data, { view } = {}) {
   if (showMaintenance) {
     setText($('native-state'), nativeConnectionText(data));
     renderAutoTakeover(data);
+    renderContextPolicy(data);
     const scope = desktopScopeInfo(data);
     setHidden(dom.nativeRemote, !scope);
     if (scope) {
@@ -1063,6 +1067,7 @@ function renderOperation(data) {
   const op = data && data.operation;
   if (!op || !op.action) {
     setHidden(dom.opbar, true);
+    setHidden(dom.syncPill, true);
     return;
   }
   const running = isInFlight(op);
@@ -1076,10 +1081,19 @@ function renderOperation(data) {
     if (!running && (AUTO_SYNC_QUIET_STATES.has(opState) || settledByReadback)) {
       if (dom.opbar) dom.opbar.dataset.running = 'false';
       setHidden(dom.opbar, true);
+      setHidden(dom.syncPill, true);
       return;
     }
     const syncing = opState === 'syncing' || running;
     const bad = opState === 'failed' || opState === 'interrupted' || opState === 'unavailable';
+    if (!bad && dom.syncPill && (syncing || opState === 'scheduled' || op.background === true)) {
+      if (dom.opbar) dom.opbar.dataset.running = 'false';
+      setHidden(dom.opbar, true);
+      setHidden(dom.syncPill, false);
+      setText(dom.syncPillText, syncing ? '后台同步模型中…' : '等待后台同步…');
+      return;
+    }
+    setHidden(dom.syncPill, true);
     setHidden(dom.opbar, false);
     setDot(dom.opbarDot, bad ? 'bad' : opState === 'done' ? 'ok' : 'warn');
     setText(dom.opbarName, syncing
@@ -1093,6 +1107,8 @@ function renderOperation(data) {
     if (dom.opbar) dom.opbar.dataset.running = syncing ? 'true' : 'false';
     return;
   }
+
+  setHidden(dom.syncPill, true);
 
   const stageCode = op.stage || op.currentStage || op.step || '';
   const stageWord = stageCode ? (ACTION_STAGE_LABEL[stageCode] || ACTION_STATE[stageCode] || '') : '';
@@ -1112,16 +1128,21 @@ function renderActions(data) {
   if (data && !onboardBusy() && state.view === 'models') renderOnboard();
   if (!state.actionButtons.length) return;
 
-  const running = isInFlight(data && data.operation);
+  const op = data && data.operation;
+  const running = isInFlight(op) && op?.background !== true && op?.action !== 'auto-sync';
   const busy = running || state.modelsSaving || state.connsSaving || Boolean(integrationModeSaving);
   const ready = configReady(data);
   const alreadyRunning = data?.kimiProcess?.running === true;
+  const disconnected = modelTakeoverRemoved(data);
   const modelSyncBlocked = data?.compatibility?.guards?.modelSyncWriteBlocked === true;
+
+  if (dom.nativeRestoreBtn) setHidden(dom.nativeRestoreBtn, !disconnected);
+  if (dom.nativeDisconnectBtn) setHidden(dom.nativeDisconnectBtn, disconnected);
 
   for (const button of state.actionButtons) {
     const reuseLogin = button.dataset.profileMode === 'existing-authorized';
     if (button.id === 'native-launch') {
-      button.dataset.action = alreadyRunning ? 'restart-kimi' : 'launch-kimi';
+      button.dataset.action = alreadyRunning ? 'open-work' : 'launch-kimi';
     }
     const action = button.dataset.action;
     if (reuseLogin) setHidden(button, data?.profile?.canReuseLogin !== true);
@@ -1151,7 +1172,11 @@ function renderWorkspaceSync(data) {
   const managed = integration.desktop?.managed === true;
   const cleanupPending = directRouteCleanupPending(data);
   const resync = $('workspace-resync');
+  const recover = $('workspace-recover');
+  const syncBox = $('workspace-sync');
   const showResync = (visible) => { if (resync) setHidden(resync, !visible); };
+  if (recover) setHidden(recover, true);
+  if (syncBox) syncBox.dataset.disconnected = 'false';
 
   if (data?.compatibility?.guards?.modelSyncWriteBlocked === true) {
     setText($('workspace-sync-state'), '模型同步不可用（已停止写入）');
@@ -1161,10 +1186,12 @@ function renderWorkspaceSync(data) {
     return;
   }
   if (modelTakeoverRemoved(data)) {
-    setText($('workspace-sync-state'), '已断开连接，可重新同步');
-    setText($('workspace-sync-note'), '官方 Kimi 中同步的模型来源已移除；本地服务商和模型仍保留，点「重新同步模型目录」即可重新连接。');
+    setText($('workspace-sync-state'), '已断开连接，可一键恢复');
+    setText($('workspace-sync-note'), '官方 Kimi 已恢复原始状态；本地服务商和模型仍完整保留，点击右侧按钮即可一键恢复接入并重新同步模型。');
     setHidden($('workspace-restart'), true);
-    showResync(true);
+    if (recover) setHidden(recover, false);
+    if (syncBox) syncBox.dataset.disconnected = 'true';
+    showResync(!recover);
     return;
   }
   if (direct && directModeOf(data)?.supported === false) {
@@ -2257,6 +2284,63 @@ async function previewServiceAction(action) {
   await loadState({ silent: true, force: true });
 }
 
+const CONTEXT_PRESET_POLICIES = {
+  inherit: { mode: 'inherit' },
+  balanced: { mode: 'custom', triggerRatio: 0.75, reservedTokens: 16384 },
+  early: { mode: 'custom', triggerRatio: 0.65, reservedTokens: 24576 },
+};
+
+let contextPolicySaving = false;
+
+function currentContextPreset(data) {
+  const policy = data?.context?.policy || data?.context || {};
+  if (policy.mode !== 'custom') return 'inherit';
+  const ratio = Number(policy.triggerRatio);
+  if (Number.isFinite(ratio) && ratio <= 0.70) return 'early';
+  return 'balanced';
+}
+
+function renderContextPolicy(data) {
+  if (!dom.contextPresets) return;
+  const active = currentContextPreset(data);
+  if (dom.contextPresets.querySelectorAll) {
+    dom.contextPresets.querySelectorAll('[data-context-preset]').forEach((btn) => {
+      btn.setAttribute('aria-pressed', String(btn.dataset.contextPreset === active));
+      btn.disabled = contextPolicySaving;
+    });
+  }
+  if (dom.contextPolicyStatus) {
+    const policy = data?.context?.policy || data?.context || {};
+    const text = policy.mode === 'custom'
+      ? `当前已启用自定义整理：窗口达 ${Math.round((Number(policy.triggerRatio) || 0.75) * 100)}% 时触发，预留 ${fmtK(Number(policy.reservedTokens) || 16384)}；新建会话生效。`
+      : '当前跟随 Kimi 官方默认上下文整理策略。';
+    setText(dom.contextPolicyStatus, text);
+  }
+}
+
+async function saveContextPolicy(preset) {
+  const policy = CONTEXT_PRESET_POLICIES[preset];
+  if (!policy || contextPolicySaving) return;
+  contextPolicySaving = true;
+  renderContextPolicy(state.data);
+  try {
+    const res = await request('/api/context', { method: 'POST', body: { policy } });
+    if (res?.context?.status === 'conflict') {
+      showToast(reasonText(res.context.reason) || '当前 Kimi 配置文件暂不可写入，上下文策略未保存。', 'error');
+      return;
+    }
+    if (res?.context && state.data) {
+      state.data = { ...state.data, context: res.context };
+    }
+    showToast('长对话上下文策略已保存，新建会话生效。', 'ok');
+  } catch (error) {
+    showToast(error?.message || '上下文策略保存失败。', 'error');
+  } finally {
+    contextPolicySaving = false;
+    renderContextPolicy(state.data);
+  }
+}
+
 function resetRecentSignature() { recentSignature = ''; }
 
 export {
@@ -2283,6 +2367,7 @@ export {
   refreshOverviewToday,
   renderActions,
   renderAutoTakeover,
+  renderContextPolicy,
   renderHotpatch,
   renderIntegrationMode,
   renderOperation,
@@ -2298,6 +2383,7 @@ export {
   resetRecentSignature,
   restartBannerState,
   runOverviewIssueAction,
+  saveContextPolicy,
   savedIntegrationMode,
   syncNeedsImport,
   syncState,

@@ -24,12 +24,13 @@ type autoTakeoverSnapshot struct {
 }
 
 type autoTakeoverCoordinator struct {
-	native      *Native
-	now         func() time.Time
-	managedPID  func(context.Context) int
-	restartFn   func(context.Context) error
-	graceWindow time.Duration
-	cooldown    time.Duration
+	native            *Native
+	now               func() time.Time
+	managedPID        func(context.Context) int
+	integrationStatus func(context.Context) *kimi.IntegrationResult
+	restartFn         func(context.Context) error
+	graceWindow       time.Duration
+	cooldown          time.Duration
 
 	mu                 sync.Mutex
 	wg                 sync.WaitGroup
@@ -45,9 +46,10 @@ type autoTakeoverCoordinator struct {
 func newAutoTakeoverCoordinator(n *Native) *autoTakeoverCoordinator {
 	return &autoTakeoverCoordinator{
 		native: n, now: time.Now, graceWindow: 6 * time.Second, cooldown: 30 * time.Second,
-		managedPID: func(ctx context.Context) int { return n.controller.Status(ctx).ManagedPID },
-		restartFn:  n.controller.RestartOfficial,
-		snapshot:   autoTakeoverSnapshot{State: "disabled"},
+		managedPID:        func(ctx context.Context) int { return n.controller.Status(ctx).ManagedPID },
+		integrationStatus: func(ctx context.Context) *kimi.IntegrationResult { return n.controller.Status(ctx).Integration },
+		restartFn:         n.controller.RestartOfficial,
+		snapshot:          autoTakeoverSnapshot{State: "disabled"},
 	}
 }
 
@@ -128,6 +130,8 @@ func (c *autoTakeoverCoordinator) observe(ctx context.Context, pids []int, known
 			waiting = "disconnected"
 		case n.modelSyncWriteBlocked():
 			waiting = "model_sync_write_blocked"
+		case c.healthyUnmanaged(ctx, d):
+			waiting = "healthy_unmanaged"
 		}
 	}
 	now := c.now()
@@ -209,6 +213,25 @@ func (c *autoTakeoverCoordinator) readyToScan(ctx context.Context, enabled, unma
 		c.setStateLocked("waiting_idle", "")
 	}
 	return true
+}
+
+func (c *autoTakeoverCoordinator) healthyUnmanaged(ctx context.Context, d core.Document) bool {
+	if c.integrationStatus == nil || translationEnabled(d) || c.native.autoSync.hasPending() {
+		return false
+	}
+	integration := c.integrationStatus(ctx)
+	if integration == nil || !integration.Applied || integration.NeedsNativeImport() || integration.GatewayProviderMismatch != "" {
+		return false
+	}
+	if core.IntegrationMode(d) == core.IntegrationModeDirect {
+		return integration.Mode == kimi.IntegrationModeDirect
+	}
+	return integration.Mode != kimi.IntegrationModeDirect
+}
+
+func translationEnabled(d core.Document) bool {
+	cfg, err := core.TranslationSettings(d["translation"])
+	return err == nil && cfg.Enabled
 }
 
 func (c *autoTakeoverCoordinator) busyReason(now time.Time) string {

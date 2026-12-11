@@ -562,7 +562,7 @@ func validateModelRow(row map[string]any, seen map[string]struct{}) (Model, erro
 			return Model{}, ErrInvalidModels
 		}
 		for _, value := range values {
-			if value != "text" && value != "image" {
+			if value != "text" && value != "image" && value != "video" {
 				return Model{}, ErrInvalidModels
 			}
 		}
@@ -855,13 +855,14 @@ func nativeModel(model Model) []byte {
 	b.WriteString(boolString(model.Tools != nil && *model.Tools))
 	b.WriteString(`,"reasoning":`)
 	b.WriteString(boolString(model.Reasoning != nil && *model.Reasoning))
-	b.WriteString(`,"modalities":{"input":`)
+	b.WriteString(`,"modalities":{"input":["text"`)
 	if model.InputModalities != nil && contains(*model.InputModalities, "image") {
-		b.WriteString(`["text","image"]`)
-	} else {
-		b.WriteString(`["text"]`)
+		b.WriteString(`,"image"`)
 	}
-	b.WriteString(`,"output":["text"]}`)
+	if model.InputModalities != nil && contains(*model.InputModalities, "video") {
+		b.WriteString(`,"video"`)
+	}
+	b.WriteString(`],"output":["text"]}`)
 	if model.ReasoningEfforts != nil && len(*model.ReasoningEfforts) > 0 {
 		b.WriteString(`,"support_efforts":[`)
 		for i, effort := range *model.ReasoningEfforts {
@@ -899,6 +900,9 @@ func OpenAIModels(models []Model) []byte {
 		b.WriteString(boolString(model.Reasoning != nil && *model.Reasoning))
 		b.WriteString(`,"supports_image_in":`)
 		b.WriteString(boolString(model.InputModalities != nil && contains(*model.InputModalities, "image")))
+		if model.InputModalities != nil && contains(*model.InputModalities, "video") {
+			b.WriteString(`,"supports_video_in":true`)
+		}
 		b.WriteByte('}')
 	}
 	b.WriteString(`]}`)

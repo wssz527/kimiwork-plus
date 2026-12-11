@@ -617,19 +617,24 @@ func catalogSupport(values ...any) (bool, bool) {
 }
 
 func catalogInputModalities(values []any) []any {
-	var text, image bool
+	var text, image, video bool
 	for _, value := range values[:min(len(values), 32)] {
 		modality := strings.ToLower(strings.TrimSpace(catalogString(value)))
 		text = text || modality == "text"
 		image = image || modality == "image" || strings.HasPrefix(modality, "image/")
+		video = video || modality == "video" || strings.HasPrefix(modality, "video/")
 	}
+	if !text && !image && !video {
+		return nil
+	}
+	out := []any{"text"}
 	if image {
-		return []any{"text", "image"}
+		out = append(out, "image")
 	}
-	if text {
-		return []any{"text"}
+	if video {
+		out = append(out, "video")
 	}
-	return nil
+	return out
 }
 
 func CatalogProtocols(row map[string]any, allowed []string, translates bool) []any {

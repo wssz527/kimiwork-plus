@@ -367,3 +367,34 @@ func TestAutoTakeoverStopCancelsAndWaitsForRestart(t *testing.T) {
 		t.Fatal("shutdown left the operation running")
 	}
 }
+
+func TestAutoTakeoverSkipsHealthyUnmanagedKimi(t *testing.T) {
+	f := newTakeoverFixture(t, true)
+	f.c.graceWindow = 0
+	f.c.integrationStatus = func(context.Context) *kimi.IntegrationResult {
+		return &kimi.IntegrationResult{State: kimi.IntegrationReady, Applied: true}
+	}
+	f.observe(70)
+	f.now = f.now.Add(time.Minute)
+	f.observe(70)
+	f.expect(t, true, "watching", "healthy_unmanaged", 0)
+
+	// Once translation is enabled, the managed preload is required and takeover proceeds.
+	d, rev, err := f.n.service.Store.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	d["translation"] = core.Document{"enabled": true, "provider": "bing", "targetLanguage": "zh", "view": "translated"}
+	if _, _, err := f.n.service.Store.Commit(d, rev); err != nil {
+		t.Fatal(err)
+	}
+	f.observe(70)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if f.c.status(true).State == "recovered" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	f.expect(t, true, "recovered", "", 1)
+}

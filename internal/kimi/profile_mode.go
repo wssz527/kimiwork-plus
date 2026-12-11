@@ -106,6 +106,27 @@ func (c *Controller) requireSupportedProfileMode() error {
 	return ErrProfileModeUnsupported
 }
 
+func openOfficialWorkURL(ctx context.Context, application string) error {
+	var command *exec.Cmd
+	const workURL = "kimi-work://home"
+	switch runtime.GOOS {
+	case "darwin":
+		bundle := filepath.Dir(filepath.Dir(filepath.Dir(application)))
+		command = exec.CommandContext(ctx, "/usr/bin/open", "-a", bundle, workURL)
+	case "windows":
+		command = exec.CommandContext(ctx, application, workURL)
+	default:
+		return nil
+	}
+	if command == nil {
+		return nil
+	}
+	if err := command.Run(); err != nil {
+		return errors.New("native_bridge_activation_refused")
+	}
+	return nil
+}
+
 func (c *Controller) OpenWork(ctx context.Context) error {
 	c.lifecycle.Lock()
 	defer c.lifecycle.Unlock()
@@ -114,21 +135,18 @@ func (c *Controller) OpenWork(ctx context.Context) error {
 	actions := c.actions
 	settings := c.settings
 	c.mu.Unlock()
-	if settings.profileMode() == ProfileModeOfficial && c.managedChildAlive() {
-		var command *exec.Cmd
-		const workURL = "kimi-work://home"
-		switch runtime.GOOS {
-		case "darwin":
-			bundle := filepath.Dir(filepath.Dir(filepath.Dir(settings.Installation.Application)))
-			command = exec.CommandContext(ctx, "/usr/bin/open", "-a", bundle, workURL)
-		case "windows":
-			command = exec.CommandContext(ctx, settings.Installation.Application, workURL)
-		}
-		if command != nil {
-			if err := command.Run(); err != nil {
-				return errors.New("native_bridge_activation_refused")
+	if settings.profileMode() == ProfileModeOfficial && settings.Installation.Application != "" {
+		shouldOpen := c.managedChildAlive()
+		if !shouldOpen {
+			// If official Kimi is already running independently (unmanaged),
+			// focus it directly instead of falling through to ensureManagedKimi
+			// which would fail with ErrUnmanagedKimiRunning or force a restart.
+			if pids, known, _ := WithIdentityTimeout(settings.Installation.Application); known && len(pids) > 0 {
+				shouldOpen = true
 			}
-			return nil
+		}
+		if shouldOpen && (runtime.GOOS == "darwin" || runtime.GOOS == "windows") {
+			return openOfficialWorkURL(ctx, settings.Installation.Application)
 		}
 	}
 	if actions == nil {

@@ -2,7 +2,7 @@ import { applyConnectionEditor, configReady, connectionDefaultUpstreamProtocol, 
 import { API, BUDGET_PRESETS, CONNECTION_ID_PATTERN, EFFORT_PATTERN, MODEL_ALIAS_PREFIXES, displayModelId, dom, fmtK, fmtTime, fmtTokens, iconUse, request, setHidden, setText, showToast, state, stripModelAliasPrefix, syncDefaultOptions, syncSelectOptions, truncate } from './app-core.js';
 import { renderActions } from './app-overview.js';
 import { adoptState, handleSaveFailure, loadState, renderAll } from './app.js';
-import { extractContextWindow, extractMaxOutputTokens, extractModalities, hasImageModality, sanitizeReasonFallback } from './connection-form.js';
+import { extractContextWindow, extractMaxOutputTokens, extractModalities, hasImageModality, hasVideoModality, sanitizeReasonFallback } from './connection-form.js';
 import { renderModelPickerList } from './model-picker.js';
 import { el, sectionChanged } from './ui-primitives.js';
 
@@ -58,6 +58,7 @@ function modelIdFromAlias(alias) {
 const resolveAlias = (alias) => (typeof alias === 'string' && alias ? (modelIdFromAlias(alias) || displayModelId(stripModelAliasPrefix(alias) || alias)) : '');
 const isCapable = (model) => Boolean(model && model.tools === true);
 const hasVision = (model) => Boolean(model && Array.isArray(model.inputModalities) && model.inputModalities.includes('image'));
+const hasVideo = (model) => Boolean(model && Array.isArray(model.inputModalities) && model.inputModalities.includes('video'));
 const declaredEfforts = (model) => (model?.reasoning === true && Array.isArray(model.reasoningEfforts)
   ? model.reasoningEfforts.filter((v) => typeof v === 'string' && v) : []);
 
@@ -214,7 +215,7 @@ function buildModel(input) {
 
   const candidate = {
     id, protocol, contextWindow, reasoning,
-    inputModalities: input.vision === true ? ['text', 'image'] : ['text'],
+    inputModalities: ['text', ...(input.vision === true ? ['image'] : []), ...(input.video === true ? ['video'] : [])],
     ...(trimmedName ? { name: trimmedName } : {}),
     ...(maxOutputTokens ? { maxOutputTokens } : {}),
     ...(typeof input.tools === 'boolean' ? { tools: input.tools } : {}),
@@ -238,7 +239,10 @@ function buildModel(input) {
       if (field === 'metadataSource') { before = metadataSourceOf(before); after = metadataSourceOf(after); }
       else if (field === 'failover') { before = canonicalFailover(before); after = canonicalFailover(after); }
       else if (field === 'reasoning') before = base.reasoning === true;
-      else if (field === 'inputModalities') { before = hasVision(base); after = input.vision === true; }
+      else if (field === 'inputModalities') {
+        before = [hasVision(base), Boolean(Array.isArray(base.inputModalities) && base.inputModalities.includes('video'))];
+        after = [input.vision === true, input.video === true];
+      }
       else if (field === 'reasoningEfforts') before = base.reasoning === true && Array.isArray(base.reasoningEfforts) && base.reasoningEfforts.length ? base.reasoningEfforts : null;
       if (JSON.stringify(before) !== JSON.stringify(after)) touched.add(field);
     }
@@ -311,12 +315,74 @@ const matchesFilter = (model, filter) => (filter === 'vision' ? hasVision(model)
 function filterModels() {
   const all = Array.isArray(state.data?.models) ? state.data.models : [];
   const needle = state.query.trim().toLowerCase();
+  const providerId = state.providerFilter || '';
   return {
     all,
     filtered: all.filter((m) => m && typeof m.id === 'string' && matchesFilter(m, state.filter)
+      && (!providerId || routingOf(m).connectionId === providerId)
       && (!needle || [m.name, routingOf(m).upstream, ...(Array.isArray(m.reasoningEfforts) ? m.reasoningEfforts : [])]
         .some((v) => typeof v === 'string' && v.toLowerCase().includes(needle)))),
   };
+}
+
+function renderProviderFilterBar(all) {
+  if (!dom.modelProviderFilters || typeof document === 'undefined' || typeof document.createElement !== 'function') return;
+  const conns = (connectionRowsOf(state.data) || []).filter((r) => r && !r.legacy);
+  if (conns.length <= 1) {
+    setHidden(dom.modelProviderFilters, true);
+    if (state.providerFilter) state.providerFilter = '';
+    return;
+  }
+  if (state.providerFilter && !conns.some((c) => c.id === state.providerFilter)) state.providerFilter = '';
+  setHidden(dom.modelProviderFilters, false);
+  const counts = new Map();
+  for (const m of all) {
+    const cid = routingOf(m).connectionId;
+    if (cid) counts.set(cid, (counts.get(cid) || 0) + 1);
+  }
+  const items = [{ id: '', label: '全部服务商', count: all.length }]
+    .concat(conns.map((c) => ({ id: c.id, label: connectionLabel(c), count: counts.get(c.id) || 0 })));
+  const sig = JSON.stringify([items, state.providerFilter]);
+  if (dom.modelProviderFilters.dataset?.signature === sig) return;
+  if (dom.modelProviderFilters.dataset) dom.modelProviderFilters.dataset.signature = sig;
+  dom.modelProviderFilters.replaceChildren(...items.map((item) => {
+    const btn = el('button', 'provider-filter-chip', item.label + ' (' + item.count + ')');
+    btn.type = 'button';
+    btn.dataset.providerFilter = item.id;
+    btn.setAttribute('aria-pressed', String((state.providerFilter || '') === item.id));
+    return btn;
+  }));
+}
+
+async function testModelSpeed(modelId) {
+  const model = findModel(modelId);
+  if (!model) return;
+  const routing = routingOf(model);
+  if (!routing.connectionId) { showToast('旧版单服务商模型请先绑定服务商后再测试速度。', 'error'); return; }
+  state.modelSpeed = { ...(state.modelSpeed || {}), [modelId]: { state: 'busy' } };
+  modelSignature = '';
+  renderModels();
+  const started = Date.now();
+  try {
+    const res = await request(API.connectionsProbe, {
+      method: 'POST',
+      body: {
+        connectionId: routing.connectionId,
+        model: routing.upstream || model.id,
+        ...(model.upstreamProtocol ? { protocol: model.upstreamProtocol } : {}),
+      },
+    });
+    const ms = Number.isFinite(Number(res?.latencyMs)) ? Math.round(Number(res.latencyMs)) : Math.max(1, Date.now() - started);
+    if (res && res.ok !== false) {
+      state.modelSpeed = { ...(state.modelSpeed || {}), [modelId]: { state: 'ok', ms } };
+    } else {
+      state.modelSpeed = { ...(state.modelSpeed || {}), [modelId]: { state: 'bad', text: '失败' } };
+    }
+  } catch {
+    state.modelSpeed = { ...(state.modelSpeed || {}), [modelId]: { state: 'bad', text: '失败' } };
+  }
+  modelSignature = '';
+  renderModels();
 }
 
 function buildModelRow(model) {
@@ -342,7 +408,12 @@ function buildModelRow(model) {
   const output = el('td', 'num mono col-out', model.maxOutputTokens ? fmtK(model.maxOutputTokens) : '—');
 
   const caps = el('td', 'col-cap');
-  const tags = [model.tools && '工具', model.reasoning && '思考', hasVision(model) && '图片'].filter(Boolean).map((t) => el('span', 'tag', t));
+  const tags = [
+    model.tools && el('span', 'tag', '工具'),
+    model.reasoning && el('span', 'tag', '思考'),
+    hasVision(model) && el('span', 'tag', '图片'),
+    hasVideo(model) && el('span', 'tag tag--video', '视频'),
+  ].filter(Boolean);
   caps.append(...(tags.length ? tags : [el('span', 'muted', '—')]));
 
   const list = declaredEfforts(model);
@@ -362,8 +433,24 @@ function buildModelRow(model) {
     box.append(el('span', 'confirm__text', '移除此模型？'), yes, no);
     actions.append(box);
   } else {
+    const speedInfo = state.modelSpeed?.[model.id];
+    if (speedInfo) {
+      const pill = el('span', 'speed-pill', speedInfo.state === 'busy' ? '测试中…' : speedInfo.state === 'ok' ? speedInfo.ms + ' ms' : (speedInfo.text || '失败'));
+      pill.dataset.tone = speedInfo.state === 'ok' ? 'ok' : speedInfo.state === 'bad' ? 'bad' : 'neutral';
+      actions.append(pill);
+    }
+    if (routing.connectionId) {
+      const speedBtn = el('button', 'iconbtn');
+      speedBtn.type = 'button'; speedBtn.dataset.rowSpeed = model.id;
+      speedBtn.disabled = speedInfo?.state === 'busy';
+      speedBtn.setAttribute('aria-label', '测试速度 ' + shownName);
+      speedBtn.setAttribute('title', '测试响应速度');
+      speedBtn.append(iconUse('i-zap'));
+      actions.append(speedBtn);
+    }
     const edit = el('button', 'iconbtn');
     edit.type = 'button'; edit.dataset.rowEdit = model.id; edit.setAttribute('aria-label', '编辑 ' + shownName);
+    edit.setAttribute('aria-expanded', String(state.editor?.originalId === model.id));
     edit.append(iconUse('i-edit'));
     const remove = el('button', 'iconbtn iconbtn--danger');
     remove.type = 'button'; remove.dataset.rowDelete = 'ask'; remove.dataset.modelId = model.id; remove.setAttribute('aria-label', '删除 ' + shownName);
@@ -398,12 +485,38 @@ function renderModels() {
       setHidden(dom.modelEmptyReset, false);
     }
   }
-  const sig = JSON.stringify([filtered.map(canonicalModel), state.editor?.originalId || null, state.deleteId, state.modelsSaving, configReady(data)]);
+  renderProviderFilterBar(all);
+  const sig = JSON.stringify([filtered.map(canonicalModel), state.editor?.originalId || null, state.deleteId, state.modelsSaving, configReady(data), state.providerFilter || '', state.modelSpeed || {}]);
   if (sig === modelSignature && !sectionChanged('models-table', sig)) return;
   modelSignature = sig;
   if (!data) { dom.modelBody?.replaceChildren(); return; }
   const scrollTop = dom.modelTableWrap ? dom.modelTableWrap.scrollTop : 0;
-  dom.modelBody?.replaceChildren(...filtered.map(buildModelRow));
+  // Park inspector safely before rebuilding tbody so editing row never destroys it.
+  if (dom.inspector && dom.workbench && dom.inspector.parentNode !== dom.workbench) {
+    dom.workbench.append(dom.inspector);
+  }
+  const rows = [];
+  let mountedInline = false;
+  for (const model of filtered) {
+    rows.push(buildModelRow(model));
+    if (state.editor && state.editor.originalId === model.id && dom.inspector) {
+      const editorRow = document.createElement('tr');
+      editorRow.className = 'model-editor-row';
+      editorRow.dataset.editorFor = model.id;
+      const cell = document.createElement('td');
+      cell.colSpan = 7;
+      cell.append(dom.inspector);
+      editorRow.append(cell);
+      rows.push(editorRow);
+      mountedInline = true;
+    }
+  }
+  if (state.editor && state.editor.originalId && !mountedInline && dom.inspector) {
+    setHidden(dom.inspector, true);
+  } else if (state.editor && mountedInline && dom.inspector) {
+    setHidden(dom.inspector, false);
+  }
+  dom.modelBody?.replaceChildren(...rows);
   if (dom.modelTableWrap) dom.modelTableWrap.scrollTop = scrollTop;
   if (state.deleteId && dom.modelBody?.querySelector) {
     dom.modelBody.querySelector(`[data-row-delete="cancel"][data-model-id="${state.deleteId}"]`)?.focus?.({ preventScroll: true });
@@ -465,7 +578,10 @@ function applyInferredFields(draft, model, inferred, respectTouched) {
   if (!skip('maxOutputTokens')) draft.output = (out || inferred.maxOutputTokens) ? String(out || inferred.maxOutputTokens) : '';
   if (!skip('tools')) draft.tools = model && typeof model.tools === 'boolean' ? model.tools : inferred.tools;
   if (!skip('reasoning')) draft.reasoning = model && typeof model.reasoning === 'boolean' ? model.reasoning : inferred.reasoning;
-  if (!skip('inputModalities')) draft.vision = mods ? hasImageModality(mods) : inferred.inputModalities.includes('image');
+  if (!skip('inputModalities')) {
+    draft.vision = mods ? hasImageModality(mods) : inferred.inputModalities.includes('image');
+    draft.video = mods ? mods.some((m) => String(m || '').toLowerCase().startsWith('video')) : inferred.inputModalities.includes('video');
+  }
   if (!skip('reasoningEfforts')) {
     if (model && Array.isArray(model.reasoningEfforts) && model.reasoningEfforts.length) draft.efforts = parseEfforts(model.reasoningEfforts).list;
     else draft.efforts = draft.reasoning && inferred.reasoningEfforts.length ? parseEfforts(inferred.reasoningEfforts).list : [];
@@ -478,7 +594,7 @@ function pickCandidate(upstreamId) {
   if (!editor || !upstreamId) return;
   const model = (state.picker.models || []).find((r) => r && r.id === upstreamId) || null;
   const draft = editor.draft;
-  Object.assign(draft, { upstreamModelId: upstreamId, name: '', context: '', contextLimit: '', output: '', tools: undefined, reasoning: false, vision: false, efforts: [], defaultEffort: '' });
+  Object.assign(draft, { upstreamModelId: upstreamId, name: '', context: '', contextLimit: '', output: '', tools: undefined, reasoning: false, vision: false, video: false, efforts: [], defaultEffort: '' });
   if (!editor.originalId) {
     draft.protocol = draft.connectionId ? draftConnectionProtocol(draft.connectionId) : null;
     draft.id = suggestedRouteId(draft);
@@ -620,7 +736,7 @@ function modelDraftFrom(model) {
   const draft = model ? {
     id: model.id, name: model.name || '', protocol: model.protocol === 'chat' || model.protocol === 'responses' ? model.protocol : null,
     context: String(model.contextWindow || ''), output: model.maxOutputTokens ? String(model.maxOutputTokens) : '',
-    tools: typeof model.tools === 'boolean' ? model.tools : undefined, reasoning: model.reasoning === true, vision: hasVision(model),
+    tools: typeof model.tools === 'boolean' ? model.tools : undefined, reasoning: model.reasoning === true, vision: hasVision(model), video: hasVideo(model),
     efforts: parseEfforts(model.reasoningEfforts).list, defaultEffort: model.defaultEffort || '',
     connectionId: model.connectionId || '', upstreamModelId: model.upstreamModelId || '',
     upstreamProtocol: model.upstreamProtocol || '', upstreamProtocolChoices: upstreamChoices,
@@ -628,7 +744,7 @@ function modelDraftFrom(model) {
     pricing: priceDraftFrom(model.pricing), failover: failoverDraftFrom(model.failover),
   } : {
     id: '', name: '', protocol: initConn ? draftConnectionProtocol(initConn) : null, context: '131072', output: '',
-    tools: true, reasoning: false, vision: false, efforts: [], defaultEffort: '', connectionId: initConn, upstreamModelId: '',
+    tools: true, reasoning: false, vision: false, video: false, efforts: [], defaultEffort: '', connectionId: initConn, upstreamModelId: '',
     upstreamProtocol: initConn ? connectionDefaultUpstreamProtocol(initConn) : '', upstreamProtocolChoices: upstreamChoices,
     contextLimit: '', metadataSource: { kind: 'manual' }, pricing: priceDraftFrom(null), failover: [],
   };
@@ -644,7 +760,7 @@ function editorDraftSnapshot(draft) {
     String(draft.name || '').trim(), String(draft.upstreamModelId || '').trim(), String(draft.connectionId || '').trim(),
     String(draft.upstreamProtocol || ''), String(draft.context ?? '').trim(), String(draft.contextLimit ?? '').trim(),
     String(draft.output ?? '').trim(), draft.tools === true ? 'true' : draft.tools === false ? 'false' : 'unknown',
-    draft.reasoning === true, draft.vision === true, parseEfforts(draft.efforts).list, String(draft.defaultEffort || '').trim(),
+    draft.reasoning === true, draft.vision === true, draft.video === true, parseEfforts(draft.efforts).list, String(draft.defaultEffort || '').trim(),
     PRICE_FIELDS.map((f) => String(draft.pricing?.[f] ?? '').trim()),
     failoverDraftFrom(draft.failover).map((r) => [r.connectionId, r.upstreamModelId, r.upstreamProtocol]),
   ]);
@@ -662,6 +778,7 @@ function applyInferredModelDefaults(editor) {
   if (dom.mTools) dom.mTools.checked = draft.tools === true;
   if (dom.mReasoning) dom.mReasoning.checked = draft.reasoning === true;
   if (dom.mVision) dom.mVision.checked = draft.vision === true;
+  if (dom.mVideo) dom.mVideo.checked = draft.video === true;
   if (dom.mEfforts) dom.mEfforts.value = draft.efforts.join(', ');
   if (dom.mName && active !== dom.mName && !draft.touched?.has('name')) dom.mName.value = draft.name;
 }
@@ -697,6 +814,7 @@ function fillEditorFields() {
   if (dom.mTools) dom.mTools.checked = draft.tools === true;
   if (dom.mReasoning) dom.mReasoning.checked = draft.reasoning === true;
   if (dom.mVision) dom.mVision.checked = draft.vision === true;
+  if (dom.mVideo) dom.mVideo.checked = draft.video === true;
   if (dom.mEfforts) dom.mEfforts.value = draft.efforts.join(', ');
   const price = draft.pricing || priceDraftFrom(null);
   for (const [field, domKey] of PRICE_DOM_PAIRS) if (dom[domKey]) dom[domKey].value = price[field];
@@ -712,6 +830,7 @@ function readEditorFields() {
   if (dom.mTools) draft.tools = dom.mTools.checked === true ? true : (draft.tools === true ? false : draft.tools);
   draft.reasoning = Boolean(dom.mReasoning?.checked);
   draft.vision = Boolean(dom.mVision?.checked);
+  draft.video = Boolean(dom.mVideo?.checked);
   if (dom.mEfforts) draft.efforts = parseEfforts(dom.mEfforts.value).list;
   if (dom.mDefault) draft.defaultEffort = dom.mDefault.value;
   for (const [field, domKey] of PRICE_DOM_PAIRS) if (dom[domKey]) draft.pricing[field] = dom[domKey].value;
@@ -724,7 +843,7 @@ function editorDirty(builtCache = null) {
     if (typeof editor.baseline === 'string') return editorDraftSnapshot(editor.draft) !== editor.baseline;
     const d = editor.draft;
     return Boolean(d.id || d.name || d.upstreamModelId || d.output || d.efforts.length || d.reasoning
-      || d.vision || (d.failover && d.failover.length) || PRICE_FIELDS.some((f) => d.pricing?.[f]));
+      || d.vision || d.video || (d.failover && d.failover.length) || PRICE_FIELDS.some((f) => d.pricing?.[f]));
   }
   return canonicalModel((builtCache || buildModel(editor.draft)).candidate) !== canonicalModel(editor.draft.baseEntity);
 }
@@ -750,7 +869,8 @@ function rebaseEditor() {
     upstreamModelId: 'upstreamModelId', upstreamProtocol: 'upstreamProtocol', contextLimit: 'contextLimit', metadataSource: 'metadataSource',
   };
   for (const field of buildModel(prev).touched) {
-    if (directCopy[field]) next[directCopy[field]] = prev[directCopy[field]];
+    if (field === 'inputModalities') { next.vision = prev.vision; next.video = prev.video; }
+    else if (directCopy[field]) next[directCopy[field]] = prev[directCopy[field]];
     else if (field === 'reasoningEfforts') next.efforts = Array.isArray(prev.efforts) ? prev.efforts.slice() : parseEfforts(prev.efforts).list;
     else if (field === 'pricing') next.pricing = { ...prev.pricing };
     else if (field === 'failover') next.failover = failoverDraftFrom(prev.failover);
@@ -931,7 +1051,17 @@ function renderBudgetControls(editor) {
 
 function renderEditor() {
   const editor = state.editor;
-  if (!editor) { setHidden(dom.inspector, true); if (dom.workbench) dom.workbench.dataset.open = 'false'; return; }
+  if (!editor) {
+    if (dom.inspector && dom.workbench && dom.inspector.parentNode !== dom.workbench) {
+      dom.workbench.append(dom.inspector);
+    }
+    setHidden(dom.inspector, true);
+    if (dom.workbench) dom.workbench.dataset.open = 'false';
+    return;
+  }
+  if (!editor.originalId && dom.inspector && dom.workbench && dom.workbench.firstChild !== dom.inspector) {
+    dom.workbench.prepend(dom.inspector);
+  }
   setHidden(dom.inspector, false);
   if (dom.workbench) dom.workbench.dataset.open = 'true';
   setText(dom.inspectorTitle, editor.originalId ? '编辑模型' : '新增模型');
@@ -1034,7 +1164,7 @@ async function saveCatalogue(models, { close = true, message = '已保存，正�
       if (close) state.editor = null;
       state.deleteId = null;
       renderAll(); renderEditor();
-      showToast(message, 'ok');
+      showToast(res?.syncRequired === false ? '已保存（仅本机网关设置更新，无需同步 Kimi）。' : message, 'ok');
       return true;
     }
     await loadState({ silent: true });
@@ -1075,6 +1205,6 @@ export {
   isCapable, modelIdFromAlias, modelSignature, modelThreeWayDiff, onModelFilter, openEditor,
   openPicker, pickCandidate, pickerScope, readEditorFields, renderEditor, renderFailoverRows,
   renderModels, renderPicker, resetModelSignature, resolveAlias, routeIdFor, runConnectionCheck,
-  runDiscovery, saveCatalogue, scheduleSearch, searchCandidates, suggestedRouteId,
+  runDiscovery, saveCatalogue, scheduleSearch, searchCandidates, suggestedRouteId, testModelSpeed,
   toggleEffortChoice, validateEditor,
 };

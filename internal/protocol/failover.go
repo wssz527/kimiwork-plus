@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"net"
+	"time"
 )
 
 // Failover only covers failures a standby can actually fix: the connection never
@@ -26,6 +27,25 @@ var RetryableStatuses = map[int]bool{
 // RetryableStatus reports whether a status means "this connection could not
 // serve it now" rather than "this request is wrong".
 func RetryableStatus(status int) bool { return RetryableStatuses[status] }
+
+// singleCandidateTransientStatus matches transient proxy/overload statuses safe
+// for one short-backoff retry when no standby route is configured.
+func singleCandidateTransientStatus(status int) bool {
+	return status == 502 || status == 503 || status == 529
+}
+
+const singleCandidateRetryDelay = 150 * time.Millisecond
+
+func waitSingleRetryBackoff(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
 
 // A failed exchange can return *url.Error after the vendor has consumed the
 // request. Only failures proved to occur before any request bytes were sent
@@ -123,7 +143,9 @@ func (g *Gateway) tryCandidates(ctx context.Context, route string, document *Doc
 		primary = *selected.ConnectionID
 	}
 	retried := false
-	for index, candidate := range live {
+	singleRetried := false
+	for index := 0; index < len(live); index++ {
+		candidate := live[index]
 		// The exact model name is set per attempt: a standby may front the same
 		// weights under a different id, and the document is rewritten, never
 		// appended to.
@@ -143,6 +165,13 @@ func (g *Gateway) tryCandidates(ctx context.Context, route string, document *Doc
 			PromptCacheKey: promptCacheKey, sessionDocument: document})
 		if err != nil {
 			result.failure = err
+			if ctx.Err() == nil && retryableError(err) && len(live) == 1 && !singleRetried {
+				singleRetried = true
+				if waitSingleRetryBackoff(ctx, singleCandidateRetryDelay) {
+					index--
+					continue
+				}
+			}
 			if ctx.Err() != nil || !retryableError(err) || index == len(live)-1 {
 				if retried {
 					result.failoverFrom = &primary
@@ -153,6 +182,17 @@ func (g *Gateway) tryCandidates(ctx context.Context, route string, document *Doc
 			continue
 		}
 		result.failure = nil
+		if len(live) == 1 && !singleRetried && ctx.Err() == nil && singleCandidateTransientStatus(reply.Status) {
+			_ = reply.Body.Close()
+			singleRetried = true
+			if waitSingleRetryBackoff(ctx, singleCandidateRetryDelay) {
+				index--
+				continue
+			}
+			result.failure = ctx.Err()
+			result.response = nil
+			return result
+		}
 		if RetryableStatus(reply.Status) && index < len(live)-1 {
 			// Nothing of this reply has been forwarded, so its body is closed
 			// rather than read and the next candidate is tried.

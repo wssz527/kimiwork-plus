@@ -62,6 +62,7 @@ function compileFixture(...parametersAndBody) {
     .filter(name => !declares(name) && (uses(name) || (uses('openConfirm') && ['closeConfirm', 'ensureEscListener'].includes(name))))
     .map(name => extractFunction(primitivesSource, name)).join('\n') : '';
   const extracted = ['MODEL_DIFF_FIELDS', 'MODEL_PATCH_KEYS', 'CLEAN_RUNTIME_STATE', 'renderActiveView',
+    'hasVideo',
     'hotpatchAvailableVersion', 'hotpatchHasAvailable', 'syncSavedConnectionsState', 'connectionDraftRow',
     'applyInferredFields', 'connectionDraftFrom', 'markBannerWanted', 'reconcileGlobalBanners',
     'BANNER_PRIORITY_IDS', 'isFormEditingActive', 'isBannerDismissed', 'notifyPresetChanged',
@@ -1617,15 +1618,16 @@ test('the model form keeps identity fields up front and folds context, output an
   assert.ok(advanced >= 0, 'missing model-advanced-details');
   assert.ok(advancedEnd > advanced, 'advanced drawer must close after its fields');
   assert.equal(form.includes('id="m-advanced"'), false, 'the old m-advanced wrapper is gone');
-  for (const id of ['m-connection', 'm-upstream', 'm-name']) {
+  for (const id of ['m-connection', 'm-upstream', 'm-name', 'm-tools', 'm-reasoning', 'm-vision', 'm-video',
+    'm-budget-group', 'm-budget-2m', 'm-context', 'm-output', 'm-effort-field', 'm-default']) {
     const position = form.indexOf(`id="${id}"`);
     assert.ok(position >= 0, 'missing ' + id);
-    assert.ok(position < advanced, id + ' must stay in the main form');
+    assert.ok(position < advanced, id + ' must stay immediately accessible in the inline dropdown form');
   }
-  for (const id of ['m-budget-group', 'm-context', 'm-output', 'm-effort-field', 'm-default']) {
+  for (const id of ['m-pricing-field', 'm-failover-field']) {
     const position = form.indexOf(`id="${id}"`);
     assert.ok(position >= 0, 'missing ' + id);
-    assert.ok(position > advanced && position < advancedEnd, id + ' must live inside the advanced drawer');
+    assert.ok(position > advanced && position < advancedEnd, id + ' must live inside the more-options disclosure');
   }
   assert.match(htmlSource, /<details[^>]*id="model-advanced-details"[^>]*>\s*<summary>/);
 });
@@ -1640,7 +1642,7 @@ test('index.html lays out six top-level tabs, two-tab models, four-tab settings,
     assert.ok(navOrder[i - 1] < navOrder[i], 'masthead tabs must preserve fixed six-entry order');
   }
   assert.equal(htmlSource.includes('id="nav-subagents"'), false, 'subagents stay in models');
-  assert.match(htmlSource, /id="nav-models"[^>]*>模型 <span class="nav__count mono" id="nav-model-count"><\/span>/);
+  assert.match(htmlSource, /id="nav-models"[^>]*>[\s\S]{0,160}模型[\s\S]{0,80}id="nav-model-count"/);
   assert.match(htmlSource, /id="nav-maintenance"[^>]*>[\s\S]{0,160}id="nav-update-dot"/);
   assert.equal(htmlSource.includes('id="nav-work"'), false);
   assert.equal(htmlSource.includes('id="nav-extensions"'), false);
@@ -1700,16 +1702,17 @@ test('index.html lays out six top-level tabs, two-tab models, four-tab settings,
   const form = htmlSource.slice(htmlSource.indexOf('id="model-form"'), htmlSource.indexOf('id="model-errors"'));
   const advanced = form.indexOf('id="model-advanced-details"');
   assert.ok(advanced >= 0, 'missing model-advanced-details');
-  assert.match(form.slice(advanced, form.indexOf('</summary>', advanced)), /高级参数（已自动识别，一般无需修改）/);
-  for (const id of ['m-name', 'm-connection', 'm-candidates', 'm-upstream']) {
+  assert.match(form.slice(advanced, form.indexOf('</summary>', advanced)), /更多选项（接口格式、参考单价、备用服务商）/);
+  for (const id of ['m-name', 'm-connection', 'm-candidates', 'm-upstream', 'm-tools', 'm-reasoning', 'm-vision', 'm-video',
+    'm-budget-128', 'm-budget-1m', 'm-budget-2m', 'm-context', 'm-output', 'm-effort-field', 'm-default']) {
     const position = form.indexOf(`id="${id}"`);
     assert.ok(position >= 0, 'missing ' + id);
-    assert.ok(position < advanced, id + ' must stay in the default editor, not inside advanced settings');
+    assert.ok(position < advanced, id + ' must stay immediately accessible in the inline dropdown editor');
   }
-  for (const id of ['m-tools', 'm-reasoning', 'm-vision', 'm-context', 'm-output', 'm-effort-field', 'm-default',
-    'm-price-input', 'm-failover-rows']) {
+  for (const id of ['m-price-input', 'm-failover-rows']) {
     const position = form.indexOf(`id="${id}"`);
-    assert.ok(position > advanced, id + ' belongs to the advanced disclosure');
+    assert.ok(position >= 0, 'missing ' + id);
+    assert.ok(position > advanced, id + ' belongs to the more-options disclosure');
   }
   for (const id of ['m-id', 'm-protocol-group']) {
     assert.equal(form.includes(`id="${id}"`), false, id + ' must not expose the local route id or a per-model protocol switch');
@@ -1718,6 +1721,62 @@ test('index.html lays out six top-level tabs, two-tab models, four-tab settings,
   assert.match(htmlSource, /<th scope="col" class="col-route">[^<]+<\/th>/);
   assert.equal(htmlSource.includes('<th scope="col">模型 ID</th>'), false);
   assert.match(htmlSource, /id="model-body"/);
+  // New overhaul contracts: 2 skins only (kimi + classic), 5 settings subtabs, context policy presets, Cmd+K palette.
+  assert.ok(htmlSource.includes('data-skin-choice="kimi"'));
+  assert.ok(htmlSource.includes('data-skin-choice="classic"'));
+  assert.equal(htmlSource.includes('data-skin-choice="graphite"'), false);
+  assert.ok(htmlSource.includes('id="settings-tab-appearance"'));
+  assert.ok(htmlSource.includes('id="context-policy-panel"'));
+  assert.ok(htmlSource.includes('id="cmdk-backdrop"'));
+  assert.ok(htmlSource.includes('id="native-restore-btn"'));
+  assert.ok(htmlSource.includes('id="workspace-recover"'));
+});
+
+test('overhaul VM: disconnected state surfaces recover-integration and healthy unmanaged avoids restart alarm', () => {
+  const disconnected = integration.overviewState({
+    integrationMode: 'gateway',
+    models: [{ id: 'conn/gpt-4o' }],
+    integration: { state: 'disabled', reason: 'disconnected', imported: false },
+    operation: { action: 'disconnect-models', state: 'removed' },
+  });
+  assert.equal(disconnected.code, 'restored');
+  assert.equal(disconnected.launch, 'recover-integration');
+  assert.match(disconnected.launchLabel, /恢复接入/);
+
+  const healthyUnmanaged = integration.overviewState({
+    integrationMode: 'gateway',
+    models: [{ id: 'conn/gpt-4o' }],
+    kimiProcess: { running: true },
+    integration: {
+      state: 'ready', applied: true, imported: true,
+      desktop: { managed: false },
+      autoSync: { state: 'idle', pending: false },
+    },
+  });
+  assert.equal(healthyUnmanaged.code, 'ready');
+  assert.equal(healthyUnmanaged.tone, 'ok');
+  assert.equal(healthyUnmanaged.launch, 'open-work');
+  assert.match(healthyUnmanaged.word, /第三方模型正常/);
+});
+
+test('overhaul model capabilities: 2M preset and video input modality round-trip cleanly', () => {
+  assert.ok(core.BUDGET_PRESETS.some((p) => p.id === '2m' && p.tokens === 2097152));
+  assert.ok(core.BUDGET_PRESETS.some((p) => p.id === '1m' && p.tokens === 1048576));
+  assert.ok(core.BUDGET_PRESETS.some((p) => p.id === '128k' && p.tokens === 131072));
+  assert.equal(form.hasVideoModality(['text', 'image', 'video']), true);
+  assert.equal(form.hasVideoModality(['text', 'image']), false);
+  const built = form.buildOnboardModelRecord({
+    connectionId: 'conn',
+    upstreamModelId: 'gemini-2.5-pro',
+    protocol: 'responses',
+    contextWindow: 2097152,
+    tools: true,
+    reasoning: true,
+    vision: true,
+    video: true,
+  }, { existing: null, routeIdFn: (c, u) => `${c}/${u}` });
+  assert.deepEqual(built.inputModalities, ['text', 'image', 'video']);
+  assert.equal(built.contextWindow, 2097152);
 });
 
 test('computeOverviewIssue prioritizes gateway, connection apply, integration and recent failures', () => {
@@ -2571,7 +2630,7 @@ test('the panel announces Wails readiness once after binding desktop navigation'
     events.dispatchEvent(new Event('focus'));
     events.dispatchEvent(new Event('hashchange'));
     assert.deepEqual(sent.map(({ message }) => message), [
-      'wails:event:emit:kwp:theme:light',
+      'wails:event:emit:kwp:theme:auto',
       'wails:runtime:ready',
     ]);
     assert.deepEqual(sent[1].hooks, ['function', 'function', 'function', 'function']);

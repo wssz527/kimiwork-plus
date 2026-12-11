@@ -100,6 +100,7 @@
       code.loading = false;
     }
     renderCode();
+    renderAccountsOverview(stateData());
   }
 
   async function codeAction(action, input = {}) {
@@ -157,28 +158,108 @@
   function renderCodeWindows(state) {
     const windows = Array.isArray(state.windows) ? state.windows : [];
     if (!windows.length) return null;
-    const list = node('div', 'plus-windows');
-    for (const window of windows) {
-      const row = node('div', 'plus-window');
-      row.append(node('p', 'plus-window__label', textOf(window.label) || textOf(window.key)));
-      const used = percent(window.usedPercent);
-      const right = node('div', 'plus-window__right');
-      right.append(node('strong', 'plus-window__value', used === null ? '未提供' : used));
-      const remaining = percent(window.remainingPercent);
-      if (remaining !== null) right.append(node('small', null, '剩余 ' + remaining));
-      row.append(right);
-      if (used !== null) {
-        const bar = node('div', 'plus-progress');
-        const fill = node('span');
-        fill.style.width = Math.max(0, Math.min(100, number(window.usedPercent) || 0)) + '%';
-        bar.append(fill);
-        row.append(bar);
+    const byKey = new Map(windows.map(w => [textOf(w.key), w]));
+    const monthTotal = byKey.get('limit_month_total');
+    const monthCode = byKey.get('limit_month_code');
+    const week = byKey.get('limit_7d');
+    const fiveHour = byKey.get('limit_5h');
+
+    const list = node('div', 'quota-stack plus-windows');
+
+    // 1) Top: Official stacked monthly quota bar (Agent = black, Kimi Code = blue)
+    if (monthTotal) {
+      const totalNum = number(monthTotal.usedPercent);
+      const hasCode = Boolean(monthCode && number(monthCode.usedPercent) !== null);
+      const row = node('div', 'quota-row plus-window');
+      const head = node('div', 'quota-row__head');
+      head.append(node('span', 'quota-row__title plus-window__label', '月总额度'));
+      const nums = node('div', 'quota-row__nums plus-window__right');
+      const totalText = percent(monthTotal.usedPercent);
+      nums.append(node('strong', 'plus-window__value', totalText === null ? '未提供' : '已用 ' + totalText));
+      const rem = percent(monthTotal.remainingPercent);
+      if (rem !== null) nums.append(node('small', null, '剩余 ' + rem));
+      head.append(nums);
+      row.append(head);
+
+      if (totalNum !== null) {
+        const totalUsed = Math.max(0, Math.min(100, totalNum));
+        const codeUsed = hasCode ? Math.max(0, Math.min(totalUsed, number(monthCode.usedPercent))) : 0;
+        const agentUsed = Math.max(0, totalUsed - codeUsed);
+
+        const track = node('div', 'quota-track plus-progress');
+        const agentSeg = node('span', 'quota-seg quota-seg--agent');
+        agentSeg.style.width = agentUsed.toFixed(1) + '%';
+        track.append(agentSeg);
+        if (hasCode) {
+          const codeSeg = node('span', 'quota-seg quota-seg--code');
+          codeSeg.style.width = codeUsed.toFixed(1) + '%';
+          track.append(codeSeg);
+        }
+        row.append(track);
+
+        const legend = node('div', 'quota-legend');
+        const items = node('div', 'quota-legend__items');
+        const agentItem = node('span', 'quota-legend__item');
+        agentItem.append(node('span', 'quota-swatch quota-swatch--agent'), doc().createTextNode('Agent 额度 ' + Math.round(agentUsed) + '%'));
+        items.append(agentItem);
+        if (hasCode) {
+          const codeItem = node('span', 'quota-legend__item');
+          codeItem.append(node('span', 'quota-swatch quota-swatch--code'), doc().createTextNode('Kimi Code 额度 ' + Math.round(codeUsed) + '%'));
+          items.append(codeItem);
+        }
+        legend.append(items);
+        const reset = time(monthTotal.resetAt);
+        if (reset) legend.append(node('small', 'plus-window__reset', '重置于 ' + reset));
+        row.append(legend);
+      } else {
+        const reset = time(monthTotal.resetAt);
+        if (reset) row.append(node('small', 'plus-window__reset', '重置于 ' + reset));
       }
-      const reset = time(window.resetAt);
-      if (reset) row.append(node('small', 'plus-window__reset', '重置于 ' + reset));
       list.append(row);
+    } else if (monthCode) {
+      list.append(renderBlueQuotaWindow(monthCode, '月度 Kimi Code 额度'));
+    }
+
+    // 2) Legacy weekly window ONLY if returned by backend
+    if (week) {
+      list.append(renderBlueQuotaWindow(week, textOf(week.label) || '每周额度'));
+    }
+
+    // 3) Below: Official 5-hour window (blue bar)
+    if (fiveHour) {
+      list.append(renderBlueQuotaWindow(fiveHour, textOf(fiveHour.label) || '5 小时窗口'));
+    }
+
+    // 4) Any other unexpected window keys
+    for (const w of windows) {
+      const k = textOf(w.key);
+      if (['limit_month_total', 'limit_month_code', 'limit_7d', 'limit_5h'].includes(k)) continue;
+      list.append(renderBlueQuotaWindow(w, textOf(w.label) || k));
     }
     return list;
+  }
+
+  function renderBlueQuotaWindow(window, titleText) {
+    const row = node('div', 'quota-row plus-window');
+    const head = node('div', 'quota-row__head');
+    head.append(node('span', 'quota-row__title plus-window__label', titleText));
+    const used = percent(window.usedPercent);
+    const nums = node('div', 'quota-row__nums plus-window__right');
+    nums.append(node('strong', 'plus-window__value', used === null ? '未提供' : used));
+    const remaining = percent(window.remainingPercent);
+    if (remaining !== null) nums.append(node('small', null, '剩余 ' + remaining));
+    head.append(nums);
+    row.append(head);
+    if (used !== null) {
+      const bar = node('div', 'quota-track plus-progress');
+      const fill = node('span', 'quota-seg quota-seg--code');
+      fill.style.width = Math.max(0, Math.min(100, number(window.usedPercent) || 0)) + '%';
+      bar.append(fill);
+      row.append(bar);
+    }
+    const reset = time(window.resetAt);
+    if (reset) row.append(node('small', 'plus-window__reset', '重置于 ' + reset));
+    return row;
   }
 
   function renderCodeWallet(state) {
@@ -887,6 +968,7 @@
       book ? book.accounts.length : 0,
       current ? [textOf(current.id), accountName(current), current.lastUsedAt || 0, accountTokenNotice(current)] : null,
       book ? book.activation : null,
+      code.state ? [code.state.status, code.state.windows] : null,
     ]);
     if (slot.dataset && slot.dataset.signature === overviewSig) return;
     if (slot.dataset) slot.dataset.signature = overviewSig;
@@ -918,6 +1000,8 @@
     const activation = book.activation || {};
     if (textOf(activation.state)) wrap.append(activationLine(activation));
     else if (book.pendingAccountId) wrap.append(node('small', 'plus-overview__meta', '已设为下次启动的默认账号，打开 Kimi Work 后会自动登录'));
+    const quotaBars = code.state && Array.isArray(code.state.windows) && code.state.windows.length ? renderCodeWindows(code.state) : null;
+    if (quotaBars) wrap.append(quotaBars);
     slot.replaceChildren(wrap);
   }
 
@@ -1515,8 +1599,8 @@
     section.id = 'plus-usage-panel';
     const head = node('div', 'band__head');
     head.append(node('div'));
-    head.firstChild.append(node('h2', null, 'Kimi Code 额度'));
-    head.firstChild.append(node('p', null, '这里显示官方 Kimi Code 订阅窗口与加速包。其他额度仅在你手动添加后展示，不跨来源求和，也不会把失败显示成 0。'));
+    head.firstChild.append(node('h2', null, 'Kimi 套餐额度（月总额度 / 5 小时窗口）'));
+    head.firstChild.append(node('p', null, '上方月总额度按 Agent（黑色）与 Kimi Code（蓝色）区分，下方为 5 小时窗口（蓝色）。其他额度仅在你手动添加后展示，不跨来源求和，也不会把失败显示成 0。'));
     const actions = node('div', 'action-line');
     const add = button('添加其他网关额度', { onClick: () => {
       magpie.form.open = true;

@@ -1792,3 +1792,85 @@ func TestAutoSyncProviderRepairRetryStopsOnLimitErrorOrDisconnect(t *testing.T) 
 		})
 	}
 }
+
+func TestCatalogSurfaceDigestDirectIgnoresUnusedConnection(t *testing.T) {
+	base := core.Document{
+		"integrationMode": "direct",
+		"connections": []any{
+			core.Document{"id": "alpha", "name": "Alpha", "baseURL": "https://alpha.example/v1",
+				"apiKeyEnv": "KIMI_WORK_ALPHA_KEY", "apiKeyRef": "connection-a1", "protocols": []any{"responses"}},
+		},
+		"models": []any{autoSyncModel("gpt-alpha", "Alpha One")},
+	}
+	want := catalogSurfaceDigest(base)
+	withUnused := cloneDocument(base)
+	withUnused["connections"] = append(core.Rows(withUnused["connections"]), core.Document{
+		"id": "unused", "name": "Unused", "baseURL": "https://unused.example/v1",
+		"apiKeyEnv": "KIMI_WORK_UNUSED_KEY", "apiKeyRef": "connection-u1", "protocols": []any{"responses"},
+	})
+	if got := catalogSurfaceDigest(withUnused); got != want {
+		t.Fatal("adding a connection with zero enabled models changed the direct catalog digest")
+	}
+}
+
+func TestAutoSyncSettlesAdoptionAfterNonRestartImportAndMarksBackground(t *testing.T) {
+	h := newAutoSyncHarness(t, false, autoSyncGatewayDoc())
+	h.set(func(h *autoSyncHarness) { h.managed, h.running = true, true })
+	h.n.autoSync.settleWait = 500 * time.Millisecond
+	h.n.autoSync.settleStep = 10 * time.Millisecond
+	var reconciles atomic.Int32
+	h.n.autoSyncReconcile = func(context.Context) kimi.IntegrationResult {
+		n := reconciles.Add(1)
+		return kimi.IntegrationResult{State: kimi.IntegrationReady, Applied: true, Adopted: n >= 2}
+	}
+	var sawBackground atomic.Bool
+	h.n.importModels = func(context.Context) (kimi.ImportResult, error) {
+		h.n.mu.Lock()
+		sawBackground.Store(h.n.operation["background"] == true)
+		h.n.mu.Unlock()
+		return kimi.ImportResult{OK: true, State: kimi.ImportStateApplied, Applied: true, RequiresRestart: false}, nil
+	}
+
+	next := h.doc(t)
+	next["models"] = append(core.Rows(next["models"]), autoSyncModel("gpt-beta", "Beta"))
+	h.save(t, "/api/models", next)
+	waitAutoSyncState(t, h, autoSyncSynced)
+	if !sawBackground.Load() {
+		t.Fatal("auto-sync operation was not marked background=true")
+	}
+	if reconciles.Load() < 2 {
+		t.Fatalf("expected adoption settle polling, reconciles=%d", reconciles.Load())
+	}
+}
+
+func TestConfigureReportsSyncRequired(t *testing.T) {
+	h := newAutoSyncHarness(t, false, autoSyncGatewayDoc())
+	h.set(func(h *autoSyncHarness) { h.managed, h.running, h.adopted = true, true, true })
+	h.n.autoSync.debounce = 5 * time.Second
+
+	changed, rev, err := h.n.service.Store.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	core.Object(core.Rows(changed["models"])[0])["name"] = "Alpha Renamed"
+	resp, err := h.n.service.configure("/api/models", core.Document{"revision": rev, "models": changed["models"]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obj := core.Object(resp); obj["syncRequired"] != true {
+		t.Fatalf("expected syncRequired=true for display name change, got %v", obj["syncRequired"])
+	}
+
+	priced, rev, err := h.n.service.Store.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	core.Object(core.Rows(priced["models"])[0])["pricing"] = core.Document{"inputPerMillion": 3, "outputPerMillion": 6}
+	resp, err = h.n.service.configure("/api/models", core.Document{"revision": rev, "models": priced["models"]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obj := core.Object(resp); obj["syncRequired"] != false {
+		t.Fatalf("expected syncRequired=false for price-only edit, got %v", obj["syncRequired"])
+	}
+}
