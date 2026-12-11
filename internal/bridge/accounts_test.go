@@ -598,3 +598,67 @@ func TestAccountStoreReadsLegacyIndexAndSyncBackfillsLifetime(t *testing.T) {
 		t.Fatalf("sync did not backfill lifetime metadata: %+v", updated[0])
 	}
 }
+
+func TestAccountCancelAddUnlocksWhenRestoreCredentialsExpired(t *testing.T) {
+	f := newAccountManagerFixture(t)
+	if err := f.action(t, "account-capture", ""); err != nil {
+		t.Fatal(err)
+	}
+	f.active, f.token = "second", "second-token"
+	if err := f.action(t, "account-capture", ""); err != nil {
+		t.Fatal(err)
+	}
+	f.active = ""
+	if err := f.vault.setPending(accountID("first"), false); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := newAccountManager(f.vault, f.hooks())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.manager = restarted
+	f.failTarget = "first"
+	err = f.action(t, "account-cancel-add", "")
+	if err == nil || core.ErrorCode(err) != "account_credentials_rejected" {
+		t.Fatalf("expected account_credentials_rejected, got %v", err)
+	}
+	state := f.manager.State()
+	if state["restoreAccountId"] != "" {
+		t.Fatalf("expired restore account left restoreAccountId locked: %+v", state)
+	}
+	// Now switching to another valid saved account must be unlocked.
+	f.failTarget = ""
+	f.active, f.token = "second", "second-token"
+	if err := f.action(t, "account-switch", accountID("second")); err != nil {
+		t.Fatalf("switch remained locked after expired restore cleared: %v", err)
+	}
+}
+
+func TestAccountCancelAddUnlocksWhenRestoreCredentialsMissing(t *testing.T) {
+	f := newAccountManagerFixture(t)
+	if err := f.action(t, "account-capture", ""); err != nil {
+		t.Fatal(err)
+	}
+	f.active, f.token = "second", "second-token"
+	if err := f.action(t, "account-capture", ""); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate missing keychain credential for the restore account.
+	f.vault.keys = &countedKeys{values: map[string]string{}}
+	f.active = ""
+	if err := f.vault.setPending(accountID("first"), false); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := newAccountManager(f.vault, f.hooks())
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.manager = restarted
+	err = f.action(t, "account-cancel-add", "")
+	if err == nil || core.ErrorCode(err) != "account_credentials_unavailable" {
+		t.Fatalf("expected account_credentials_unavailable, got %v", err)
+	}
+	if got := f.manager.State()["restoreAccountId"]; got != "" {
+		t.Fatalf("missing restore credentials left stale marker %q", got)
+	}
+}

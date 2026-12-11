@@ -38,6 +38,8 @@ type autoTakeoverCoordinator struct {
 	cancel             context.CancelFunc
 	snapshot           autoTakeoverSnapshot
 	unmanagedSig       string
+	unmanagedInstall   string
+	unmanagedPIDs      map[int]bool
 	unmanagedFirstSeen time.Time
 	attemptedSig       string
 	lastAttemptAt      time.Time
@@ -89,7 +91,8 @@ func (c *autoTakeoverCoordinator) setStateLocked(state, reason string) {
 }
 
 func (c *autoTakeoverCoordinator) clearUnmanagedLocked() {
-	c.unmanagedSig, c.attemptedSig = "", ""
+	c.unmanagedSig, c.unmanagedInstall, c.attemptedSig = "", "", ""
+	c.unmanagedPIDs = nil
 	c.unmanagedFirstSeen = time.Time{}
 }
 
@@ -122,8 +125,9 @@ func (c *autoTakeoverCoordinator) observe(ctx context.Context, pids []int, known
 	}
 	enabled := core.AutoTakeover(d)
 	unmanaged := enabled && known && len(pids) != 0 && c.managedPID(ctx) <= 0
-	var sig, waiting string
+	var sig, installSig, waiting string
 	if unmanaged {
+		installSig = installSignature(install)
 		sig = unmanagedSignature(pids, install)
 		switch {
 		case n.autoSync.isDisconnected():
@@ -135,9 +139,11 @@ func (c *autoTakeoverCoordinator) observe(ctx context.Context, pids []int, known
 		}
 	}
 	now := c.now()
-	if !c.readyToScan(ctx, enabled, unmanaged, sig, waiting, now) {
+	activeSig, ok := c.readyToScan(ctx, enabled, unmanaged, pids, sig, installSig, waiting, now)
+	if !ok {
 		return
 	}
+	sig = activeSig
 	waiting = c.busyReason(now)
 	var id string
 	if waiting == "" {
@@ -169,58 +175,71 @@ func (c *autoTakeoverCoordinator) observe(ctx context.Context, pids []int, known
 	go c.takeOver(ctx, cancel, id)
 }
 
-func (c *autoTakeoverCoordinator) readyToScan(ctx context.Context, enabled, unmanaged bool, sig, waiting string, now time.Time) bool {
+func (c *autoTakeoverCoordinator) readyToScan(ctx context.Context, enabled, unmanaged bool, pids []int, sig, installSig, waiting string, now time.Time) (string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.stopped || ctx.Err() != nil {
-		return false
+		return "", false
 	}
 	c.snapshot.Enabled = enabled
 	if !enabled {
 		c.clearUnmanagedLocked()
 		c.setStateLocked("disabled", "")
-		return false
+		return "", false
 	}
 	if c.cancel != nil {
-		return false
+		return "", false
 	}
 	if !unmanaged {
 		c.clearUnmanagedLocked()
 		if c.snapshot.State != "recovered" || c.snapshot.LastSuccessAt == 0 {
 			c.setStateLocked("watching", "")
 		}
-		return false
+		return "", false
 	}
 	if waiting != "" {
 		c.setStateLocked("watching", waiting)
-		return false
+		return "", false
 	}
-	if sig != c.unmanagedSig {
-		c.unmanagedSig, c.unmanagedFirstSeen = sig, now
+	// On Windows, Electron spawns renderer/GPU/utility child processes with the
+	// same Kimi.exe image path. Routine helper PID churn inside the same live
+	// instance still overlaps on the long-lived browser PID, so preserve the
+	// current instance signature and grace timer rather than looping restarts.
+	sameInstance := c.unmanagedSig != "" && installSig == c.unmanagedInstall && pidsOverlap(pids, c.unmanagedPIDs)
+	if sameInstance {
+		sig = c.unmanagedSig
+		c.unmanagedPIDs = pidSet(pids)
+	} else {
+		c.unmanagedSig, c.unmanagedInstall, c.unmanagedFirstSeen = sig, installSig, now
+		c.unmanagedPIDs = pidSet(pids)
 	}
 	if sig == c.attemptedSig {
-		return false
+		return "", false
 	}
 	if now.Sub(c.unmanagedFirstSeen) < c.graceWindow {
 		c.setStateLocked("waiting_idle", "settling")
-		return false
+		return "", false
 	}
 	if !c.lastAttemptAt.IsZero() && now.Sub(c.lastAttemptAt) < c.cooldown {
 		c.setStateLocked("waiting_idle", "cooldown")
-		return false
+		return "", false
 	}
 	if c.snapshot.State == "watching" && c.snapshot.Reason != "" {
 		c.setStateLocked("waiting_idle", "")
 	}
-	return true
+	return sig, true
 }
 
 func (c *autoTakeoverCoordinator) healthyUnmanaged(ctx context.Context, d core.Document) bool {
 	if c.integrationStatus == nil || translationEnabled(d) || c.native.autoSync.hasPending() {
 		return false
 	}
+	if c.native.accounts != nil && core.String(c.native.accounts.State()["pendingAccountId"]) != "" {
+		return false
+	}
 	integration := c.integrationStatus(ctx)
-	if integration == nil || !integration.Applied || integration.NeedsNativeImport() || integration.GatewayProviderMismatch != "" {
+	if integration == nil || !integration.Applied || integration.NeedsNativeImport() ||
+		integration.GatewayProviderMismatch != "" || integration.RouteCleanupPending {
 		return false
 	}
 	if core.IntegrationMode(d) == core.IntegrationModeDirect {
@@ -289,14 +308,35 @@ func (c *autoTakeoverCoordinator) takeOver(ctx context.Context, cancel context.C
 	c.setStateLocked("recovered", "")
 }
 
-func unmanagedSignature(pids []int, install kimi.Installation) string {
-	pids = slices.Clone(pids)
-	slices.Sort(pids)
+func installSignature(install kimi.Installation) string {
 	var modified int64
 	if info, err := os.Stat(install.Archive); err == nil {
 		modified = info.ModTime().UnixNano()
 	}
-	return fmt.Sprintf("%v %q %d %q", pids, install.Archive, modified, install.Version)
+	return fmt.Sprintf("%q %d %q", install.Archive, modified, install.Version)
+}
+
+func unmanagedSignature(pids []int, install kimi.Installation) string {
+	pids = slices.Clone(pids)
+	slices.Sort(pids)
+	return fmt.Sprintf("%v %s", pids, installSignature(install))
+}
+
+func pidSet(pids []int) map[int]bool {
+	out := make(map[int]bool, len(pids))
+	for _, pid := range pids {
+		out[pid] = true
+	}
+	return out
+}
+
+func pidsOverlap(pids []int, seen map[int]bool) bool {
+	for _, pid := range pids {
+		if seen[pid] {
+			return true
+		}
+	}
+	return false
 }
 
 func workActivityBusy(workHome string, now time.Time, activityWindow time.Duration) bool {

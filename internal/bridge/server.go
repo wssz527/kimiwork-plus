@@ -587,6 +587,9 @@ func (s *Service) updatesAction(ctx context.Context, path string, in core.Docume
 		if err != nil {
 			return nil, err
 		}
+		if s.Hotpatch != nil && channel != "" {
+			s.Hotpatch.OnChannelChanged()
+		}
 		return core.Document{"ok": true, "updates": st}, nil
 	}
 	return nil, errors.New("not_found")

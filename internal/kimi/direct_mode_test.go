@@ -1351,11 +1351,26 @@ func TestDirectReconcileChecksGeneratedModelTerms(t *testing.T) {
 			spec.Models[0].MaxOutputSize = 8192
 			result := fixture.integration(t).Reconcile(ReconcileOptions{Enabled: true,
 				Mode: IntegrationModeDirect, DirectSpec: spec})
-			if result.State != IntegrationConflict || result.Reason != "foreign_model" {
-				t.Fatalf("stale generated declaration passed: %s/%s", result.State, result.Reason)
+			if result.State != IntegrationWaitingConfig || result.Reason != "config_not_generated" {
+				t.Fatalf("stale generated declaration: got %s/%s, want waiting-config/config_not_generated", result.State, result.Reason)
 			}
 		})
 	}
+	t.Run("foreign model identity stays conflict", func(t *testing.T) {
+		fixture := newNativeFixture(t)
+		fixture.writeJSON(t, filepath.Join(fixture.dir, NativeWorkStore), directStoreFixture("account"))
+		config := directConfigFixture()
+		model := config["model"].(map[string]any)["models"].(map[string]any)["byok-uuid/model-a"].(map[string]any)
+		model["provider"] = "other-provider"
+		fixture.writeJSON(t, filepath.Join(fixture.dir, NativeWorkConfig), config)
+		spec := directSpecFixture()
+		spec.Models[0].MaxOutputSize = 8192
+		result := fixture.integration(t).Reconcile(ReconcileOptions{Enabled: true,
+			Mode: IntegrationModeDirect, DirectSpec: spec})
+		if result.State != IntegrationConflict || result.Reason != "foreign_model" {
+			t.Fatalf("foreign model identity: got %s/%s, want conflict/foreign_model", result.State, result.Reason)
+		}
+	})
 }
 
 func TestDirectFailureReasonsUsePublicUnderscoredCodes(t *testing.T) {

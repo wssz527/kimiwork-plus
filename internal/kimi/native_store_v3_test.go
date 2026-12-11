@@ -227,6 +227,83 @@ func TestNativeAccountStoreNeverWritesOverForeignConfig(t *testing.T) {
 	}
 }
 
+func TestNativeAccountStoreTreatsOwnStaleOrNormalizedConfigWithoutFalseConflict(t *testing.T) {
+	t.Run("stale own loopback port waits for config instead of foreign_provider", func(t *testing.T) {
+		fixture := newNativeFixture(t)
+		const url = "http://127.0.0.1:9999/v1"
+		key := sha256Hex("account-new")
+		fixture.seedV3Store(t, key, url, "cred-1")
+		config := fixture.readJSON(t, filepath.Join(fixture.dir, NativeWorkConfig))
+		config["model"].(map[string]any)["providers"].(map[string]any)["byok-kth-kimi"].(map[string]any)["baseUrl"] = "http://127.0.0.1:8888/v1"
+		fixture.writeJSON(t, filepath.Join(fixture.dir, NativeWorkConfig), config)
+
+		result := fixture.integration(t).Reconcile(ReconcileOptions{Enabled: true, URL: url,
+			Models: testCatalog(), AccountScope: key})
+		if result.State != IntegrationWaitingConfig || result.Reason != "config_not_generated" {
+			t.Fatalf("stale loopback provider: got %s/%s, want waiting-config/config_not_generated", result.State, result.Reason)
+		}
+	})
+
+	t.Run("kimi runtime normalized capabilities and omitted maxOutputSize stay ready", func(t *testing.T) {
+		fixture := newNativeFixture(t)
+		const url = "http://127.0.0.1:9999/v1"
+		key := sha256Hex("account-new")
+		fixture.seedV3Store(t, key, url, "cred-1")
+		store := fixture.readJSON(t, filepath.Join(fixture.dir, NativeWorkStore))
+		models := store["accounts"].(map[string]any)[key].(map[string]any)["active"].(map[string]any)["models"].([]any)
+		first := models[0].(map[string]any)
+		first["capabilities"] = []any{"tool_use", "thinking", "video_in"}
+		first["maxOutputSize"] = float64(16384)
+		fixture.writeJSON(t, filepath.Join(fixture.dir, NativeWorkStore), store)
+
+		config := fixture.readJSON(t, filepath.Join(fixture.dir, NativeWorkConfig))
+		cfgModel := config["model"].(map[string]any)["models"].(map[string]any)[first["alias"].(string)].(map[string]any)
+		cfgModel["capabilities"] = []any{"tool_use", "thinking", "dynamically_loaded_tools"}
+		delete(cfgModel, "maxOutputSize")
+		fixture.writeJSON(t, filepath.Join(fixture.dir, NativeWorkConfig), config)
+
+		result := fixture.integration(t).Reconcile(ReconcileOptions{Enabled: true, URL: url,
+			Models: testCatalog(), AccountScope: key})
+		if result.State != IntegrationReady {
+			t.Fatalf("normalized config model: got %s/%s, want ready", result.State, result.Reason)
+		}
+	})
+
+	t.Run("stale own model context waits for config instead of foreign_model", func(t *testing.T) {
+		fixture := newNativeFixture(t)
+		const url = "http://127.0.0.1:9999/v1"
+		key := sha256Hex("account-new")
+		fixture.seedV3Store(t, key, url, "cred-1")
+		config := fixture.readJSON(t, filepath.Join(fixture.dir, NativeWorkConfig))
+		cfgModel := config["model"].(map[string]any)["models"].(map[string]any)["byok-kth-kimi/kimi-probe-model"].(map[string]any)
+		cfgModel["maxContextSize"] = float64(64000)
+		fixture.writeJSON(t, filepath.Join(fixture.dir, NativeWorkConfig), config)
+
+		result := fixture.integration(t).Reconcile(ReconcileOptions{Enabled: true, URL: url,
+			Models: testCatalog(), AccountScope: key})
+		if result.State != IntegrationWaitingConfig || result.Reason != "config_not_generated" {
+			t.Fatalf("stale own model: got %s/%s, want waiting-config/config_not_generated", result.State, result.Reason)
+		}
+	})
+
+	t.Run("truly foreign model identity remains conflict", func(t *testing.T) {
+		fixture := newNativeFixture(t)
+		const url = "http://127.0.0.1:9999/v1"
+		key := sha256Hex("account-new")
+		fixture.seedV3Store(t, key, url, "cred-1")
+		config := fixture.readJSON(t, filepath.Join(fixture.dir, NativeWorkConfig))
+		cfgModel := config["model"].(map[string]any)["models"].(map[string]any)["byok-kth-kimi/kimi-probe-model"].(map[string]any)
+		cfgModel["provider"] = "external-provider"
+		fixture.writeJSON(t, filepath.Join(fixture.dir, NativeWorkConfig), config)
+
+		result := fixture.integration(t).Reconcile(ReconcileOptions{Enabled: true, URL: url,
+			Models: testCatalog(), AccountScope: key})
+		if result.State != IntegrationConflict || result.Reason != "foreign_model" {
+			t.Fatalf("foreign model: got %s/%s, want conflict/foreign_model", result.State, result.Reason)
+		}
+	})
+}
+
 // A generated config that has not caught up yet is reported as generating, not
 // as a foreign entry.
 func TestNativeAccountStoreWaitsForGeneratedConfig(t *testing.T) {

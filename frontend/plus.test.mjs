@@ -1474,3 +1474,38 @@ test('external SSE state via render() settles in-flight account operation immedi
     assert.ok(env.notices.some(n => n.message === '账号已切换'));
   } finally { env.restore(); }
 });
+
+test('codeUsage updates from stateData replace previous account windows on account switch', () => {
+  const env = makePlus({
+    data: {
+      codeUsage: {
+        status: 'ok',
+        selectedSource: 'work',
+        accountMasked: 'acct-aaaa',
+        windows: [{ key: 'limit_5h', label: '5 小时窗口', usedPercent: 12, remainingPercent: 88, usedRatio: 0.12 }],
+        sources: [{ id: 'work', label: '当前 Work 账号自带的 Key', availability: 'available', selected: true }],
+        notes: [],
+      },
+    },
+  });
+  try {
+    env.panel.render(env.getState());
+    assert.match(textOf(env.byId('plus-code-body')), /12%/);
+
+    const next = {
+      codeUsage: {
+        status: 'ok',
+        selectedSource: 'work',
+        accountMasked: 'acct-bbbb',
+        windows: [{ key: 'limit_5h', label: '5 小时窗口', usedPercent: 67, remainingPercent: 33, usedRatio: 0.67 }],
+        sources: [{ id: 'work', label: '当前 Work 账号自带的 Key', availability: 'available', selected: true }],
+        notes: [],
+      },
+    };
+    env.setState(next);
+    env.panel.render(next);
+    const updatedText = textOf(env.byId('plus-code-body'));
+    assert.match(updatedText, /67%/);
+    assert.doesNotMatch(updatedText, /12%/);
+  } finally { env.restore(); }
+});

@@ -93,7 +93,6 @@ func stopTargetDesktop(targetDir string, logf func(string, ...any)) {
 		return
 	}
 	runWindowsPowerShell(script)
-	time.Sleep(400 * time.Millisecond)
 	logf("stopped Windows desktop processes under %s", targetDir)
 }
 
@@ -103,7 +102,6 @@ func forceStopTargetDaemon(targetDir string, logf func(string, ...any)) {
 		return
 	}
 	runWindowsPowerShell(script)
-	time.Sleep(400 * time.Millisecond)
 	logf("force-stopped lingering Windows gateway-daemon under %s", targetDir)
 }
 

@@ -27,9 +27,10 @@ import (
 const CodeUsageEndpoint = "https://api.kimi.com/coding/v1/usages"
 
 const (
-	CodeSourceManual = "manual"
-	CodeSourceWork   = "work"
-	CodeSourceLocal  = "local"
+	CodeSourceManual   = "manual"
+	CodeSourceProvider = "provider"
+	CodeSourceWork     = "work"
+	CodeSourceLocal    = "local"
 )
 
 const (
@@ -68,6 +69,7 @@ type KeyStore interface {
 // key is used only after the person selected that source.
 type CodeUsageOptions struct {
 	Keys        KeyStore
+	ProviderKey func() string
 	WorkKey     func() string
 	LocalKey    func() string
 	StateDir    string
@@ -189,6 +191,7 @@ type CodeUsage struct {
 	keyMu        sync.Mutex
 	selectionMu  sync.Mutex
 	keys         KeyStore
+	providerKey  func() string
 	workKey      func() string
 	localKey     func() string
 	client       *http.Client
@@ -207,7 +210,7 @@ type CodeUsage struct {
 }
 
 func NewCodeUsage(options CodeUsageOptions) *CodeUsage {
-	service := &CodeUsage{keys: options.Keys, workKey: options.WorkKey, localKey: options.LocalKey,
+	service := &CodeUsage{keys: options.Keys, providerKey: options.ProviderKey, workKey: options.WorkKey, localKey: options.LocalKey,
 		now: options.Now, freshnessMS: options.FreshnessMS, throttleMS: options.ThrottleMS,
 		timeoutMS: options.TimeoutMS, availability: map[string]string{}, accounts: map[string]string{}}
 	if service.now == nil {
@@ -287,7 +290,7 @@ func (c *CodeUsage) loadSelection() {
 	}
 	switch value := document["selected"].(type) {
 	case string:
-		if value == CodeSourceManual || value == CodeSourceWork || value == CodeSourceLocal {
+		if value == CodeSourceManual || value == CodeSourceWork || value == CodeSourceLocal || (value == CodeSourceProvider && c.providerKey != nil) {
 			c.selected = value
 		}
 	}
@@ -342,6 +345,13 @@ func readSecret(key string) (string, bool) {
 	return trimmed, true
 }
 
+func (c *CodeUsage) providerCredential() (string, bool) {
+	if c.providerKey == nil {
+		return "", false
+	}
+	return readSecret(c.providerKey())
+}
+
 func (c *CodeUsage) workCredential() (string, bool) {
 	if c.workKey == nil {
 		return "", false
@@ -361,6 +371,7 @@ func (c *CodeUsage) localCredential() (string, bool) {
 func (c *CodeUsage) lockDetected() {
 	c.probeMu.Lock()
 	defer c.probeMu.Unlock()
+	provider, _ := c.providerCredential()
 	work, _ := c.workCredential()
 	local, _ := c.localCredential()
 	c.keyMu.Lock()
@@ -377,7 +388,7 @@ func (c *CodeUsage) lockDetected() {
 		source, key string
 		available   bool
 	}{
-		{CodeSourceManual, manual, manualAvailable}, {CodeSourceWork, work, c.workKey != nil}, {CodeSourceLocal, local, c.localKey != nil},
+		{CodeSourceManual, manual, manualAvailable}, {CodeSourceProvider, provider, c.providerKey != nil}, {CodeSourceWork, work, c.workKey != nil}, {CodeSourceLocal, local, c.localKey != nil},
 	} {
 		status := CodeUnavailable
 		if item.available {
@@ -412,6 +423,9 @@ func (c *CodeUsage) resolveCredential(selected string, localAdopted bool) (strin
 	case CodeSourceManual:
 		key, _ := c.manualCredential()
 		return selected, key
+	case CodeSourceProvider:
+		key, _ := c.providerCredential()
+		return selected, key
 	case CodeSourceWork:
 		key, _ := c.workCredential()
 		return selected, key
@@ -425,6 +439,9 @@ func (c *CodeUsage) resolveCredential(selected string, localAdopted bool) (strin
 		if key, ok := c.manualCredential(); ok {
 			return CodeSourceManual, key
 		}
+		if key, ok := c.providerCredential(); ok {
+			return CodeSourceProvider, key
+		}
 		if key, ok := c.workCredential(); ok {
 			return CodeSourceWork, key
 		}
@@ -436,7 +453,7 @@ func (c *CodeUsage) effectiveSourceLocked() string {
 	if c.selected != "" {
 		return c.selected
 	}
-	for _, source := range []string{CodeSourceManual, CodeSourceWork} {
+	for _, source := range []string{CodeSourceManual, CodeSourceProvider, CodeSourceWork} {
 		if c.availability[source] == CodeAvailable {
 			return source
 		}
@@ -774,7 +791,11 @@ func (c *CodeUsage) State() CodeUsageState {
 	state := CodeUsageState{SchemaVersion: 1, Endpoint: CodeUsageEndpoint, Status: "not_configured",
 		SelectedSource: optString(identity.source), Sources: []CodeSourceView{},
 		Windows: []CodeUsageWindow{}, Notes: []string{}, FreshnessMS: c.freshnessMS, Cache: c.cache}
-	for _, source := range []string{CodeSourceManual, CodeSourceWork, CodeSourceLocal} {
+	sourceOrder := []string{CodeSourceManual, CodeSourceWork, CodeSourceLocal}
+	if c.providerKey != nil {
+		sourceOrder = []string{CodeSourceManual, CodeSourceProvider, CodeSourceWork, CodeSourceLocal}
+	}
+	for _, source := range sourceOrder {
 		view := CodeSourceView{ID: source, Label: codeSourceLabel(source),
 			Availability: c.availability[source], Adopted: true, Selected: source == identity.source,
 			AccountMasked: optString(c.accounts[source])}
@@ -833,6 +854,8 @@ func codeSourceLabel(source string) string {
 	switch source {
 	case CodeSourceManual:
 		return "手动填写的 Kimi Code Key"
+	case CodeSourceProvider:
+		return "模型页已添加的 Kimi Code Key"
 	case CodeSourceWork:
 		return "当前 Work 账号自带的 Key"
 	case CodeSourceLocal:
@@ -864,7 +887,7 @@ func (c *CodeUsage) Action(ctx context.Context, action string, input map[string]
 		return map[string]any{"state": c.State()}, nil
 	case CodeActionSelect:
 		source := stringOf(input["source"])
-		if source != CodeSourceManual && source != CodeSourceWork && source != CodeSourceLocal {
+		if source != CodeSourceManual && source != CodeSourceWork && source != CodeSourceLocal && (source != CodeSourceProvider || c.providerKey == nil) {
 			return nil, codeError(400, "invalid_code_source")
 		}
 		c.mu.Lock()

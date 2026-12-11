@@ -605,7 +605,7 @@ try {
         status = typeof entry.status === "string" ? entry.status.toLowerCase() : "";
       }
       if (["running", "streaming", "compacting", "busy"].includes(status)) return { running: true, known: true };
-      recognized = recognized || ["idle", "completed", "blocked", "failed", "cancelled", "done", "stopped"].includes(status);
+      recognized = recognized || ["idle", "completed", "blocked", "failed", "cancelled", "canceled", "done", "stopped", "paused", "waiting_approval", "waiting_input", "interrupted", "error", "aborted"].includes(status);
       if (!recognized) return out;
     }
     return { running: false, known: true };

@@ -363,6 +363,25 @@ func (m *Manager) Status() Status {
 	return m.statusLocked()
 }
 
+// OnChannelChanged discards any cached hotpatch candidate from the previous
+// update channel so the UI does not keep advertising a cross-channel bundle.
+func (m *Manager) OnChannelChanged() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.busy {
+		return
+	}
+	m.available = nil
+	if m.state == "available" || m.state == "error" {
+		m.lastErr = nil
+		if m.active != nil {
+			m.state = "applied"
+		} else {
+			m.state = "idle"
+		}
+	}
+}
+
 func (m *Manager) statusLocked() Status {
 	st := Status{
 		State: m.state, EmbeddedCoreVersion: m.opts.EmbeddedCoreVersion,

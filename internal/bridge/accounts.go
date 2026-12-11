@@ -216,6 +216,17 @@ func (a *accountManager) action(ctx context.Context, in core.Document, offline b
 			return nil, errors.New("account_login_not_pending")
 		}
 		if err := a.restore(ctx, restore); err != nil {
+			// If the original account's saved credentials are dead or missing,
+			// clear the recovery marker so the user is not locked out from
+			// switching to another valid saved account.
+			code := core.ErrorCode(err)
+			if code == "account_credentials_rejected" || code == "account_session_expired" ||
+				code == "account_credentials_unavailable" || code == "account_not_found" {
+				if code == "account_credentials_rejected" || code == "account_session_expired" {
+					_ = a.vault.mark(restore, true)
+				}
+				_ = a.setRestore("", false)
+			}
 			return nil, err
 		}
 	case "account-switch":

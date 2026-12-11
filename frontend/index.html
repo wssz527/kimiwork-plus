@@ -62,7 +62,10 @@
         <span class="sr-only" id="rail-gateway-url">…</span>
         <div class="sidebar__theme-row">
           <label class="theme-field" for="theme"><span class="sr-only">外观主题</span><select id="theme" aria-label="外观主题"><option value="auto">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></label>
-          <button class="skin-pill-btn" id="skin-toggle-btn" type="button" title="切换界面皮肤（Kimi 原生 / 经典款）">原生</button>
+          <div class="skin-switch" id="sidebar-skin-switch" role="group" aria-label="界面皮肤">
+            <button class="skin-switch__btn" type="button" data-skin-choice="kimi" aria-pressed="true" title="Kimi 原生（极简亮白 / 深炭灰）">原生</button>
+            <button class="skin-switch__btn" type="button" data-skin-choice="classic" aria-pressed="false" title="经典款（原版温润纸感）">经典</button>
+          </div>
         </div>
       </div>
     </div>
@@ -281,6 +284,7 @@
                 </div>
               </details>
               <p class="note probe-note" id="ce-probe-result" role="status" hidden></p>
+              <p class="errors" id="conn-editor-errors" hidden></p>
               <div class="action-line action-line--start">
                 <button class="btn btn--quiet" id="conn-editor-cancel" type="button">取消</button>
                 <button class="btn btn--outline" id="conn-editor-test" type="button"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span class="btn__label">测试连接并获取模型</span></button>
@@ -580,7 +584,6 @@
             <div class="action-line action-line--start">
               <button class="btn btn--primary" id="native-launch" data-action="launch-kimi" type="button"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span class="btn__label">打开 Kimi Work</span></button>
               <button class="btn btn--primary" id="native-restore-btn" data-action="recover-integration" type="button" hidden><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg><span class="btn__label">恢复接入 Kimi Work</span></button>
-              <button class="btn btn--outline" data-action="launch-kimi" data-profile-mode="existing-authorized" type="button" hidden>诊断：沿用登录，隔离 Work</button>
               <button class="btn btn--danger-ghost" id="native-disconnect-btn" data-action="disconnect-models" data-confirm-target="native-disconnect-confirm" type="button">断开连接并还原 Kimi</button>
             </div>
             <div class="inline-confirm" id="native-disconnect-confirm" role="region" aria-label="确认断开连接并还原 Kimi" hidden></div>
@@ -627,10 +630,13 @@
             </details>
 
             <details class="growth-disclosure" id="native-troubleshoot">
-              <summary>手动重新同步模型列表</summary>
+              <summary>手动重新同步与排障启动</summary>
               <div class="growth-disclosure__body">
-                <p class="hint">日常保存都会在后台自动同步，一般无需手动操作。仅在需要强制刷新 Kimi 模型菜单时使用。</p>
-                <div class="action-line action-line--start"><button class="btn btn--outline btn--sm" id="native-sync" data-action="connect-kimi" type="button"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg><span id="native-sync-label">重新同步模型列表</span></button></div>
+                <p class="hint">日常保存都会在后台自动同步，一般无需手动操作。仅在需要强制刷新 Kimi 模型菜单或做隔离排障时使用。</p>
+                <div class="action-line action-line--start">
+                  <button class="btn btn--outline btn--sm" id="native-sync" data-action="connect-kimi" type="button"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg><span id="native-sync-label">重新同步模型列表</span></button>
+                  <button class="btn btn--outline btn--sm" data-action="launch-kimi" data-profile-mode="existing-authorized" type="button" hidden>诊断：沿用登录，隔离 Work</button>
+                </div>
               </div>
             </details>
           </section>

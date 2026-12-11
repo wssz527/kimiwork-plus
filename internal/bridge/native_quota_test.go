@@ -124,3 +124,35 @@ func TestNativeQuotaRoutesPersistChoiceAndRefreshMagpie(t *testing.T) {
 		t.Fatal("credential persisted outside keychain", err)
 	}
 }
+
+func TestNativeQuotaDetectsKimiCodeProviderKey(t *testing.T) {
+	dir := t.TempDir() + "/state"
+	store, err := core.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rev, _ := store.Read()
+	_, _, err = store.Update(rev, func(d core.Document) error {
+		d["connections"] = []any{core.Document{
+			"id":               "kimi-code-cn",
+			"name":             "Kimi Code (国内)",
+			"providerPresetId": "kimi-code-cn",
+			"baseURL":          "https://api.kimi.com/coding/v1",
+			"apiKeyRef":        "kimi-code-secret",
+		}}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := &countedKeys{values: map[string]string{"kimi-code-secret": "sk-kimi-from-provider"}}
+	s := &Service{Store: store, StateDir: dir, Keys: keys}
+	q := newNativeQuota(s, func() string { return "" }, func() string { return "" })
+	state := q.code.State()
+	if state.SelectedSource == nil || *state.SelectedSource != "provider" {
+		t.Fatalf("expected provider source auto-selected from Kimi Code connection, got %+v", state)
+	}
+	if state.Status != "not_read" {
+		t.Fatalf("expected status not_read, got %q", state.Status)
+	}
+}

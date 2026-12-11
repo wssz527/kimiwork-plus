@@ -1102,8 +1102,10 @@ function bindEvents() {
 
   const updChannel = $('upd-channel');
   updChannel?.addEventListener('change', async () => {
-    try { await updateAction('/api/updates/settings', { channel: updChannel.value }, '更新渠道已保存。'); }
-    catch (error) { showToast(error.message || '保存更新渠道失败。', 'error'); }
+    try {
+      await updateAction('/api/updates/settings', { channel: updChannel.value }, '更新渠道已保存，正在检查该渠道更新…');
+      await updateAction('/api/updates/check', {}, '');
+    } catch (error) { showToast(error.message || '保存更新渠道失败。', 'error'); }
   });
   const updAutoCheck = $('upd-auto-check');
   updAutoCheck?.addEventListener('change', async () => {
@@ -1144,9 +1146,9 @@ function bindEvents() {
   });
 
   dom.theme?.addEventListener('change', () => applyTheme(dom.theme.value));
-  dom.skinToggleBtn?.addEventListener('click', () => {
-    const next = document.documentElement.dataset.skin === 'classic' ? 'kimi' : 'classic';
-    applySkin(next);
+  dom.sidebarSkinSwitch?.addEventListener('click', (event) => {
+    const btn = event.target?.closest?.('[data-skin-choice]');
+    if (btn) applySkin(btn.dataset.skinChoice);
   });
   dom.appearanceThemeGroup?.addEventListener('click', (event) => {
     const btn = event.target?.closest?.('[data-theme-choice]');
@@ -1245,6 +1247,7 @@ function bindEvents() {
   dom.filterReasoning?.addEventListener('click', () => onModelFilter('reasoning'));
   dom.modelEmptyReset?.addEventListener('click', () => {
     state.query = '';
+    state.providerFilter = '';
     if (dom.modelQ) dom.modelQ.value = '';
     setHidden(dom.modelQClear, true);
     onModelFilter('all');
@@ -1345,7 +1348,7 @@ function bindEvents() {
   if (dom.modelForm) {
     const fields = {
       mName: 'name', mContext: 'contextWindow', mOutput: 'maxOutputTokens',
-      mTools: 'tools', mReasoning: 'reasoning', mVision: 'inputModalities',
+      mTools: 'tools', mReasoning: 'reasoning', mVision: 'inputModalities', mVideo: 'inputModalities',
       mEfforts: 'reasoningEfforts', mDefault: 'defaultEffort',
       mConnection: 'connectionId', mUpstream: 'upstreamModelId',
     };

@@ -57,7 +57,7 @@ func platformWindowOptions(opts application.WebviewWindowOptions) application.We
 	return opts
 }
 
-func applyPlatformWindowTheme(window *application.WebviewWindow, mode string) {
+func applyPlatformWindowTheme(window *application.WebviewWindow, mode, skin string) {
 	if window == nil {
 		return
 	}
@@ -65,17 +65,13 @@ func applyPlatformWindowTheme(window *application.WebviewWindow, mode string) {
 	switch mode {
 	case themeModeLight:
 		C.kwpSetWindowAppearance(native, 1)
-		window.SetBackgroundColour(themeLightBG)
+		window.SetBackgroundColour(windowBackgroundFor(false, skin))
 	case themeModeDark:
 		C.kwpSetWindowAppearance(native, 2)
-		window.SetBackgroundColour(themeDarkBG)
+		window.SetBackgroundColour(windowBackgroundFor(true, skin))
 	default:
 		C.kwpSetWindowAppearance(native, 0)
-		if C.kwpIsSystemDarkMode() != 0 {
-			window.SetBackgroundColour(themeDarkBG)
-		} else {
-			window.SetBackgroundColour(themeLightBG)
-		}
+		window.SetBackgroundColour(windowBackgroundFor(C.kwpIsSystemDarkMode() != 0, skin))
 	}
 }
 

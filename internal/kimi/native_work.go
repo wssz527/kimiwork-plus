@@ -59,7 +59,8 @@ const (
 // change or a foreign URL is a user decision instead.
 var ImportableReasons = map[string]bool{
 	"profile_missing": true, "profile_store_missing": true, "models_missing": true,
-	"base_url_changed": true, "credential_missing": true, "profile_delisted": true,
+	"models_removed": true, "base_url_changed": true, "credential_missing": true,
+	"profile_delisted": true,
 }
 
 // IntegrationResult is the reconcile answer.
@@ -1082,6 +1083,68 @@ func modelMatches(current, desired map[string]any) bool {
 	}
 	return sameList(current["capabilities"], desired["capabilities"]) &&
 		sameList(current["supportEfforts"], desired["supportEfforts"])
+}
+
+func sameModelIdentity(current, desired map[string]any) bool {
+	return stringField(current, "provider") == stringField(desired, "provider") &&
+		stringField(current, "model") == stringField(desired, "model")
+}
+
+// modelMatchesGenerated checks a model entry that official Kimi generated into
+// `config.json` from `byok-providers.json`. Exact matches pass immediately;
+// Kimi 3.2.33+ runtime-added capabilities (e.g. `dynamically_loaded_tools`),
+// generator-stripped `video_in`, or an omitted `maxOutputSize` on our own
+// verified (provider, model) pair are tolerated instead of tripping a false
+// foreign_model conflict.
+func modelMatchesGenerated(current, desired map[string]any) bool {
+	if modelMatches(current, desired) {
+		return true
+	}
+	if !sameModelIdentity(current, desired) {
+		return false
+	}
+	if digestOf(current["maxContextSize"]) != digestOf(desired["maxContextSize"]) ||
+		digestOf(current["defaultEffort"]) != digestOf(desired["defaultEffort"]) {
+		return false
+	}
+	if current["maxOutputSize"] != nil && digestOf(current["maxOutputSize"]) != digestOf(desired["maxOutputSize"]) {
+		return false
+	}
+	if !sameList(current["supportEfforts"], desired["supportEfforts"]) {
+		return false
+	}
+	return generatedCapabilitiesMatch(current["capabilities"], desired["capabilities"])
+}
+
+func generatedCapabilitiesMatch(current, desired any) bool {
+	if sameList(current, desired) {
+		return true
+	}
+	have := map[string]bool{}
+	for _, cap := range uniqueSorted(current) {
+		if cap == "dynamically_loaded_tools" {
+			continue
+		}
+		have[cap] = true
+	}
+	want := map[string]bool{}
+	for _, cap := range uniqueSorted(desired) {
+		want[cap] = true
+	}
+	for cap := range have {
+		if !want[cap] {
+			return false
+		}
+	}
+	for cap := range want {
+		if cap == "video_in" {
+			continue
+		}
+		if !have[cap] {
+			return false
+		}
+	}
+	return true
 }
 
 func sameList(current, desired any) bool {

@@ -26,5 +26,5 @@ func WindowsStopProcessScript(dir string, names ...string) string {
 	for i, name := range names {
 		quoted[i] = PowerShellLiteral(name)
 	}
-	return fmt.Sprintf(`$dir = %s; Get-Process -Name %s -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -and $_.Path.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false } } | Stop-Process -Force -ErrorAction SilentlyContinue`, PowerShellLiteral(prefix), strings.Join(quoted, ","))
+	return fmt.Sprintf(`$dir = %s; $names = @(%s); $procs = @(Get-Process -Name $names -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -and $_.Path.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false } }); if ($procs.Count -gt 0) { $procs | Stop-Process -Force -ErrorAction SilentlyContinue; $deadline = [DateTime]::UtcNow.AddSeconds(3); while ([DateTime]::UtcNow -lt $deadline) { $alive = @(Get-Process -Name $names -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -and $_.Path.StartsWith($dir, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false } }); if ($alive.Count -eq 0) { break }; Start-Sleep -Milliseconds 150 } }`, PowerShellLiteral(prefix), strings.Join(quoted, ","))
 }

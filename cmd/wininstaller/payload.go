@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/wssz527/kimiwork-plus/assets/icon"
 	"github.com/wssz527/kimiwork-plus/internal/platform"
@@ -241,22 +242,35 @@ func writePayloadEntryAtomic(root *os.Root, target string, r io.Reader, remainin
 
 func replaceTargetWithAside(root *os.Root, target, staged string) error {
 	platform.SweepFileAsides(root, target)
-	if err := root.Rename(staged, target); err == nil {
-		return nil
+	const maxAttempts = 10
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := root.Rename(staged, target); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		info, err := root.Lstat(target)
+		if err == nil && info.Mode().IsRegular() {
+			aside := target + ".old." + rand.Text()
+			if err := root.Rename(target, aside); err == nil {
+				if err := root.Rename(staged, target); err == nil {
+					_ = root.Remove(aside)
+					return nil
+				} else {
+					lastErr = errors.Join(err, root.Rename(aside, target))
+				}
+			} else {
+				lastErr = err
+			}
+		} else if err != nil {
+			lastErr = err
+		}
+		if attempt+1 < maxAttempts {
+			time.Sleep(150 * time.Millisecond)
+		}
 	}
-	info, err := root.Lstat(target)
-	if err != nil || !info.Mode().IsRegular() {
-		return fmt.Errorf("replace locked file %s", filepath.Base(target))
-	}
-	aside := target + ".old." + rand.Text()
-	if err := root.Rename(target, aside); err != nil {
-		return fmt.Errorf("replace locked file %s: %w", filepath.Base(target), err)
-	}
-	if err := root.Rename(staged, target); err != nil {
-		return errors.Join(err, root.Rename(aside, target))
-	}
-	_ = root.Remove(aside)
-	return nil
+	return fmt.Errorf("replace locked file %s: %w", filepath.Base(target), lastErr)
 }
 
 func copyUninstallerStub(exePath, destPath string, stubSize int64) error {

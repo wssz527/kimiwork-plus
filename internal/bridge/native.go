@@ -163,7 +163,14 @@ func AttachNative(ctx context.Context, s *Service, gateway *Runtime) (*Native, e
 		if e := gateway.Apply(d); e != nil {
 			return e
 		}
-		return n.Configure(d)
+		if e := n.Configure(d); e != nil {
+			return e
+		}
+		if n.quota != nil && n.quota.code != nil {
+			_, _ = n.quota.code.Action(context.Background(), "detect", nil)
+			n.invalidateState("quota")
+		}
+		return nil
 	}
 	s.nativeWithDoc = n.StateWithDoc
 	gateway.mu.Lock()
@@ -185,7 +192,11 @@ func AttachNative(ctx context.Context, s *Service, gateway *Runtime) (*Native, e
 		case "/api/web-tools":
 			return n.webAction(in)
 		case "/api/quota/code", "/api/quota/magpie":
-			return n.quota.Action(ctx, path, in)
+			res, err := n.quota.Action(ctx, path, in)
+			if err == nil {
+				n.invalidateState("quota")
+			}
+			return res, err
 		case "/api/accounts":
 			return core.Document{"accounts": n.accountsState()}, nil
 		case "/api/work/swarm":
@@ -421,7 +432,8 @@ func nativeDesktopState(status kimi.ControllerStatus) core.Document {
 // import resolves exactly these.
 func settledImportReason(reason string) bool {
 	switch reason {
-	case "", "route_cleanup_pending", "native_import_not_verified", kimi.NativeRequiresRestart:
+	case "", "route_cleanup_pending", "native_import_not_verified", kimi.NativeRequiresRestart,
+		"config_not_generated", "credential_not_generated", "config_missing", "native_profile_pending":
 		return true
 	}
 	return false
@@ -881,9 +893,7 @@ func (n *Native) Action(ctx context.Context, in core.Document) (any, error) {
 					}
 					_ = n.reconfigurePoliciesFromStore()
 				}
-				if !offline {
-					n.refreshAccountQuota(deadline)
-				}
+				n.refreshAccountQuota(deadline)
 			}
 		case "launch-kimi":
 			if profileMode == kimi.ProfileModeExistingAuthorized {
@@ -914,6 +924,12 @@ func (n *Native) Action(ctx context.Context, in core.Document) (any, error) {
 				reason := removed.Reason
 				if reason == "" {
 					reason = "model_disconnect_failed"
+				}
+				// Even when official Kimi defers applying a disconnect until restart,
+				// mark autoSync as disconnected so restarting Kimi does not immediately
+				// re-import the models the user just asked to remove.
+				if removed.State == kimi.ImportStateRequiresRestart && removed.Reason == "model_disconnect_deferred" {
+					n.autoSync.reset()
 				}
 				err = errors.New(reason)
 			}
@@ -1077,7 +1093,8 @@ func (n *Native) recoverIntegration(ctx context.Context, id string) (nativeRecov
 		if err != nil {
 			return result, state, err
 		}
-		if imported.State != "" && imported.State != kimi.ImportStateAccepted && imported.State != kimi.ImportStateApplied {
+		if imported.State != "" && imported.State != kimi.ImportStateApplied &&
+			(imported.State != kimi.ImportStateAccepted || !imported.Applied) {
 			state = imported.State
 		}
 		_ = n.reconfigurePoliciesFromStore()

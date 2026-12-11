@@ -1364,7 +1364,7 @@ const snapshot=listed.list;
 if(!snapshot||!Array.isArray(snapshot.sources)||typeof snapshot.scopeToken!=="string"){
   return {ok:false,code:"contract-changed"};
 }
-const existing=snapshot.sources.find(source=>source.id==="byok-kth");
+const existing=snapshot.sources.find(source=>source.id==="byok-kth"&&source.quarantined!==true&&source.status!=="disconnected");
 const ownPreviousLoopback=existing&&existing.kind==="kth"&&
   loopback(existing.registryUrl);
 if(existing&&(existing.kind!=="kth"||(existing.registryUrl!==catalogURL&&existing.registryUrl!==baseURL&&!ownPreviousLoopback))){

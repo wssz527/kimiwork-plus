@@ -2686,3 +2686,71 @@ func TestManifestSelectsMacArchitectureWithUniversalFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestWaitUntilIdleTimesOutWithStructuredError(t *testing.T) {
+	mgr, err := NewManager(Options{
+		StateDir:        t.TempDir(),
+		CurrentVersion:  "1.1.20",
+		DisableAutoRun:  true,
+		IdleWaitTimeout: 120 * time.Millisecond,
+		IdleCheck:       func() (bool, string) { return false, "Kimi Work 正在对话" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	mgr.mu.Lock()
+	mgr.operationID = 7
+	mgr.mu.Unlock()
+	err = mgr.waitUntilIdle(context.Background(), 7)
+	if err == nil || !strings.Contains(err.Error(), "update_idle_timeout") {
+		t.Fatalf("expected update_idle_timeout, got %v", err)
+	}
+	classified := classifyUpdateError("install", err)
+	if classified.Code != "update_idle_timeout" {
+		t.Fatalf("expected classified code update_idle_timeout, got %+v", classified)
+	}
+}
+
+func TestSpawnApplyHelperPrematureExitRecoversFromApplying(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix helper script test")
+	}
+	root := t.TempDir()
+	dir := filepath.Join(root, "state")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fakeHelper := filepath.Join(root, "fake-helper.sh")
+	if err := os.WriteFile(fakeHelper, []byte("#!/bin/sh\nexit 10\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewManager(Options{
+		StateDir:           dir,
+		CurrentVersion:     "1.1.20",
+		ExecutablePath:     fakeHelper,
+		DisableAutoRun:     true,
+		HelperGraceTimeout: 40 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
+
+	mgr.mu.Lock()
+	mgr.operationID = 11
+	mgr.state = "applying"
+	mgr.mu.Unlock()
+
+	plan := ApplyPlan{Mode: "update", StateDir: dir, TargetPath: dir, StagedPath: dir, BackupPath: dir}
+	if err := mgr.spawnApplyHelper(11, "install", plan); err != nil {
+		t.Fatalf("spawnApplyHelper: %v", err)
+	}
+	waitUntilState(t, mgr, "error", 3*time.Second)
+	st := mgr.State()
+	errDoc, _ := st["error"].(*UpdateError)
+	if errDoc == nil || errDoc.Code != "update_helper_exited" {
+		t.Fatalf("expected update_helper_exited error, got %#v", st["error"])
+	}
+}

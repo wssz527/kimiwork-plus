@@ -918,7 +918,7 @@ func verifyDirectSource(account directAccount, source map[string]any, spec *Dire
 		if stringField(declaredProvider, "type") != fact.protocol ||
 			normalizeDirectURL(stringField(declaredProvider, "baseUrl"), fact.protocol) !=
 				normalizeDirectURL(fact.baseURL, fact.protocol) {
-			return nil, nil, "", nil, IntegrationConflict, "foreign_provider"
+			return nil, nil, "", nil, IntegrationWaitingConfig, "config_not_generated"
 		}
 		credential := stringField(declaredProvider, "credential")
 		if credential == "" {
@@ -931,7 +931,10 @@ func verifyDirectSource(account directAccount, source map[string]any, spec *Dire
 		if !ok {
 			return nil, nil, "", nil, IntegrationWaitingConfig, "config_not_generated"
 		}
-		if !modelMatches(declaredModel, wantedModel) {
+		if !modelMatchesGenerated(declaredModel, wantedModel) {
+			if sameModelIdentity(declaredModel, wantedModel) {
+				return nil, nil, "", nil, IntegrationWaitingConfig, "config_not_generated"
+			}
 			return nil, nil, "", nil, IntegrationConflict, "foreign_model"
 		}
 		usedAliases[alias] = model.ID

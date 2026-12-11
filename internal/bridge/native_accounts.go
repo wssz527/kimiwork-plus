@@ -108,11 +108,16 @@ func (n *Native) refreshAccountQuota(ctx context.Context) {
 	n.mu.Lock()
 	n.swarm = kimi.SwarmSnapshot{State: kimi.SwarmStateUnknown, Reason: "work_swarm_not_checked"}
 	n.mu.Unlock()
+	if n.quota == nil || n.quota.code == nil {
+		n.invalidateState("quota")
+		return
+	}
 	_, _ = n.quota.code.Action(ctx, "detect", nil)
 	state := n.quota.code.State()
 	if state.SelectedSource != nil && *state.SelectedSource == "work" {
 		n.quota.code.Refresh(ctx, true)
 	}
+	n.invalidateState("quota")
 }
 
 func (n *Native) accountsState() core.Document {

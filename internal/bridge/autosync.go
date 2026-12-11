@@ -360,7 +360,12 @@ func (c *autoSyncCoordinator) waitForAdoption(ctx context.Context, initial kimi.
 	}
 	deadline := time.Now().Add(c.settleWait)
 	current := initial
-	for current.Applied && !current.Adopted && time.Now().Before(deadline) {
+	needsWait := func(r kimi.IntegrationResult) bool {
+		return (r.Applied && !r.Adopted) ||
+			r.State == kimi.IntegrationWaitingConfig ||
+			r.State == kimi.IntegrationPending
+	}
+	for needsWait(current) && time.Now().Before(deadline) {
 		select {
 		case <-ctx.Done():
 			return current
@@ -413,7 +418,7 @@ func (c *autoSyncCoordinator) operationFinished(action, startedDigest string, re
 	if c.stopped {
 		return
 	}
-	if err == nil && action == "account-switch" {
+	if err == nil && (action == "account-switch" || action == "account-page-sync") {
 		// A different account owns a different profile; the previous baseline
 		// says nothing about it. A catch-up compares the new profile again. A
 		// generation that was already queued keeps its target: it is the edit the
@@ -508,6 +513,15 @@ func (c *autoSyncCoordinator) observe(current *kimi.IntegrationResult, d core.Do
 	case autoSyncRequiresRestart:
 		if c.synced == digest {
 			// The restart the user was asked for happened.
+			c.syncedAdopted = true
+			c.setStateLocked(autoSyncSynced, "")
+			settled = true
+		}
+	case autoSyncFailed:
+		// Explicit write errors stay visible until the user retries or saves
+		// again; only transient disk-readback lag reasons recover automatically
+		// once config.json settles and matches the current catalog.
+		if c.reason != "" && settledImportReason(c.reason) && c.synced == digest {
 			c.syncedAdopted = true
 			c.setStateLocked(autoSyncSynced, "")
 			settled = true
@@ -779,7 +793,10 @@ func (c *autoSyncCoordinator) sync() (string, string, any, error) {
 		return autoSyncFailed, reason, imported, err
 	}
 	current := c.reconcile(ctx)
-	if imported.Applied && !imported.RequiresRestart && current.Applied && !current.Adopted && c.settleWait > 0 {
+	if imported.OK && !imported.RequiresRestart && c.settleWait > 0 &&
+		((imported.Applied && current.Applied && !current.Adopted) ||
+			current.State == kimi.IntegrationWaitingConfig ||
+			current.State == kimi.IntegrationPending) {
 		current = c.waitForAdoption(ctx, current)
 	}
 	state, reason := autoSyncOutcome(imported, current)

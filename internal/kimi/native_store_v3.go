@@ -397,6 +397,10 @@ func (n *NativeIntegration) verifyAccount(account profileCandidate, target strin
 			return IntegrationResult{State: IntegrationWaitingConfig, Reason: "config_not_generated"}
 		}
 		if !providerMatches(object, desired) {
+			if stringField(object, "type") == stringField(desired, "type") &&
+				isLoopbackGateway(normalizeNativeURL(stringField(object, "baseUrl"))) {
+				return IntegrationResult{State: IntegrationWaitingConfig, Reason: "config_not_generated"}
+			}
 			return IntegrationResult{State: IntegrationConflict, Reason: "foreign_provider"}
 		}
 		entries.Providers[providerID] = ownedEntry{Digest: digestOf(current)}
@@ -408,7 +412,11 @@ func (n *NativeIntegration) verifyAccount(account profileCandidate, target strin
 		if !present || !ok {
 			return IntegrationResult{State: IntegrationWaitingConfig, Reason: "config_not_generated"}
 		}
-		if !modelMatches(object, modelEntry(entry.row)) {
+		desiredModel := modelEntry(entry.row)
+		if !modelMatchesGenerated(object, desiredModel) {
+			if sameModelIdentity(object, desiredModel) {
+				return IntegrationResult{State: IntegrationWaitingConfig, Reason: "config_not_generated"}
+			}
 			return IntegrationResult{State: IntegrationConflict, Reason: "foreign_model"}
 		}
 		entries.Models[alias] = ownedEntry{Digest: digestOf(current)}

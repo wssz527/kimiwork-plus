@@ -11,18 +11,40 @@ const (
 	themeModeLight = "light"
 	themeModeDark  = "dark"
 	themeModeAuto  = "auto"
+
+	skinModeKimi    = "kimi"
+	skinModeClassic = "classic"
 )
 
 var (
-	themeLightBG = application.NewRGB(0xf5, 0xf0, 0xe8)
-	themeDarkBG  = application.NewRGB(0x17, 0x15, 0x12)
+	themeLightBG   = application.NewRGB(0xff, 0xff, 0xff)
+	themeDarkBG    = application.NewRGB(0x12, 0x12, 0x12)
+	classicLightBG = application.NewRGB(0xf5, 0xf0, 0xe8)
+	classicDarkBG  = application.NewRGB(0x17, 0x15, 0x12)
 )
 
-func initialWindowBackground(dark bool) application.RGBA {
+func windowBackgroundFor(dark bool, skin string) application.RGBA {
+	if skin == skinModeClassic {
+		if dark {
+			return classicDarkBG
+		}
+		return classicLightBG
+	}
 	if dark {
 		return themeDarkBG
 	}
 	return themeLightBG
+}
+
+func initialWindowBackground(dark bool) application.RGBA {
+	return windowBackgroundFor(dark, skinModeKimi)
+}
+
+func normalizeSkinMode(raw string) string {
+	if raw == skinModeClassic {
+		return skinModeClassic
+	}
+	return skinModeKimi
 }
 
 func normalizeThemeMode(raw string) string {
@@ -39,12 +61,14 @@ func normalizeThemeMode(raw string) string {
 type windowAppearanceController struct {
 	mu     sync.Mutex
 	mode   string
+	skin   string
 	window *application.WebviewWindow
 }
 
 func attachWindowAppearance(app *application.App, window *application.WebviewWindow, onNavigationComplete func()) *windowAppearanceController {
 	ctrl := &windowAppearanceController{
 		mode:   themeModeAuto,
+		skin:   skinModeKimi,
 		window: window,
 	}
 	ctrl.apply()
@@ -57,6 +81,12 @@ func attachWindowAppearance(app *application.App, window *application.WebviewWin
 	})
 	app.Event.On("kwp:theme:auto", func(*application.CustomEvent) {
 		ctrl.setMode(themeModeAuto)
+	})
+	app.Event.On("kwp:skin:kimi", func(*application.CustomEvent) {
+		ctrl.setSkin(skinModeKimi)
+	})
+	app.Event.On("kwp:skin:classic", func(*application.CustomEvent) {
+		ctrl.setSkin(skinModeClassic)
 	})
 	app.Event.OnApplicationEvent(events.Common.ThemeChanged, func(*application.ApplicationEvent) {
 		ctrl.onSystemThemeChanged()
@@ -73,10 +103,24 @@ func (c *windowAppearanceController) setMode(raw string) {
 	c.apply()
 }
 
+func (c *windowAppearanceController) setSkin(raw string) {
+	skin := normalizeSkinMode(raw)
+	c.mu.Lock()
+	c.skin = skin
+	c.mu.Unlock()
+	c.apply()
+}
+
 func (c *windowAppearanceController) currentMode() string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.mode
+}
+
+func (c *windowAppearanceController) currentSkin() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.skin
 }
 
 func (c *windowAppearanceController) onSystemThemeChanged() {
@@ -90,6 +134,6 @@ func (c *windowAppearanceController) apply() {
 		return
 	}
 	application.InvokeAsync(func() {
-		applyPlatformWindowTheme(c.window, c.currentMode())
+		applyPlatformWindowTheme(c.window, c.currentMode(), c.currentSkin())
 	})
 }

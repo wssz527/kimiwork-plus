@@ -107,24 +107,31 @@ func (c *Controller) requireSupportedProfileMode() error {
 }
 
 func openOfficialWorkURL(ctx context.Context, application string) error {
-	var command *exec.Cmd
 	const workURL = "kimi-work://home"
 	switch runtime.GOOS {
 	case "darwin":
 		bundle := filepath.Dir(filepath.Dir(filepath.Dir(application)))
-		command = exec.CommandContext(ctx, "/usr/bin/open", "-a", bundle, workURL)
+		command := exec.CommandContext(ctx, "/usr/bin/open", "-a", bundle, workURL)
+		if err := command.Run(); err != nil {
+			return errors.New("native_bridge_activation_refused")
+		}
+		return nil
 	case "windows":
-		command = exec.CommandContext(ctx, application, workURL)
+		// On Windows, executing `Kimi.exe kimi-work://home` via Run() blocks until
+		// that process exits (which never returns if single-instance handoff races
+		// or creates a new long-lived window). Start non-blockingly and release so
+		// we never stall c.lifecycle.Lock() or kill the newly opened window on timeout.
+		command := exec.Command(application, workURL)
+		if err := command.Start(); err != nil {
+			return errors.New("native_bridge_activation_refused")
+		}
+		if command.Process != nil {
+			_ = command.Process.Release()
+		}
+		return nil
 	default:
 		return nil
 	}
-	if command == nil {
-		return nil
-	}
-	if err := command.Run(); err != nil {
-		return errors.New("native_bridge_activation_refused")
-	}
-	return nil
 }
 
 func (c *Controller) OpenWork(ctx context.Context) error {
@@ -136,7 +143,13 @@ func (c *Controller) OpenWork(ctx context.Context) error {
 	settings := c.settings
 	c.mu.Unlock()
 	if settings.profileMode() == ProfileModeOfficial && settings.Installation.Application != "" {
-		shouldOpen := c.managedChildAlive()
+		managedAlive := c.managedChildAlive()
+		if managedAlive && actions != nil {
+			if status, err := actions.ActivateWork(ctx); err == nil && status.OK {
+				return nil
+			}
+		}
+		shouldOpen := managedAlive
 		if !shouldOpen {
 			// If official Kimi is already running independently (unmanaged),
 			// focus it directly instead of falling through to ensureManagedKimi

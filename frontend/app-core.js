@@ -756,6 +756,7 @@ const dom = {
   connsAdd: $('conns-add'),
   connEditor: $('conn-editor'),
   connEditorTitle: $('conn-editor-title'),
+  connEditorErrors: $('conn-editor-errors'),
   connEditorClose: $('conn-editor-close'),
   connEditorCancel: $('conn-editor-cancel'),
   connEditorApply: $('conn-editor-apply'),
@@ -897,7 +898,7 @@ const dom = {
   toast: $('toast'),
   syncPill: $('sync-pill'),
   syncPillText: $('sync-pill-text'),
-  skinToggleBtn: $('skin-toggle-btn'),
+  sidebarSkinSwitch: $('sidebar-skin-switch'),
   onboardModalClose: $('ob-modal-close'),
   onboardKimiCodeHint: $('ob-kimi-code-hint'),
   onboardBatchPresets: $('ob-batch-presets'),
@@ -1131,6 +1132,11 @@ function reportTheme(mode) {
   postWailsMessage('wails:event:emit:kwp:theme:' + token);
 }
 
+function reportSkin(skin) {
+  const token = skin === 'classic' ? 'classic' : 'kimi';
+  postWailsMessage('wails:event:emit:kwp:skin:' + token);
+}
+
 function isMastheadDragTarget(target) {
   if (!target || typeof target.closest !== 'function') return false;
   if (!target.closest('.masthead')) return false;
@@ -1147,6 +1153,8 @@ function initWindowChrome() {
   globalThis.__kwpSyncTheme = () => {
     const current = (root && root.dataset && root.dataset.theme) || 'auto';
     reportTheme(current);
+    const currentSkin = (root && root.dataset && root.dataset.skin) || 'kimi';
+    reportSkin(currentSkin);
   };
   const mastheads = typeof document.querySelectorAll === 'function'
     ? Array.from(document.querySelectorAll('.masthead'))
@@ -1183,18 +1191,17 @@ function applyTheme(value) {
 function applySkin(value) {
   const skin = value === 'classic' ? 'classic' : 'kimi';
   document.documentElement.dataset.skin = skin;
-  if (dom.skinToggleBtn) {
-    dom.skinToggleBtn.textContent = skin === 'classic' ? '经典' : '原生';
-    dom.skinToggleBtn.setAttribute('aria-pressed', String(skin === 'classic'));
-  }
-  if (dom.appearanceSkinGroup?.querySelectorAll) {
-    dom.appearanceSkinGroup.querySelectorAll('[data-skin-choice]').forEach((btn) => {
+  const groups = [dom.sidebarSkinSwitch, dom.appearanceSkinGroup].filter(Boolean);
+  for (const group of groups) {
+    if (typeof group.querySelectorAll !== 'function') continue;
+    group.querySelectorAll('[data-skin-choice]').forEach((btn) => {
       const active = btn.dataset.skinChoice === skin;
       btn.setAttribute('aria-pressed', String(active));
       const badge = btn.querySelector(`[data-skin-badge="${btn.dataset.skinChoice}"]`);
       if (badge) badge.hidden = !active;
     });
   }
+  reportSkin(skin);
   try { localStorage.setItem(SKIN_STORE, skin); } catch { /* ignore */ }
 }
 

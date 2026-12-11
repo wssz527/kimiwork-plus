@@ -209,12 +209,17 @@ function applyConnectionEditor() {
     if (!live || connectionsSignature([live]) !== connectionsSignature([editing.baseRow])) {
       editing.errors = ['这条服务商配置刚刚被其他地方修改过，你的输入已保留。请取消后重新打开再核对。'];
       renderConnections();
+      showToast(editing.errors[0], 'error');
       return;
     }
   }
   const { errors, value } = validateConnectionDraft(editing.draft, rows, state.providers, { originalId: editing.originalId });
   editing.errors = errors;
-  if (errors.length) { renderConnections(); return; }
+  if (errors.length) {
+    renderConnections();
+    showToast(errors[0], 'error');
+    return;
+  }
   const next = rows.slice();
   const idx = editing.originalId ? next.findIndex((r) => !r.legacy && r.id === editing.originalId) : -1;
   const stored = {
@@ -1385,6 +1390,8 @@ function renderConnectionEditor({ force = false } = {}) {
     dom.ceKey.placeholder = editing.originalId ? '留空保持现有 API Key' : (optKey ? '可留空（本机免密运行）' : 'sk-…');
   }
   renderProbeNote(dom.ceProbeResult, editing.probeResult || null);
+  if (dom.connEditorErrors) renderErrorList(dom.connEditorErrors, editing.errors || []);
+  else if (dom.connsErrors && editing.errors?.length) renderErrorList(dom.connsErrors, editing.errors);
   if (dom.connEditorTest) {
     dom.connEditorTest.disabled = editing.discovering === true;
     setText(dom.connEditorTest, editing.discovering ? '正在测试连接…' : '测试连接并获取模型');

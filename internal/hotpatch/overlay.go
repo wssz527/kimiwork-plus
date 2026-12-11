@@ -174,7 +174,7 @@ func (m *Manager) bundleCompatible(bundle *installedBundle) bool {
 	appliedCore := bundle.EmbeddedCoreVersion
 	currentCore := m.opts.EmbeddedCoreVersion
 	return bundle.Manifest.compatible(m.opts.CurrentVersion) &&
-		(currentCore == "development" || (validCoreVersion(appliedCore) && compareCoreVersions(currentCore, appliedCore) <= 0))
+		(currentCore == "development" || (validCoreVersion(appliedCore) && compareCoreVersions(currentCore, appliedCore) == 0))
 }
 
 func (m *Manager) readBundle(version string) (*installedBundle, error) {

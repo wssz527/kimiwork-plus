@@ -976,3 +976,36 @@ func TestCodeUsageClientTimeoutClassifiedAsTimeout(t *testing.T) {
 		}
 	})
 }
+
+func TestCodeUsageProviderKeySourceAndPriority(t *testing.T) {
+	var seenAuth string
+	client := &http.Client{
+		Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			seenAuth = request.Header.Get("Authorization")
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(codeUsageReply)),
+				Request:    request,
+			}, nil
+		}),
+	}
+	service := newCodeUsage(t, quota.CodeUsageOptions{
+		Keys:        newMemoryKeys(),
+		ProviderKey: func() string { return "sk-kimi-provider-key" },
+		WorkKey:     func() string { return codeWorkKey },
+		LocalKey:    func() string { return codeLocalKey },
+		HTTPClient:  client,
+	})
+	state := service.State()
+	if len(state.Sources) != 4 {
+		t.Fatalf("expected 4 sources with ProviderKey wired, got %+v", state.Sources)
+	}
+	if state.SelectedSource == nil || *state.SelectedSource != quota.CodeSourceProvider {
+		t.Fatalf("expected provider source selected ahead of work when manual is absent, got %v", state.SelectedSource)
+	}
+	res := service.Refresh(context.Background(), true)
+	if res.Status != "ok" || seenAuth != "Bearer sk-kimi-provider-key" {
+		t.Fatalf("provider refresh failed: %+v auth=%q", res, seenAuth)
+	}
+}

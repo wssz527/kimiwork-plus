@@ -25,8 +25,10 @@ const (
 	rollbackDirName    = "rollback"
 	rollbackPrevName   = "previous"
 	rollbackMetaFile   = "metadata.json"
-	defaultCheckPeriod = 2 * time.Hour
-	startupCheckDelay  = 5 * time.Second
+	defaultCheckPeriod  = 2 * time.Hour
+	startupCheckDelay   = 5 * time.Second
+	defaultIdleWait     = 2 * time.Minute
+	defaultHelperGrace  = 5 * time.Second
 )
 
 type Options struct {
@@ -48,6 +50,8 @@ type Options struct {
 	StartupDelay         time.Duration
 	CheckSourceTimeout   time.Duration
 	DownloadStallTimeout time.Duration
+	IdleWaitTimeout      time.Duration
+	HelperGraceTimeout   time.Duration
 	DisableAutoRun       bool
 	LaunchMode           string // "" (desktop app) or "daemon" (headless daemon-only verification)
 }
@@ -677,7 +681,7 @@ func (m *Manager) runDownloadAndApply(ctx context.Context, u *updater.Updater, h
 	m.idleReason = ""
 	m.mu.Unlock()
 
-	if err := m.prepareAndLaunchHelper(stagedPath, targetVersion, "update"); err != nil {
+	if err := m.prepareAndLaunchHelper(operationID, "install", stagedPath, targetVersion, "update"); err != nil {
 		_ = os.RemoveAll(filepath.Dir(stagedPath))
 		m.failDownload(operationID, "install", err)
 		return
@@ -742,7 +746,7 @@ func (m *Manager) StartRollback() (core.Document, error) {
 		m.state = "applying"
 		m.idleReason = ""
 		m.mu.Unlock()
-		if err := m.launchRollbackHelper(meta); err != nil {
+		if err := m.launchRollbackHelper(operationID, meta); err != nil {
 			m.setError(operationID, "rollback", err)
 		}
 	}()
@@ -783,11 +787,19 @@ func (m *Manager) waitUntilIdle(ctx context.Context, operationID uint64) error {
 	if m.opts.IdleCheck == nil {
 		return nil
 	}
+	timeout := m.opts.IdleWaitTimeout
+	if timeout <= 0 {
+		timeout = defaultIdleWait
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	lastReason := ""
 	for {
 		idle, reason := m.opts.IdleCheck()
 		if idle {
 			return nil
 		}
+		lastReason = reason
 		m.mu.Lock()
 		if m.operationID != operationID {
 			m.mu.Unlock()
@@ -802,12 +814,17 @@ func (m *Manager) waitUntilIdle(ctx context.Context, operationID uint64) error {
 			return ctx.Err()
 		case <-m.stopCh:
 			return context.Canceled
+		case <-timer.C:
+			if strings.TrimSpace(lastReason) != "" {
+				return fmt.Errorf("update_idle_timeout: %s", lastReason)
+			}
+			return errors.New("update_idle_timeout")
 		case <-time.After(500 * time.Millisecond):
 		}
 	}
 }
 
-func (m *Manager) prepareAndLaunchHelper(stagedPath, targetVersion, mode string) error {
+func (m *Manager) prepareAndLaunchHelper(operationID uint64, stage, stagedPath, targetVersion, mode string) error {
 	targetPath := m.opts.TargetPath
 	if targetPath == "" {
 		return errors.New("update_target_unresolved")
@@ -835,10 +852,10 @@ func (m *Manager) prepareAndLaunchHelper(stagedPath, targetVersion, mode string)
 		LaunchMode:        m.opts.LaunchMode,
 		StartupTimeoutSec: 25,
 	}
-	return m.spawnApplyHelper(plan)
+	return m.spawnApplyHelper(operationID, stage, plan)
 }
 
-func (m *Manager) launchRollbackHelper(meta RollbackMetadata) error {
+func (m *Manager) launchRollbackHelper(operationID uint64, meta RollbackMetadata) error {
 	targetPath := m.opts.TargetPath
 	if targetPath == "" {
 		targetPath = meta.TargetPath
@@ -878,10 +895,10 @@ func (m *Manager) launchRollbackHelper(meta RollbackMetadata) error {
 		LaunchMode:        m.opts.LaunchMode,
 		StartupTimeoutSec: 25,
 	}
-	return m.spawnApplyHelper(plan)
+	return m.spawnApplyHelper(operationID, "rollback", plan)
 }
 
-func (m *Manager) spawnApplyHelper(plan ApplyPlan) error {
+func (m *Manager) spawnApplyHelper(operationID uint64, stage string, plan ApplyPlan) error {
 	planPath := filepath.Join(m.opts.StateDir, "update-plan.json")
 	if err := core.AtomicJSON(planPath, plan); err != nil {
 		return err
@@ -899,8 +916,36 @@ func (m *Manager) spawnApplyHelper(plan ApplyPlan) error {
 		_ = os.Remove(helperExe)
 		return err
 	}
-	_ = cmd.Process.Release()
+	// Monitor helper exit rather than abandoning it via Release(): if the helper
+	// fails before stopping this daemon (e.g. validation error or OS kill), leave
+	// "applying" instead of permanently locking out updates and rollbacks.
+	go m.watchApplyHelper(cmd, operationID, stage, helperExe)
 	return nil
+}
+
+func (m *Manager) watchApplyHelper(cmd *exec.Cmd, operationID uint64, stage, helperExe string) {
+	waitErr := cmd.Wait()
+	_ = os.Remove(helperExe)
+	grace := m.opts.HelperGraceTimeout
+	if grace <= 0 {
+		grace = defaultHelperGrace
+	}
+	if waitErr != nil {
+		// Short grace in case the helper already signaled this daemon before exiting.
+		if grace > 200*time.Millisecond {
+			grace = 200 * time.Millisecond
+		}
+	}
+	select {
+	case <-m.stopCh:
+		return
+	case <-time.After(grace):
+	}
+	if waitErr != nil {
+		m.setError(operationID, stage, fmt.Errorf("update_helper_exited: %w", waitErr))
+		return
+	}
+	m.setError(operationID, stage, errors.New("update_helper_exited: helper exited without replacing daemon"))
 }
 
 func copyHelperBinary(srcExe, stateDir string) (string, error) {
@@ -1149,6 +1194,22 @@ func classifyUpdateError(stage string, err error) *UpdateError {
 			Code:     "update_signature_invalid",
 			Message:  "更新包签名校验未通过，已拒绝安装；当前版本和网关未受影响。",
 			NextStep: "请确认更新源未被篡改，稍后重试检查更新或从官方 Release 页面核对校验和。",
+			Detail:   detail,
+		}
+	case strings.Contains(lower, "update_idle_timeout"):
+		return &UpdateError{
+			Stage:    stage,
+			Code:     "update_idle_timeout",
+			Message:  "等待当前对话或后台操作空闲超时，已取消本次替换；当前版本和网关未受影响。",
+			NextStep: "请等待 Kimi Work 对话与同步结束后，再重新点击更新或回退。",
+			Detail:   detail,
+		}
+	case strings.Contains(lower, "update_helper_exited"):
+		return &UpdateError{
+			Stage:    stage,
+			Code:     "update_helper_exited",
+			Message:  "后台替换助手提前退出，当前版本和网关仍在正常运行。",
+			NextStep: "请查看更新日志或重试，如仍失败可手动下载安装包覆盖安装。",
 			Detail:   detail,
 		}
 	case strings.Contains(lower, "digest mismatch"):

@@ -296,9 +296,13 @@ function renderAutoTakeover(data) {
     } else if (info.state === 'taking_over') {
       text = '正在平滑重启并重新连接 Kimi Work…';
     } else if (info.state === 'recovered') {
-      text = info.lastSuccessAt
-        ? '已于 ' + fmtTime(info.lastSuccessAt) + ' 自动恢复与 Kimi Work 的连接。'
-        : '已自动恢复与 Kimi Work 的连接。';
+      const integState = data?.integration?.state || '';
+      const unhealthy = integState === 'conflict' || integState === 'failed';
+      if (!unhealthy) {
+        text = info.lastSuccessAt
+          ? '已于 ' + fmtTime(info.lastSuccessAt) + ' 自动恢复与 Kimi Work 的连接。'
+          : '已自动恢复与 Kimi Work 的连接。';
+      }
     } else if (info.state === 'failed') {
       text = `自动恢复连接未完成（${reasonText(info.reason || 'kimi_start_failed')}），请点击「重启并连接 Kimi」手动重试。`;
     }
@@ -1113,11 +1117,11 @@ function renderOperation(data) {
   const stageCode = op.stage || op.currentStage || op.step || '';
   const stageWord = stageCode ? (ACTION_STAGE_LABEL[stageCode] || ACTION_STATE[stageCode] || '') : '';
   const bad = op.state === 'failed' || op.state === 'interrupted' || op.state === 'unavailable' || op.state === 'incompatible';
-  const warn = running || ['waiting-kimi-exit', 'waiting-login', 'waiting-work', 'waiting-settings', 'requires-restart', 'waiting-idle', 'waiting-quit'].includes(op.state);
+  const warn = running || ['waiting-kimi-exit', 'waiting-login', 'waiting-work', 'waiting-settings', 'requires-restart', 'waiting-idle', 'waiting-quit', 'accepted'].includes(op.state);
   setHidden(dom.opbar, false);
   setDot(dom.opbarDot, warn ? 'warn' : bad ? 'bad' : 'ok');
   setText(dom.opbarName, label + ' · ' + (running && stageWord ? stageWord : word));
-  const detailNote = operationNote(op) || (stageWord ? (running ? '当前步骤：' : '停在步骤：') + stageWord : '');
+  const detailNote = operationNote(op) || (stageWord && (running || bad || warn) ? (running ? '当前步骤：' : '停在步骤：') + stageWord : '');
   setText(dom.opbarNote, detailNote);
   if (dom.opbar) dom.opbar.dataset.running = running ? 'true' : 'false';
 }
@@ -1618,7 +1622,13 @@ function updateStateSummary(updates) {
   const st = updates?.state || 'idle';
   switch (st) {
     case 'checking': return { tone: 'warn', word: '正在检查更新…' };
-    case 'up_to_date': return { tone: 'ok', word: '已是最新版本' };
+    case 'up_to_date': {
+      const cur = String(updates?.currentVersion || '').toLowerCase();
+      if (updates?.channel === 'stable' && (cur.includes('-preview') || cur.includes('-rc') || cur.includes('-beta') || cur.includes('-alpha'))) {
+        return { tone: 'warn', word: '当前为预览版（稳定版暂无更高版本；如需退回稳定版可点下方恢复或下载正式安装包）' };
+      }
+      return { tone: 'ok', word: '已是最新版本' };
+    }
     case 'available': return { tone: 'warn', word: '发现新版本 ' + (updates.available?.version || '') };
     case 'downloading': return { tone: 'warn', word: '正在下载更新' };
     case 'verifying': return { tone: 'warn', word: '正在校验安全性' };
@@ -1909,8 +1919,17 @@ async function updateAction(action, body = {}, okMessage = '') {
   if (endpoint === '/api/updates/check') {
     const u = result?.updates;
     if (u?.state === 'available') showToast('发现新版本 ' + (u.available?.version || '') + '。', 'ok');
-    else if (u?.state === 'up_to_date') showToast('当前已是最新版本。', 'ok');
-    else if (u?.error?.message) showToast(u.error.message, 'error');
+    else if (u?.state === 'up_to_date') {
+      const cur = String(u?.currentVersion || '').toLowerCase();
+      const previewOnStable = u?.channel === 'stable'
+        && (cur.includes('-preview') || cur.includes('-rc') || cur.includes('-beta') || cur.includes('-alpha'));
+      showToast(
+        previewOnStable
+          ? '当前正在使用预览版，稳定版暂无更高版本；如需切回稳定版可点「恢复到上一版本」或下载正式安装包。'
+          : '当前已是最新版本。',
+        'ok',
+      );
+    } else if (u?.error?.message) showToast(u.error.message, 'error');
   } else if (endpoint === '/api/updates/download') {
     showToast('已开始下载更新包，校验通过并等待空闲后会自动安装重启。', 'ok');
   } else if (endpoint === '/api/updates/rollback') {

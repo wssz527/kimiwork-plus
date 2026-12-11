@@ -2631,10 +2631,11 @@ test('the panel announces Wails readiness once after binding desktop navigation'
     events.dispatchEvent(new Event('hashchange'));
     assert.deepEqual(sent.map(({ message }) => message), [
       'wails:event:emit:kwp:theme:auto',
+      'wails:event:emit:kwp:skin:kimi',
       'wails:runtime:ready',
     ]);
-    assert.deepEqual(sent[1].hooks, ['function', 'function', 'function', 'function']);
-    assert.equal(sent[1].navigationBound, true);
+    assert.deepEqual(sent[2].hooks, ['function', 'function', 'function', 'function']);
+    assert.equal(sent[2].navigationBound, true);
 
     window.__kwpOpenAccounts();
     assert.equal(core.state.view, 'accounts', 'the accounts hook opens the top-level accounts view');
@@ -8476,6 +8477,14 @@ test('auto-takeover renders toggle, status states, persists via POST /api/auto-t
     integration: { autoTakeover: { enabled: true, state: 'recovered' } },
   });
   assert.equal(dom.autoTakeoverState.textContent, '已自动恢复与 Kimi Work 的连接。');
+
+  // recovered note is suppressed when integration is currently in conflict
+  api.renderAutoTakeover({
+    configuration: { state: 'ready' },
+    autoTakeover: true,
+    integration: { state: 'conflict', autoTakeover: { enabled: true, state: 'recovered', lastSuccessAt: 1732660000000 } },
+  });
+  assert.equal(dom.autoTakeoverState.hidden, true);
 
   // failed
   api.renderAutoTakeover({

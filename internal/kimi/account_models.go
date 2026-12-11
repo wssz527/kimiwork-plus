@@ -358,7 +358,7 @@ func accountPageHasModels(ctx context.Context, surface accountSurface, want []ac
 		for _, entry := range want {
 			provider, _ := providers[stringField(entry.model, "provider")].(map[string]any)
 			model, _ := entries[entry.alias].(map[string]any)
-			if !matches(provider, entry.provider) || !modelMatches(model, entry.model) {
+			if !matches(provider, entry.provider) || !modelMatchesGenerated(model, entry.model) {
 				all = false
 				break
 			}
@@ -478,7 +478,7 @@ func (n *NativeIntegration) accountCatalog(settings ControllerSettings, scope st
 		if !providerMatches(provider, wantProvider) {
 			return nil, "foreign_provider", false
 		}
-		if !modelMatches(model, wantModel) {
+		if !modelMatchesGenerated(model, wantModel) {
 			return nil, "foreign_model", false
 		}
 		if seen[alias] {

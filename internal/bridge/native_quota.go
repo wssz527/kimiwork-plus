@@ -43,7 +43,11 @@ func newNativeQuota(s *Service, workKey, localKey func() string) *nativeQuota {
 	if s.Keys != nil {
 		keys = visibleQuotaKeys{s.Keys}
 	}
-	q.code = quota.NewCodeUsage(quota.CodeUsageOptions{Keys: keys, StateDir: filepath.Join(s.StateDir, "quota"), WorkKey: workKey, LocalKey: localKey})
+	var providerKey func() string
+	if s != nil && s.Store != nil && s.Keys != nil {
+		providerKey = q.providerCodeKey
+	}
+	q.code = quota.NewCodeUsage(quota.CodeUsageOptions{Keys: keys, StateDir: filepath.Join(s.StateDir, "quota"), ProviderKey: providerKey, WorkKey: workKey, LocalKey: localKey})
 	raw, err := core.ReadPrivateFile(q.settingsPath(), 8192)
 	if err == nil {
 		var settings quotaSettings
@@ -69,6 +73,49 @@ func newNativeQuota(s *Service, workKey, localKey func() string) *nativeQuota {
 
 func (q *nativeQuota) settingsPath() string {
 	return filepath.Join(q.service.StateDir, "quota-settings.json")
+}
+
+func (q *nativeQuota) providerCodeKey() string {
+	if q == nil || q.service == nil || q.service.Store == nil || q.service.Keys == nil {
+		return ""
+	}
+	d, _, err := q.service.Store.Read()
+	if err != nil {
+		return ""
+	}
+	for _, raw := range core.Rows(d["connections"]) {
+		row := core.Object(raw)
+		if !isKimiCodeConnection(row) {
+			continue
+		}
+		if key, err := credentialFor(row, q.service.Keys); err == nil && strings.TrimSpace(key) != "" {
+			return key
+		}
+	}
+	return ""
+}
+
+func isKimiCodeConnection(row core.Document) bool {
+	if row == nil {
+		return false
+	}
+	for _, field := range []string{"providerPresetId", "presetId", "providerId", "provider"} {
+		v := strings.ToLower(strings.TrimSpace(core.String(row[field])))
+		if v == "kimi-code-cn" || v == "kimi-code-global" || v == "kimi-code" {
+			return true
+		}
+	}
+	rawURL := strings.TrimSpace(core.String(row["baseURL"]))
+	if rawURL == "" {
+		return false
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(parsed.Hostname())
+	path := strings.ToLower(strings.TrimRight(parsed.Path, "/"))
+	return host == "api.kimi.com" && (path == "/coding" || strings.HasPrefix(path, "/coding/"))
 }
 
 func (q *nativeQuota) State() core.Document {

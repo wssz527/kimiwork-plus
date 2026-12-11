@@ -17,15 +17,11 @@ func platformWindowOptions(opts application.WebviewWindowOptions) application.We
 	return opts
 }
 
-func applyPlatformWindowTheme(window *application.WebviewWindow, mode string) {
+func applyPlatformWindowTheme(window *application.WebviewWindow, mode, skin string) {
 	if window == nil {
 		return
 	}
-	if mode == themeModeDark {
-		window.SetBackgroundColour(themeDarkBG)
-	} else {
-		window.SetBackgroundColour(themeLightBG)
-	}
+	window.SetBackgroundColour(windowBackgroundFor(mode == themeModeDark, skin))
 }
 
 func attachPlatformWindowHooks(_ *application.App, _ *application.WebviewWindow, _ *windowAppearanceController, _ func()) {}

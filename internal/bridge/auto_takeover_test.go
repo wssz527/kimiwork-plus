@@ -398,3 +398,36 @@ func TestAutoTakeoverSkipsHealthyUnmanagedKimi(t *testing.T) {
 	}
 	f.expect(t, true, "recovered", "", 1)
 }
+
+func TestAutoTakeoverToleratesHelperPIDChurnWithinSameInstance(t *testing.T) {
+	f := newTakeoverFixture(t, true)
+	f.c.graceWindow = 6 * time.Second
+	// Start with an unmanaged instance whose main PID stays 100 while helper PIDs churn.
+	f.observe(100, 200)
+	f.expect(t, true, "waiting_idle", "settling", 0)
+	f.now = f.now.Add(4 * time.Second)
+	f.observe(100, 201)
+	f.expect(t, true, "waiting_idle", "settling", 0)
+	f.now = f.now.Add(3 * time.Second)
+	// Total elapsed since first seen is 7s > 6s graceWindow despite helper PID churn:
+	// takeover must proceed instead of resetting the settling timer forever.
+	f.observe(100, 202)
+	f.c.wg.Wait()
+	f.expect(t, true, "recovered", "", 1)
+
+	// After recovery, further helper PID churn in the same instance must NOT re-trigger takeover.
+	f.now = f.now.Add(time.Minute)
+	f.observe(100, 203)
+	f.expect(t, true, "recovered", "", 1)
+}
+
+func TestAutoTakeoverDoesNotSkipHealthyUnmanagedWhenRouteCleanupPending(t *testing.T) {
+	f := newTakeoverFixture(t, true)
+	f.c.graceWindow = 0
+	f.c.integrationStatus = func(context.Context) *kimi.IntegrationResult {
+		return &kimi.IntegrationResult{State: kimi.IntegrationReady, Applied: true, RouteCleanupPending: true}
+	}
+	f.observe(70)
+	f.c.wg.Wait()
+	f.expect(t, true, "recovered", "", 1)
+}

@@ -397,9 +397,28 @@ function syncState(data) {
     };
   }
   if (info.state === 'conflict') {
+    const r = info.reason || '';
+    if (r === 'config_unreadable' || r === 'profile_store_unreadable' || r === 'lock_busy') {
+      return {
+        code: 'conflict', tone: 'warn', word: '配置暂时被占用',
+        note: 'Kimi 配置文件正在被占用或暂时无法读取，请稍等片刻或点「一键恢复连接」重试。',
+      };
+    }
+    if (r === 'foreign_provider') {
+      return {
+        code: 'conflict', tone: 'bad', word: '服务商地址冲突',
+        note: 'Kimi 配置中同名服务商指向了其他外部地址，为避免覆盖你的自定义设置未自动修改。',
+      };
+    }
+    if (r === 'foreign_model') {
+      return {
+        code: 'conflict', tone: 'bad', word: '模型配置冲突',
+        note: 'Kimi 配置中已有其他外部来源占用了同名模型，为避免覆盖未自动修改；可先断开后重新接入。',
+      };
+    }
     return {
-      code: 'conflict', tone: 'bad', word: '连接冲突',
-      note: '配置中已有其他来源的模型设置，未覆盖。请核对后重试，本软件不会替你覆盖。',
+      code: 'conflict', tone: 'bad', word: '连接配置冲突',
+      note: '检测到配置异常或存在外部来源占用，已保留原内容；可点「一键恢复连接」或查看诊断排障。',
     };
   }
   if (!models.length) {
@@ -805,7 +824,18 @@ function nativeConnectionText(data) {
   if (reasons[reason]) return reasons[reason];
   if (reason === 'waiting-login') return '请在刚打开的当前 Kimi 窗口登录；本软件不会复制原账号 Cookie 或令牌。';
   if (info.state === 'pending') return '模型列表已接受，等待 Kimi 内核完成切换。';
-  if (info.state === 'conflict') return '连接配置存在冲突，已保留当前内容；请检查配置后重试。';
+  if (info.state === 'conflict') {
+    if (reason === 'config_unreadable' || reason === 'profile_store_unreadable' || reason === 'lock_busy') {
+      return 'Kimi 配置文件暂时被占用，稍后会自动重检，也可以手动重试。';
+    }
+    if (reason === 'foreign_provider') {
+      return 'Kimi 配置中的同名服务商指向了外部地址，已保留当前内容未覆盖。';
+    }
+    if (reason === 'foreign_model') {
+      return 'Kimi 配置中的同名模型属于其他外部来源，已保留当前内容未覆盖。';
+    }
+    return '连接配置存在冲突，已保留当前内容；请检查配置或重试。';
+  }
   if (info.state === 'account-unverified') return '请登录 Kimi Work 并确认当前账号，然后点「打开 / 启动 Kimi」继续。';
   if (info.desktop?.state === 'waiting-idle' || info.desktop?.state === 'waiting-quit') return '等待 Kimi 空闲后恢复连接。';
   return '正在检查模型连接；首次使用请点「打开 / 启动 Kimi」，在打开的 Kimi Work 中登录。';

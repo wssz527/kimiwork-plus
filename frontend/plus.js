@@ -1,5 +1,5 @@
 (() => {
-  const $ = id => document.getElementById(id);
+  const $ = id => (typeof document !== 'undefined' && document ? document.getElementById(id) : null);
   const doc = () => document;
   let request = async () => null;
   let notify = () => {};
@@ -85,15 +85,34 @@
   const code = {
     state: null,
     loading: false,
+    autoRefreshedKey: '',
+    lastStateSig: '',
     form: { open: false, key: '', busy: false },
   };
+
+  function maybeAutoRefreshCode(state) {
+    if (!state || state.status !== 'not_read') return;
+    const sources = Array.isArray(state.sources) ? state.sources : [];
+    const selected = textOf(state.selectedSource);
+    const ready = selected
+      ? sources.some(s => textOf(s.id) === selected && s.availability === 'available')
+      : sources.some(s => (s.id === 'manual' || s.id === 'provider' || s.id === 'work') && s.availability === 'available');
+    if (!ready) return;
+    const key = [selected, textOf(state.accountMasked), ...sources.map(s => `${s.id}:${s.availability}:${textOf(s.accountMasked)}`)].join('|');
+    if (code.autoRefreshedKey === key) return;
+    code.autoRefreshedKey = key;
+    void refreshCode(false);
+  }
 
   async function loadCode() {
     if (code.loading) return;
     code.loading = true;
     try {
       const result = await request('/api/quota/code');
-      if (result && result.state) code.state = result.state;
+      if (result && result.state) {
+        code.state = result.state;
+        code.lastStateSig = JSON.stringify(result.state);
+      }
     } catch (error) {
       code.state = { status: 'error', errorReason: error.code || 'request_failed', sources: [], windows: [], notes: [] };
     } finally {
@@ -101,12 +120,16 @@
     }
     renderCode();
     renderAccountsOverview(stateData());
+    maybeAutoRefreshCode(code.state);
   }
 
   async function codeAction(action, input = {}) {
     try {
       const result = await request('/api/quota/code', { method: 'POST', body: { action, ...input } });
-      if (result && result.state) code.state = result.state;
+      if (result && result.state) {
+        code.state = result.state;
+        code.lastStateSig = JSON.stringify(result.state);
+      }
       renderCode();
       return result;
     } catch (error) {
@@ -893,6 +916,10 @@
       return;
     }
     account.error = null;
+    if (action === 'account-switch' || action === 'account-complete-add' || action === 'account-capture' || action === 'account-cancel-add') {
+      code.autoRefreshedKey = '';
+      if ($('plus-code-body')) void loadCode();
+    }
     if (action === 'account-switch' && isOfflinePending(accountsOf(stateData()))) {
       notify('已设为下次启动的默认账号，打开 Kimi Work 后会自动登录。', 'ok');
       return;
@@ -1001,7 +1028,19 @@
     if (textOf(activation.state)) wrap.append(activationLine(activation));
     else if (book.pendingAccountId) wrap.append(node('small', 'plus-overview__meta', '已设为下次启动的默认账号，打开 Kimi Work 后会自动登录'));
     const quotaBars = code.state && Array.isArray(code.state.windows) && code.state.windows.length ? renderCodeWindows(code.state) : null;
-    if (quotaBars) wrap.append(quotaBars);
+    if (quotaBars) {
+      wrap.append(quotaBars);
+    } else if (code.state) {
+      const status = textOf(code.state.status);
+      const hintText = status === 'not_read'
+        ? '正在读取 Kimi 套餐额度…'
+        : status === 'not_configured'
+          ? '暂未检测到可用的 Kimi 套餐额度凭证；可在「用量 → 额度总览」绑定或刷新。'
+          : status === 'error'
+            ? '套餐额度读取失败（' + (codeReasonText(code.state.errorReason, code.state.notes || []) || '稍后重试') + '）。'
+            : '';
+      if (hintText) wrap.append(node('small', 'plus-overview__meta', hintText));
+    }
     slot.replaceChildren(wrap);
   }
 
@@ -1573,6 +1612,15 @@
           && !['running', 'pending'].includes(textOf(current.operation.state))) {
           account.opWaiter.resolve(current);
         }
+        if (current?.codeUsage && !code.loading) {
+          const nextSig = JSON.stringify(current.codeUsage);
+          if (nextSig !== code.lastStateSig) {
+            code.lastStateSig = nextSig;
+            code.state = current.codeUsage;
+            renderCode();
+            maybeAutoRefreshCode(code.state);
+          }
+        }
         renderAccountsBar(current);
         if (!view || view === 'overview') renderAccountsOverview(current);
         if (!view || view === 'accounts' || view === 'maintenance') renderAccountsManagement(current);
@@ -1599,8 +1647,8 @@
     section.id = 'plus-usage-panel';
     const head = node('div', 'band__head');
     head.append(node('div'));
-    head.firstChild.append(node('h2', null, 'Kimi 套餐额度（月总额度 / 5 小时窗口）'));
-    head.firstChild.append(node('p', null, '上方月总额度按 Agent（黑色）与 Kimi Code（蓝色）区分，下方为 5 小时窗口（蓝色）。其他额度仅在你手动添加后展示，不跨来源求和，也不会把失败显示成 0。'));
+    head.firstChild.append(node('h2', null, 'Kimi 套餐与 Code 额度'));
+    head.firstChild.append(node('p', null, '实时读取官方返回的套餐窗口（月度套餐显示月总额度 Agent 黑色 + Kimi Code 蓝色与 5 小时窗口；周度套餐显示每周与 5 小时窗口）。其他网关额度按需手动添加，不跨来源求和。'));
     const actions = node('div', 'action-line');
     const add = button('添加其他网关额度', { onClick: () => {
       magpie.form.open = true;

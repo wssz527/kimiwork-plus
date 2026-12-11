@@ -42,6 +42,19 @@ func (a *cdpActions) DisconnectModels(ctx context.Context, request DisconnectReq
 		return result, surfaced
 	}
 	result := decodeDisconnectAnswer(value, opened)
+	if !result.OK && result.Reason == "model_disconnect_deferred" {
+		if answer, ok := value.(map[string]any); ok {
+			scopeToken, _ := answer["applyScopeToken"].(string)
+			revision, _ := answer["applyRevision"].(string)
+			if scopeToken != "" && revision != "" {
+				if settled, retryErr := a.retryDeferredApply(ctx, settings, scopeToken, revision); retryErr == nil && settled == "applied" {
+					result.OK = true
+					result.State = "disconnected"
+					result.Reason = ""
+				}
+			}
+		}
+	}
 	a.closeDisconnectIfOpened(ctx, opened, &result)
 	return result, nil
 }
@@ -209,7 +222,9 @@ if(verified.applyState==="apply-failed"||verified.applyState==="failed"){
 }
 if(lastStatus==="deferred"||lastStatus==="pending"||
   (!settledApplyState(verified.applyState)&&(disconnected>0||!otherForeignPending(verified)))){
-  return {ok:false,code:"deferred",sources:disconnected};
+  return {ok:false,code:"deferred",sources:disconnected,
+    applyScopeToken:typeof verified.scopeToken==="string"?verified.scopeToken:"",
+    applyRevision:typeof verified.accountRevision==="string"?verified.accountRevision:""};
 }
 return {ok:true,sources:disconnected};
 })(` + quoteJS(directSourceID) + `)`

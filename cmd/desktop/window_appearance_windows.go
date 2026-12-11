@@ -13,10 +13,14 @@ import (
 )
 
 const (
-	winLightTitleBarBGR uint32 = 0x00e8f0f5
-	winLightTitleTxtBGR uint32 = 0x00181b1d
-	winDarkTitleBarBGR  uint32 = 0x00121517
-	winDarkTitleTxtBGR  uint32 = 0x00e5eff5
+	winKimiLightTitleBarBGR    uint32 = 0x00ffffff
+	winKimiLightTitleTxtBGR    uint32 = 0x001a1a1a
+	winKimiDarkTitleBarBGR     uint32 = 0x00121212
+	winKimiDarkTitleTxtBGR     uint32 = 0x00f0f0f0
+	winClassicLightTitleBarBGR uint32 = 0x00e8f0f5
+	winClassicLightTitleTxtBGR uint32 = 0x00181b1d
+	winClassicDarkTitleBarBGR  uint32 = 0x00121517
+	winClassicDarkTitleTxtBGR  uint32 = 0x00e5eff5
 
 	winImageIcon = 1
 	winLRShared  = 0x00008000
@@ -76,7 +80,7 @@ func platformWindowOptions(opts application.WebviewWindowOptions) application.We
 	return opts
 }
 
-func applyPlatformWindowTheme(window *application.WebviewWindow, mode string) {
+func applyPlatformWindowTheme(window *application.WebviewWindow, mode, skin string) {
 	if window == nil {
 		return
 	}
@@ -94,23 +98,26 @@ func applyPlatformWindowTheme(window *application.WebviewWindow, mode string) {
 	default:
 		dark = w32.IsCurrentlyDarkMode()
 	}
-	if dark {
-		window.SetBackgroundColour(themeDarkBG)
-	} else {
-		window.SetBackgroundColour(themeLightBG)
-	}
+	window.SetBackgroundColour(windowBackgroundFor(dark, skin))
 	applyPlatformWindowIcon(hwnd)
 	if !w32.SupportsThemes() {
 		return
 	}
 	w32.SetTheme(hwnd, dark)
 	if w32.SupportsCustomThemes() {
-		if dark {
-			w32.SetTitleBarColour(hwnd, winDarkTitleBarBGR)
-			w32.SetTitleTextColour(hwnd, winDarkTitleTxtBGR)
-		} else {
-			w32.SetTitleBarColour(hwnd, winLightTitleBarBGR)
-			w32.SetTitleTextColour(hwnd, winLightTitleTxtBGR)
+		switch {
+		case skin == skinModeClassic && dark:
+			w32.SetTitleBarColour(hwnd, winClassicDarkTitleBarBGR)
+			w32.SetTitleTextColour(hwnd, winClassicDarkTitleTxtBGR)
+		case skin == skinModeClassic:
+			w32.SetTitleBarColour(hwnd, winClassicLightTitleBarBGR)
+			w32.SetTitleTextColour(hwnd, winClassicLightTitleTxtBGR)
+		case dark:
+			w32.SetTitleBarColour(hwnd, winKimiDarkTitleBarBGR)
+			w32.SetTitleTextColour(hwnd, winKimiDarkTitleTxtBGR)
+		default:
+			w32.SetTitleBarColour(hwnd, winKimiLightTitleBarBGR)
+			w32.SetTitleTextColour(hwnd, winKimiLightTitleTxtBGR)
 		}
 	}
 }

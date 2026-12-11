@@ -437,3 +437,57 @@ func applyTestBundle(t *testing.T, mgr *Manager, version string) {
 		t.Fatalf("apply = %+v, %v", st, err)
 	}
 }
+
+func TestHotpatchDoesNotLoadNewerCoreBundleAfterCoreRollback(t *testing.T) {
+	pub, priv := testKeys(t)
+	archive := testArchive(t, archiveEntry{"frontend/index.html", testIndex, tar.TypeReg})
+	manifest := testManifest(priv, archive, "2026.12.11.1", "frontend")
+	manifest.MinCoreVersion = "1.1.18"
+	manifest.MaxCoreVersion = ""
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/patch.tar.gz" {
+			_, _ = w.Write(archive)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(manifest)
+	}))
+	defer feed.Close()
+
+	stateDir := t.TempDir()
+	mgr20 := newTestManager(t, Options{
+		StateDir: stateDir, CurrentVersion: "1.1.20", EmbeddedCoreVersion: "1.1.20",
+		PublicKey: pub, FeedURL: feed.URL + "/manifest.json",
+	})
+	applyTestBundle(t, mgr20, "2026.12.11.1")
+
+	// Rolling back the core binary to 1.1.19 must NOT load the bundle applied on 1.1.20.
+	mgr19 := newTestManager(t, Options{
+		StateDir: stateDir, CurrentVersion: "1.1.19", EmbeddedCoreVersion: "1.1.19",
+		PublicKey: pub, FeedURL: feed.URL + "/manifest.json",
+	})
+	if st := mgr19.Status(); st.CurrentBundleVersion != "" || st.State != "idle" {
+		t.Fatalf("rolled-back core loaded newer core hotpatch: %+v", st)
+	}
+}
+
+func TestHotpatchOnChannelChangedClearsAvailableCandidate(t *testing.T) {
+	pub, priv := testKeys(t)
+	archive := testArchive(t, archiveEntry{"frontend/index.html", testIndex, tar.TypeReg})
+	manifest := testManifest(priv, archive, "2026.12.11.2", "frontend")
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(manifest)
+	}))
+	defer feed.Close()
+
+	mgr := newTestManager(t, Options{
+		StateDir: t.TempDir(), CurrentVersion: "1.1.20", EmbeddedCoreVersion: "1.1.20",
+		PublicKey: pub, FeedURL: feed.URL + "/manifest.json",
+	})
+	if st, err := mgr.Check(t.Context()); err != nil || st.State != "available" || st.Available == nil {
+		t.Fatalf("check = %+v, %v", st, err)
+	}
+	mgr.OnChannelChanged()
+	if st := mgr.Status(); st.State != "idle" || st.Available != nil {
+		t.Fatalf("OnChannelChanged kept stale candidate: %+v", st)
+	}
+}
