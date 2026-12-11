@@ -151,7 +151,8 @@ Go + Wails 原生桌面应用 · 不修改官方程序包体 · 国内 CNB 镜�
 正式版首次启动会自动检测旧预览版数据与钥匙串凭据并安全迁移至新加密存储，迁移读回确认一致前不删除旧数据。
 
 ### 近期里程碑摘要
-- **v1.1.20（最新）**：全量更新 39 家内置服务商模型目录与协议（补齐 Kimi Code 国内/海外 `k3.1-pro` 与 `k3.1-pro-highspeed`、OpenCode Go 全部 30 个实时模型、OpenCode Zen 27 个付费旗舰模型，以及智谱 GLM-5.4、通义 Qwen4 Max、GPT-6.2、Claude 5.x、Gemini 4、MiniMax M4、Step 5、MiMo、TokenHub、OpenRouter 等；xAI 与火山方舟升级支持 `Responses`）；解除实时测活 50 个模型截断上限（统一升至 500 并按推荐与发布时间倒序排序），默认探活自动跳过受限免费模型；服务商行内「勾选模型」补齐非鉴权失败安全回退与 B4 鉴权闭环。
+- **v1.1.21（最新）**：Kimi 原生极简视觉重构与「原生 / 经典」双皮肤切换；Windows 端升级无白条一体化自绘顶栏（内置 `— □ ×` 按钮与 `Ctrl+K` 快捷键）；模型编辑改为行内展开并支持 2M/自定义上下文、视频能力与一键测速；补齐 Kimi Work 官方 `getQuotaStatus()` 月度总额度双通道读取与主号优先顺序，精简折叠「额度来源」并重排「多账号管理」卡片；系统性修复 15 项接管/同步/断开/自更新/热补丁/多账号切换卡死与死循环，并强化 Windows 安装与更新重试。
+- **v1.1.20**：全量更新 39 家内置服务商模型目录与协议（补齐 Kimi Code 国内/海外 `k3.1-pro` 与 `k3.1-pro-highspeed`、OpenCode Go 全部 30 个实时模型、OpenCode Zen 27 个付费旗舰模型，以及智谱 GLM-5.4、通义 Qwen4 Max、GPT-6.2、Claude 5.x、Gemini 4、MiniMax M4、Step 5、MiMo、TokenHub、OpenRouter 等；xAI 与火山方舟升级支持 `Responses`）；解除实时测活 50 个模型截断上限（统一升至 500 并按推荐与发布时间倒序排序），默认探活自动跳过受限免费模型；服务商行内「勾选模型」补齐非鉴权失败安全回退与 B4 鉴权闭环。
 - **v1.1.19**：全栈性能架构升级（事件驱动快照 + 强 `ETag / 304` + Bearer SSE 实时推送，面板闲置零轮询；兼容探针、预算准入、2 万条账本与静态资产热路径加速 100x–9,000x）；统一前端共享原语与集成状态视图模型，全仓净精简 9,200+ 行重复与死代码；全站按钮热区升至 `≥40px`、修复窄窗溢出与 IME 回车误触，全面打磨界面与错误提示为通俗中文并通过自动化词表门禁；加固并发竞态、热更回滚、凭据原子写入与服务退出排空。
 - **v1.1.18**：极简三步导入向导与 39 家常用服务商预设（含本机 Ollama / LM Studio 免密）；新增基于 Ed25519 验签的轻量热更新资源包（免重装大包）；macOS 发布包拆分为 `arm64` / `amd64` 瘦身；取消官方版本号白名单限制，默认开启升级自动自愈与总览页「一键恢复接入」。
 - **v1.1.15–v1.1.17**：六入口分层导航（「总览 / 模型 / 会话 / 账号 / 用量 / 设置」）、服务商行内测活/补选/级联移除、带查询参数的 Work 页面增强修复与思考翻译凭据复用。
@@ -175,10 +176,10 @@ go test -count=1 ./...
 go test -race -count=1 ./...
 
 # 构建 macOS 分架构应用与 DMG（ARCH 可选 arm64 / amd64 / universal）
-VERSION=1.1.20 BUILD_ID=1.1.20-local ARCH=arm64 bash build/macos-dmg.sh
+VERSION=1.1.21 BUILD_ID=1.1.21-local ARCH=arm64 bash build/macos-dmg.sh
 
 # 交叉构建 Windows amd64 便携包与用户级安装程序
-VERSION=1.1.20 BUILD_ID=1.1.20-local bash build/windows.sh
+VERSION=1.1.21 BUILD_ID=1.1.21-local bash build/windows.sh
 ```
 
 更多关于证书管理、签名工具（`cmd/signrelease`）、开发态参数与内部架构契约，请查阅 [BUILDING.md](BUILDING.md) 与 [internal/kimi/INTERFACE.md](internal/kimi/INTERFACE.md)。
