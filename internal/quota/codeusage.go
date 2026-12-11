@@ -68,11 +68,14 @@ type KeyStore interface {
 // followed without restarting anything. LocalKey is consulted for detection; the
 // key is used only after the person selected that source.
 type CodeUsageOptions struct {
-	Keys        KeyStore
-	ProviderKey func() string
-	WorkKey     func() string
-	LocalKey    func() string
-	StateDir    string
+	Keys          KeyStore
+	ProviderKey   func() string
+	ProviderLabel func() string
+	WorkKey       func() string
+	WorkLabel     func() string
+	WorkQuota     func(ctx context.Context) []CodeUsageWindow
+	LocalKey      func() string
+	StateDir      string
 	HTTPClient  *http.Client
 	Now         func() int64
 	TimeoutMS   int64
@@ -125,6 +128,7 @@ type CodeUsagePayload struct {
 type CodeSourceView struct {
 	ID            string  `json:"id"`
 	Label         string  `json:"label"`
+	DisplayName   *string `json:"displayName,omitempty"`
 	Availability  string  `json:"availability"`
 	Adopted       bool    `json:"adopted"`
 	Selected      bool    `json:"selected"`
@@ -190,29 +194,35 @@ type CodeUsage struct {
 	probeMu      sync.Mutex
 	keyMu        sync.Mutex
 	selectionMu  sync.Mutex
-	keys         KeyStore
-	providerKey  func() string
-	workKey      func() string
-	localKey     func() string
-	client       *http.Client
-	now          func() int64
-	freshnessMS  int64
-	throttleMS   int64
-	timeoutMS    int64
-	stateFile    string
-	cache        CacheState
-	selected     string
-	localAdopted bool
-	availability map[string]string
-	accounts     map[string]string
-	reading      *codeReading
-	attempt      *codeAttempt
+	keys          KeyStore
+	providerKey   func() string
+	providerLabel func() string
+	workKey       func() string
+	workLabel     func() string
+	workQuota     func(ctx context.Context) []CodeUsageWindow
+	localKey      func() string
+	client        *http.Client
+	now           func() int64
+	freshnessMS   int64
+	throttleMS    int64
+	timeoutMS     int64
+	stateFile     string
+	cache         CacheState
+	selected      string
+	localAdopted  bool
+	availability  map[string]string
+	accounts      map[string]string
+	displayNames  map[string]string
+	reading       *codeReading
+	attempt       *codeAttempt
 }
 
 func NewCodeUsage(options CodeUsageOptions) *CodeUsage {
-	service := &CodeUsage{keys: options.Keys, providerKey: options.ProviderKey, workKey: options.WorkKey, localKey: options.LocalKey,
+	service := &CodeUsage{keys: options.Keys, providerKey: options.ProviderKey, providerLabel: options.ProviderLabel,
+		workKey: options.WorkKey, workLabel: options.WorkLabel, workQuota: options.WorkQuota, localKey: options.LocalKey,
 		now: options.Now, freshnessMS: options.FreshnessMS, throttleMS: options.ThrottleMS,
-		timeoutMS: options.TimeoutMS, availability: map[string]string{}, accounts: map[string]string{}}
+		timeoutMS: options.TimeoutMS, availability: map[string]string{}, accounts: map[string]string{},
+		displayNames: map[string]string{}}
 	if service.now == nil {
 		service.now = func() int64 { return time.Now().UnixMilli() }
 	}
@@ -368,12 +378,37 @@ func (c *CodeUsage) localCredential() (string, bool) {
 
 // lockDetected returns with the state mutex held after probing outside it.
 // Probes are ordered, and manual reads are serialized with manual writes.
+// SetWorkHooks attaches live Work-page quota and display-label resolvers after
+// construction (once the accounts manager is initialized).
+func (c *CodeUsage) SetWorkHooks(workQuota func(ctx context.Context) []CodeUsageWindow, workLabel func() string) {
+	c.probeMu.Lock()
+	defer c.probeMu.Unlock()
+	c.mu.Lock()
+	c.workQuota = workQuota
+	c.workLabel = workLabel
+	c.mu.Unlock()
+}
+
+func (c *CodeUsage) getWorkQuota() func(ctx context.Context) []CodeUsageWindow {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.workQuota
+}
+
 func (c *CodeUsage) lockDetected() {
 	c.probeMu.Lock()
 	defer c.probeMu.Unlock()
 	provider, _ := c.providerCredential()
 	work, _ := c.workCredential()
 	local, _ := c.localCredential()
+	providerName := ""
+	if c.providerLabel != nil {
+		providerName = strings.TrimSpace(c.providerLabel())
+	}
+	workName := ""
+	if c.workLabel != nil {
+		workName = strings.TrimSpace(c.workLabel())
+	}
 	c.keyMu.Lock()
 	defer c.keyMu.Unlock()
 	manual, manualAvailable := "", false
@@ -384,6 +419,8 @@ func (c *CodeUsage) lockDetected() {
 		}
 	}
 	c.mu.Lock()
+	c.displayNames[CodeSourceProvider] = providerName
+	c.displayNames[CodeSourceWork] = workName
 	for _, item := range [...]struct {
 		source, key string
 		available   bool
@@ -439,11 +476,11 @@ func (c *CodeUsage) resolveCredential(selected string, localAdopted bool) (strin
 		if key, ok := c.manualCredential(); ok {
 			return CodeSourceManual, key
 		}
-		if key, ok := c.providerCredential(); ok {
-			return CodeSourceProvider, key
-		}
 		if key, ok := c.workCredential(); ok {
 			return CodeSourceWork, key
+		}
+		if key, ok := c.providerCredential(); ok {
+			return CodeSourceProvider, key
 		}
 		return "", ""
 	}
@@ -453,7 +490,7 @@ func (c *CodeUsage) effectiveSourceLocked() string {
 	if c.selected != "" {
 		return c.selected
 	}
-	for _, source := range []string{CodeSourceManual, CodeSourceProvider, CodeSourceWork} {
+	for _, source := range []string{CodeSourceManual, CodeSourceWork, CodeSourceProvider} {
 		if c.availability[source] == CodeAvailable {
 			return source
 		}
@@ -716,9 +753,32 @@ func (c *CodeUsage) Refresh(ctx context.Context, force bool) CodeUsageRefresh {
 			ErrorReason: optString("throttled"), Notes: []string{}}
 	}
 	c.attempt = &codeAttempt{codeIdentity: identity, at: attemptedAt}
+	selectedChoice := c.selected
 	c.mu.Unlock()
 
+	workQuotaFn := c.getWorkQuota()
+	var workWindows []CodeUsageWindow
+	wantWorkQuota := workQuotaFn != nil && (source == CodeSourceWork || (source == "" && selectedChoice == ""))
+	if wantWorkQuota {
+		qCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		workWindows = workQuotaFn(qCtx)
+		cancel()
+	}
+
 	if source == "" || key == "" {
+		if len(workWindows) > 0 {
+			c.mu.Lock()
+			c.availability[CodeSourceWork] = CodeAvailable
+			if c.accounts[CodeSourceWork] == "" {
+				c.accounts[CodeSourceWork] = "work-session"
+			}
+			workID := codeIdentity{source: CodeSourceWork, account: c.accounts[CodeSourceWork]}
+			c.attempt = &codeAttempt{codeIdentity: workID, at: attemptedAt}
+			c.mu.Unlock()
+			st, reason := c.install(workID, CodeUsagePayload{Windows: workWindows, Notes: []string{}}, attemptedAt)
+			return CodeUsageRefresh{RefreshedAt: optISO(&attemptedAt), Source: optString(CodeSourceWork),
+				Status: st, ErrorReason: reason, Notes: []string{}}
+		}
 		c.mu.Lock()
 		c.attempt.err = "credential_missing"
 		effective := c.effectiveSourceLocked()
@@ -732,10 +792,18 @@ func (c *CodeUsage) Refresh(ctx context.Context, force bool) CodeUsageRefresh {
 		var parsed CodeUsagePayload
 		parsed, code = ParseCodeUsageReply(document)
 		if code == "" {
+			if len(workWindows) > 0 {
+				parsed.Windows = mergeWorkQuotaWindows(parsed.Windows, workWindows)
+			}
 			status, reason := c.install(identity, parsed, attemptedAt)
 			return CodeUsageRefresh{RefreshedAt: optISO(&attemptedAt), Source: optString(source),
 				Status: status, ErrorReason: reason, Notes: parsed.Notes}
 		}
+	}
+	if len(workWindows) > 0 && source == CodeSourceWork {
+		st, reason := c.install(identity, CodeUsagePayload{Windows: workWindows, Notes: []string{}}, attemptedAt)
+		return CodeUsageRefresh{RefreshedAt: optISO(&attemptedAt), Source: optString(source),
+			Status: st, ErrorReason: reason, Notes: []string{}}
 	}
 
 	c.mu.Lock()
@@ -759,6 +827,37 @@ func (c *CodeUsage) Refresh(ctx context.Context, force bool) CodeUsageRefresh {
 		result.Status = "error"
 	}
 	return result
+}
+
+func mergeWorkQuotaWindows(primary, supplement []CodeUsageWindow) []CodeUsageWindow {
+	if len(supplement) == 0 {
+		return primary
+	}
+	seen := make(map[string]bool, len(primary))
+	for _, w := range primary {
+		seen[w.Key] = true
+	}
+	var head []CodeUsageWindow
+	var tail []CodeUsageWindow
+	for _, w := range supplement {
+		if w.Key == "" || seen[w.Key] {
+			continue
+		}
+		seen[w.Key] = true
+		if w.Key == "limit_month_total" {
+			head = append(head, w)
+		} else {
+			tail = append(tail, w)
+		}
+	}
+	out := make([]CodeUsageWindow, 0, len(head)+len(primary)+len(tail))
+	out = append(out, head...)
+	out = append(out, primary...)
+	out = append(out, tail...)
+	if len(out) > maxCodeWindows {
+		out = out[:maxCodeWindows]
+	}
+	return out
 }
 
 // install records a successful read under the identity that produced it. If the
@@ -793,10 +892,11 @@ func (c *CodeUsage) State() CodeUsageState {
 		Windows: []CodeUsageWindow{}, Notes: []string{}, FreshnessMS: c.freshnessMS, Cache: c.cache}
 	sourceOrder := []string{CodeSourceManual, CodeSourceWork, CodeSourceLocal}
 	if c.providerKey != nil {
-		sourceOrder = []string{CodeSourceManual, CodeSourceProvider, CodeSourceWork, CodeSourceLocal}
+		sourceOrder = []string{CodeSourceManual, CodeSourceWork, CodeSourceProvider, CodeSourceLocal}
 	}
 	for _, source := range sourceOrder {
 		view := CodeSourceView{ID: source, Label: codeSourceLabel(source),
+			DisplayName:  optString(c.displayNames[source]),
 			Availability: c.availability[source], Adopted: true, Selected: source == identity.source,
 			AccountMasked: optString(c.accounts[source])}
 		if source == CodeSourceLocal {

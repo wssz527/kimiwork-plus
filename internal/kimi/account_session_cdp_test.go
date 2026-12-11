@@ -642,3 +642,39 @@ func TestCDPAccountStorageReadMergesBridgeSnapshotAndAwaitsPromise(t *testing.T)
 		t.Fatalf("identity expression missing bridge snapshot fallback: %s", accountIdentityExpression)
 	}
 }
+
+func TestCDPAccountQuotaStatusParsesMonthlyAndRateLimits(t *testing.T) {
+	recorder := &cdpRecorder{evaluated: map[string]any{
+		"monthly":  map[string]any{"ratio": 0.42, "resetAt": "2026-12-31T00:00:00Z"},
+		"sevenDay": map[string]any{"ratio": 0.91, "resetAt": float64(1797253260000)},
+		"fiveHour": map[string]any{"ratio": 0.08, "resetAt": "2026-12-11T17:01:00Z"},
+	}}
+	actions := NewCDPActions(newCDPRecorderPipe(t, recorder), t.TempDir(), t.TempDir()).(*cdpActions)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	page := accountPage{targetID: "work", sessionID: "session-work", origin: "app://localhost"}
+
+	got, err := actions.accountQuotaStatus(ctx, page)
+	if err != nil {
+		t.Fatalf("accountQuotaStatus: %v", err)
+	}
+	if got.Monthly == nil || got.Monthly.UsedRatio != 0.42 || got.Monthly.ResetAt != "2026-12-31T00:00:00Z" {
+		t.Fatalf("monthly mismatch: %+v", got.Monthly)
+	}
+	if got.SevenDay == nil || got.SevenDay.UsedRatio != 0.91 || got.SevenDay.ResetAt == "" {
+		t.Fatalf("sevenDay mismatch: %+v", got.SevenDay)
+	}
+	if got.FiveHour == nil || got.FiveHour.UsedRatio != 0.08 || got.FiveHour.ResetAt != "2026-12-11T17:01:00Z" {
+		t.Fatalf("fiveHour mismatch: %+v", got.FiveHour)
+	}
+	expression, _ := recorder.params[len(recorder.params)-1]["expression"].(string)
+	if !strings.Contains(expression, "getQuotaStatus") || !strings.Contains(expression, "ratelimit7d") {
+		t.Fatalf("unexpected quota expression: %s", expression)
+	}
+
+	// Empty or missing quota returns AccountErrUnavailable rather than fabricating 0%.
+	recorder.evaluated = map[string]any{}
+	if _, err := actions.accountQuotaStatus(ctx, page); err == nil {
+		t.Fatal("expected error for empty quota payload")
+	}
+}

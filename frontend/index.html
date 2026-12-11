@@ -44,7 +44,7 @@
     <button class="cmdk-trigger" id="cmdk-open" type="button" aria-label="打开快捷指令面板">
       <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
       <span class="cmdk-trigger__label">快捷指令…</span>
-      <kbd>⌘K</kbd>
+      <kbd id="cmdk-shortcut-kbd">⌘K</kbd>
     </button>
 
     <nav class="masthead__nav" aria-label="主导航">
@@ -81,6 +81,18 @@
         <span class="sync-pill" id="sync-pill" hidden role="status"><span class="sync-pill__dot" aria-hidden="true"></span><span id="sync-pill-text">正在后台同步…</span></span>
         <p class="mono" id="sync">尚未同步</p>
         <button class="btn btn--quiet btn--sm" id="refresh" type="button"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>刷新</button>
+        <div class="win-controls" id="win-controls" aria-label="窗口控制">
+          <button class="win-btn" id="win-minimize" type="button" aria-label="最小化" title="最小化">
+            <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2 6h8"/></svg>
+          </button>
+          <button class="win-btn" id="win-maximize" type="button" aria-label="最大化" title="最大化">
+            <svg class="win-icon-max" viewBox="0 0 12 12" aria-hidden="true"><rect x="2.5" y="2.5" width="7" height="7" rx="0.6"/></svg>
+            <svg class="win-icon-restore" viewBox="0 0 12 12" aria-hidden="true"><path d="M4 3.5V2.3h5.7V8H8.5"/><rect x="2.3" y="3.8" width="6.2" height="6.2" rx="0.5"/></svg>
+          </button>
+          <button class="win-btn win-btn--close" id="win-close" type="button" aria-label="关闭窗口" title="关闭窗口">
+            <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M2.6 2.6l6.8 6.8M9.4 2.6l-6.8 6.8"/></svg>
+          </button>
+        </div>
       </div>
     </header>
 
@@ -890,7 +902,7 @@
       <kbd>ESC</kbd>
     </div>
     <div class="cmdk-list" id="cmdk-list" role="listbox"></div>
-    <div class="cmdk-foot"><span>↑↓ 选择 · Enter 执行</span><span>⌘K 随时唤出</span></div>
+    <div class="cmdk-foot"><span>↑↓ 选择 · Enter 执行</span><span id="cmdk-foot-shortcut">⌘K 随时唤出</span></div>
   </div>
 </div>
 

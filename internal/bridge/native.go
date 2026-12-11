@@ -146,6 +146,7 @@ func AttachNative(ctx context.Context, s *Service, gateway *Runtime) (*Native, e
 	if err := n.initAccounts(gateway); err != nil {
 		n.accountReason = core.ErrorCode(err)
 	}
+	n.quota.configureWorkHooks(controller.AccountQuotaStatus, n.currentAccountDisplayName)
 	n.initBYOK()
 	n.autoSync = newAutoSyncCoordinator(n.backgroundContext(ctx), n)
 	n.gatewayActiveRequests = gateway.ActiveRequests

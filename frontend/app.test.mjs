@@ -2685,6 +2685,59 @@ test('reportTheme emits Wails host theme events and masthead drag excludes inter
   assert.equal(runner.isMastheadDragTarget(buttonInMasthead), false);
 });
 
+test('syncPlatformShortcuts uses Ctrl+K on Windows and initWindowChrome wires Windows caption buttons', () => {
+  const sent = [];
+  const makeBtn = (id) => {
+    const listeners = {};
+    return {
+      id,
+      dataset: {},
+      addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+      click() { for (const fn of (listeners.click || [])) fn(); },
+    };
+  };
+  const nodes = {
+    'cmdk-shortcut-kbd': { textContent: '⌘K' },
+    'cmdk-foot-shortcut': { textContent: '⌘K 随时唤出' },
+    'win-minimize': makeBtn('win-minimize'),
+    'win-maximize': makeBtn('win-maximize'),
+    'win-close': makeBtn('win-close'),
+  };
+  const doc = {
+    documentElement: { dataset: { platform: 'windows', theme: 'auto', skin: 'classic' } },
+    getElementById: (id) => nodes[id] || null,
+    querySelectorAll: () => [],
+  };
+  const globalObj = { chrome: { webview: { postMessage: (msg) => sent.push(msg) } } };
+  const runner = compileFixture(
+    'document', 'globalThis', 'navigator', '$',
+    'const THEME_PREFIX = "kimi-work-plus:theme:";\n' +
+    'const THEME_TOKENS = Object.freeze({ light: "light", dark: "dark", auto: "auto" });\n' +
+    sourceFunction('postWailsMessage') + '\n' +
+    sourceFunction('reportTheme') + '\n' +
+    sourceFunction('reportSkin') + '\n' +
+    sourceFunction('isMastheadDragTarget') + '\n' +
+    sourceFunction('syncPlatformShortcuts') + '\n' +
+    sourceFunction('initWindowChrome') + '\n' +
+    'return { initWindowChrome, syncPlatformShortcuts };'
+  )(doc, globalObj, { platform: 'Win32' }, (id) => nodes[id] || null);
+  runner.initWindowChrome();
+  assert.equal(nodes['cmdk-shortcut-kbd'].textContent, 'Ctrl+K');
+  assert.equal(nodes['cmdk-foot-shortcut'].textContent, 'Ctrl+K 随时唤出');
+  nodes['win-minimize'].click();
+  nodes['win-maximize'].click();
+  nodes['win-close'].click();
+  assert.deepEqual(sent, [
+    'wails:event:emit:kwp:win:minimize',
+    'wails:event:emit:kwp:win:toggle-maximize',
+    'wails:event:emit:kwp:win:close',
+  ]);
+  doc.documentElement.dataset.platform = 'mac';
+  runner.syncPlatformShortcuts();
+  assert.equal(nodes['cmdk-shortcut-kbd'].textContent, '⌘K');
+  assert.equal(nodes['cmdk-foot-shortcut'].textContent, '⌘K 随时唤出');
+});
+
 test('renderCompatibility distinguishes verified, new version pass, and degraded guards', () => {
   const nodes = {};
   for (const id of [

@@ -88,6 +88,21 @@ func attachWindowAppearance(app *application.App, window *application.WebviewWin
 	app.Event.On("kwp:skin:classic", func(*application.CustomEvent) {
 		ctrl.setSkin(skinModeClassic)
 	})
+	app.Event.On("kwp:win:minimize", func(*application.CustomEvent) {
+		if window != nil {
+			application.InvokeAsync(func() { window.Minimise() })
+		}
+	})
+	app.Event.On("kwp:win:toggle-maximize", func(*application.CustomEvent) {
+		if window != nil {
+			application.InvokeAsync(func() { window.ToggleMaximise() })
+		}
+	})
+	app.Event.On("kwp:win:close", func(*application.CustomEvent) {
+		if window != nil {
+			application.InvokeAsync(func() { window.Close() })
+		}
+	})
 	app.Event.OnApplicationEvent(events.Common.ThemeChanged, func(*application.ApplicationEvent) {
 		ctrl.onSystemThemeChanged()
 	})

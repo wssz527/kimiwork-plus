@@ -990,22 +990,99 @@ func TestCodeUsageProviderKeySourceAndPriority(t *testing.T) {
 			}, nil
 		}),
 	}
+	// When WorkKey is present, Work takes default priority ahead of ProviderKey.
 	service := newCodeUsage(t, quota.CodeUsageOptions{
-		Keys:        newMemoryKeys(),
-		ProviderKey: func() string { return "sk-kimi-provider-key" },
-		WorkKey:     func() string { return codeWorkKey },
-		LocalKey:    func() string { return codeLocalKey },
-		HTTPClient:  client,
+		Keys:          newMemoryKeys(),
+		ProviderKey:   func() string { return "sk-kimi-provider-key" },
+		ProviderLabel: func() string { return "Kimi Code (国内)" },
+		WorkKey:       func() string { return codeWorkKey },
+		WorkLabel:     func() string { return "Savitrr" },
+		LocalKey:      func() string { return codeLocalKey },
+		HTTPClient:    client,
 	})
 	state := service.State()
 	if len(state.Sources) != 4 {
 		t.Fatalf("expected 4 sources with ProviderKey wired, got %+v", state.Sources)
 	}
-	if state.SelectedSource == nil || *state.SelectedSource != quota.CodeSourceProvider {
-		t.Fatalf("expected provider source selected ahead of work when manual is absent, got %v", state.SelectedSource)
+	if state.SelectedSource == nil || *state.SelectedSource != quota.CodeSourceWork {
+		t.Fatalf("expected work source selected ahead of provider when manual is absent, got %v", state.SelectedSource)
 	}
 	res := service.Refresh(context.Background(), true)
+	if res.Status != "ok" || seenAuth != "Bearer "+codeWorkKey {
+		t.Fatalf("work refresh failed: %+v auth=%q", res, seenAuth)
+	}
+	// When WorkKey is absent, ProviderKey is automatically selected.
+	fallback := newCodeUsage(t, quota.CodeUsageOptions{
+		Keys:          newMemoryKeys(),
+		ProviderKey:   func() string { return "sk-kimi-provider-key" },
+		ProviderLabel: func() string { return "Kimi Code (国内)" },
+		WorkKey:       func() string { return "" },
+		LocalKey:      func() string { return codeLocalKey },
+		HTTPClient:    client,
+	})
+	fState := fallback.State()
+	if fState.SelectedSource == nil || *fState.SelectedSource != quota.CodeSourceProvider {
+		t.Fatalf("expected provider fallback when work key is absent, got %v", fState.SelectedSource)
+	}
+	res = fallback.Refresh(context.Background(), true)
 	if res.Status != "ok" || seenAuth != "Bearer sk-kimi-provider-key" {
-		t.Fatalf("provider refresh failed: %+v auth=%q", res, seenAuth)
+		t.Fatalf("provider fallback refresh failed: %+v auth=%q", res, seenAuth)
+	}
+}
+
+func TestCodeUsageMergesWorkQuotaMonthlyWindow(t *testing.T) {
+	weeklyOnlyReply := `{"usages":{"limit_7d":{"used_ratio":0.95},"limit_5h":{"used_ratio":0.07}}}`
+	client := &http.Client{
+		Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: 200,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(strings.NewReader(weeklyOnlyReply)),
+				Request:    request,
+			}, nil
+		}),
+	}
+	reset := "2026-12-31T00:00:00Z"
+	workQuota := func(context.Context) []quota.CodeUsageWindow {
+		return []quota.CodeUsageWindow{
+			{Key: "limit_month_total", Label: "月总额度", UsedRatio: 0.38, UsedPercent: 38, RemainingPercent: 62, ResetAt: &reset},
+			{Key: "limit_5h", Label: "5 小时窗口", UsedRatio: 0.99, UsedPercent: 99, RemainingPercent: 1},
+		}
+	}
+	service := newCodeUsage(t, quota.CodeUsageOptions{
+		Keys:       newMemoryKeys(),
+		WorkKey:    func() string { return codeWorkKey },
+		WorkQuota:  workQuota,
+		HTTPClient: client,
+	})
+	if res := service.Refresh(context.Background(), true); res.Status != "ok" {
+		t.Fatalf("refresh failed: %+v", res)
+	}
+	st := service.State()
+	if len(st.Windows) != 3 {
+		t.Fatalf("expected 3 merged windows (month + 7d + 5h), got %+v", st.Windows)
+	}
+	if st.Windows[0].Key != "limit_month_total" || st.Windows[0].UsedPercent != 38 {
+		t.Fatalf("expected limit_month_total prepended first, got %+v", st.Windows[0])
+	}
+	// Primary /coding/v1/usages limit_5h (7%) must NOT be overwritten by supplement (99%).
+	for _, w := range st.Windows {
+		if w.Key == "limit_5h" && w.UsedPercent != 7 {
+			t.Fatalf("supplement overwrote primary limit_5h: %+v", w)
+		}
+	}
+
+	// Even without a Kimi Code API key, WorkQuota alone yields a valid monthly reading.
+	noKeySvc := newCodeUsage(t, quota.CodeUsageOptions{
+		Keys:       newMemoryKeys(),
+		WorkKey:    func() string { return "" },
+		WorkQuota:  workQuota,
+		HTTPClient: client,
+	})
+	if res := noKeySvc.Refresh(context.Background(), true); res.Status != "ok" {
+		t.Fatalf("work-only fallback refresh failed: %+v", res)
+	}
+	if got := noKeySvc.State(); got.Status != "ok" || len(got.Windows) != 2 || got.Windows[0].Key != "limit_month_total" {
+		t.Fatalf("unexpected work-only fallback state: %+v", got)
 	}
 }

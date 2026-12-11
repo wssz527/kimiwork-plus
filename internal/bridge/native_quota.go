@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/wssz527/kimiwork-plus/internal/core"
+	"github.com/wssz527/kimiwork-plus/internal/kimi"
 	"github.com/wssz527/kimiwork-plus/internal/quota"
 )
 
@@ -44,10 +46,19 @@ func newNativeQuota(s *Service, workKey, localKey func() string) *nativeQuota {
 		keys = visibleQuotaKeys{s.Keys}
 	}
 	var providerKey func() string
+	var providerLabel func() string
 	if s != nil && s.Store != nil && s.Keys != nil {
 		providerKey = q.providerCodeKey
+		providerLabel = q.providerCodeLabel
 	}
-	q.code = quota.NewCodeUsage(quota.CodeUsageOptions{Keys: keys, StateDir: filepath.Join(s.StateDir, "quota"), ProviderKey: providerKey, WorkKey: workKey, LocalKey: localKey})
+	q.code = quota.NewCodeUsage(quota.CodeUsageOptions{
+		Keys:          keys,
+		StateDir:      filepath.Join(s.StateDir, "quota"),
+		ProviderKey:   providerKey,
+		ProviderLabel: providerLabel,
+		WorkKey:       workKey,
+		LocalKey:      localKey,
+	})
 	raw, err := core.ReadPrivateFile(q.settingsPath(), 8192)
 	if err == nil {
 		var settings quotaSettings
@@ -76,12 +87,22 @@ func (q *nativeQuota) settingsPath() string {
 }
 
 func (q *nativeQuota) providerCodeKey() string {
+	_, key := q.providerCodeConnection()
+	return key
+}
+
+func (q *nativeQuota) providerCodeLabel() string {
+	label, _ := q.providerCodeConnection()
+	return label
+}
+
+func (q *nativeQuota) providerCodeConnection() (string, string) {
 	if q == nil || q.service == nil || q.service.Store == nil || q.service.Keys == nil {
-		return ""
+		return "", ""
 	}
 	d, _, err := q.service.Store.Read()
 	if err != nil {
-		return ""
+		return "", ""
 	}
 	for _, raw := range core.Rows(d["connections"]) {
 		row := core.Object(raw)
@@ -89,10 +110,62 @@ func (q *nativeQuota) providerCodeKey() string {
 			continue
 		}
 		if key, err := credentialFor(row, q.service.Keys); err == nil && strings.TrimSpace(key) != "" {
-			return key
+			label := strings.TrimSpace(core.String(row["name"]))
+			if label == "" {
+				label = strings.TrimSpace(core.String(row["id"]))
+			}
+			return label, key
 		}
 	}
-	return ""
+	return "", ""
+}
+
+func (q *nativeQuota) configureWorkHooks(fetch func(context.Context) (kimi.WorkQuotaStatus, error), label func() string) {
+	if q == nil || q.code == nil {
+		return
+	}
+	var workQuota func(context.Context) []quota.CodeUsageWindow
+	if fetch != nil {
+		workQuota = func(ctx context.Context) []quota.CodeUsageWindow {
+			status, err := fetch(ctx)
+			if err != nil || status.Empty() {
+				return nil
+			}
+			return convertWorkQuotaWindows(status)
+		}
+	}
+	q.code.SetWorkHooks(workQuota, label)
+	_, _ = q.code.Action(context.Background(), quota.CodeActionDetect, nil)
+}
+
+func convertWorkQuotaWindows(status kimi.WorkQuotaStatus) []quota.CodeUsageWindow {
+	out := make([]quota.CodeUsageWindow, 0, 3)
+	appendWindow := func(key, label string, src *kimi.WorkQuotaWindow) {
+		if src == nil || src.UsedRatio < 0 || src.UsedRatio > 1 {
+			return
+		}
+		used := math.Round(src.UsedRatio*100*1e6) / 1e6
+		rem := math.Round((100-used)*1e6) / 1e6
+		if rem < 0 {
+			rem = 0
+		}
+		win := quota.CodeUsageWindow{
+			Key:              key,
+			Label:            label,
+			UsedRatio:        src.UsedRatio,
+			UsedPercent:      used,
+			RemainingPercent: rem,
+		}
+		if src.ResetAt != "" {
+			reset := src.ResetAt
+			win.ResetAt = &reset
+		}
+		out = append(out, win)
+	}
+	appendWindow("limit_month_total", "月总额度", status.Monthly)
+	appendWindow("limit_7d", "每周窗口", status.SevenDay)
+	appendWindow("limit_5h", "5 小时窗口", status.FiveHour)
+	return out
 }
 
 func isKimiCodeConnection(row core.Document) bool {

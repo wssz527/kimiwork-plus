@@ -612,3 +612,71 @@ try {
   }, function(){ return out; });
 } catch (error) { return out; }
 })()`
+
+func (a *cdpActions) accountQuotaStatus(ctx context.Context, page accountPage) (WorkQuotaStatus, error) {
+	value, err := a.evaluateAccountPage(ctx, page, accountQuotaStatusExpression)
+	if err != nil {
+		return WorkQuotaStatus{}, err
+	}
+	raw, _ := value.(map[string]any)
+	status, ok := parseWorkQuotaStatusMap(raw)
+	if !ok {
+		return WorkQuotaStatus{}, errors.New(AccountErrUnavailable)
+	}
+	return status, nil
+}
+
+// accountQuotaStatusExpression invokes the official Work preload's
+// `kimiAgentAPI.getQuotaStatus()` and normalizes both the processed shape
+// (`{monthly, sevenDay, fiveHour}`) and raw shape (`{monthly, ratelimit7d, ratelimit5h}`).
+const accountQuotaStatusExpression = `(function(){
+function pickRatio(obj){
+  if (!obj || typeof obj !== "object") return null;
+  for (var k of ["ratio", "usedRatio", "used_ratio"]) {
+    var v = obj[k];
+    if (typeof v === "number" && Number.isFinite(v)) return v;
+    if (typeof v === "string" && v.trim() !== "") {
+      var n = Number(v);
+      if (Number.isFinite(n)) return n;
+    }
+  }
+  return null;
+}
+function pickReset(obj){
+  if (!obj || typeof obj !== "object") return "";
+  for (var k of ["resetAt", "resetTime", "reset_time"]) {
+    var v = obj[k];
+    if (typeof v === "string" && v.trim() !== "") return v.trim();
+    if (typeof v === "number" && Number.isFinite(v) && v > 0) return v;
+  }
+  return "";
+}
+function readEntry(obj){
+  if (!obj || typeof obj !== "object") return null;
+  if (obj.enabled === false) return null;
+  var r = pickRatio(obj);
+  if (r === null || r < 0 || r > 1) return null;
+  var out = { ratio: r };
+  var reset = pickReset(obj);
+  if (reset !== "") out.resetAt = reset;
+  return out;
+}
+try {
+  var api = globalThis.kimiAgentAPI;
+  if (!api || typeof api.getQuotaStatus !== "function") return Promise.resolve({});
+  return Promise.resolve(api.getQuotaStatus()).then(function(res){
+    if (!res || typeof res !== "object") return {};
+    var root = res;
+    if (root.quota && typeof root.quota === "object") root = root.quota;
+    else if (root.data && typeof root.data === "object") root = root.data;
+    var out = {};
+    var m = readEntry(root.monthly || root.month || root.limit_month_total);
+    if (m) out.monthly = m;
+    var d7 = readEntry(root.sevenDay || root.ratelimit7d || root.limit_7d);
+    if (d7) out.sevenDay = d7;
+    var h5 = readEntry(root.fiveHour || root.ratelimit5h || root.limit_5h);
+    if (h5) out.fiveHour = h5;
+    return out;
+  }, function(){ return {}; });
+} catch (error) { return {}; }
+})()`

@@ -155,4 +155,13 @@ func TestNativeQuotaDetectsKimiCodeProviderKey(t *testing.T) {
 	if state.Status != "not_read" {
 		t.Fatalf("expected status not_read, got %q", state.Status)
 	}
+	foundLabel := false
+	for _, src := range state.Sources {
+		if src.ID == "provider" && src.DisplayName != nil && *src.DisplayName == "Kimi Code (国内)" {
+			foundLabel = true
+		}
+	}
+	if !foundLabel {
+		t.Fatalf("expected provider DisplayName to carry connection name, got %+v", state.Sources)
+	}
 }

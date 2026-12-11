@@ -73,6 +73,7 @@ func applyPlatformWindowIcon(hwnd uintptr) {
 }
 
 func platformWindowOptions(opts application.WebviewWindowOptions) application.WebviewWindowOptions {
+	opts.Frameless = true
 	opts.BackgroundColour = initialWindowBackground(w32.IsCurrentlyDarkMode())
 	opts.Windows = application.WindowsWindow{
 		Theme: application.SystemDefault,
@@ -126,9 +127,29 @@ func attachPlatformWindowHooks(app *application.App, window *application.Webview
 	app.Event.OnApplicationEvent(events.Windows.SystemThemeChanged, func(*application.ApplicationEvent) {
 		ctrl.onSystemThemeChanged()
 	})
+	syncMaximized := func(maximized bool) {
+		if maximized {
+			window.ExecJS(`document.documentElement.dataset.maximized = "true";`)
+		} else {
+			window.ExecJS(`document.documentElement.dataset.maximized = "false";`)
+		}
+	}
+	window.OnWindowEvent(events.Common.WindowMaximise, func(*application.WindowEvent) {
+		syncMaximized(true)
+	})
+	window.OnWindowEvent(events.Common.WindowUnMaximise, func(*application.WindowEvent) {
+		syncMaximized(false)
+	})
+	window.OnWindowEvent(events.Common.WindowRestore, func(*application.WindowEvent) {
+		syncMaximized(window.IsMaximised())
+	})
 	window.OnWindowEvent(events.Windows.WebViewNavigationCompleted, func(*application.WindowEvent) {
 		ctrl.apply()
-		window.ExecJS(`document.documentElement.dataset.platform = "windows"; if (window.__kwpSyncTheme) window.__kwpSyncTheme();`)
+		if window.IsMaximised() {
+			window.ExecJS(`document.documentElement.dataset.platform = "windows"; document.documentElement.dataset.maximized = "true"; if (window.__kwpSyncTheme) window.__kwpSyncTheme();`)
+		} else {
+			window.ExecJS(`document.documentElement.dataset.platform = "windows"; document.documentElement.dataset.maximized = "false"; if (window.__kwpSyncTheme) window.__kwpSyncTheme();`)
+		}
 		if onNavigationComplete != nil {
 			onNavigationComplete()
 		}

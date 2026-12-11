@@ -1143,6 +1143,19 @@ function isMastheadDragTarget(target) {
   return !target.closest('button, a, input, select, textarea, summary, label, .plus-account-bar, .theme-field, [data-no-drag="true"]');
 }
 
+function syncPlatformShortcuts() {
+  const root = typeof document !== 'undefined' ? document.documentElement : null;
+  const platAttr = root?.dataset?.platform || '';
+  const navPlat = (typeof navigator !== 'undefined' && (navigator.platform || navigator.userAgent)) || '';
+  const isMac = platAttr ? platAttr === 'mac' : /mac/i.test(navPlat);
+  const label = isMac ? '⌘K' : 'Ctrl+K';
+  const kbd = $('cmdk-shortcut-kbd');
+  if (kbd && kbd.textContent !== label) kbd.textContent = label;
+  const foot = $('cmdk-foot-shortcut');
+  const footLabel = label + ' 随时唤出';
+  if (foot && foot.textContent !== footLabel) foot.textContent = footLabel;
+}
+
 function initWindowChrome() {
   const root = document.documentElement;
   if (root && root.dataset && !root.dataset.platform) {
@@ -1150,12 +1163,24 @@ function initWindowChrome() {
     if (/mac/i.test(plat)) root.dataset.platform = 'mac';
     else if (/win/i.test(plat)) root.dataset.platform = 'windows';
   }
+  syncPlatformShortcuts();
   globalThis.__kwpSyncTheme = () => {
+    syncPlatformShortcuts();
     const current = (root && root.dataset && root.dataset.theme) || 'auto';
     reportTheme(current);
     const currentSkin = (root && root.dataset && root.dataset.skin) || 'kimi';
     reportSkin(currentSkin);
   };
+  for (const [id, eventName] of [
+    ['win-minimize', 'wails:event:emit:kwp:win:minimize'],
+    ['win-maximize', 'wails:event:emit:kwp:win:toggle-maximize'],
+    ['win-close', 'wails:event:emit:kwp:win:close'],
+  ]) {
+    const btn = $(id);
+    if (!btn || btn.dataset?.winBound === 'true') continue;
+    if (btn.dataset) btn.dataset.winBound = 'true';
+    btn.addEventListener('click', () => { postWailsMessage(eventName); });
+  }
   const mastheads = typeof document.querySelectorAll === 'function'
     ? Array.from(document.querySelectorAll('.masthead'))
     : (typeof document.querySelector === 'function' && document.querySelector('.masthead') ? [document.querySelector('.masthead')] : []);
@@ -1477,6 +1502,7 @@ export {
   state,
   stripModelAliasPrefix,
   syncDefaultOptions,
+  syncPlatformShortcuts,
   syncSelectOptions,
   truncate,
 };

@@ -1509,3 +1509,40 @@ test('codeUsage updates from stateData replace previous account windows on accou
     assert.doesNotMatch(updatedText, /12%/);
   } finally { env.restore(); }
 });
+
+test('quota sources collapse cleanly, hide missing cards, and display friendly names without acct hashes', () => {
+  const env = makePlus({
+    data: {
+      accounts: { state: 'ready', currentId: 'u1', accounts: [{ id: 'u1', name: 'Savitrr' }] },
+      codeUsage: {
+        status: 'ok',
+        selectedSource: 'work',
+        accountMasked: 'acct-7fe84990',
+        windows: [
+          { key: 'limit_month_total', label: '月总额度', usedPercent: 34, remainingPercent: 66, usedRatio: 0.34 },
+          { key: 'limit_5h', label: '5 小时窗口', usedPercent: 7.5, remainingPercent: 92.5, usedRatio: 0.075 },
+        ],
+        sources: [
+          { id: 'manual', label: '手动填写的 Kimi Code Key', availability: 'missing' },
+          { id: 'work', label: '当前 Work 账号自带的 Key', displayName: 'Savitrr', availability: 'available', accountMasked: 'acct-7fe84990', selected: true },
+          { id: 'provider', label: '模型页已添加的 Kimi Code Key', displayName: 'Kimi Code (国内)', availability: 'available', accountMasked: 'acct-2ce96d4f' },
+          { id: 'local', label: '本机 Kimi Code 已登录的 Key', availability: 'missing' },
+        ],
+        notes: [],
+      },
+    },
+  });
+  try {
+    env.panel.render(env.getState());
+    const body = env.byId('plus-code-body');
+    const txt = textOf(body);
+    assert.match(txt, /月度总额（含 Work \/ Agent）/);
+    assert.match(txt, /Kimi Work 当前账号（Savitrr）/);
+    assert.match(txt, /模型页服务商「Kimi Code \(国内\)」/);
+    assert.doesNotMatch(txt, /acct-7fe84990|acct-2ce96d4f/);
+    assert.doesNotMatch(txt, /未配置/);
+    const details = body.children.find(child => child.tagName === 'DETAILS');
+    assert.ok(details, 'sources must be wrapped in a collapsible details disclosure');
+    assert.equal(details.open, false, 'ok quota reading should collapse source switcher by default');
+  } finally { env.restore(); }
+});

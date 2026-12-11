@@ -87,6 +87,7 @@
     loading: false,
     autoRefreshedKey: '',
     lastStateSig: '',
+    sourcesOpen: false,
     form: { open: false, key: '', busy: false },
   };
 
@@ -142,7 +143,7 @@
     const body = $('plus-code-body');
     if (!body) return;
     const state = code.state;
-    const sig = JSON.stringify([state, code.form.open]);
+    const sig = JSON.stringify([state, code.form.open, code.sourcesOpen]);
     if (!code.form.open && body.dataset && body.dataset.signature === sig) return;
     if (body.dataset) body.dataset.signature = sig;
     if (!state) {
@@ -223,11 +224,16 @@
         const legend = node('div', 'quota-legend');
         const items = node('div', 'quota-legend__items');
         const agentItem = node('span', 'quota-legend__item');
-        agentItem.append(node('span', 'quota-swatch quota-swatch--agent'), doc().createTextNode('Agent 额度 ' + Math.round(agentUsed) + '%'));
+        agentItem.append(
+          node('span', 'quota-swatch quota-swatch--agent'),
+          node('span', null, hasCode
+            ? 'Agent 额度 ' + Math.round(agentUsed) + '%'
+            : '月度总额（含 Work / Agent） ' + (totalText || Math.round(totalUsed) + '%')),
+        );
         items.append(agentItem);
         if (hasCode) {
           const codeItem = node('span', 'quota-legend__item');
-          codeItem.append(node('span', 'quota-swatch quota-swatch--code'), doc().createTextNode('Kimi Code 额度 ' + Math.round(codeUsed) + '%'));
+          codeItem.append(node('span', 'quota-swatch quota-swatch--code'), node('span', null, 'Kimi Code 额度 ' + Math.round(codeUsed) + '%'));
           items.append(codeItem);
         }
         legend.append(items);
@@ -307,27 +313,71 @@
     return box;
   }
 
+  function friendlySourceName(entry, data) {
+    if (!entry) return '未选择额度来源';
+    const id = textOf(entry.id);
+    const display = textOf(entry.displayName).trim();
+    if (id === 'work') {
+      let name = display;
+      if (!name) {
+        const book = accountsOf(data);
+        const cur = book && book.accounts.find(a => textOf(a.id) === book.currentId);
+        if (cur) name = textOf(cur.name).trim();
+      }
+      return name ? 'Kimi Work 当前账号（' + name + '）' : '当前 Kimi Work 账号';
+    }
+    if (id === 'provider') {
+      return display ? '模型页服务商「' + display + '」' : '模型页已添加的 Kimi Code Key';
+    }
+    if (id === 'manual') return '手动填写的 Kimi Code Key';
+    if (id === 'local') return '本机 Kimi Code 已登录账号';
+    return textOf(entry.label) || id;
+  }
+
   function renderCodeSources(state) {
-    const box = node('div', 'plus-sources');
-    box.append(node('p', 'plus-window__label', '额度来源'));
     const sources = Array.isArray(state.sources) ? state.sources : [];
     const selected = textOf(state.selectedSource);
-    for (const entry of sources) {
+    const data = stateData();
+    const activeEntry = sources.find(entry => textOf(entry.id) === selected) || null;
+
+    const details = node('details', 'plus-sources-disclosure');
+    const shouldOpen = Boolean(
+      code.sourcesOpen
+      || code.form.open
+      || state.status === 'not_configured'
+      || state.status === 'error'
+      || sources.some(s => s.availability === 'unadopted'),
+    );
+    details.open = shouldOpen;
+    details.addEventListener('toggle', () => { code.sourcesOpen = Boolean(details.open); });
+
+    const summary = node('summary', 'plus-sources-summary');
+    const currentText = node('span', 'plus-sources-summary__current');
+    currentText.append(
+      node('span', null, '数据来源：'),
+      node('strong', null, activeEntry ? friendlySourceName(activeEntry, data) : '尚未绑定可用来源'),
+    );
+    summary.append(currentText, node('span', 'plus-sources-summary__toggle', '切换来源 / 自定义 Key'));
+    details.append(summary);
+
+    const body = node('div', 'plus-sources-body');
+    const visibleSources = sources.filter(entry =>
+      textOf(entry.id) === selected || entry.availability === 'available' || entry.availability === 'unadopted');
+
+    for (const entry of visibleSources) {
       const id = textOf(entry.id);
       const row = node('div', 'plus-source');
       row.dataset.selected = id === selected ? 'true' : 'false';
       const main = node('div', 'plus-source__main');
-      main.append(node('strong', null, textOf(entry.label) || id));
-      const meta = [];
-      if (entry.accountMasked) meta.push('账号 ' + entry.accountMasked);
-      meta.push(availabilityText(entry.availability));
+      main.append(node('strong', null, friendlySourceName(entry, data)));
+      const meta = [availabilityText(entry.availability)];
       if (entry.detail) meta.push(CODE_REASON[entry.detail] || textOf(entry.detail));
       main.append(node('small', null, meta.join(' · ')));
       row.append(main);
 
       const actions = node('div', 'plus-source__actions');
       if (id === selected) {
-        actions.append(node('span', 'plus-tag', '正在使用'));
+        actions.append(node('span', 'plus-tag plus-tag--active', '正在使用'));
       } else if (entry.availability === 'unadopted') {
         /* 采用本机登录是显式动作：勾选就等于同意这个产品使用那份登录。 */
         actions.append(button('使用本机登录', { onClick: () => adopt('local') }));
@@ -335,7 +385,7 @@
         actions.append(button('用这个来源', { onClick: () => adopt(id) }));
       }
       row.append(actions);
-      box.append(row);
+      body.append(row);
     }
 
     const form = node('div', 'plus-code-form');
@@ -359,15 +409,16 @@
       form.append(label, line);
     } else {
       const line = node('div', 'action-line action-line--start');
-      line.append(button('填写 Kimi Code Key', { onClick: () => { code.form.open = true; renderCode(); } }));
+      line.append(button('填写 Kimi Code Key', { onClick: () => { code.sourcesOpen = true; code.form.open = true; renderCode(); } }));
       const manualSelected = selected === 'manual';
       if (manualSelected) {
         line.append(button('清除手填 Key', { className: 'btn btn--quiet btn--sm', onClick: clearManual }));
       }
       form.append(line);
     }
-    box.append(form);
-    return box;
+    body.append(form);
+    details.append(body);
+    return details;
   }
 
   function availabilityText(value) {
@@ -1189,15 +1240,17 @@
       const item = node('div', 'plus-account');
       item.dataset.current = id === activeId ? 'true' : 'false';
       const main = node('div', 'plus-account__main');
-      main.append(node('strong', null, accountName(row)));
+      const titleRow = node('div', 'plus-account__title');
+      titleRow.append(node('strong', null, accountName(row)));
+      if (id === book.currentId) titleRow.append(node('span', 'plus-tag plus-tag--active', '当前账号'));
+      if (row.needsLogin === true) titleRow.append(node('span', 'plus-tag plus-tag--warn', '需要重新登录'));
+      main.append(titleRow);
       const meta = [];
-      if (id === book.currentId) meta.push('当前');
       if (isPendingRow) meta.push('已设为下次启动默认账号');
       if (row.capturedAt) meta.push('保存于 ' + stamp(row.capturedAt));
       if (row.lastUsedAt) meta.push('上次使用 ' + stamp(row.lastUsedAt));
-      main.append(node('small', null, meta.join(' · ')));
+      if (meta.length) main.append(node('small', null, meta.join(' · ')));
       if (isPendingRow) main.append(node('span', 'plus-tag', '已设为下次启动的默认账号，打开 Kimi Work 后会自动登录'));
-      if (row.needsLogin === true) main.append(node('span', 'plus-tag plus-tag--warn', '需要重新登录'));
       const tokenNotice = accountTokenNotice(row);
       if (tokenNotice) {
         const hint = node('small', 'plus-account__health', tokenNotice.text);
@@ -1210,11 +1263,14 @@
       if (id !== activeId) {
         actions.append(button('切换', { disabled: Boolean(account.busy || book.adding || book.restoreAccountId || accountCompatBlocked), onClick: () => requestSwitch(id) }));
       }
-      actions.append(button('移除', {
-        className: 'btn btn--quiet btn--sm', disabled: Boolean(account.busy || id === book.currentId || id === pendingTargetId || id === book.restoreAccountId),
-        onClick: () => confirmRemove(row),
-      }));
-      item.append(actions);
+      const canRemove = id !== book.currentId && id !== pendingTargetId && id !== book.restoreAccountId;
+      if (canRemove) {
+        actions.append(button('移除', {
+          className: 'btn btn--quiet btn--sm', disabled: Boolean(account.busy),
+          onClick: () => confirmRemove(row),
+        }));
+      }
+      if (actions.children.length) item.append(actions);
       list.append(item);
     }
     wrap.append(list);
@@ -1247,6 +1303,7 @@
   }
 
   function accountActionLine(book, accountCompatBlocked = false) {
+    const footer = node('div', 'plus-account-footer');
     const line = node('div', 'action-line action-line--start');
     if (!book.adding && !book.restoreAccountId) {
       line.append(button('添加账号', {
@@ -1254,12 +1311,13 @@
         onClick: () => runAccount('account-begin-add'),
       }));
       line.append(button(book.accounts.length ? '只保存当前登录' : '保存当前账号', {
+        className: 'btn btn--outline btn--sm',
         disabled: Boolean(account.busy || accountCompatBlocked), onClick: requestCapture,
       }));
     }
-    line.append(button('刷新账号列表', { className: 'btn btn--quiet btn--sm', onClick: refreshAccounts }));
-    line.append(node('span', 'hint', '运行中优先热切换，必要时正常重启；切换失败会自动恢复原账号。'));
-    return line;
+    line.append(button('刷新账号列表', { className: 'btn btn--outline btn--sm', onClick: refreshAccounts }));
+    footer.append(line, node('p', 'hint plus-account-footer__hint', '运行中优先热切换，必要时正常重启；切换失败会自动恢复原账号。'));
+    return footer;
   }
 
   async function refreshAccounts() {
@@ -1648,7 +1706,7 @@
     const head = node('div', 'band__head');
     head.append(node('div'));
     head.firstChild.append(node('h2', null, 'Kimi 套餐与 Code 额度'));
-    head.firstChild.append(node('p', null, '实时读取官方返回的套餐窗口（月度套餐显示月总额度 Agent 黑色 + Kimi Code 蓝色与 5 小时窗口；周度套餐显示每周与 5 小时窗口）。其他网关额度按需手动添加，不跨来源求和。'));
+    head.firstChild.append(node('p', null, '实时读取官方返回的套餐窗口；包含月总额度时以 Agent（黑色）与 Kimi Code（蓝色）区分展示，否则按账号实际返回的周期窗口展示。其他网关额度按需手动添加，不跨来源求和。'));
     const actions = node('div', 'action-line');
     const add = button('添加其他网关额度', { onClick: () => {
       magpie.form.open = true;

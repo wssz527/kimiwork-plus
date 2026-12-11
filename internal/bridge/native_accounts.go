@@ -135,6 +135,22 @@ func (n *Native) accountsState() core.Document {
 	return state
 }
 
+func (n *Native) currentAccountDisplayName() string {
+	if n == nil || n.accounts == nil || n.accounts.vault == nil {
+		return ""
+	}
+	rows, current, _, err := n.accounts.vault.state()
+	if err != nil || current == "" {
+		return ""
+	}
+	for _, row := range rows {
+		if row.ID == current {
+			return strings.TrimSpace(row.Name)
+		}
+	}
+	return ""
+}
+
 // clearStaleAccountActivation drops an activation record that describes an
 // account which has since been removed or re-captured. Only the outcomes that
 // ask the user to do something are dropped: an applied, verified activation
