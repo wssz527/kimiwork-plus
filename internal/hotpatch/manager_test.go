@@ -470,6 +470,32 @@ func TestHotpatchDoesNotLoadNewerCoreBundleAfterCoreRollback(t *testing.T) {
 	}
 }
 
+func TestHotpatchChannelChangeDuringCheckDiscardsOldCandidate(t *testing.T) {
+	pub, priv := testKeys(t)
+	archive := testArchive(t, archiveEntry{"frontend/index.html", testIndex, tar.TypeReg})
+	manifest := testManifest(priv, archive, "2026.12.11.2", "frontend")
+	var preview atomic.Bool
+	var manager atomic.Pointer[Manager]
+	feed := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		preview.Store(true)
+		manager.Load().OnChannelChanged()
+		_ = json.NewEncoder(w).Encode(manifest)
+	}))
+	defer feed.Close()
+	mgr := newTestManager(t, Options{StateDir: t.TempDir(), CurrentVersion: "1.1.20", PublicKey: pub,
+		FeedURL: feed.URL + "/manifest.json", CurrentChannel: func() string {
+			if preview.Load() {
+				return "preview"
+			}
+			return "stable"
+		}})
+	manager.Store(mgr)
+	st, err := mgr.Check(t.Context())
+	if err != nil || !preview.Load() || st.State != "idle" || st.Available != nil || mgr.Status().Available != nil {
+		t.Fatalf("superseded check returned state=%s, err=%v", st.State, err)
+	}
+}
+
 func TestHotpatchOnChannelChangedClearsAvailableCandidate(t *testing.T) {
 	pub, priv := testKeys(t)
 	archive := testArchive(t, archiveEntry{"frontend/index.html", testIndex, tar.TypeReg})

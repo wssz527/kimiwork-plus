@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/wssz527/kimiwork-plus/internal/core"
 	"github.com/wssz527/kimiwork-plus/internal/ledger"
@@ -22,6 +23,7 @@ type Runtime struct {
 	keys             KeyStore
 	token            string
 	gateway          *protocol.Gateway
+	inflight         atomic.Int64
 	active           core.Document
 	activeRev        string
 	invalidate       func(...string)
@@ -143,7 +145,7 @@ func (r *Runtime) Apply(d core.Document) error {
 	if e != nil {
 		return e
 	}
-	g, e := protocol.NewGateway(protocol.Config{Backend: backend, Key: r.token, KimiK3Compatibility: core.KimiK3Compatibility(d), InstructionsProvider: func() (string, error) { return core.ReadInstructions(r.instructionsPath) }, RecordRequests: true, UsageSink: protocol.UsageSinkFunc(r.record), Budget: r.budget, ResolveUsageContext: func(q protocol.UsageContextRequest) (protocol.UsageContext, error) {
+	g, e := protocol.NewGateway(protocol.Config{Backend: backend, Key: r.token, Inflight: &r.inflight, KimiK3Compatibility: core.KimiK3Compatibility(d), InstructionsProvider: func() (string, error) { return core.ReadInstructions(r.instructionsPath) }, RecordRequests: true, UsageSink: protocol.UsageSinkFunc(r.record), Budget: r.budget, ResolveUsageContext: func(q protocol.UsageContextRequest) (protocol.UsageContext, error) {
 		c := protocol.UsageContext{}
 		if q.ConnectionID != nil {
 			c = contexts[*q.ConnectionID]
@@ -166,8 +168,8 @@ func (r *Runtime) Apply(d core.Document) error {
 	// The policy is applied together with the gateway, never before it: a
 	// configuration that fails to build must leave the running policy untouched,
 	// because a new limit with an old catalog would price the wrong models.
-	r.budget.configure(policy, prices)
 	r.mu.Lock()
+	r.budget.configure(policy, prices)
 	r.gateway = g
 	r.active, r.activeRev = active, activeRev
 	r.mu.Unlock()
@@ -221,14 +223,22 @@ func (r *Runtime) ServeHTTP(w http.ResponseWriter, q *http.Request) {
 	defer r.invalidateState("usage")
 	g.ServeHTTP(w, q)
 }
-func (r *Runtime) ActiveRequests() int {
-	r.mu.RLock()
-	g := r.gateway
-	r.mu.RUnlock()
-	if g == nil {
-		return 0
+func (r *Runtime) ActiveRequests() int { return int(r.inflight.Load()) }
+
+func (r *Runtime) clearUsage(in core.Document, collector *workUsageCollector) (ledger.ClearResult, error) {
+	if in["confirm"] != true {
+		return ledger.ClearResult{}, errors.New("invalid_confirmation")
 	}
-	return g.Inflight()
+	clear := r.usage.Clear
+	if collector != nil {
+		clear = collector.Clear
+	}
+	result := clear(in["before"], core.String(in["timeZone"]))
+	if result.OK || result.Removed > 0 {
+		r.budget.invalidateSpendCache()
+		r.invalidateState("usage")
+	}
+	return result, nil
 }
 
 func (r *Runtime) State() core.Document {
@@ -287,15 +297,7 @@ func (r *Runtime) Action(ctx context.Context, path string, in core.Document) (an
 		b, e := r.usage.ExportJSON(q)
 		return json.RawMessage(b), e
 	case "/api/usage/clear":
-		if in["confirm"] != true {
-			return nil, errors.New("invalid_confirmation")
-		}
-		result := r.usage.Clear(in["before"], core.String(in["timeZone"]))
-		if result.OK || result.Removed > 0 {
-			r.budget.invalidateSpendCache()
-			r.invalidateState("usage")
-		}
-		return result, nil
+		return r.clearUsage(in, nil)
 	case "/api/budget":
 		return r.budgetView()
 	case "/api/quota", "/api/quota/refresh", "/api/quota/sources":

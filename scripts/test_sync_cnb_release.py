@@ -36,6 +36,18 @@ class FakeCNBServer:
                 self.wfile.write(data)
 
             def do_GET(self):
+                if self.path == "/redirect":
+                    self.send_response(302)
+                    self.send_header("Location", "/unexpected")
+                    self.end_headers()
+                    return
+                if self.path == "/unexpected":
+                    outer.redirected = True
+                    self._send_json(200, {})
+                    return
+                if self.path == "/rejected":
+                    self._send_json(403, {"detail": "private-diagnostic"})
+                    return
                 if self.headers.get("Authorization") != "Bearer test-token":
                     self._send_json(401, {"error": "unauthorized"})
                     return
@@ -238,6 +250,17 @@ class SyncCNBReleaseTest(unittest.TestCase):
         finally:
             sync.subprocess.run = original_run
 
+    def test_authenticated_requests_do_not_follow_redirects_or_return_error_bodies(self):
+        server = FakeCNBServer()
+        self.addCleanup(server.close)
+        server.redirected = False
+        status, _ = sync.cnb_json_request(server.base_url + '/redirect', 'fixture')
+        self.assertEqual(status, 302)
+        self.assertFalse(server.redirected)
+        status, error = sync.cnb_json_request(server.base_url + '/rejected', 'fixture')
+        self.assertEqual(status, 403)
+        self.assertNotIn('private-diagnostic', str(error))
+
     def test_untrusted_verify_url_rejected(self):
         server = FakeCNBServer(existing_release_id="rel-99")
         self.addCleanup(server.close)
@@ -247,7 +270,7 @@ class SyncCNBReleaseTest(unittest.TestCase):
             if url.endswith("/asset-upload-url"):
                 return 201, {
                     "upload_url": f"{server.base_url}/upload/a.bin",
-                    "verify_url": "https://evil.example/steal-token",
+                    "verify_url": "https://other.example/confirmation/private-marker",
                 }
             return orig_request(url, token, method=method, payload=payload, timeout=timeout)
 
@@ -256,6 +279,7 @@ class SyncCNBReleaseTest(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 sync.upload_release_asset(server.base_url, "owner/repo", "test-token", "rel-99", self.files[0], attempts=1)
             self.assertIn("untrusted verify_url", str(ctx.exception))
+            self.assertNotIn("private-marker", str(ctx.exception))
         finally:
             sync.cnb_json_request = orig_request
 

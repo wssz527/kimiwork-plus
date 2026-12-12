@@ -54,7 +54,7 @@ func (s *localSecretStore) Get(key string) (string, error) {
 	if err := validateKey(key); err != nil {
 		return "", err
 	}
-	data, err := readSecretFile(s.path(key), maxSecretBytes+28+len(localSecretV2))
+	data, err := readSecretFile(s.path(key), credentialLimit(key)+28+len(localSecretV2))
 	if errors.Is(err, os.ErrNotExist) {
 		return "", ErrCredentialMissing
 	}
@@ -66,7 +66,7 @@ func (s *localSecretStore) Get(key string) (string, error) {
 		data = body
 		aad += "\x00" + key
 	}
-	if len(data) > maxSecretBytes+28 {
+	if len(data) > credentialLimit(key)+28 {
 		return "", ErrCredentialAccessDenied
 	}
 	gcm, err := s.aead(false)
@@ -88,8 +88,8 @@ func (s *localSecretStore) Set(key, value string) error {
 	if err := validateKey(key); err != nil {
 		return err
 	}
-	if err := validateValue(value); err != nil {
-		return err
+	if len(value) > credentialLimit(key) {
+		return ErrCredentialInvalid
 	}
 	gcm, err := s.aead(true)
 	if err != nil {

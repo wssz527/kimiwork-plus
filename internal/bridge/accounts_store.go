@@ -14,6 +14,7 @@ import (
 
 	"github.com/wssz527/kimiwork-plus/internal/core"
 	"github.com/wssz527/kimiwork-plus/internal/kimi"
+	"github.com/wssz527/kimiwork-plus/internal/platform"
 )
 
 type AccountSummary struct {
@@ -209,7 +210,7 @@ func (v *accountVault) captureBackground(snapshot accountCapture) (AccountSummar
 }
 
 func (v *accountVault) stage(snapshot accountCapture, background bool) (AccountSummary, error) {
-	if strings.TrimSpace(snapshot.UserID) == "" || len(snapshot.UserID) > 1024 || len(snapshot.Name) > 256 || strings.ContainsAny(snapshot.Name, "\x00\r\n") || len(snapshot.Session) == 0 || len(snapshot.Session) > 256<<10 || !json.Valid(snapshot.Session) {
+	if strings.TrimSpace(snapshot.UserID) == "" || len(snapshot.UserID) > 1024 || len(snapshot.Name) > 256 || strings.ContainsAny(snapshot.Name, "\x00\r\n") || len(snapshot.Session) == 0 || len(snapshot.Session) > platform.MaxAccountSessionBytes || !json.Valid(snapshot.Session) {
 		return AccountSummary{}, errors.New("account_snapshot_invalid")
 	}
 	v.mu.Lock()
@@ -303,7 +304,7 @@ func (v *accountVault) readSession(id string, background bool) (json.RawMessage,
 		if err != nil {
 			return nil, errors.New("account_credentials_unavailable")
 		}
-		if len(value) == 0 || len(value) > 256<<10 || !json.Valid([]byte(value)) {
+		if len(value) == 0 || len(value) > platform.MaxAccountSessionBytes || !json.Valid([]byte(value)) {
 			return nil, errors.New("account_credentials_unavailable")
 		}
 		return json.RawMessage(value), nil

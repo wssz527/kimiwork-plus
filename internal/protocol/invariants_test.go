@@ -22,15 +22,30 @@ import (
 
 func referenceUsageScan(raw []byte) (*Usage, Outcome) {
 	var scanner UsageScanner
-	for _, line := range strings.FieldsFunc(string(raw), func(r rune) bool { return r == '\r' || r == '\n' }) {
+	var pending []string
+	lines := strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(string(raw))
+	for _, line := range strings.Split(lines+"\n", "\n") {
 		if len(line) > UsageLineLimit+6 {
 			continue
 		}
 		data, ok := strings.CutPrefix(strings.TrimSpace(line), "data:")
-		if !ok {
-			continue
-		}
 		data = strings.TrimSpace(data)
+		if strings.TrimSpace(line) == "" && len(pending) > 0 {
+			data = strings.Join(pending, "\n")
+			pending = nil
+		} else if !ok {
+			continue
+		} else {
+			pending = append(pending, data)
+			if !strings.HasSuffix(data, "}") && data != "[DONE]" {
+				continue
+			}
+			data = strings.Join(pending, "\n")
+			if !json.Valid([]byte(data)) && data != "[DONE]" {
+				continue
+			}
+			pending = nil
+		}
 		if data == "[DONE]" {
 			if scanner.outcome == "" {
 				scanner.outcome = OutcomeCompleted
@@ -57,6 +72,7 @@ func eachChunk(raw []byte, size int, push func([]byte)) {
 }
 
 func FuzzUsageScannerEquivalence(f *testing.F) {
+	f.Add([]byte("data: {\"usage\":\r\ndata: {\"total_tokens\":17}}\r\n\r\ndata: [DONE]"), byte(3))
 	f.Add([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"🐈中文\"},\"finish_reason\":null}]}\r\n\r\ndata: {\"usage\":{\"total_tokens\":3}}\n\ndata: [DONE]\n\n"), byte(7))
 	f.Add([]byte("data: {\"\\u0065rror\":{}}\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":42}}}\n"), byte(9))
 	f.Add([]byte("data: {\"choices\":[{\"finish_reason\":null},{\"finish_reason\" : \"length\"}]}\n"), byte(1))

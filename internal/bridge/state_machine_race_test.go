@@ -406,7 +406,7 @@ func TestWorkUsageIncrementalEquivalenceProperty(t *testing.T) {
 			}
 		case 4:
 			for _, c := range collectors {
-				c.MarkCleared(nil, "UTC")
+				c.Clear(nil, "UTC")
 			}
 		case 5, 6:
 			for _, l := range usage {

@@ -114,6 +114,46 @@ func TestPipeDisposeConcurrentWithEventsDoesNotPanicAndClosesStreams(t *testing.
 	}
 }
 
+func TestPipeSendCancelledBeforeWrite(t *testing.T) {
+	reader, peer := io.Pipe()
+	defer peer.Close()
+	writer := &chunkedWriteCloser{}
+	pipe := NewPipe(reader, writer)
+	defer pipe.Dispose()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := pipe.Send(ctx, "Runtime.evaluate", nil, "", time.Second); err != context.Canceled || len(writer.Bytes()) != 0 {
+		t.Fatalf("cancelled call wrote %d bytes, err=%v", len(writer.Bytes()), err)
+	}
+}
+
+func TestPipeSendTimeoutIncludesBlockedWrite(t *testing.T) {
+	reader, peer := io.Pipe()
+	defer peer.Close()
+	stalled, writer := io.Pipe()
+	defer stalled.Close()
+	pipe := NewPipe(reader, writer)
+	defer pipe.Dispose()
+	done := make(chan error, 1)
+	go func() {
+		_, err := pipe.Send(context.Background(), "Runtime.enable", nil, "", 50*time.Millisecond)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != ErrPipeTimeout {
+			t.Fatalf("blocked send: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("blocked pipe ignored call timeout")
+	}
+	select {
+	case <-pipe.Done():
+	case <-time.After(time.Second):
+		t.Fatal("partial frame left transport open")
+	}
+}
+
 func TestPipeSendSerializesConcurrentWrites(t *testing.T) {
 	toHostReader, toHostWriter := io.Pipe()
 	writer := &chunkedWriteCloser{chunk: 17}
@@ -124,16 +164,18 @@ func TestPipeSendSerializesConcurrentWrites(t *testing.T) {
 	})
 
 	payload := strings.Repeat("x", 2048)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	var wg sync.WaitGroup
 	for i := range 12 {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
-			defer cancel()
-			_, _ = pipe.Send(ctx, "Runtime.evaluate", map[string]any{"idx": idx, "data": payload}, "", 20*time.Millisecond)
-		}(i)
+		wg.Go(func() {
+			_, _ = pipe.Send(ctx, "Runtime.evaluate", map[string]any{"idx": i, "data": payload}, "", 5*time.Second)
+		})
 	}
+	for bytes.Count(writer.Bytes(), []byte{0}) < 12 && ctx.Err() == nil {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
 	wg.Wait()
 
 	if writer.overlap.Load() {

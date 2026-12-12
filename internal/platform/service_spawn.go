@@ -46,10 +46,14 @@ func spawnHelper(start HelperStart) (int, error) {
 	return pid, nil
 }
 
-// openHelperLog opens the operation log. The file must be private and regular:
-// the helper's output can quote launchctl or reg output, which is not a
-// secret but is also not something another user should read.
 func openHelperLog(path string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	return OpenPrivateAppend(path)
+}
+
+func OpenPrivateAppend(path string) (*os.File, error) {
 	if info, err := os.Lstat(path); err == nil {
 		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
 			return nil, os.ErrPermission
@@ -58,9 +62,6 @@ func openHelperLog(path string) (*os.File, error) {
 			return nil, os.ErrPermission
 		}
 	} else if !os.IsNotExist(err) {
-		return nil, err
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
 	log, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
@@ -73,7 +74,7 @@ func openHelperLog(path string) (*os.File, error) {
 		return nil, err
 	}
 	current, err := os.Lstat(path)
-	if err != nil || !os.SameFile(opened, current) || !current.Mode().IsRegular() {
+	if err != nil || !os.SameFile(opened, current) || !current.Mode().IsRegular() || !singleFileLink(log, opened) || (!isWindows() && current.Mode().Perm()&0o077 != 0) {
 		log.Close()
 		return nil, os.ErrPermission
 	}

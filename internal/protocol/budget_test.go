@@ -10,6 +10,36 @@ import (
 	"github.com/wssz527/kimiwork-plus/internal/protocol"
 )
 
+func TestBudgetBoundaryAcrossMidnightTransitions(t *testing.T) {
+	for _, tc := range []struct{ zone, date, start string }{
+		{"America/Santiago", "2026-09-06", "2026-09-06T04:00:00Z"},
+		{"America/Havana", "2026-11-01", "2026-11-01T04:00:00Z"},
+		{"Asia/Amman", "2016-04-01", "2016-03-31T22:00:00Z"},
+	} {
+		t.Run(tc.zone, func(t *testing.T) {
+			zone, err := time.LoadLocation(tc.zone)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now, err := time.ParseInLocation("2006-01-02 15", tc.date+" 12", zone)
+			if err != nil {
+				t.Fatal(err)
+			}
+			start, err := time.Parse(time.RFC3339, tc.start)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := start.Add(-time.Second)
+			if !protocol.DayStart(now, zone).Equal(start) || !protocol.NextDay(before, zone).Equal(start) {
+				t.Fatalf("daily start %v, reset %v", protocol.DayStart(now, zone), protocol.NextDay(before, zone))
+			}
+			if now.Day() == 1 && (!protocol.MonthStart(now, zone).Equal(start) || !protocol.NextMonth(before, zone).Equal(start)) {
+				t.Fatal("monthly boundary differs from first day")
+			}
+		})
+	}
+}
+
 func TestParseBudgetAcceptsACompleteDocument(t *testing.T) {
 	policy, err := protocol.ParseBudget(map[string]any{
 		"enabled": true, "currency": "CNY", "timeZone": "Asia/Shanghai", "serialize": true,

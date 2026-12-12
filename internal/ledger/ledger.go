@@ -34,6 +34,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/wssz527/kimiwork-plus/internal/platform"
 )
 
 // SchemaVersion is the on-disk and query envelope version.
@@ -434,6 +436,7 @@ func (l *Ledger) load() {
 		return
 	}
 	l.bytes = int64(len(raw))
+	missingNewline := len(raw) > 0 && raw[len(raw)-1] != '\n'
 	skipped := 0
 	for len(raw) > 0 {
 		var line []byte
@@ -466,8 +469,8 @@ func (l *Ledger) load() {
 	l.skippedLines = skipped
 	// A damaged line is dropped from the file as soon as it is recognised, so a
 	// later append cannot glue a fresh record onto a truncated tail.
-	if l.prune() > 0 || skipped > 0 || l.bytes >= l.maxFileBytes {
-		l.compact()
+	if l.prune() > 0 || skipped > 0 || missingNewline || l.bytes >= l.maxFileBytes {
+		l.compact(0)
 	}
 }
 
@@ -837,6 +840,10 @@ func (l *Ledger) guard() error {
 }
 
 func (l *Ledger) append(record *Record) {
+	if l.writeIssue == "write_failed" {
+		l.compact(0)
+		return
+	}
 	if err := l.guard(); err != nil {
 		l.writeIssue = "unsafe_file"
 		return
@@ -855,9 +862,12 @@ func (l *Ledger) append(record *Record) {
 		return
 	}
 	line = append(line, '\n')
-	file, err := os.OpenFile(l.file, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	file, err := platform.OpenPrivateAppend(l.file)
 	if err != nil {
 		l.writeIssue = "write_failed"
+		if errors.Is(err, os.ErrPermission) {
+			l.writeIssue = "unsafe_file"
+		}
 		return
 	}
 	_, writeErr := file.Write(line)
@@ -873,12 +883,12 @@ func (l *Ledger) append(record *Record) {
 	l.lastWriteAt = &stamp
 	l.writeIssue = ""
 	if l.bytes >= l.maxFileBytes {
-		l.compact()
+		l.compact(0)
 		return
 	}
 	if l.appended >= l.compactEvery {
 		if l.lines > len(l.records) {
-			l.compact()
+			l.compact(0)
 		} else {
 			l.appended = 0
 		}
@@ -887,7 +897,7 @@ func (l *Ledger) append(record *Record) {
 
 // compact rewrites the retained history atomically: a reader never sees a
 // half-written file, and a failed write leaves the previous one in place.
-func (l *Ledger) compact() {
+func (l *Ledger) compact(remove int) {
 	if err := l.guard(); err != nil {
 		l.writeIssue = "unsafe_file"
 		return
@@ -900,9 +910,10 @@ func (l *Ledger) compact() {
 		}
 		return
 	}
-	encoded := make([][]byte, len(l.records))
+	retained := l.records[remove:]
+	encoded := make([][]byte, len(retained))
 	var totalBytes int64
-	for i, record := range l.records {
+	for i, record := range retained {
 		line, err := json.Marshal(record)
 		if err != nil {
 			l.writeIssue = "write_failed"
@@ -946,9 +957,7 @@ func (l *Ledger) compact() {
 		l.writeIssue = "write_failed"
 		return
 	}
-	if drop > 0 {
-		l.dropOldest(drop)
-	}
+	l.dropOldest(remove + drop)
 	l.appended = 0
 	l.bytes = int64(body.Len())
 	l.lines = len(l.records)
@@ -1024,9 +1033,11 @@ func (l *Ledger) Clear(before any, timeZone string) ClearResult {
 	if cutoff != nil {
 		removed = l.sinceIndex(*cutoff)
 	}
-	l.dropOldest(removed)
-	l.compact()
-	return ClearResult{OK: l.writeIssue == "", Removed: removed, State: l.stateLocked()}
+	l.compact(removed)
+	if l.writeIssue != "" {
+		return ClearResult{Reason: l.writeIssue, State: l.stateLocked()}
+	}
+	return ClearResult{OK: true, Removed: removed, State: l.stateLocked()}
 }
 
 // --- identity --------------------------------------------------------------

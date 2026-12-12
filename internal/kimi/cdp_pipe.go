@@ -64,7 +64,7 @@ type Pipe struct {
 	writable io.WriteCloser
 
 	mu      sync.Mutex
-	writeMu sync.Mutex
+	writing chan struct{}
 	pending map[int]*call
 	nextID  int
 	closed  bool
@@ -111,6 +111,7 @@ func NewPipe(readable io.ReadCloser, writable io.WriteCloser) *Pipe {
 	pipe := &Pipe{
 		readable: readable,
 		writable: writable,
+		writing:  make(chan struct{}, 1),
 		pending:  map[int]*call{},
 		events:   make(chan Event, 512),
 		done:     make(chan struct{}),
@@ -270,23 +271,13 @@ func (p *Pipe) Send(ctx context.Context, method string, params map[string]any, s
 		p.drop(id)
 		return Result{}, ErrMessageTooLarge
 	}
-	frame := append(encoded, 0)
-	p.writeMu.Lock()
-	if closed, reason := p.Closed(); closed {
-		p.writeMu.Unlock()
+	deadline, cancel := context.WithTimeoutCause(ctx, timeout, ErrPipeTimeout)
+	defer cancel()
+	if err := p.writeFrame(deadline, append(encoded, 0)); err != nil {
 		p.drop(id)
-		return Result{}, fmt.Errorf("%w: %s", ErrPipeClosed, reason)
-	}
-	_, err = p.writable.Write(frame)
-	p.writeMu.Unlock()
-	if err != nil {
-		p.drop(id)
-		p.dispose(ErrPipeClosed.Error())
-		return Result{}, fmt.Errorf("%w: write failed", ErrPipeClosed)
+		return Result{}, err
 	}
 
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
 	select {
 	case result, open := <-waiter.resolve:
 		if !open {
@@ -296,15 +287,47 @@ func (p *Pipe) Send(ctx context.Context, method string, params map[string]any, s
 			return result, protocolError(result.Error)
 		}
 		return result, nil
-	case <-timer.C:
+	case <-deadline.Done():
 		p.drop(id)
-		return Result{}, ErrPipeTimeout
-	case <-ctx.Done():
-		p.drop(id)
-		return Result{}, ctx.Err()
+		return Result{}, context.Cause(deadline)
 	case <-p.done:
 		return Result{}, fmt.Errorf("%w: %s", ErrPipeClosed, p.closeReason())
 	}
+}
+
+func (p *Pipe) writeFrame(ctx context.Context, frame []byte) error {
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case <-p.done:
+		return fmt.Errorf("%w: %s", ErrPipeClosed, p.closeReason())
+	case p.writing <- struct{}{}:
+	}
+	if err := context.Cause(ctx); err != nil {
+		<-p.writing
+		return err
+	}
+	if closed, reason := p.Closed(); closed {
+		<-p.writing
+		return fmt.Errorf("%w: %s", ErrPipeClosed, reason)
+	}
+	// A stalled write may have sent a partial NUL-delimited frame. The next
+	// call cannot safely reuse that stream.
+	stop := context.AfterFunc(ctx, func() { p.dispose(ErrPipeTimeout.Error()) })
+	n, err := p.writable.Write(frame)
+	interrupted := !stop()
+	if interrupted {
+		<-p.done
+	}
+	<-p.writing
+	if interrupted {
+		return context.Cause(ctx)
+	}
+	if err != nil || n != len(frame) {
+		p.dispose(ErrPipeClosed.Error())
+		return fmt.Errorf("%w: write failed", ErrPipeClosed)
+	}
+	return nil
 }
 
 func (p *Pipe) drop(id int) {
@@ -352,14 +375,12 @@ func (p *Pipe) dispose(reason string) {
 		case *os.File, *io.PipeWriter:
 			// These stream types support concurrent Close, which unblocks a pending Write.
 			_ = p.writable.Close()
-			p.writeMu.Lock()
-			p.writeMu.Unlock()
 		default:
-			p.writeMu.Lock()
+			p.writing <- struct{}{}
 			if p.writable != nil {
 				_ = p.writable.Close()
 			}
-			p.writeMu.Unlock()
+			<-p.writing
 		}
 	})
 }

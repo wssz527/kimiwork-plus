@@ -158,6 +158,25 @@
     }
   }
 
+  let session = 0;
+
+  function cancelUsageRead() {
+    loadUsage.sequence++;
+    usageAbort?.abort();
+    usageAbort = null;
+    state.loading = false;
+    state.activeQueryKey = '';
+  }
+
+  function clearBucket() {
+    state.bucket = null;
+    hide('usage-bucket-detail', true);
+    text('usage-bucket-title', '');
+    const body = $('usage-bucket-records');
+    if (body?.dataset) delete body.dataset.recordsSig;
+    body?.replaceChildren();
+  }
+
   async function loadUsage() {
     clearFilterTimer();
     let payload;
@@ -169,13 +188,10 @@
     }
     const payloadKey = JSON.stringify(payload);
     if (state.loading && state.activeQueryKey === payloadKey) return;
-    if (usageAbort) {
-      try { usageAbort.abort(); } catch {}
-      usageAbort = null;
-    }
+    cancelUsageRead();
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     usageAbort = controller;
-    const sequence = ++loadUsage.sequence;
+    const sequence = loadUsage.sequence;
     state.loading = true;
     state.activeQueryKey = payloadKey;
     showError(null);
@@ -185,7 +201,7 @@
       const result = await request('/api/usage/query', options);
       if (sequence !== loadUsage.sequence) return;
       state.result = result;
-      state.bucket = null;
+      clearBucket();
       renderUsage();
     } catch (error) {
       if (sequence !== loadUsage.sequence || error?.name === 'AbortError') return;
@@ -200,14 +216,33 @@
   }
   loadUsage.sequence = 0;
 
+  function cancelQuotaRead() {
+    loadQuota.sequence++;
+    quotaAbort?.abort();
+    quotaAbort = null;
+    state.quotaLoading = false;
+  }
+
+  async function updateQuota(path, body, message, button, onSuccess, onError = showError) {
+    const origin = session;
+    button.disabled = true;
+    try {
+      const quota = await request(path, { method: 'POST', body });
+      if (origin !== session) return;
+      cancelQuotaRead();
+      state.quota = quota;
+      onSuccess?.();
+      renderQuota();
+      notify(message, 'ok');
+    } catch (error) { if (origin === session) onError(error); }
+    finally { if (origin === session) button.disabled = false; }
+  }
+
   async function loadQuota() {
-    if (quotaAbort) {
-      try { quotaAbort.abort(); } catch {}
-      quotaAbort = null;
-    }
+    cancelQuotaRead();
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     quotaAbort = controller;
-    const sequence = ++loadQuota.sequence;
+    const sequence = loadQuota.sequence;
     state.quotaLoading = true;
     try {
       const quota = controller ? await request('/api/quota', { signal: controller.signal }) : await request('/api/quota');
@@ -649,23 +684,27 @@
       const adapter = $('quota-source-adapter').value;
       const preset = presets[adapter] || presets.deepseek;
       const connectionId = select.disabled ? '' : select.value;
-      const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(connectionId));
-      const source = {
-        adapter,
-        sourceId: adapter + '-' + Array.from(new Uint8Array(bytes), value => value.toString(16).padStart(2, '0')).join('').slice(0, 12),
-        sourceName: $('quota-source-name').value.trim() || preset.name,
-        kind: 'api_balance',
-        endpoint: preset.url,
-        method: 'GET',
-        valuePath: preset.path,
-        unit: preset.unit,
-        auth: { type: 'bearer', ...(connectionId ? { connectionId } : {}) },
-      };
+      const sourceName = $('quota-source-name').value.trim() || preset.name;
+      const origin = session;
       const submit = event.target.querySelector('[type="submit"]'); submit.disabled = true;
+      const failed = failure => { error.textContent = quotaReason(failure.code) || failure.message || '来源未保存。'; error.hidden = false; };
       try {
-        state.quota = await request('/api/quota/sources', { method: 'POST', body: { action: 'upsert', source } });
-        root.replaceChildren(); renderQuota(); notify('数据来源已保存，点击刷新即可查询余额。', 'ok');
-      } catch (failure) { error.textContent = quotaReason(failure.code) || failure.message || '来源未保存。'; error.hidden = false; }
+        const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(connectionId));
+        if (origin !== session || event.target.isConnected === false) return;
+        const source = {
+          adapter,
+          sourceId: adapter + '-' + Array.from(new Uint8Array(bytes), value => value.toString(16).padStart(2, '0')).join('').slice(0, 12),
+          sourceName,
+          kind: 'api_balance',
+          endpoint: preset.url,
+          method: 'GET',
+          valuePath: preset.path,
+          unit: preset.unit,
+          auth: { type: 'bearer', ...(connectionId ? { connectionId } : {}) },
+        };
+        await updateQuota('/api/quota/sources', { action: 'upsert', source }, '数据来源已保存，点击刷新即可查询余额。', submit,
+          () => { if (event.target.isConnected !== false) root.replaceChildren(); }, failed);
+      } catch (failure) { if (origin === session) failed(failure); }
       finally { submit.disabled = false; }
     });
   }
@@ -687,20 +726,14 @@
       const actions = document.createElement('div'); actions.className = 'action-line';
       if (source.status !== 'unsupported' && source.supported !== false) {
         const refresh = document.createElement('button'); refresh.type = 'button'; refresh.className = 'btn btn--outline btn--sm'; refresh.textContent = '查询此来源';
-        refresh.addEventListener('click', async () => {
-          refresh.disabled = true;
-          try { state.quota = await request('/api/quota/refresh', { method: 'POST', body: { sourceIds: [source.sourceId] } }); renderQuota(); notify('已完成此来源查询，请按状态和更新时间查看结果。', 'ok'); }
-          catch (error) { showError(error); refresh.disabled = false; }
-        });
+        refresh.addEventListener('click', () => updateQuota('/api/quota/refresh', { sourceIds: [source.sourceId] },
+          '已完成此来源查询，请按状态和更新时间查看结果。', refresh));
         actions.append(refresh);
       }
       if (source.removable === true) {
         const remove = document.createElement('button'); remove.className = 'btn btn--quiet btn--sm'; remove.type = 'button'; remove.textContent = '删除来源';
-        remove.addEventListener('click', async () => {
-          remove.disabled = true;
-          try { state.quota = await request('/api/quota/sources', { method: 'POST', body: { action: 'remove', sourceId: source.sourceId } }); renderQuota(); notify('来源配置已删除；服务商和已有 Key 未受影响。', 'ok'); }
-          catch (error) { showError(error); remove.disabled = false; }
-        });
+        remove.addEventListener('click', () => updateQuota('/api/quota/sources', { action: 'remove', sourceId: source.sourceId },
+          '来源配置已删除；服务商和已有 Key 未受影响。', remove));
         actions.append(remove);
       }
       if (actions.children.length) row.append(actions);
@@ -753,30 +786,40 @@
     });
     $('usage-export')?.addEventListener('click', async () => {
       const button = $('usage-export');
-      if (button) button.disabled = true;
+      const origin = session;
+      button.disabled = true;
       showError(null);
       try {
-        let body = {};
-        try {
-          body = queryPayload();
-        } catch {
-          body = { filters: { ...state.filters }, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone };
-        }
-        const res = await request('/api/usage/export', { method: 'POST', body });
+        const res = await request('/api/usage/export', { method: 'POST', body: queryPayload() });
+        if (origin !== session) return;
         const savedPath = typeof res?.path === 'string' ? res.path.trim() : '';
         if (!res || res.ok !== true || !savedPath) throw Error('服务未返回导出文件路径，请稍后重试。');
         notify('脱敏用量 JSON 已保存至：' + savedPath + '（不包含对话内容或 API Key）。', 'ok');
-      } catch (error) { showError(error); }
-      finally { if (button) button.disabled = false; }
+      } catch (error) { if (origin === session) showError(error); }
+      finally { if (origin === session) button.disabled = false; }
     });
     const runClear = async () => {
+      if (!state.clearArmed) return;
       clearConfirmClose();
+      const origin = session;
+      const button = $('usage-clear');
+      button.disabled = true;
+      showError(null);
       try {
-        await request('/api/usage/clear', { method: 'POST', body: { confirm: true } });
-        state.result = null;
+        const receipt = await request('/api/usage/clear', { method: 'POST', body: { confirm: true } });
+        if (origin !== session) return;
+        const cursorFailed = receipt?.reason === 'usage_cursor_write_failed';
+        if (receipt?.ok !== true && !cursorFailed) throw Error('用量记录清除失败，请检查本机存储权限和剩余空间后重试。');
+        cancelUsageRead();
+        clearBucket();
+        state.result = { records: [], buckets: [] };
+        renderUsage();
         await loadUsage();
+        if (origin !== session) return;
+        if (cursorFailed) throw Error('本机用量记录已清空，但未能保存清除时间。重启后旧会话用量可能重新出现，请检查存储权限后重试。');
         notify('已清空本机用量记录，模型与服务商配置未受影响。', 'ok');
-      } catch (error) { showError(error); }
+      } catch (error) { if (origin === session) showError(error); }
+      finally { if (origin === session) button.disabled = false; }
     };
     $('usage-clear')?.addEventListener('click', () => {
       const confirmBox = $('usage-clear-confirm');
@@ -808,11 +851,9 @@
         }
       });
     }
-    $('quota-refresh')?.addEventListener('click', async () => {
-      const button = $('quota-refresh'); button.disabled = true; showError(null);
-      try { state.quota = await request('/api/quota/refresh', { method: 'POST', body: {} }); renderQuota(); notify('额度刷新已结束，请按各来源时间查看结果。', 'ok'); }
-      catch (error) { showError(error); }
-      finally { button.disabled = false; }
+    $('quota-refresh')?.addEventListener('click', () => {
+      showError(null);
+      return updateQuota('/api/quota/refresh', {}, '额度刷新已结束，请按各来源时间查看结果。', $('quota-refresh'));
     });
     $('quota-add')?.addEventListener('click', () => {
       const disclosure = $('quota-sources-disclosure');
@@ -839,16 +880,15 @@
       reload,
       reset() {
         clearFilterTimer();
-        if (usageAbort) { try { usageAbort.abort(); } catch {} usageAbort = null; }
-        if (quotaAbort) { try { quotaAbort.abort(); } catch {} quotaAbort = null; }
-        loadUsage.sequence++;
-        loadQuota.sequence++;
+        session++;
+        cancelUsageRead();
+        cancelQuotaRead();
+        for (const id of ['quota-refresh', 'usage-clear', 'usage-export']) {
+          const button = $(id);
+          if (button) button.disabled = false;
+        }
         state.result = null;
         state.quota = null;
-        state.bucket = null;
-        state.loading = false;
-        state.quotaLoading = false;
-        state.activeQueryKey = '';
         state.dirtyRequests = false;
         state.filters = {};
         clearConfirmClose();
@@ -863,13 +903,7 @@
         text('usage-stat-observed', '暂未获取到实际用量统计');
         text('usage-stat-cost', '未提供');
         text('usage-coverage', '统计经本机网关与 Kimi Work 本地记录的用量；接入前历史不会补算。');
-        hide('usage-bucket-detail', true);
-        text('usage-bucket-title', '');
-        const bucketRecords = $('usage-bucket-records');
-        if (bucketRecords) {
-          if (bucketRecords.dataset) delete bucketRecords.dataset.recordsSig;
-          bucketRecords.replaceChildren();
-        }
+        clearBucket();
         const chart = $('usage-chart-body');
         if (chart) {
           if (chart.dataset) delete chart.dataset.chartSig;

@@ -77,7 +77,7 @@ func newDPAPI(service string) (Credentials, error) {
 
 const (
 	windowsMaxLegacyPathLen = 248
-	maxDPAPIFileBytes       = maxSecretBytes * 2
+	maxDPAPIFileBytes       = MaxAccountSessionBytes * 2
 )
 
 func (d *dpapi) hashPath(key string) string {
@@ -116,19 +116,15 @@ func (d *dpapi) Get(key string) (string, error) {
 	if len(ciphertext) == 0 || len(ciphertext) > maxDPAPIFileBytes {
 		return "", errors.New("credential_store_failed")
 	}
-	plain, err := unprotect(ciphertext)
-	if err != nil {
-		return "", err
-	}
-	return plain, nil
+	return unprotect(ciphertext, credentialLimit(key))
 }
 
 func (d *dpapi) Set(key, value string) error {
 	if err := validateKey(key); err != nil {
 		return err
 	}
-	if err := validateValue(value); err != nil {
-		return err
+	if len(value) > credentialLimit(key) {
+		return ErrCredentialInvalid
 	}
 	plain := []byte(value)
 	defer clear(plain)
@@ -189,7 +185,7 @@ func protect(plain []byte) ([]byte, error) {
 // protection is not available to this user could make CryptUnprotectData put up a
 // dialog and block. With it, the call returns an error immediately, which is what
 // lets a background status request answer instead of hanging.
-func unprotect(ciphertext []byte) (string, error) {
+func unprotect(ciphertext []byte, limit int) (string, error) {
 	if len(ciphertext) == 0 {
 		return "", ErrCredentialAccessDenied
 	}
@@ -211,7 +207,7 @@ func unprotect(ciphertext []byte) (string, error) {
 	}
 	plain := unsafe.Slice(out.data, int(out.size))
 	defer clear(plain)
-	if len(plain) > maxSecretBytes {
+	if len(plain) > limit {
 		return "", ErrCredentialAccessDenied
 	}
 	return string(plain), nil

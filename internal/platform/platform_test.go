@@ -44,6 +44,74 @@ func TestAcquireLockIsExclusiveAcrossHandles(t *testing.T) {
 	}
 }
 
+func TestAcquireLockRefusesLinkedFiles(t *testing.T) {
+	for name, link := range map[string]func(string, string) error{"symlink": os.Symlink, "hardlink": os.Link} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			other := filepath.Join(dir, "unrelated")
+			if err := os.WriteFile(other, []byte("preserve"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := link(other, filepath.Join(dir, LockName)); err != nil {
+				t.Skip(err)
+			}
+			if lock, err := AcquireLock(dir); err == nil {
+				lock.Release()
+				t.Error("linked file accepted as a lock")
+			}
+			if file, err := OpenPrivateAppend(filepath.Join(dir, LockName)); err == nil {
+				file.Close()
+				t.Error("linked file accepted for append")
+			}
+			if data, err := os.ReadFile(other); err != nil || string(data) != "preserve" {
+				t.Error("lock acquisition changed an unrelated file")
+			}
+		})
+	}
+}
+
+func TestStagedReplacementRestoresOriginalAndOnlySweepsGeneratedAsides(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	const target = "app.exe"
+	const staged = "next.tmp"
+	const unrelated = target + ".old.saved-by-user"
+	const stale = target + ".old.1797048105752000000"
+	for _, name := range []string{target, staged, unrelated, stale} {
+		if err := root.WriteFile(name, []byte(name), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	moved := false
+	err = replaceOnce(root, target, staged, func(from, to string) error {
+		if from == staged {
+			return os.ErrPermission
+		}
+		if from == target {
+			moved = true
+		}
+		return root.Rename(from, to)
+	})
+	if data, readErr := root.ReadFile(target); err == nil || !moved || readErr != nil || string(data) != target {
+		t.Fatal("failed replacement did not restore the original file")
+	}
+	if err := ReplaceStagedFile(root, target, staged, 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := root.ReadFile(target); err != nil || string(data) != staged {
+		t.Fatal("new file missing")
+	}
+	if _, err := root.Stat(unrelated); err != nil {
+		t.Fatal("deleted user backup")
+	}
+	if _, err := root.Stat(stale); !os.IsNotExist(err) {
+		t.Fatal("old update backup not removed")
+	}
+}
+
 func TestLockHeldByAnotherProbe(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "state")
 	held, err := LockHeldByAnother(dir)
@@ -209,6 +277,44 @@ func TestComponentsNeverClaimEquivalence(t *testing.T) {
 	}
 }
 
+func isolatedCredentials(t *testing.T) Credentials {
+	t.Helper()
+	if !Available() {
+		t.Skip("no native credential store on this platform")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", home)
+	t.Setenv("AppData", home)
+	t.Setenv("LocalAppData", home)
+	store, err := OpenCredentials("dev.kimi-work-plus.test." + sanitize(t.Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if migration, ok := store.(*migratingCredentialStore); ok {
+		migration.legacy = newMigrationTestStore("legacy", nil)
+	}
+	return store
+}
+
+func TestEncryptedAccountSnapshotLimit(t *testing.T) {
+	store := isolatedCredentials(t)
+	ref := "account-session-" + strings.Repeat("a", 64)
+	payload := strings.Repeat("x", MaxAccountSessionBytes)
+	if err := store.Set(ref, payload); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := store.Get(ref); err != nil || got != payload {
+		t.Fatal("snapshot did not round-trip")
+	}
+	if err := store.Set(ref, payload+"x"); err != ErrCredentialInvalid {
+		t.Fatal("oversized session accepted")
+	}
+	if err := store.Set("model", payload); err != ErrCredentialInvalid {
+		t.Fatal("expanded regular credential limit")
+	}
+}
+
 func TestCredentialInputValidation(t *testing.T) {
 	if err := validateService(""); err != ErrCredentialInvalid {
 		t.Fatal("empty service accepted")
@@ -240,14 +346,7 @@ func TestCredentialRoundTrip(t *testing.T) {
 	if testing.Short() {
 		t.Skip("touches the OS credential store")
 	}
-	if !Available() {
-		t.Skip("no native credential store on this platform")
-	}
-	service := "dev.kimi-work-plus.test." + sanitize(t.Name())
-	store, err := OpenCredentials(service)
-	if err != nil {
-		t.Fatalf("open: %v", err)
-	}
+	store := isolatedCredentials(t)
 	key := "probe-key"
 	const secret = "synthetic-test-value-0123456789"
 	t.Cleanup(func() { _ = store.Delete(key) })

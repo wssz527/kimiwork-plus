@@ -37,6 +37,11 @@ func AcquireLock(dir string) (*Lock, error) {
 		return nil, err
 	}
 	path := filepath.Join(resolved, LockName)
+	if info, err := os.Lstat(path); err == nil && !info.Mode().IsRegular() {
+		return nil, os.ErrPermission
+	} else if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
@@ -47,6 +52,12 @@ func AcquireLock(dir string) (*Lock, error) {
 			return nil, ErrLocked
 		}
 		return nil, fmt.Errorf("lock_failed: %w", err)
+	}
+	opened, statErr := file.Stat()
+	current, pathErr := os.Lstat(path)
+	if statErr != nil || pathErr != nil || !current.Mode().IsRegular() || !os.SameFile(opened, current) || !singleFileLink(file, opened) {
+		file.Close()
+		return nil, os.ErrPermission
 	}
 	// The owner pid is diagnostics only; it is never trusted for mutual
 	// exclusion, because a pid can be reused after a crash.

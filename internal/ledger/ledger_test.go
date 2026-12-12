@@ -406,6 +406,55 @@ func TestRetentionAndClearBoundTheHistory(t *testing.T) {
 	}
 }
 
+func TestClearFailurePreservesLedger(t *testing.T) {
+	file := workspace(t)
+	instance := open(t, file)
+	mustRecord(t, instance, ledger.Entry{OperationID: "first"})
+	generation := instance.Generation()
+	if err := os.Rename(file, file+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(file, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if result := instance.Clear(nil, "UTC"); result.OK || result.Removed != 0 || len(instance.Records()) != 1 || generation != instance.Generation() {
+		t.Fatalf("failed clear changed ledger: %+v", result)
+	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(file+".saved", file); err != nil {
+		t.Fatal(err)
+	}
+	mustRecord(t, instance, ledger.Entry{OperationID: "second"})
+	if len(open(t, file).Records()) != 2 {
+		t.Fatal("history lost after recovery")
+	}
+}
+
+func TestAppendAfterMissingFinalNewline(t *testing.T) {
+	file := workspace(t)
+	mustRecord(t, open(t, file), ledger.Entry{OperationID: "first"})
+	info, err := os.Stat(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(file, info.Size()-1); err != nil {
+		t.Fatal(err)
+	}
+	mustRecord(t, open(t, file), ledger.Entry{OperationID: "second"})
+	if len(open(t, file).Records()) != 2 {
+		t.Fatal("append joined two JSON records")
+	}
+}
+
+func TestUsageRangeAcrossSkippedMidnight(t *testing.T) {
+	result, err := open(t, workspace(t)).Query(ledger.Query{Preset: "custom", From: "2026-09-05", To: "2026-09-07", TimeZone: "America/Santiago"})
+	if err != nil || len(result.Buckets) != 3 || result.Buckets[1].LocalStart != "2026-09-06T01:00" {
+		t.Fatalf("skipped midnight: %v, buckets %+v", err, result.Buckets)
+	}
+}
+
 func TestExportIsTheSameRedactedSet(t *testing.T) {
 	file := workspace(t)
 	instance := open(t, file)

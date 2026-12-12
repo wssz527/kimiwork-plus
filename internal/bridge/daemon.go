@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"time"
 
 	"github.com/wssz527/kimiwork-plus/internal/core"
@@ -163,25 +162,11 @@ func ReplaceDaemon(dir string) error {
 }
 
 func daemonLog(dir string) (*os.File, error) {
-	path := filepath.Join(dir, "daemon.log")
-	if info, err := os.Lstat(path); err == nil {
-		if !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0) {
-			return nil, errors.New("unsafe_daemon_log")
-		}
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	log, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
-	if err != nil {
-		return nil, err
-	}
-	opened, openErr := log.Stat()
-	current, statErr := os.Lstat(path)
-	if openErr != nil || statErr != nil || !current.Mode().IsRegular() || (runtime.GOOS != "windows" && current.Mode().Perm()&0077 != 0) || !os.SameFile(opened, current) {
-		log.Close()
+	log, err := platform.OpenPrivateAppend(filepath.Join(dir, "daemon.log"))
+	if errors.Is(err, os.ErrPermission) {
 		return nil, errors.New("unsafe_daemon_log")
 	}
-	return log, nil
+	return log, err
 }
 
 func Ensure(dir, binary string) (Endpoint, error) {

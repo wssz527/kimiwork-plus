@@ -68,6 +68,7 @@ func ScannerFor(contentType string) ScanKind {
 type UsageScanner struct {
 	kind    ScanKind
 	lines   sseReader
+	event   []byte
 	body    []byte
 	seen    int
 	usage   *Usage
@@ -144,18 +145,49 @@ func hasUsageEvidence(data []byte) bool {
 
 func (s *UsageScanner) line(raw []byte, oversized bool) bool {
 	line := bytes.TrimSpace(raw)
-	if oversized || !bytes.HasPrefix(line, []byte("data:")) {
+	if oversized {
+		s.event = nil
+		return true
+	}
+	if len(line) == 0 {
+		s.flushEvent()
+		return true
+	}
+	if !bytes.HasPrefix(line, []byte("data:")) {
 		return true
 	}
 	data := bytes.TrimSpace(line[5:])
+	// Some providers omit blank separators between complete JSON packets.
+	if len(s.event) > 0 {
+		if s.event[len(s.event)-1] == '}' && json.Valid(s.event) || bytes.Equal(s.event, []byte("[DONE]")) {
+			s.flushEvent()
+		} else {
+			s.event = append(s.event, '\n')
+		}
+	}
+	if len(data) > UsageLineLimit-len(s.event) {
+		s.event = nil
+		return true
+	}
+	s.event = append(s.event, data...)
+	return true
+}
+
+func (s *UsageScanner) flushEvent() {
+	data := s.event
+	if cap(data) > 64*1024 {
+		s.event = nil
+	} else {
+		s.event = data[:0]
+	}
 	if bytes.Equal(data, []byte("[DONE]")) {
 		if s.outcome == "" {
 			s.outcome = OutcomeCompleted
 		}
-		return true
+		return
 	}
-	if len(data) > UsageLineLimit || !hasUsageEvidence(data) {
-		return true
+	if !hasUsageEvidence(data) {
+		return
 	}
 	var payload map[string]json.RawMessage
 	if json.Unmarshal(data, &payload) == nil {
@@ -164,7 +196,6 @@ func (s *UsageScanner) line(raw []byte, oversized bool) bool {
 		}
 		s.classify(payload)
 	}
-	return true
 }
 
 // classify records what the event said about the request's outcome. A failure
@@ -216,19 +247,19 @@ func (s *UsageScanner) classify(payload map[string]json.RawMessage) {
 		var rows []map[string]json.RawMessage
 		if json.Unmarshal(choices, &rows) == nil {
 			finished := false
-			length := false
+			incomplete := s.outcome == OutcomeIncomplete
 			for _, row := range rows {
 				reason, present := rawString(row["finish_reason"])
 				if !present || reason == "" {
 					continue
 				}
 				finished = true
-				if reason == "length" {
-					length = true
+				if reason == "length" || reason == "content_filter" {
+					incomplete = true
 				}
 			}
 			if finished {
-				if length {
+				if incomplete {
 					s.outcome = OutcomeIncomplete
 				} else {
 					s.outcome = OutcomeCompleted
@@ -267,6 +298,7 @@ func (s *UsageScanner) Finish() *Usage {
 		}
 	case ScanSSE:
 		s.lines.end(s.line)
+		s.flushEvent()
 	}
 	s.body = nil
 	return s.usage

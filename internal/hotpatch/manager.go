@@ -74,14 +74,15 @@ type Manager struct {
 	client *http.Client
 	dir    string
 
-	mu          sync.RWMutex
-	busy        bool
-	state       string
-	active      *installedBundle
-	previous    *installedBundle
-	available   *candidate
-	lastChecked string
-	lastErr     *PatchError
+	mu              sync.RWMutex
+	busy            bool
+	channelRevision uint64
+	state           string
+	active          *installedBundle
+	previous        *installedBundle
+	available       *candidate
+	lastChecked     string
+	lastErr         *PatchError
 }
 
 func NewManager(opts Options) (*Manager, error) {
@@ -163,12 +164,17 @@ func (m *Manager) Check(ctx context.Context) (Status, error) {
 	m.busy, m.state, m.lastErr = true, "checking", nil
 	m.available = nil
 	current := m.statusLocked().CurrentBundleVersion
+	revision := m.channelRevision
 	m.mu.Unlock()
 
 	cand, err := m.find(ctx, m.channel(), current)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.busy = false
+	if revision != m.channelRevision {
+		m.resetCandidateLocked()
+		return m.statusLocked(), nil
+	}
 	m.lastChecked = timestamp()
 	if err != nil {
 		code := "hotpatch_check_failed"
@@ -368,17 +374,18 @@ func (m *Manager) Status() Status {
 func (m *Manager) OnChannelChanged() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.busy {
-		return
-	}
+	m.channelRevision++
 	m.available = nil
-	if m.state == "available" || m.state == "error" {
-		m.lastErr = nil
-		if m.active != nil {
-			m.state = "applied"
-		} else {
-			m.state = "idle"
-		}
+	if !m.busy {
+		m.resetCandidateLocked()
+	}
+}
+
+func (m *Manager) resetCandidateLocked() {
+	m.lastErr = nil
+	m.state = "idle"
+	if m.active != nil {
+		m.state = "applied"
 	}
 }
 

@@ -222,6 +222,8 @@ type Config struct {
 	// gate keeps the behaviour of every release before budget support: nothing
 	// is refused and no cost is written.
 	Budget BudgetGate
+	// Inflight can be shared across gateway replacements while old requests drain.
+	Inflight *atomic.Int64
 	// KimiK3Compatibility offers each saved model under its generated
 	// Kimi-compatible id so an existing K3 conversation can be switched to it.
 	// The generated id is accepted as a request name whether or not this is on,
@@ -238,15 +240,12 @@ type Refusal struct {
 	Code   string
 }
 
-type inflightEntry struct{}
-
 // Gateway is the local HTTP endpoint Kimi's own client talks to.
 type Gateway struct {
 	config      Config
 	catalog     catalogIndex
 	modelsJSON  []byte
 	nativeJSON  atomic.Pointer[nativeCatalogSnapshot]
-	inflight    map[*inflightEntry]struct{}
 	mu          sync.Mutex
 	metrics     Metrics
 	lastCatalog *CatalogAttempt
@@ -340,7 +339,10 @@ func NewGateway(config Config) (*Gateway, error) {
 	if config.Now == nil {
 		config.Now = time.Now
 	}
-	g := &Gateway{config: config, inflight: map[*inflightEntry]struct{}{},
+	if config.Inflight == nil {
+		config.Inflight = new(atomic.Int64)
+	}
+	g := &Gateway{config: config,
 		metrics: Metrics{StartedAt: config.Now().UnixMilli(), Recent: make([]*Record, 0, 20)}}
 	if config.Backend != nil {
 		g.catalog = newCatalogIndex(config.Backend.Models())
@@ -393,9 +395,7 @@ func (g *Gateway) Metrics() Metrics {
 // Inflight is how many requests are still streaming, which is what a port move
 // waits for.
 func (g *Gateway) Inflight() int {
-	g.mu.Lock()
-	defer g.mu.Unlock()
-	return len(g.inflight)
+	return int(g.config.Inflight.Load())
 }
 
 // LastCatalogAttempt returns the last catalog probe, or nil.
@@ -665,15 +665,8 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, record *Record
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), g.config.Timeout)
 	defer cancel()
-	entry := &inflightEntry{}
-	g.mu.Lock()
-	g.inflight[entry] = struct{}{}
-	g.mu.Unlock()
-	defer func() {
-		g.mu.Lock()
-		delete(g.inflight, entry)
-		g.mu.Unlock()
-	}()
+	g.config.Inflight.Add(1)
+	defer g.config.Inflight.Add(-1)
 
 	if ctx.Err() != nil {
 		refuse(http.StatusServiceUnavailable, "catalog_unavailable")

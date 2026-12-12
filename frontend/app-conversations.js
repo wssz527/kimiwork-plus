@@ -156,8 +156,11 @@ function mountConversationsPage() {
     const models = modelsOf(list);
     return models.find((m) => m.alias === (state.conversations.batchModel || models[0]?.alias || '')) || null;
   };
-  const switchKeys = (keys, model, list = currentList()) => (!model ? [] : (list?.conversations || [])
-    .filter((r) => new Set(keys).has(r.conversationKey) && r.modelAlias !== model.alias).map((r) => r.conversationKey));
+  const switchKeys = (keys, model, list = currentList()) => {
+    if (!model) return [];
+    const selected = new Set(keys);
+    return (list?.conversations || []).filter(r => selected.has(r.conversationKey) && r.modelAlias !== model.alias).map(r => r.conversationKey);
+  };
 
   function setResult(text) {
     state.conversations.result = typeof text === 'string' ? text : '';
@@ -395,13 +398,14 @@ function mountConversationsPage() {
     if (c.loading || !state.key) return;
     const key = state.key, clearSeq = selectionClearSeq;
     const previous = preserveSelection ? { targets: { ...c.targets }, efforts: { ...c.efforts }, selected: Array.isArray(c.selected) ? c.selected.slice() : [] } : null;
-    c.loading = true; c.error = '';
+    const current = () => state.key === key && state.conversations === c;
+    c.loading = true; c.error = ''; c.stale = false;
     if (!preserveResult) setResult('');
     setStatus('正在读取 Kimi Work 会话…');
     renderList();
     try {
       const next = await request(API.workConversations);
-      if (state.key !== key) return;
+      if (!current() || c.stale) return;
       if (!Array.isArray(next?.conversations) || !Array.isArray(next?.models)) throw new Error('无法读取 Kimi Work 会话记录。');
       const currentSelected = Array.isArray(c.selected) ? c.selected.slice() : [];
       Object.assign(c, { list: next, stale: false, targets: {}, efforts: {}, selected: [], confirm: null });
@@ -419,15 +423,25 @@ function mountConversationsPage() {
       if (c.batchModel && !aliases.has(c.batchModel)) { c.batchModel = ''; c.batchEffort = undefined; }
       setStatus(conversationListStatus(next));
     } catch (error) {
-      if (state.key !== key) return;
+      if (!current() || c.stale) return;
       c.list = null;
       c.error = sanitizeReasonFallback(error?.message || '') || '无法读取 Kimi Work 会话记录，请刷新后重试。';
       setStatus(c.error);
-    } finally { c.loading = false; hideConfirm(); render(); }
+    } finally {
+      c.loading = false;
+      if (current()) {
+        if (c.stale && state.view === 'conversations' && !userBusyInConversations()) {
+          void load({ preserveResult, preserveSelection });
+        } else {
+          hideConfirm(); render();
+        }
+      }
+    }
   }
 
   async function submitSwitch(keys, model, thinkingLevel, { migrate = false } = {}) {
-    const c = state.conversations, list = currentList();
+    const c = state.conversations, list = currentList(), key = state.key;
+    const current = () => state.key === key && state.conversations === c;
     if (!canSwitchConversations(list)) { hideConfirm(); render(); showToast(conversationListStatus(list), 'warn'); return; }
     if (migrate) { if (!migrationMatches(list).count || (model && !matchedCountForModel(model, list))) return; }
     else { keys = switchKeys(keys, model, list); if (!keys.length) return; }
@@ -439,6 +453,7 @@ function mountConversationsPage() {
     render();
     try {
       const reply = await request(API.rebindConversations, { method: 'POST', body: payload });
+      if (!current()) return;
       const count = Array.isArray(reply?.conversationKeys) ? reply.conversationKeys.length : keys.length;
       const parts = [
         migrate ? (count ? '已升级 ' + count + ' 个旧版本会话。' : '没有找到需要升级的旧版本会话。')
@@ -461,15 +476,17 @@ function mountConversationsPage() {
       setResult(parts.join(''));
       showToast(parts[0], 'ok');
     } catch (error) {
+      if (!current()) return;
       const detail = conversationReasonText(error?.code) || sanitizeReasonFallback(error?.message || '') || '切换未能完成，请刷新会话后重试。';
       setResult('切换未完成：' + detail);
       showToast('切换未完成：' + detail, 'error');
     } finally {
       c.pending = false;
-      if (!state.key) return;
+      if (!current()) return;
       try { await loadState({ silent: true }); } catch {}
+      if (!current()) return;
       await load({ preserveResult: true, preserveSelection: true });
-      setStatus(conversationListStatus(currentList()));
+      if (current()) setStatus(conversationListStatus(currentList()));
     }
   }
 

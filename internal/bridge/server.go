@@ -210,6 +210,7 @@ var statusByCode = map[string]int{
 	"account_login_unchanged":                 409,
 	"account_current_in_use":                  409,
 	"update_not_available":                    409,
+	"update_in_progress":                      409,
 	"rollback_unavailable":                    409,
 	"direct_duplicate_endpoint":               409,
 	"direct_mode_unsupported":                 409,
@@ -352,6 +353,7 @@ var messageByCode = map[string]string{
 	"export_write_failed":                      "无法写入导出文件，请检查下载目录权限后重试。",
 	"open_url_failed":                          "无法调起系统默认浏览器，请手动在浏览器中打开链接。",
 	"update_not_available":                     "当前没有可安装的新版本，请先点击「检查更新」。",
+	"update_in_progress":                       "更新正在进行，请在更新结束后切换频道。",
 	"rollback_unavailable":                     "当前没有可回退的上一版本备份。",
 	"invalid_update_settings":                  "更新设置参数无效，请确认渠道为稳定版或预览版。",
 	"invalid_integration_mode":                 "接入模式无效，请选择网关或直连。",
@@ -583,11 +585,12 @@ func (s *Service) updatesAction(ctx context.Context, path string, in core.Docume
 			}
 			channel = c
 		}
+		changedChannel := s.Hotpatch != nil && channel != "" && s.Updates.State()["channel"] != channel
 		st, err := s.Updates.UpdateSettings(autoCheck, channel)
 		if err != nil {
 			return nil, err
 		}
-		if s.Hotpatch != nil && channel != "" {
+		if changedChannel {
 			s.Hotpatch.OnChannelChanged()
 		}
 		return core.Document{"ok": true, "updates": st}, nil

@@ -12,7 +12,8 @@ function usagePanelEnv() {
       children: [], dataset: {}, style: {},
       replaceChildren(...children) { node.children = children; },
       append(...children) { node.children.push(...children); },
-      addEventListener() {}, setAttribute() {}, getAttribute() { return ''; },
+      listeners: {}, addEventListener(name, fn) { node.listeners[name] = fn; },
+      setAttribute() {}, getAttribute() { return ''; },
       querySelector() { return null; }, querySelectorAll() { return []; }, focus() {},
     };
     return node;
@@ -24,8 +25,10 @@ function usagePanelEnv() {
     },
     createElement() { return makeNode(); },
     createElementNS() { return makeNode(); },
-    querySelectorAll() { return []; },
+    querySelectorAll(selector) { return selector === '[data-usage-range]' ? [custom] : []; },
   };
+  const custom = document.getElementById('custom-range');
+  custom.dataset.usageRange = 'custom';
   const runtime = {};
   new Function('document', 'globalThis', source)(document, runtime);
   return { nodes, mount: runtime.KimiWorkUsage.mount };
@@ -64,6 +67,60 @@ test('a reset invalidates in-flight usage and quota reads and clears rendered da
   calls[3].resolve({ records: [] });
   await flush();
   assert.equal(env.nodes.get('usage-stat-input').textContent, '12');
+});
+
+test('usage clear checks the receipt and replaces stale reads and bucket details', async () => {
+  const env = usagePanelEnv();
+  const pending = [];
+  const toasts = [];
+  let receipt = { ok: false, state: 'write_failed' };
+  const panel = env.mount({ request(path) {
+    if (path === '/api/usage/clear') return Promise.resolve(receipt);
+    if (path === '/api/usage/query') return new Promise(resolve => pending.push(resolve));
+    return Promise.resolve({});
+  }, notify: msg => toasts.push(msg) });
+  const click = id => env.nodes.get(id).listeners.click();
+  panel.show();
+  click('usage-clear'); click('usage-clear-confirm-btn');
+  await flush();
+  assert.equal(toasts.length, 0);
+  assert.match(env.nodes.get('usage-error').textContent, /清除失败/);
+  assert.equal(pending.length, 1);
+  receipt = { ok: true, removed: 1 };
+  click('usage-clear'); click('usage-clear-confirm-btn');
+  await flush();
+  assert.equal(pending.length, 2);
+  pending[1]({ summary: { inputTokens: 0 }, records: [] });
+  await flush();
+  pending[0]({ summary: { inputTokens: 999 }, records: [] });
+  await flush();
+  assert.equal(toasts.length, 1);
+  assert.equal(env.nodes.get('usage-stat-input').textContent, '0');
+  assert.equal(env.nodes.get('usage-bucket-detail').hidden, true);
+});
+
+test('invalid custom dates cannot silently export the default period', async () => {
+  const env = usagePanelEnv();
+  let exports = 0;
+  env.mount({ request(path) { if (path === '/api/usage/export') exports++; return { ok: true, path: 'file' }; } });
+  env.nodes.get('custom-range').listeners.click();
+  await env.nodes.get('usage-export').listeners.click();
+  assert.equal(exports, 0);
+  assert.match(env.nodes.get('usage-error').textContent, /开始和结束日期/);
+});
+
+test('a late quota refresh after reset cannot repopulate the old session', async () => {
+  const env = usagePanelEnv();
+  const toasts = [];
+  let finish;
+  const panel = env.mount({ request: () => new Promise(resolve => { finish = resolve; }), notify: msg => toasts.push(msg) });
+  const refresh = env.nodes.get('quota-refresh').listeners.click();
+  panel.reset();
+  finish({ records: [{ sourceName: 'old' }] });
+  await refresh;
+  assert.equal(toasts.length, 0);
+  assert.equal(env.nodes.get('quota-list').children.length, 0);
+  assert.equal(env.nodes.get('quota-refresh').disabled, false);
 });
 
 test('quota source editor only exposes built-in official balance adapters without custom JSON path inputs', async () => {

@@ -1708,8 +1708,8 @@ function renderUpdates(data) {
   }
 
   const channelSel = $('upd-channel');
-  if (channelSel && document.activeElement !== channelSel) {
-    channelSel.value = updates.channel === 'preview' ? 'preview' : 'stable';
+  if (channelSel) {
+    if (busy || document.activeElement !== channelSel) channelSel.value = updates.channel === 'preview' ? 'preview' : 'stable';
     channelSel.disabled = busy;
   }
   const autoBox = $('upd-auto-check');

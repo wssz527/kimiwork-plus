@@ -237,40 +237,7 @@ func writePayloadEntryAtomic(root *os.Root, target string, r io.Reader, remainin
 	if err = errors.Join(err, out.Close()); err != nil {
 		return 0, err
 	}
-	return n, replaceTargetWithAside(root, target, tmp)
-}
-
-func replaceTargetWithAside(root *os.Root, target, staged string) error {
-	platform.SweepFileAsides(root, target)
-	const maxAttempts = 10
-	var lastErr error
-	for attempt := 0; attempt < maxAttempts; attempt++ {
-		if err := root.Rename(staged, target); err == nil {
-			return nil
-		} else {
-			lastErr = err
-		}
-		info, err := root.Lstat(target)
-		if err == nil && info.Mode().IsRegular() {
-			aside := target + ".old." + rand.Text()
-			if err := root.Rename(target, aside); err == nil {
-				if err := root.Rename(staged, target); err == nil {
-					_ = root.Remove(aside)
-					return nil
-				} else {
-					lastErr = errors.Join(err, root.Rename(aside, target))
-				}
-			} else {
-				lastErr = err
-			}
-		} else if err != nil {
-			lastErr = err
-		}
-		if attempt+1 < maxAttempts {
-			time.Sleep(150 * time.Millisecond)
-		}
-	}
-	return fmt.Errorf("replace locked file %s: %w", filepath.Base(target), lastErr)
+	return n, platform.ReplaceStagedFile(root, target, tmp, 10, 150*time.Millisecond)
 }
 
 func copyUninstallerStub(exePath, destPath string, stubSize int64) error {

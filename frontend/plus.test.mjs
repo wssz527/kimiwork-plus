@@ -537,6 +537,39 @@ test('budget zero limits are refused locally instead of submitted to a positive-
   } finally { env.restore(); }
 });
 
+test('budget refresh recovers from failed reads and does not rebase dirty limits onto a changed policy', async () => {
+  let revision = 0;
+  const env = makePlus({ routes: {
+    '/api/budget': () => {
+      if (!revision) throw new Error('offline');
+      return { budget: { revision, configured: { currency: 'USD', daily: { limit: revision, action: 'block' } }, status: {} } };
+    },
+  } });
+  const body = () => env.byId('plus-budget-body');
+  const limit = () => controlsOf(body(), 'INPUT').find(input => input.type === 'number');
+  try {
+    await env.panel.refresh();
+    assert.match(textOf(body()), /读取失败/);
+    assert.equal(findButton(body(), '保存预算'), null);
+    revision = 10;
+    await env.panel.refresh();
+    assert.equal(limit().value, '10');
+    revision = 20;
+    await env.panel.refresh();
+    assert.equal(limit().value, '20');
+    limit().value = '35';
+    limit().listeners.input[0]();
+    revision = 30;
+    await env.panel.refresh();
+    assert.equal(limit().value, '35');
+    await findButton(body(), '保存预算').listeners.click[0]();
+    assert.equal(env.calls.some(call => call.path === '/api/budget/save'), false);
+    assert.match(textOf(body()), /预算设置已变化/);
+    await findButton(body(), '还原为已保存值').listeners.click[0]();
+    assert.equal(limit().value, '30');
+  } finally { env.restore(); }
+});
+
 test('budget saves reload the revisioned view and preserve the saved form', async () => {
   let revision = 3;
   let configured = { enabled: true, currency: 'CNY', timeZone: 'Asia/Shanghai', serialize: true, daily: { limit: 20, action: 'block' } };

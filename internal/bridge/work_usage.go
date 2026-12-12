@@ -119,30 +119,30 @@ func (c *workUsageCollector) SetHome(kimiHome string) {
 	c.mu.Unlock()
 }
 
-func (c *workUsageCollector) MarkCleared(before any, timeZone string) {
-	if c == nil {
-		return
-	}
+func (c *workUsageCollector) Clear(before any, timeZone string) ledger.ClearResult {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.loadCursorLocked()
 	cutoff := c.now()
-	if before != nil {
-		zone, err := ledger.ResolveTimeZone(timeZone)
-		if err != nil {
-			return
-		}
-		ms, ok := ledger.BoundaryMillis(before, zone, "start")
-		if !ok {
-			return
-		}
-		cutoff = ms
+	result := c.ledger.Clear(before, timeZone)
+	if !result.OK {
+		return result
 	}
+	if before != nil {
+		zone, _ := ledger.ResolveTimeZone(timeZone)
+		cutoff, _ = ledger.BoundaryMillis(before, zone, "start")
+	}
+	c.loadCursorLocked()
 	if cutoff > c.cursor.ClearedBeforeMS {
 		c.cursor.ClearedBeforeMS = cutoff
 		c.pendingFlush = true
-		c.saveCursorLocked()
 	}
+	if c.pendingFlush {
+		c.saveCursorLocked()
+		if c.pendingFlush {
+			result.OK, result.Reason = false, "usage_cursor_write_failed"
+		}
+	}
+	return result
 }
 
 func (c *workUsageCollector) loadCursorLocked() {

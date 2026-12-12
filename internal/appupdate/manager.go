@@ -25,10 +25,10 @@ const (
 	rollbackDirName    = "rollback"
 	rollbackPrevName   = "previous"
 	rollbackMetaFile   = "metadata.json"
-	defaultCheckPeriod  = 2 * time.Hour
-	startupCheckDelay   = 5 * time.Second
-	defaultIdleWait     = 2 * time.Minute
-	defaultHelperGrace  = 5 * time.Second
+	defaultCheckPeriod = 2 * time.Hour
+	startupCheckDelay  = 5 * time.Second
+	defaultIdleWait    = 2 * time.Minute
+	defaultHelperGrace = 5 * time.Second
 )
 
 type Options struct {
@@ -132,6 +132,7 @@ type Manager struct {
 
 	wailsUpdater *updater.Updater
 	wailsHost    *managerHost
+	checkCancel  context.CancelFunc
 	opCancel     context.CancelFunc
 	operationID  uint64
 	stateEpoch   uint64
@@ -246,7 +247,14 @@ func NewManager(opts Options) (*Manager, error) {
 
 func (m *Manager) Close() {
 	m.stopOnce.Do(func() {
+		m.mu.Lock()
+		defer m.mu.Unlock()
 		close(m.stopCh)
+		m.stopCheckLocked()
+		if m.state == "checking" {
+			m.stateEpoch++
+			m.state = "idle"
+		}
 	})
 	m.Cancel()
 }
@@ -326,22 +334,24 @@ func saveHistory(stateDir string, h History) error {
 
 func (m *Manager) UpdateSettings(autoCheck *bool, channel string) (core.Document, error) {
 	m.mu.Lock()
-	changedChannel := false
+	defer m.mu.Unlock()
+	previous := m.settings
+	if strings.TrimSpace(channel) != "" && normalizeChannel(channel) != previous.Channel {
+		switch m.state {
+		case "downloading", "verifying", "waiting_idle", "applying":
+			return nil, errors.New("update_in_progress")
+		}
+		m.settings.Channel = normalizeChannel(channel)
+	}
 	if autoCheck != nil {
 		m.settings.AutoCheck = *autoCheck
 	}
-	if strings.TrimSpace(channel) != "" {
-		next := normalizeChannel(channel)
-		if next != m.settings.Channel {
-			m.settings.Channel = next
-			changedChannel = true
-		}
-	}
 	if err := m.saveSettingsLocked(); err != nil {
-		m.mu.Unlock()
+		m.settings = previous
 		return nil, err
 	}
-	if changedChannel {
+	if previous.Channel != m.settings.Channel {
+		m.stopCheckLocked()
 		m.stateEpoch++
 		if m.state == "checking" || m.state == "available" || m.state == "up_to_date" || m.state == "error" {
 			m.state = "idle"
@@ -352,8 +362,14 @@ func (m *Manager) UpdateSettings(autoCheck *bool, channel string) (core.Document
 			m.wailsHost = nil
 		}
 	}
-	m.mu.Unlock()
-	return m.State(), nil
+	return m.stateLocked(), nil
+}
+
+func (m *Manager) stopCheckLocked() {
+	if m.checkCancel != nil {
+		m.checkCancel()
+		m.checkCancel = nil
+	}
 }
 
 func (m *Manager) setActiveSource(source string) {
@@ -432,6 +448,12 @@ func (m *Manager) newWailsUpdater(channel string) (*updater.Updater, *managerHos
 
 func (m *Manager) CheckNow(ctx context.Context) (core.Document, error) {
 	m.mu.Lock()
+	select {
+	case <-m.stopCh:
+		m.mu.Unlock()
+		return nil, context.Canceled
+	default:
+	}
 	if m.state == "checking" || m.state == "downloading" || m.state == "verifying" || m.state == "waiting_idle" || m.state == "applying" {
 		st := m.stateLocked()
 		m.mu.Unlock()
@@ -440,6 +462,9 @@ func (m *Manager) CheckNow(ctx context.Context) (core.Document, error) {
 	channel := m.settings.Channel
 	m.stateEpoch++
 	epoch := m.stateEpoch
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	m.checkCancel = cancel
 	m.state = "checking"
 	m.lastErr = nil
 	m.mu.Unlock()
@@ -448,6 +473,7 @@ func (m *Manager) CheckNow(ctx context.Context) (core.Document, error) {
 	if err != nil {
 		m.mu.Lock()
 		if m.state == "checking" && m.stateEpoch == epoch {
+			m.checkCancel = nil
 			m.state = "error"
 			m.lastErr = classifyUpdateError("check", err)
 		}
@@ -465,6 +491,7 @@ func (m *Manager) CheckNow(ctx context.Context) (core.Document, error) {
 		m.mu.Unlock()
 		return st, nil
 	}
+	m.checkCancel = nil
 	m.settings.LastCheckedAt = now
 	_ = m.saveSettingsLocked()
 	if err != nil {
@@ -513,6 +540,7 @@ func (m *Manager) StartDownloadAndApply() (core.Document, error) {
 	channel := m.settings.Channel
 	targetVersion := m.available.Version
 	opCtx, cancel := context.WithCancel(context.Background())
+	m.stopCheckLocked()
 	m.stateEpoch++
 	m.operationID++
 	operationID := m.operationID
@@ -702,6 +730,7 @@ func (m *Manager) StartRollback() (core.Document, error) {
 		return nil, errors.New("rollback_unavailable")
 	}
 	opCtx, cancel := context.WithCancel(context.Background())
+	m.stopCheckLocked()
 	m.stateEpoch++
 	m.operationID++
 	operationID := m.operationID
@@ -1418,7 +1447,7 @@ func copyFileExact(src, dst string, mode os.FileMode) error {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
 	if err != nil {
 		return err
 	}

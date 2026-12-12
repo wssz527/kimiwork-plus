@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/wssz527/kimiwork-plus/internal/core"
 	"github.com/wssz527/kimiwork-plus/internal/ledger"
@@ -22,6 +23,73 @@ type testKeys map[string]string
 func (k testKeys) Get(name string) (string, error) { return k[name], nil }
 func (k testKeys) Set(name, value string) error    { k[name] = value; return nil }
 func (k testKeys) Delete(name string) error        { delete(k, name); return nil }
+
+func TestActiveRequestsAcrossGatewayReload(t *testing.T) {
+	started := make(chan struct{}, 2)
+	release := make(chan struct{}, 2)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		started <- struct{}{}
+		<-release
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"finish_reason":"stop"}]}`)
+	}))
+	defer upstream.Close()
+	dir := filepath.Join(t.TempDir(), "state")
+	store, err := core.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt, err := NewRuntime(dir, store, testKeys{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := core.Document{
+		"connections": []any{core.Document{"id": "local", "name": "Local", "providerPresetId": "ollama", "baseURL": upstream.URL + "/v1", "protocols": []any{"chat"}}},
+		"models":      []any{core.Document{"id": "kimi-local-model", "protocol": "chat", "contextWindow": 32000, "connectionId": "local"}},
+	}
+	if err := rt.Apply(doc); err != nil {
+		t.Fatal(err)
+	}
+	finished := make(chan int, 2)
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer close(release)
+	for range 2 {
+		wg.Go(func() {
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"kimi-local-model","messages":[]}`))
+			req.Header.Set("Authorization", "Bearer "+rt.Token())
+			response := httptest.NewRecorder()
+			rt.ServeHTTP(response, req)
+			finished <- response.Code
+		})
+		select {
+		case <-started:
+		case status := <-finished:
+			t.Fatalf("request rejected: %d", status)
+		case <-time.After(5 * time.Second):
+			t.Fatal("upstream did not start")
+		}
+	}
+	check := func(want int) {
+		t.Helper()
+		panel := core.Object(rt.State()["gateway"])["activeRequests"]
+		if got := rt.ActiveRequests(); got != want || panel != want {
+			t.Errorf("active=%d panel=%v want=%d", got, panel, want)
+		}
+	}
+	check(2)
+	if err := rt.Apply(doc); err != nil {
+		t.Fatal(err)
+	}
+	check(2)
+	for _, want := range []int{1, 0} {
+		release <- struct{}{}
+		if status := <-finished; status != 200 {
+			t.Fatalf("HTTP %d", status)
+		}
+		check(want)
+	}
+}
 
 func TestControlGatewayLedgerRestart(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

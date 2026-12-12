@@ -477,15 +477,17 @@ func accountCookiesEqual(a, b []kimi.AccountCookie) bool {
 	if len(a) != len(b) {
 		return false
 	}
-	items := make(map[string]string, len(a))
+	items := make(map[kimi.AccountCookie]int, len(a))
 	for _, cookie := range a {
-		items[strings.ToLower(cookie.Name)+"|"+strings.ToLower(cookie.Domain)+"|"+cookie.Path] = cookie.Value
+		cookie.Domain = strings.ToLower(cookie.Domain)
+		items[cookie]++
 	}
 	for _, cookie := range b {
-		key := strings.ToLower(cookie.Name) + "|" + strings.ToLower(cookie.Domain) + "|" + cookie.Path
-		if value, ok := items[key]; !ok || value != cookie.Value {
+		cookie.Domain = strings.ToLower(cookie.Domain)
+		if items[cookie] == 0 {
 			return false
 		}
+		items[cookie]--
 	}
 	return true
 }

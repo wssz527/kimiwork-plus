@@ -213,20 +213,35 @@ func generateKeypair(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	_ = os.Chmod(dir, 0o700)
+	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+		return fmt.Errorf("invalid signing directory")
+	}
 	privPath := filepath.Join(dir, "ed25519.key")
 	pubPath := filepath.Join(dir, "ed25519.pub")
-	if _, err := os.Stat(privPath); err == nil {
-		return fmt.Errorf("private key already exists at %s; refusing to overwrite", privPath)
-	}
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(privPath, []byte(hex.EncodeToString(priv)+"\n"), 0o600); err != nil {
+	defer clear(priv)
+	create := func(path string, key []byte, mode os.FileMode) error {
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(file, "%x\n", key)
+		if closeErr := file.Close(); err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			_ = os.Remove(path)
+		}
 		return err
 	}
-	if err := os.WriteFile(pubPath, []byte(hex.EncodeToString(pub)+"\n"), 0o644); err != nil {
+	if err := create(privPath, priv, 0o600); err != nil {
+		return err
+	}
+	if err := create(pubPath, pub, 0o644); err != nil {
+		_ = os.Remove(privPath)
 		return err
 	}
 	fmt.Printf("Generated Ed25519 update signing keypair:\n  Public (hex): %s\n  Public file:  %s\n  Private file: %s\n", hex.EncodeToString(pub), pubPath, privPath)

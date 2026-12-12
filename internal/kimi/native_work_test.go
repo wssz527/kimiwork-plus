@@ -296,6 +296,21 @@ func TestNativeDisconnectRemovesOnlyOwnedEntries(t *testing.T) {
 	}
 }
 
+func TestNativeLockRefusesOversizedOwnerRecord(t *testing.T) {
+	fixture := newNativeFixture(t)
+	file := filepath.Join(fixture.dir, NativeWorkLock)
+	record := []byte(`{"ownerID":"other","pid":0}` + strings.Repeat(" ", 128<<10))
+	if err := os.WriteFile(file, record, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ok, reason := fixture.integration(t).acquireLock(); ok || reason != "lock_unavailable" {
+		t.Fatalf("oversized record claimed: ok=%v reason=%s", ok, reason)
+	}
+	if info, err := os.Stat(file); err != nil || info.Size() != int64(len(record)) {
+		t.Fatal("owner record changed")
+	}
+}
+
 func TestNativeLockIsExclusiveAcrossInstances(t *testing.T) {
 	fixture := newNativeFixture(t)
 	fixture.seedProfile(t, "http://127.0.0.1:9999/v1", "cred-1")

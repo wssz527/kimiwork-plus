@@ -155,8 +155,9 @@ func TestWorkUsageCollectorIncrementalDirectOfficialAndGatewayDedup(t *testing.T
 	}
 
 	// Clearing usage must not resurrect historical wire records even after fresh collector restart.
-	usageLedger.Clear(nil, "UTC")
-	collector.MarkCleared(nil, "UTC")
+	if result := collector.Clear(nil, "UTC"); !result.OK || result.Removed != 4 {
+		t.Fatalf("clear: %+v", result)
+	}
 	restarted := newWorkUsageCollector(dir, kimiHome, usageLedger, store, nil)
 	restarted.now = func() int64 { return nowMS }
 	if got := restarted.Sync(); got != 0 {
@@ -278,10 +279,10 @@ func TestWorkUsageRealGatewayDedupBudgetIsolationAndHomeCursors(t *testing.T) {
 	}
 
 	// Invalid clear boundary must NOT advance ClearedBeforeMS.
-	collector.MarkCleared("not-a-valid-date", "UTC")
-	collector.MarkCleared(nowMS, "Invalid/Timezone")
+	collector.Clear("not-a-valid-date", "UTC")
+	collector.Clear(nowMS, "Invalid/Timezone")
 	if collector.cursor.ClearedBeforeMS != 0 {
-		t.Fatalf("invalid MarkCleared mutated ClearedBeforeMS to %d", collector.cursor.ClearedBeforeMS)
+		t.Fatalf("invalid Clear mutated ClearedBeforeMS to %d", collector.cursor.ClearedBeforeMS)
 	}
 
 	// Budget gate must ignore kimi_work_session records (both unpriced official k3-agent and priced direct records).
@@ -320,6 +321,30 @@ func TestWorkUsageRealGatewayDedupBudgetIsolationAndHomeCursors(t *testing.T) {
 	collector.SetHome(kimiHome1)
 	if got := collector.Sync(); got != 0 {
 		t.Fatalf("returning to home1 re-imported %d records", got)
+	}
+}
+
+func TestWorkUsageClearReportsCursorFailureAndRetries(t *testing.T) {
+	dir := t.TempDir()
+	usage, err := ledger.New(ledger.Options{File: filepath.Join(dir, "usage", "ledger.jsonl")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	collector := newWorkUsageCollector(dir, "", usage, nil, nil)
+	if err := os.MkdirAll(collector.cursorPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if result := collector.Clear(nil, "UTC"); result.OK || result.Reason != "usage_cursor_write_failed" {
+		t.Fatalf("unexpected result: %+v", result)
+	}
+	if err := os.Remove(collector.cursorPath); err != nil {
+		t.Fatal(err)
+	}
+	collector.Flush()
+	restarted := newWorkUsageCollector(dir, "", usage, nil, nil)
+	restarted.loadCursorLocked()
+	if restarted.cursor.ClearedBeforeMS == 0 || restarted.cursor.ClearedBeforeMS != collector.cursor.ClearedBeforeMS {
+		t.Fatal("failed clear cursor was not retried")
 	}
 }
 

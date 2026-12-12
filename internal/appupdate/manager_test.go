@@ -1987,6 +1987,102 @@ func TestDownloadWithStallTimeoutRejectsOversizedPayloadEarly(t *testing.T) {
 	}
 }
 
+func TestUpdateCopyAndLogPreserveUnrelatedFiles(t *testing.T) {
+	dir := t.TempDir()
+	original := filepath.Join(dir, "original")
+	source := filepath.Join(dir, "source")
+	if err := os.WriteFile(original, []byte("preserve"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(source, []byte("new"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	log := filepath.Join(dir, "update-apply.log")
+	if err := os.Link(original, log); err != nil {
+		t.Skip(err)
+	}
+	if f := openApplyLog(dir); f != nil {
+		f.Close()
+		t.Fatal("opened linked log")
+	}
+	if err := copyFileExact(source, log, 0o600); err == nil {
+		t.Fatal("overwrote existing path")
+	}
+	if data, err := os.ReadFile(original); err != nil || string(data) != "preserve" {
+		t.Fatal("original changed")
+	}
+}
+
+func TestUpdateSettingsFailureKeepsAppliedChannelAndAutoCheck(t *testing.T) {
+	dir := t.TempDir()
+	m, err := NewManager(Options{StateDir: dir, CurrentVersion: "1.1.0", DisableAutoRun: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	before := m.settings
+	if err := os.Mkdir(filepath.Join(dir, settingsFileName), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	auto := !before.AutoCheck
+	if _, err := m.UpdateSettings(&auto, "preview"); err == nil || m.settings != before {
+		t.Fatalf("failed save changed settings: %+v, err=%v", m.settings, err)
+	}
+}
+
+func TestUpdateChannelCannotChangeDuringReplacement(t *testing.T) {
+	for _, state := range []string{"downloading", "verifying", "waiting_idle", "applying"} {
+		t.Run(state, func(t *testing.T) {
+			m, err := NewManager(Options{StateDir: t.TempDir(), CurrentVersion: "1.1.0", DisableAutoRun: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer m.Close()
+			m.state = state
+			if _, err := m.UpdateSettings(nil, "preview"); err == nil || m.settings.Channel != "stable" || m.loadSettings().Channel != "stable" {
+				t.Fatal("changed channel during an active update")
+			}
+		})
+	}
+}
+
+func TestCloseStopsInflightUpdateCheck(t *testing.T) {
+	started := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	m, err := NewManager(Options{StateDir: t.TempDir(), CurrentVersion: "1.1.0", DisableAutoRun: true, FeedURL: srv.URL, HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	done := make(chan struct{})
+	go func() { defer close(done); _, _ = m.CheckNow(ctx) }()
+	select {
+	case <-started:
+	case <-done:
+		t.Fatal("check stopped before HTTP")
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	m.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("check still running after close")
+	}
+	if _, err := os.Stat(filepath.Join(m.opts.StateDir, settingsFileName)); !os.IsNotExist(err) {
+		t.Fatal("closed check persisted settings")
+	}
+}
+
 func TestCheckNowDoesNotOverwriteChannelChangeDuringInflightCheck(t *testing.T) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {

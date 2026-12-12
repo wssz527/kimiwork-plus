@@ -86,9 +86,17 @@ func validateKey(key string) error {
 	return nil
 }
 
-// maxSecretBytes bounds one value. A model key is far smaller; the limit also
-// bounds ciphertext reads and rejects unexpectedly large stored values.
 const maxSecretBytes = 64 << 10
+
+// MaxAccountSessionBytes bounds the complete serialized account snapshot.
+const MaxAccountSessionBytes = 256 << 10
+
+func credentialLimit(key string) int {
+	if strings.HasPrefix(key, "account-session-") {
+		return MaxAccountSessionBytes
+	}
+	return maxSecretBytes
+}
 
 func validateValue(value string) error {
 	if len(value) > maxSecretBytes {

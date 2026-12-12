@@ -20,6 +20,25 @@ import (
 	"github.com/wssz527/kimiwork-plus/internal/hotpatch"
 )
 
+func TestGenerateKeypairPreservesExistingFiles(t *testing.T) {
+	for _, name := range []string{"ed25519.key", "ed25519.pub"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, name)
+			writeFixture(t, path, []byte("preserve"))
+			if err := generateKeypair(dir); err == nil {
+				t.Fatal("existing file overwritten")
+			}
+			if !bytes.Equal(readFixture(t, path), []byte("preserve")) {
+				t.Fatal("existing file modified")
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+				t.Fatal("partial pair left behind")
+			}
+		})
+	}
+}
+
 func TestReleaseModeSignsEachArchitecture(t *testing.T) {
 	dir := t.TempDir()
 	pub, key := testSigningKey(t, dir)

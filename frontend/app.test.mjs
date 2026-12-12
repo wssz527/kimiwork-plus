@@ -6034,9 +6034,13 @@ test('an available update lights the settings dot and the overview banner with d
     ${sourceFunction('updateStateSummary')}
     ${sourceFunction('renderUpdates')}
     return renderUpdates;
-  `)($, { activeElement: null }, state, () => {}, (el, text) => { if (el) el.textContent = text; }, () => '12:00');
+  `)($, { activeElement: nodes['upd-channel'] }, state, () => {}, (el, text) => { if (el) el.textContent = text; }, () => '12:00');
 
+  renderUpdates({ updates: { state: 'applying', channel: 'preview' } });
+  assert.equal(nodes['upd-channel'].disabled, true);
+  assert.equal(nodes['upd-channel'].value, 'preview');
   renderUpdates({ updates: { state: 'available', available: { version: '1.1.11', notes: '修复若干问题' } } });
+  assert.equal(nodes['upd-channel'].disabled, false);
   assert.equal(nodes['nav-update-dot'].hidden, false);
   assert.equal(nodes['update-banner'].hidden, false);
   assert.match(nodes['update-banner-text'].textContent, /发现新版本 v1\.1\.11/);
@@ -6548,6 +6552,52 @@ test('an unknown Kimi state disables every conversation switch entry', async () 
   assert.equal(env.state.conversations.list.application, 'unknown');
   assert.equal(env.state.conversations.list.kimiRunning, false);
   await flushConversation();
+});
+
+test('a conversation state change during a read refreshes the new account once', async () => {
+  const env = makeConversationPageEnv();
+  env.page.onState({ accounts: { currentId: 'old' } });
+  const pending = Promise.withResolvers();
+  env.setList(pending.promise);
+  const reading = env.page.refresh();
+  env.page.onState({ accounts: { currentId: 'new' } });
+  env.page.onState({ accounts: { currentId: 'new' }, revision: 'next' });
+  const current = { conversations: [], models: [], application: 'not_running' };
+  env.setList(current);
+  pending.resolve({ conversations: [{ conversationKey: 'old' }], models: [], application: 'running' });
+  await reading;
+  await flushConversation();
+  assert.equal(env.calls.length, 2);
+  assert.equal(env.state.conversations.list, current);
+  assert.equal(env.state.conversations.stale, false);
+});
+
+test('old conversation requests cannot dismiss a new session confirmation or report success', async () => {
+  for (const switching of [false, true]) {
+    const env = makeConversationPageEnv();
+    await env.page.refresh();
+    const pending = Promise.withResolvers();
+    if (switching) {
+      env.setReply(pending.promise);
+      const box = findNode(env.ui.list.children[0], node => node.dataset?.convSelect);
+      box.checked = true;
+      await box.fire('change');
+      await env.ui.batchGo.fire('click');
+      assert.ok(env.state.conversations.pending);
+    } else {
+      env.setList(pending.promise);
+      void env.page.refresh();
+    }
+    env.state.key = 'new';
+    env.state.conversations = { ...env.state.conversations, confirm: { migration: true }, pending: false, loading: false };
+    env.ui.confirm.hidden = false;
+    pending.resolve({ conversationKeys: ['recent'] });
+    await flushConversation();
+    assert.equal(env.ui.confirm.hidden, false);
+    assert.deepEqual(env.state.conversations.confirm, { migration: true });
+    assert.equal(env.toasts.length, 0);
+    assert.equal(env.calls.length, 2);
+  }
 });
 
 test('the conversations page refreshes on return and keeps the user selection when polling', async () => {

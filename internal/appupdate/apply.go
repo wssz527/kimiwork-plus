@@ -424,7 +424,7 @@ func openApplyLog(stateDir string) *os.File {
 	if stateDir == "" {
 		return nil
 	}
-	f, err := os.OpenFile(filepath.Join(stateDir, "update-apply.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	f, err := platform.OpenPrivateAppend(filepath.Join(stateDir, "update-apply.log"))
 	if err != nil {
 		return nil
 	}

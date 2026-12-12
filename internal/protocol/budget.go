@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 	_ "time/tzdata"
+
+	"github.com/wssz527/kimiwork-plus/internal/civiltime"
 )
 
 // Budget enforcement is an estimate over the ledger this process wrote, not a
@@ -499,23 +501,23 @@ func optionalString(value string) *string {
 // makes "today" mean the user's today and not UTC's.
 func DayStart(now time.Time, location *time.Location) time.Time {
 	local := now.In(location)
-	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, location)
+	return civiltime.DayStart(local.Year(), local.Month(), local.Day(), location)
 }
 
 // MonthStart is the first instant of the local month.
 func MonthStart(now time.Time, location *time.Location) time.Time {
 	local := now.In(location)
-	return time.Date(local.Year(), local.Month(), 1, 0, 0, 0, 0, location)
+	return civiltime.DayStart(local.Year(), local.Month(), 1, location)
 }
 
 // NextDay is the instant a reached daily limit resets at.
 func NextDay(now time.Time, location *time.Location) time.Time {
 	local := now.In(location)
-	return time.Date(local.Year(), local.Month(), local.Day()+1, 0, 0, 0, 0, location)
+	return civiltime.DayStart(local.Year(), local.Month(), local.Day()+1, location)
 }
 
 // NextMonth is the first instant of the next local month.
 func NextMonth(now time.Time, location *time.Location) time.Time {
 	local := now.In(location)
-	return time.Date(local.Year(), local.Month()+1, 1, 0, 0, 0, 0, location)
+	return civiltime.DayStart(local.Year(), local.Month()+1, 1, location)
 }

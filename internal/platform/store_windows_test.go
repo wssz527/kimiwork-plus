@@ -93,7 +93,7 @@ func TestProtectionForbidsInteraction(t *testing.T) {
 // An empty blob must be refused before it reaches CryptUnprotectData, whose blob
 // pointer would otherwise be nil.
 func TestAnEmptyCiphertextIsRefused(t *testing.T) {
-	if _, err := unprotect(nil); err == nil {
+	if _, err := unprotect(nil, maxSecretBytes); err == nil {
 		t.Fatal("an empty ciphertext was accepted")
 	}
 }

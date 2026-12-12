@@ -1337,17 +1337,25 @@
 
   /* ---------- 预算保护 ---------- */
 
-  const budget = { view: null, saving: false, form: null, errors: [] };
+  const budget = { view: null, saving: false, form: null, errors: [], sequence: 0 };
   const CURRENCIES = ['CNY', 'USD', 'EUR', 'JPY', 'HKD', 'GBP'];
 
   async function loadBudget() {
+    if (budget.saving) return;
+    const sequence = ++budget.sequence;
     try {
       const result = await request('/api/budget');
-      if (result && result.budget) budget.view = result.budget;
+      if (sequence !== budget.sequence) return;
+      if (!result?.budget) throw Error('预算状态读取失败');
+      budget.view = result.budget;
+      if (!budget.form?.dirty) {
+        budget.form = budgetFormFrom(budget.view);
+        budget.errors = [];
+      }
     } catch (error) {
+      if (sequence !== budget.sequence) return;
       budget.view = { status: { state: 'error', reason: error.code || 'request_failed' }, configured: null };
     }
-    if (!budget.form) budget.form = budgetFormFrom(budget.view);
     renderBudget();
   }
 
@@ -1358,6 +1366,7 @@
       return row && typeof row === 'object' ? { limit: row.limit === undefined || row.limit === null ? '' : String(row.limit), action: row.action === 'block' ? 'block' : 'remind' } : { limit: '', action: 'remind' };
     };
     return {
+      base: JSON.stringify(configured),
       enabled: Boolean(configured && configured.enabled),
       currency: textOf(configured && configured.currency) || 'CNY',
       daily: limitOf('daily'),
@@ -1378,7 +1387,7 @@
     summary.append(renderBudgetStatus(status));
     summary.dataset.signature = JSON.stringify(status);
     wrap.append(summary);
-    wrap.append(renderBudgetForm());
+    if (status.state !== 'error') wrap.append(renderBudgetForm());
     slot.replaceChildren(wrap);
   }
 
@@ -1517,6 +1526,11 @@
     if (!form || budget.saving) return;
     const errors = [];
     const configured = view && view.configured && typeof view.configured === 'object' ? view.configured : null;
+    if (form.base !== JSON.stringify(configured)) {
+      budget.errors = ['预算设置已变化。请先还原为已保存值，核对最新上限后再修改。'];
+      renderBudget();
+      return;
+    }
     const savedTimeZone = textOf(configured && configured.timeZone).trim();
     const policy = {
       enabled: form.enabled,
@@ -1537,6 +1551,7 @@
     }
     if (errors.length) { budget.errors = errors; renderBudget(); return; }
 
+    budget.sequence++;
     budget.saving = true;
     budget.errors = [];
     try {
@@ -1562,7 +1577,10 @@
   }
 
   async function clearBudget() {
+    if (budget.saving) return;
     const view = budget.view;
+    budget.errors = [];
+    budget.sequence++;
     budget.saving = true;
     try {
       const result = await request('/api/budget/save', { method: 'POST', body: {

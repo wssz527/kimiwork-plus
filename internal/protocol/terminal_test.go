@@ -121,6 +121,9 @@ func TestGatewayPreservesStreamTerminalEvidence(t *testing.T) {
 		outcome                 protocol.Outcome
 		tokens                  int64
 	}{
+		{"filtered output", "/chat/completions", "data: {\"choices\":[{\"finish_reason\":\"content_filter\"}]}\n\ndata: [DONE]\n\n", "", protocol.OutcomeIncomplete, 0},
+		{"mixed choices", "/chat/completions", "data: {\"choices\":[{\"index\":0,\"finish_reason\":\"length\"}]}\n\ndata: {\"choices\":[{\"index\":1,\"finish_reason\":\"stop\"}]}\n\n", "", protocol.OutcomeIncomplete, 0},
+		{"multiline usage", "/responses", "data: {\"type\":\"response.completed\",\r\ndata: \"response\":{\"usage\":{\"total_tokens\":42}}}\r\n\r\n", "", protocol.OutcomeCompleted, 42},
 		{"last usage wins", "/chat/completions", "data: {\"usage\":{\"total_tokens\":11}}\n\ndata: {\"choices\":[{\"finish_reason\":\"stop\"}],\"usage\":{\"total_tokens\":34}}\n\ndata: [DONE]\n\n", "", protocol.OutcomeCompleted, 34},
 		{"embedded error", "/chat/completions", "data: {\"error\":{\"type\":\"overloaded_error\"}}\n\n", "upstream_stream_failed", protocol.OutcomeFailed, 0},
 		{"length finish", "/chat/completions", "data: {\"choices\":[{\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n", "", protocol.OutcomeIncomplete, 0},

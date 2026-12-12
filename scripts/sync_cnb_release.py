@@ -72,6 +72,11 @@ def resolve_token(env_token: str = "", token_file: str = "", default_path: Path 
     return ""
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def cnb_json_request(url, token, method="GET", payload=None, timeout=30):
     headers = {
         "Authorization": f"Bearer {token}",
@@ -84,15 +89,12 @@ def cnb_json_request(url, token, method="GET", payload=None, timeout=30):
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with urllib.request.build_opener(_NoRedirect).open(req, timeout=timeout) as resp:
             raw = resp.read()
             return resp.status, (json.loads(raw.decode("utf-8")) if raw else {})
     except urllib.error.HTTPError as err:
-        try:
-            body = err.read().decode("utf-8", errors="replace")[:500]
-        finally:
-            err.close()
-        return err.code, {"_raw": body}
+        err.close()
+        return err.code, {}
 
 
 def upload_file_put(upload_url, file_path, timeout=300):
@@ -123,7 +125,7 @@ def ensure_release(api_base, repo, token, tag, notes, prerelease):
     if status == 200 and data.get("id"):
         return str(data["id"])
     if status != 404:
-        raise RuntimeError(f'Failed to query CNB release {tag}: HTTP {status} {data.get("_raw", "")}')
+        raise RuntimeError(f'Failed to query CNB release {tag}: HTTP {status}')
 
     create_url = f"{api_base}/{repo}/-/releases"
     payload = {
@@ -136,7 +138,7 @@ def ensure_release(api_base, repo, token, tag, notes, prerelease):
     }
     status, data = cnb_json_request(create_url, token, method="POST", payload=payload)
     if status not in (200, 201) or not data.get("id"):
-        raise RuntimeError(f'Failed to create CNB release {tag}: HTTP {status} {data.get("_raw", "")}')
+        raise RuntimeError(f'Failed to create CNB release {tag}: HTTP {status}')
     return str(data["id"])
 
 
@@ -153,7 +155,7 @@ def upload_release_asset(api_base, repo, token, release_id, file_path, attempts=
                 payload={"asset_name": file_path.name, "size": size, "overwrite": True},
             )
             if status < 200 or status >= 300:
-                raise RuntimeError(f'asset-upload-url failed for {file_path.name}: HTTP {status} {data.get("_raw", "")}')
+                raise RuntimeError(f'asset-upload-url failed for {file_path.name}: HTTP {status}')
             upload_url = data.get("upload_url") or ""
             verify_url = data.get("verify_url") or ""
             if not upload_url or not verify_url:
@@ -165,7 +167,7 @@ def upload_release_asset(api_base, repo, token, release_id, file_path, attempts=
                 or not upload_parsed.netloc
                 or (api_parsed.scheme == "https" and upload_parsed.scheme != "https")
             ):
-                raise RuntimeError(f"Refusing untrusted upload_url for {file_path.name}: {upload_url}")
+                raise RuntimeError(f"Refusing untrusted upload_url for {file_path.name}")
             verify_url = urllib.parse.urljoin(api_base.rstrip("/") + "/", verify_url)
             verify_parsed = urllib.parse.urlparse(verify_url)
             if (
@@ -173,18 +175,16 @@ def upload_release_asset(api_base, repo, token, release_id, file_path, attempts=
                 or verify_parsed.netloc.lower() != api_parsed.netloc.lower()
                 or (api_parsed.scheme == "https" and verify_parsed.scheme != "https")
             ):
-                raise RuntimeError(f"Refusing untrusted verify_url for {file_path.name}: {verify_url}")
+                raise RuntimeError(f"Refusing untrusted verify_url for {file_path.name}")
 
             upload_file_put(upload_url, file_path)
 
-            verify_status, verify_data = cnb_json_request(verify_url, token, method="POST")
+            verify_status, _ = cnb_json_request(verify_url, token, method="POST")
             if verify_status < 200 or verify_status >= 300:
-                raise RuntimeError(
-                    f'asset confirmation failed for {file_path.name}: HTTP {verify_status} {verify_data.get("_raw", "")}'
-                )
+                raise RuntimeError(f"asset confirmation failed for {file_path.name}: HTTP {verify_status}")
             return
         except Exception as err:
-            last_err = err
+            last_err = str(err) if isinstance(err, RuntimeError) else type(err).__name__
             if attempt < attempts:
                 time.sleep(attempt)
     raise RuntimeError(f"Failed to upload {file_path.name} after {attempts} attempts: {last_err}")

@@ -135,24 +135,24 @@ func swapInstallation(targetDir, stagedDir, backupDir string, logf func(string, 
 	optional := []string{"LICENSE", "THIRD_PARTY_NOTICES.txt"}
 
 	swapped := make([]string, 0, len(required)+len(optional))
-	rollbackPartial := func() {
-		if backupDir == "" {
-			return
-		}
+	rollbackPartial := func() error {
+		var rollbackErr error
 		for _, name := range swapped {
-			bakFile := filepath.Join(backupDir, name)
-			if _, err := os.Stat(bakFile); err == nil {
-				_ = replaceWindowsBinary(filepath.Join(targetDir, name), bakFile)
+			if backupDir == "" {
+				return errors.New("missing rollback directory")
+			}
+			if err := replaceWindowsBinary(filepath.Join(targetDir, name), filepath.Join(backupDir, name)); err != nil {
+				rollbackErr = errors.Join(rollbackErr, fmt.Errorf("restore %s: %w", name, err))
 			}
 		}
+		return rollbackErr
 	}
 
 	for _, name := range required {
 		src := filepath.Join(stagedDir, name)
 		dst := filepath.Join(targetDir, name)
 		if err := replaceWindowsBinary(dst, src); err != nil {
-			rollbackPartial()
-			return fmt.Errorf("replace %s: %w", name, err)
+			return errors.Join(fmt.Errorf("replace %s: %w", name, err), rollbackPartial())
 		}
 		swapped = append(swapped, name)
 	}
@@ -181,38 +181,17 @@ func restoreInstallation(targetDir, backupDir string, logf func(string, ...any))
 }
 
 func replaceWindowsBinary(target, src string) error {
-	sweepWindowsAsides(target)
+	root, err := os.OpenRoot(filepath.Dir(target))
+	if err != nil {
+		return err
+	}
+	defer root.Close()
 	tmp := fmt.Sprintf("%s.next.%d.tmp", target, time.Now().UnixNano())
 	if err := copyFileExact(src, tmp, 0o755); err != nil {
 		return err
 	}
-	for attempt := 0; attempt < 15; attempt++ {
-		if err := os.Remove(target); err == nil || errors.Is(err, os.ErrNotExist) {
-			if err := os.Rename(tmp, target); err == nil {
-				return nil
-			}
-		}
-		aside := fmt.Sprintf("%s.old.%d", target, time.Now().UnixNano())
-		if err := os.Rename(target, aside); err == nil {
-			if err := os.Rename(tmp, target); err == nil {
-				_ = os.Remove(aside)
-				return nil
-			}
-			_ = os.Rename(aside, target)
-		}
-		time.Sleep(300 * time.Millisecond)
-	}
-	_ = os.Remove(tmp)
-	return fmt.Errorf("timed out replacing %s", filepath.Base(target))
-}
-
-func sweepWindowsAsides(target string) {
-	root, err := os.OpenRoot(filepath.Dir(target))
-	if err != nil {
-		return
-	}
-	defer root.Close()
-	platform.SweepFileAsides(root, filepath.Base(target))
+	defer root.Remove(filepath.Base(tmp))
+	return platform.ReplaceStagedFile(root, filepath.Base(target), filepath.Base(tmp), 15, 300*time.Millisecond)
 }
 
 func launchSysProcAttr(launchMode string) *syscall.SysProcAttr {

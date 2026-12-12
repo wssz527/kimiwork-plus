@@ -18,7 +18,6 @@ import (
 	"github.com/wssz527/kimiwork-plus/internal/byokdns"
 	"github.com/wssz527/kimiwork-plus/internal/core"
 	"github.com/wssz527/kimiwork-plus/internal/kimi"
-	"github.com/wssz527/kimiwork-plus/internal/ledger"
 	"github.com/wssz527/kimiwork-plus/internal/platform"
 	"github.com/wssz527/kimiwork-plus/internal/protocol"
 )
@@ -213,13 +212,7 @@ func AttachNative(ctx context.Context, s *Service, gateway *Runtime) (*Native, e
 				}
 			}
 		case "/api/usage/clear":
-			res, err := gateway.Action(ctx, path, in)
-			if err == nil && n.workUsage != nil {
-				if cr, ok := res.(ledger.ClearResult); ok && cr.OK {
-					n.workUsage.MarkCleared(in["before"], core.String(in["timeZone"]))
-				}
-			}
-			return res, err
+			return gateway.clearUsage(in, n.workUsage)
 		}
 		return gateway.Action(ctx, path, in)
 	}

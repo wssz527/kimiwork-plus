@@ -539,6 +539,36 @@ func TestAccountVaultPersistsLifetimeAndRecomputesWithoutDecryptingKeys(t *testi
 	}
 }
 
+func TestAccountRotationPersistsRenewedCookieAttributes(t *testing.T) {
+	cookie := kimi.AccountCookie{Name: "session", Domain: ".kimi.com", Path: "/", Expires: 1000}
+	other := kimi.AccountCookie{Name: "other", Domain: ".kimi.com", Path: "/"}
+	encode := func(cookies ...kimi.AccountCookie) json.RawMessage {
+		raw, err := json.Marshal(kimi.AccountSession{UserID: "test", Cookies: cookies})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	original := encode(cookie, other)
+	if _, changed := mergeRotatedAccountSession(original, encode(other, cookie)); changed {
+		t.Fatal("cookie order alone caused a rewrite")
+	}
+	for _, update := range []func(*kimi.AccountCookie){
+		func(c *kimi.AccountCookie) { c.Expires += 3600 },
+		func(c *kimi.AccountCookie) { c.HTTPOnly = true },
+		func(c *kimi.AccountCookie) { c.Secure = true },
+		func(c *kimi.AccountCookie) { c.SameSite = "Lax" },
+	} {
+		fresh := cookie
+		update(&fresh)
+		merged, changed := mergeRotatedAccountSession(original, encode(other, fresh))
+		var session kimi.AccountSession
+		if !changed || json.Unmarshal(merged, &session) != nil || len(session.Cookies) != 2 || session.Cookies[1] != fresh {
+			t.Fatal("updated cookie metadata was not retained for the next switch")
+		}
+	}
+}
+
 func TestAccountStoreReadsLegacyIndexAndSyncBackfillsLifetime(t *testing.T) {
 	prevInterval := accountRotationSyncInterval
 	accountRotationSyncInterval = 0

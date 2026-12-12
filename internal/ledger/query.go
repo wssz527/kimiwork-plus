@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"time"
 	_ "time/tzdata"
+
+	"github.com/wssz527/kimiwork-plus/internal/civiltime"
 )
 
 var (
@@ -206,7 +208,7 @@ func BoundaryMillis(value any, zone *time.Location, edge string) (int64, bool) {
 			if edge == "end" {
 				day++
 			}
-			return zonedTimeToUTC(year, int(month), day, 0, zone), true
+			return dayStartMillis(year, int(month), day, zone), true
 		}
 		parsed, err := time.Parse(time.RFC3339Nano, item)
 		if err != nil {
@@ -219,11 +221,8 @@ func BoundaryMillis(value any, zone *time.Location, edge string) (int64, bool) {
 
 var datePattern = regexp.MustCompile(`^(\d{4})-(\d{2})-(\d{2})$`)
 
-// zonedTimeToUTC returns the instant at which the zone shows
-// `year-month-day hour:00`. Day and month numbers may overflow, which is how
-// "the next local day" is expressed.
-func zonedTimeToUTC(year, month, day, hour int, zone *time.Location) int64 {
-	return time.Date(year, time.Month(month), day, hour, 0, 0, 0, zone).UnixMilli()
+func dayStartMillis(year, month, day int, zone *time.Location) int64 {
+	return civiltime.DayStart(year, time.Month(month), day, zone).UnixMilli()
 }
 
 func localParts(ms int64, zone *time.Location) time.Time { return time.UnixMilli(ms).In(zone) }
@@ -242,11 +241,11 @@ func nextBoundary(ms int64, unit string, zone *time.Location) int64 {
 	parts := localParts(ms, zone)
 	switch unit {
 	case "day":
-		return zonedTimeToUTC(parts.Year(), int(parts.Month()), parts.Day()+1, 0, zone)
+		return dayStartMillis(parts.Year(), int(parts.Month()), parts.Day()+1, zone)
 	case "week":
-		return zonedTimeToUTC(parts.Year(), int(parts.Month()), parts.Day()+7, 0, zone)
+		return dayStartMillis(parts.Year(), int(parts.Month()), parts.Day()+7, zone)
 	default:
-		return zonedTimeToUTC(parts.Year(), int(parts.Month())+1, 1, 0, zone)
+		return dayStartMillis(parts.Year(), int(parts.Month())+1, 1, zone)
 	}
 }
 
@@ -286,8 +285,8 @@ func rangeOf(preset string, from, to any, zone *time.Location, now int64) (timeR
 		return timeRange{}, ErrInvalidNow
 	}
 	parts := localParts(now, zone)
-	dayStart := zonedTimeToUTC(parts.Year(), int(parts.Month()), parts.Day(), 0, zone)
-	dayEnd := zonedTimeToUTC(parts.Year(), int(parts.Month()), parts.Day()+1, 0, zone)
+	dayStart := dayStartMillis(parts.Year(), int(parts.Month()), parts.Day(), zone)
+	dayEnd := dayStartMillis(parts.Year(), int(parts.Month()), parts.Day()+1, zone)
 	if preset == "today" || preset == "" {
 		return timeRange{preset: "today", unit: "hour", zone: zone, fromMS: dayStart, toMS: dayEnd}, nil
 	}
@@ -299,7 +298,7 @@ func rangeOf(preset string, from, to any, zone *time.Location, now int64) (timeR
 	if days < 1 || days > 400 {
 		return timeRange{}, ErrInvalidRangePreset
 	}
-	fromMS := zonedTimeToUTC(parts.Year(), int(parts.Month()), parts.Day()-(days-1), 0, zone)
+	fromMS := dayStartMillis(parts.Year(), int(parts.Month()), parts.Day()-(days-1), zone)
 	return timeRange{preset: preset, unit: "day", zone: zone, fromMS: fromMS, toMS: dayEnd}, nil
 }
 

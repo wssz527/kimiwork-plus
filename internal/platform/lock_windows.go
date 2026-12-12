@@ -37,6 +37,11 @@ func lockFile(file *os.File) error {
 	return err
 }
 
+func singleFileLink(file *os.File, _ os.FileInfo) bool {
+	var info syscall.ByHandleFileInformation
+	return syscall.GetFileInformationByHandle(syscall.Handle(file.Fd()), &info) == nil && info.NumberOfLinks == 1
+}
+
 func unlockFile(file *os.File) error {
 	var overlapped syscall.Overlapped
 	status, _, err := procUnlockFileEx.Call(file.Fd(), 0, 1, 0, uintptr(unsafe.Pointer(&overlapped)))

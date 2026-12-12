@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/wssz527/kimiwork-plus/internal/core"
 )
 
 // The native integration reconciles Kimi's generated `config.json` outwards from
@@ -659,7 +661,7 @@ func (n *NativeIntegration) acquireLock() (bool, string) {
 		return false, "path_unavailable"
 	}
 	path := filepath.Join(n.kimiDir, NativeWorkLock)
-	data, err := os.ReadFile(path)
+	data, err := core.ReadPrivateFile(path, 64<<10)
 	if err != nil && !os.IsNotExist(err) {
 		return false, "lock_unavailable"
 	}
@@ -682,7 +684,7 @@ func (n *NativeIntegration) acquireLock() (bool, string) {
 		} else if processAlive(owner.PID) {
 			return false, "owner_conflict"
 		}
-		current, readErr := os.ReadFile(path)
+		current, readErr := core.ReadPrivateFile(path, 64<<10)
 		if readErr != nil || string(current) != string(data) {
 			return false, "owner_conflict"
 		}
@@ -714,7 +716,7 @@ func (n *NativeIntegration) releaseLock() bool {
 	}
 	n.locked = false
 	path := filepath.Join(n.kimiDir, NativeWorkLock)
-	data, err := os.ReadFile(path)
+	data, err := core.ReadPrivateFile(path, 64<<10)
 	if err != nil {
 		return false
 	}
