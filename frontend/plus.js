@@ -85,21 +85,29 @@
   const code = {
     state: null,
     loading: false,
+    refreshing: null,
+    lastLiveRefreshAt: 0,
     autoRefreshedKey: '',
     lastStateSig: '',
     sourcesOpen: false,
     form: { open: false, key: '', busy: false },
   };
 
-  function maybeAutoRefreshCode(state) {
-    if (!state || state.status !== 'not_read') return;
+  function hasAvailableCodeSource(state) {
+    if (!state || typeof state !== 'object') return false;
     const sources = Array.isArray(state.sources) ? state.sources : [];
     const selected = textOf(state.selectedSource);
-    const ready = selected
+    return selected
       ? sources.some(s => textOf(s.id) === selected && s.availability === 'available')
       : sources.some(s => (s.id === 'manual' || s.id === 'provider' || s.id === 'work') && s.availability === 'available');
-    if (!ready) return;
-    const key = [selected, textOf(state.accountMasked), ...sources.map(s => `${s.id}:${s.availability}:${textOf(s.accountMasked)}`)].join('|');
+  }
+
+  function maybeAutoRefreshCode(state) {
+    if (!state || (state.status !== 'not_read' && state.status !== 'stale')) return;
+    if (!hasAvailableCodeSource(state)) return;
+    const sources = Array.isArray(state.sources) ? state.sources : [];
+    const selected = textOf(state.selectedSource);
+    const key = [state.status, textOf(state.observedAt), selected, textOf(state.accountMasked), ...sources.map(s => `${s.id}:${s.availability}:${textOf(s.accountMasked)}`)].join('|');
     if (code.autoRefreshedKey === key) return;
     code.autoRefreshedKey = key;
     void refreshCode(false);
@@ -132,6 +140,7 @@
         code.lastStateSig = JSON.stringify(result.state);
       }
       renderCode();
+      renderAccountsOverview(stateData());
       return result;
     } catch (error) {
       notify(error.message || '额度操作失败', 'error');
@@ -447,12 +456,47 @@
   }
 
   async function refreshCode(force = false) {
-    try {
-      await request('/api/quota/code', { method: 'POST', body: { action: 'refresh', ...(force ? { force: true } : {}) } });
-      await loadCode();
-    } catch (error) {
-      notify(error.message || '额度刷新失败', 'error');
-    }
+    if (code.refreshing) return code.refreshing;
+    code.loading = true;
+    const task = (async () => {
+      try {
+        const result = await request('/api/quota/code', { method: 'POST', body: { action: 'refresh', ...(force ? { force: true } : {}) } });
+        if (result && result.state) {
+          code.state = result.state;
+          code.lastStateSig = JSON.stringify(result.state);
+          code.lastLiveRefreshAt = Date.now();
+          renderCode();
+          renderAccountsOverview(stateData());
+          return;
+        }
+        code.loading = false;
+        await loadCode();
+      } catch (error) {
+        notify(error.message || '额度刷新失败', 'error');
+      } finally {
+        code.loading = false;
+        code.refreshing = null;
+      }
+    })();
+    code.refreshing = task;
+    return task;
+  }
+
+  async function maybeRefreshQuota({ maxAgeMs = 30000, includeMagpie = false } = {}) {
+    if (code.loading || code.refreshing) return;
+    const current = code.state || stateData()?.codeUsage || null;
+    if (!hasAvailableCodeSource(current)) return;
+    const now = Date.now();
+    if (code.lastLiveRefreshAt && now - code.lastLiveRefreshAt < maxAgeMs) return;
+    const observedMs = current?.observedAt ? Date.parse(current.observedAt) : NaN;
+    const needsLive = current.status === 'not_read'
+      || current.status === 'stale'
+      || !Number.isFinite(observedMs)
+      || (now - observedMs >= maxAgeMs);
+    if (!needsLive) return;
+    const tasks = [refreshCode(false)];
+    if (includeMagpie) tasks.push(refreshMagpieIfConfigured());
+    await Promise.all(tasks);
   }
 
   /* ---------- 额度：Magpie ---------- */
@@ -1086,7 +1130,7 @@
       const hintText = status === 'not_read'
         ? '正在读取 Kimi 套餐额度…'
         : status === 'not_configured'
-          ? '暂未检测到可用的 Kimi 套餐额度凭证；可在「用量 → 额度总览」绑定或刷新。'
+          ? '暂未检测到可用的 Kimi 套餐额度来源；可在「用量 → 额度总览」绑定后点击右上角「刷新」。'
           : status === 'error'
             ? '套餐额度读取失败（' + (codeReasonText(code.state.errorReason, code.state.notes || []) || '稍后重试') + '）。'
             : '';
@@ -1680,7 +1724,7 @@
       });
     }
 
-    if (!$('plus-usage-panel') && !$('plus-account-bar') && !$('plus-accounts-panel')) return { render() {}, refresh() {} };
+    if (!$('plus-usage-panel') && !$('plus-account-bar') && !$('plus-accounts-panel')) return { render() {}, refresh() {}, maybeRefreshQuota() {} };
     return {
       render(data, { view } = {}) {
         const current = data || stateData();
@@ -1712,6 +1756,7 @@
         }
         renderCapabilities(stateData());
       },
+      maybeRefreshQuota,
     };
   }
 
@@ -1732,8 +1777,7 @@
       if (!magpie.state) void loadMagpie();
     } });
     add.id = 'plus-magpie-add';
-    const refresh = button('刷新额度', { onClick: () => { void Promise.all([refreshCode(true), refreshMagpieIfConfigured()]); } });
-    actions.append(add, refresh);
+    actions.append(add);
     head.append(actions);
     section.append(head);
 

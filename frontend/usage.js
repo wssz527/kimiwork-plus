@@ -261,8 +261,26 @@
   }
   loadQuota.sequence = 0;
 
-  async function reload() {
-    await Promise.all([loadUsage(), loadQuota()]);
+  function hasRefreshableSources() {
+    const sources = Array.isArray(state.quota?.sources) ? state.quota.sources : [];
+    return sources.some(s => s.status !== 'unsupported' && s.supported !== false);
+  }
+
+  async function refreshExternalQuota() {
+    const origin = session;
+    try {
+      const quota = await request('/api/quota/refresh', { method: 'POST', body: {} });
+      if (origin !== session) return;
+      cancelQuotaRead();
+      state.quota = quota;
+      renderQuota();
+    } catch (error) {
+      if (origin === session) showError(error);
+    }
+  }
+
+  async function reload({ liveQuota = false } = {}) {
+    await Promise.all([loadUsage(), liveQuota && hasRefreshableSources() ? refreshExternalQuota() : loadQuota()]);
   }
 
   function selectTab(tab, { focus = false } = {}) {
@@ -642,6 +660,7 @@
       if (amount(record.limit) > 0 && amount(record.remaining) !== null) { const bar = document.createElement('div'); bar.className = 'quota-progress'; const fill = document.createElement('span'); fill.style.width = Math.max(0, Math.min(100, record.remaining / record.limit * 100)) + '%'; bar.append(fill); main.append(bar); }
     }
     hide('quota-empty', records.length > 0);
+    hide('quota-refresh', !hasRefreshableSources());
     renderSources();
   }
 

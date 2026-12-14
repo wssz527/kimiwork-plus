@@ -175,7 +175,7 @@ import {
 
 let renderGrowth = () => {};
 let usagePanel = { show() {}, reload: async () => {}, reset() {} };
-let plusPanel = { render() {}, refresh: async () => {} };
+let plusPanel = { render() {}, refresh: async () => {}, maybeRefreshQuota: async () => {} };
 let conversationsPanel = { show() {}, refresh: async () => {}, onState() {} };
 
 /* ---------- 视图与二级页签调度（按激活视图惰性渲染，彻底消除双渲染） ---------- */
@@ -215,6 +215,7 @@ function renderActiveView(view, data, { switching = false } = {}) {
   state.dirtyViews.delete(view);
   if (view === 'overview') {
     if (data) renderOverview(data, { view: 'overview' });
+    if (switching && state.key) void plusPanel.maybeRefreshQuota?.();
   } else if (view === 'models') {
     if (data) {
       renderWorkspaceSync(data);
@@ -231,6 +232,7 @@ function renderActiveView(view, data, { switching = false } = {}) {
     if (switching && state.key) {
       usagePanel.show();
       void plusPanel.refresh();
+      void plusPanel.maybeRefreshQuota?.({ includeMagpie: true });
     }
   } else if (view === 'maintenance') {
     if (data) {
@@ -999,13 +1001,15 @@ function bindEvents() {
 
   dom.refresh?.addEventListener('click', async () => {
     dom.refresh.disabled = true;
+    dom.refresh.classList?.add('is-spinning');
     try {
       const tasks = [loadState({ force: true }), refreshOverviewToday({ force: true })];
-      if (state.view === 'usage') tasks.push(usagePanel.reload());
+      if (state.view === 'usage') tasks.push(usagePanel.reload({ liveQuota: true }));
       if (state.view === 'conversations') tasks.push(conversationsPanel.refresh());
-      if (plusPanel && typeof plusPanel.refresh === 'function') tasks.push(plusPanel.refresh({ live: state.view === 'usage' }));
+      if (plusPanel && typeof plusPanel.refresh === 'function') tasks.push(plusPanel.refresh({ live: true }));
       await Promise.all(tasks);
     } finally {
+      dom.refresh.classList?.remove('is-spinning');
       dom.refresh.disabled = false;
     }
   });
@@ -1849,13 +1853,17 @@ function boot() {
   state.actionButtons = Array.from(document.querySelectorAll('[data-action]'));
 
   window.addEventListener('hashchange', adoptLocationKey);
-  window.addEventListener('focus', () => { maybeCheckUpdatesOnFocus(); });
+  window.addEventListener('focus', () => {
+    maybeCheckUpdatesOnFocus();
+    if (!document.hidden && state.key) void plusPanel.maybeRefreshQuota?.({ includeMagpie: state.view === 'usage' });
+  });
   document.addEventListener('visibilitychange', () => {
     stateSync.onVisibilityChange(document.hidden);
     if (document.hidden) return;
     maybeCheckUpdatesOnFocus();
     if (adoptLocationKey()) return;
     if (!state.key) return;
+    void plusPanel.maybeRefreshQuota?.({ includeMagpie: state.view === 'usage' });
     if (!state.started) {
       loadState({ force: true }).then((ok) => {
         if (ok && !stateSync.isRunning()) startPolling();
@@ -1872,7 +1880,7 @@ function boot() {
   refreshServiceStatus();
   showGate('checking');
   loadState({ force: true }).then((ok) => {
-    if (ok && plusPanel && typeof plusPanel.refresh === 'function') void plusPanel.refresh({ live: false });
+    if (ok && plusPanel && typeof plusPanel.refresh === 'function') void plusPanel.refresh({ live: true });
     if (ok || (state.key && dom.gate && dom.gate.hidden === true)) startPolling();
   });
 }

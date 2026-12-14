@@ -110,3 +110,190 @@ func TestCleanOpenAIHistoryKeepsToolOnlyTurn(t *testing.T) {
 		t.Fatalf("got %s, want %s", got, want)
 	}
 }
+
+func TestGatewayPreservesReasoningOnSteerAndQueueWithThinkingEnabled(t *testing.T) {
+	strictUpstream := func(t *testing.T, captured chan<- string) *httptest.Server {
+		t.Helper()
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/chat/completions" {
+				t.Errorf("upstream path = %s, want /chat/completions", r.URL.Path)
+			}
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Error(err)
+			}
+			captured <- string(body)
+
+			var req struct {
+				Thinking struct {
+					Type string `json:"type"`
+				} `json:"thinking"`
+				Messages []map[string]any `json:"messages"`
+			}
+			if err := json.Unmarshal(body, &req); err != nil {
+				http.Error(w, "invalid json", http.StatusBadRequest)
+				return
+			}
+			if req.Thinking.Type == "enabled" {
+				for i, msg := range req.Messages {
+					if msg["role"] != "assistant" {
+						continue
+					}
+					calls, _ := msg["tool_calls"].([]any)
+					if len(calls) == 0 {
+						continue
+					}
+					if _, hasRC := msg["reasoning_content"]; !hasRC {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusBadRequest)
+						_, _ = io.WriteString(w, `{"error":{"type":"invalid_request_error","message":"thinking is enabled but reasoning_content is missing in assistant tool call message"}}`)
+						t.Errorf("message[%d] with tool_calls lost reasoning_content: %s", i, string(body))
+						return
+					}
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"chatcmpl-ok","choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+		}))
+	}
+
+	cases := []struct {
+		name      string
+		payload   string
+		mustHave  []string
+		mustNot   []string
+	}{
+		{
+			name:     "mid-turn steer with thinking keep all",
+			payload:  `{"model":"kimi-code","thinking":{"effort":"high","keep":"all","type":"enabled"},"messages":[{"role":"system","content":"sys"},{"role":"user","content":"run tool"},{"role":"assistant","reasoning_content":"tool thought","tool_calls":[{"id":"call_repro_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_repro_1","content":"tool output"},{"role":"user","content":"steered follow up"}]}`,
+			mustHave: []string{`"reasoning_content":"tool thought"`, `"call_repro_1"`, `"steered follow up"`},
+		},
+		{
+			name:     "queued follow-up after tool turn with thinking keep all",
+			payload:  `{"model":"kimi-code","thinking":{"effort":"high","keep":"all","type":"enabled"},"messages":[{"role":"system","content":"sys"},{"role":"user","content":"turn 1"},{"role":"assistant","reasoning_content":"step 1 thought","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"tool output"},{"role":"assistant","reasoning_content":"final thought","content":"turn 1 done"},{"role":"user","content":"queued turn 2"}]}`,
+			mustHave: []string{`"reasoning_content":"step 1 thought"`, `"reasoning_content":"final thought"`, `"queued turn 2"`},
+		},
+		{
+			name:     "plain model keep all without effort",
+			payload:  `{"model":"kimi-code","thinking":{"keep":"all","type":"enabled"},"messages":[{"role":"user","content":"turn 1"},{"role":"assistant","reasoning_content":"plain thought","content":"reply 1"},{"role":"user","content":"steered"}]}`,
+			mustHave: []string{`"reasoning_content":"plain thought"`, `"steered"`},
+		},
+		{
+			name:     "thinking enabled without keep all keeps tool-call reasoning",
+			payload:  `{"model":"kimi-code","thinking":{"type":"enabled"},"messages":[{"role":"user","content":"turn 1"},{"role":"assistant","reasoning_content":"tool thought","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"tool output"},{"role":"assistant","reasoning_content":"prior text thought","content":"turn 1 done"},{"role":"user","content":"turn 2"}]}`,
+			mustHave: []string{`"reasoning_content":"tool thought"`, `"turn 1 done"`, `"turn 2"`},
+			mustNot:  []string{`"prior text thought"`},
+		},
+		{
+			name:     "thinking keep all still strips foreign content thinking parts",
+			payload:  `{"model":"kimi-code","thinking":{"effort":"high","keep":"all","type":"enabled"},"messages":[{"role":"user","content":"turn 1"},{"role":"assistant","reasoning_content":"keep-rc","content":[{"type":"thinking","thinking":"kimi-private"},{"type":"text","text":"visible"}],"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"tool output"},{"role":"user","content":"steered"}]}`,
+			mustHave: []string{`"reasoning_content":"keep-rc"`, `"visible"`, `"steered"`},
+			mustNot:  []string{`"kimi-private"`},
+		},
+		{
+			name:     "thinking disabled still strips prior reasoning",
+			payload:  `{"model":"kimi-code","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"turn 1"},{"role":"assistant","reasoning_content":"old-rc","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"tool output"},{"role":"user","content":"steered"}]}`,
+			mustHave: []string{`"call_1"`, `"steered"`},
+			mustNot:  []string{`"old-rc"`, `"reasoning_content"`},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			captured := make(chan string, 1)
+			server := strictUpstream(t, captured)
+			defer server.Close()
+
+			backend, err := NewBackend([]Endpoint{{BaseURL: server.URL, APIKey: "test"}}, []Model{{ID: "kimi-code", Protocol: ProtocolChat}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			gateway, err := NewGateway(Config{Key: "local", Backend: backend})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(tc.payload))
+			req.Header.Set("Authorization", "Bearer local")
+			rec := httptest.NewRecorder()
+			gateway.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+			}
+			body := <-captured
+			if !json.Valid([]byte(body)) {
+				t.Fatalf("invalid upstream json: %s", body)
+			}
+			for _, want := range tc.mustHave {
+				if !strings.Contains(body, want) {
+					t.Errorf("missing %q in upstream body: %s", want, body)
+				}
+			}
+			for _, forbidden := range tc.mustNot {
+				if strings.Contains(body, forbidden) {
+					t.Errorf("unexpected %q in upstream body: %s", forbidden, body)
+				}
+			}
+		})
+	}
+}
+
+func TestCleanOpenAIHistoryPreservesActiveToolLoopOnMidTurnSteerWithoutThinkingParam(t *testing.T) {
+	payload := `{"model":"deepseek-reasoner","reasoning_effort":"high","messages":[{"role":"user","content":"turn 0"},{"role":"assistant","reasoning_content":"old-turn-0-rc","content":"old reply"},{"role":"user","content":"turn 1"},{"role":"assistant","reasoning_content":"active-tool-rc","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"tool output"},{"role":"user","content":"steer 1"},{"role":"user","content":"steer 2"}]}`
+	got := string(cleanOpenAIHistory([]byte(payload), ProtocolChat))
+	if !json.Valid([]byte(got)) {
+		t.Fatalf("invalid json: %s", got)
+	}
+	if !strings.Contains(got, `"reasoning_content":"active-tool-rc"`) {
+		t.Fatalf("active tool-call reasoning_content was stripped on mid-turn steer: %s", got)
+	}
+	if strings.Contains(got, `"old-turn-0-rc"`) {
+		t.Fatalf("prior turn reasoning_content was not stripped: %s", got)
+	}
+}
+
+func TestResponsesFromChatStillDoesNotLeakReasoningWhenThinkingEnabled(t *testing.T) {
+	captured := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/responses" {
+			t.Errorf("upstream path = %s, want /responses", r.URL.Path)
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		captured <- string(body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"resp_1","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"done"}]}]}`)
+	}))
+	defer server.Close()
+
+	wire := ProtocolResponses
+	model := Model{ID: "bridge-resp", Protocol: ProtocolChat, UpstreamProtocol: &wire}
+	backend, err := NewBackend([]Endpoint{{BaseURL: server.URL, APIKey: "test"}}, []Model{model})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gateway, err := NewGateway(Config{Key: "local", Backend: backend})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := `{"model":"bridge-resp","thinking":{"effort":"high","keep":"all","type":"enabled"},"messages":[{"role":"user","content":"turn 1"},{"role":"assistant","reasoning_content":"should-not-leak","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"tool output"},{"role":"user","content":"steered"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(payload))
+	req.Header.Set("Authorization", "Bearer local")
+	rec := httptest.NewRecorder()
+	gateway.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	body := <-captured
+	for _, want := range []string{`"type":"function_call"`, `"type":"function_call_output"`, `"steered"`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %s in responses body: %s", want, body)
+		}
+	}
+	for _, forbidden := range []string{`"reasoning_content"`, `"should-not-leak"`} {
+		if strings.Contains(body, forbidden) {
+			t.Errorf("unexpected %s leaked to responses body: %s", forbidden, body)
+		}
+	}
+}

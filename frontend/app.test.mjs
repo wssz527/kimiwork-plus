@@ -6745,6 +6745,8 @@ test('the top-bar refresh also reloads the conversations page', () => {
   const block = appText.slice(start, appText.indexOf('dom.connRetry?.', start));
   assert.match(block, /state\.view === 'conversations'/);
   assert.match(block, /conversationsPanel\.refresh\(\)/);
+  assert.match(block, /plusPanel\.refresh\(\{\s*live:\s*true\s*\}\)/);
+  assert.match(block, /usagePanel\.reload\(\{\s*liveQuota:\s*true\s*\}\)/);
 });
 
 test('the workspace bar only offers a manual resync where auto-sync cannot finish alone', () => {

@@ -1579,3 +1579,102 @@ test('quota sources collapse cleanly, hide missing cards, and display friendly n
     assert.equal(details.open, false, 'ok quota reading should collapse source switcher by default');
   } finally { env.restore(); }
 });
+
+test('usage quota panel omits duplicate 刷新额度 button and live refresh updates overview without stale overwrite', async () => {
+  let resolveRefresh;
+  const liveState = {
+    status: 'ok',
+    selectedSource: 'work',
+    observedAt: new Date().toISOString(),
+    windows: [{ key: 'limit_5h', label: '5 小时窗口', usedPercent: 42, remainingPercent: 58, usedRatio: 0.42 }],
+    sources: [{ id: 'work', label: '当前 Work 账号自带的 Key', availability: 'available', selected: true }],
+    notes: [],
+  };
+  const staleState = {
+    status: 'ok',
+    selectedSource: 'work',
+    observedAt: new Date(Date.now() - 120_000).toISOString(),
+    windows: [{ key: 'limit_5h', label: '5 小时窗口', usedPercent: 11, remainingPercent: 89, usedRatio: 0.11 }],
+    sources: [{ id: 'work', label: '当前 Work 账号自带的 Key', availability: 'available', selected: true }],
+    notes: [],
+  };
+  const env = makePlus({
+    data: {
+      accounts: { state: 'ready', currentId: 'u1', accounts: [{ id: 'u1', name: 'Savitrr' }] },
+      codeUsage: staleState,
+    },
+    routes: {
+      '/api/quota/code': (body) => {
+        if (body?.action === 'refresh') {
+          return new Promise(resolve => { resolveRefresh = () => resolve({ state: liveState }); });
+        }
+        return { state: staleState };
+      },
+      '/api/quota/magpie': () => ({ state: { configured: false, status: 'not_read', notes: [], snapshot: null } }),
+      '/api/budget': () => ({ budget: { configured: null, status: {} } }),
+    },
+  });
+  try {
+    assert.equal(findButton(env.byId('plus-usage-panel'), '刷新额度'), null, 'must not render duplicate 刷新额度 button');
+    env.panel.render(env.getState());
+    assert.match(textOf(env.byId('plus-overview-account')), /11%/);
+
+    const refreshing = env.panel.refresh({ live: true });
+    // Simulate a concurrent /api/state response arriving while live quota refresh is in flight.
+    env.panel.render({ ...env.getState(), codeUsage: { ...staleState, windows: [{ key: 'limit_5h', label: '5 小时窗口', usedPercent: 9, remainingPercent: 91, usedRatio: 0.09 }] } });
+    resolveRefresh();
+    await refreshing;
+
+    assert.match(textOf(env.byId('plus-code-body')), /42%/);
+    assert.match(textOf(env.byId('plus-overview-account')), /42%/);
+    assert.equal(env.calls.filter(c => c.path === '/api/quota/code' && c.method === 'GET').length, 0, 'POST reply state should be applied without redundant GET');
+  } finally { env.restore(); }
+});
+
+test('stale quota auto-refreshes once and maybeRefreshQuota refreshes aged readings with cooldown', async () => {
+  const oldObserved = new Date(Date.now() - 120_000).toISOString();
+  let mode = 'stale';
+  const env = makePlus({
+    data: {
+      accounts: { state: 'ready', currentId: 'u1', accounts: [{ id: 'u1', name: 'Savitrr' }] },
+      codeUsage: {
+        status: 'stale',
+        selectedSource: 'work',
+        observedAt: oldObserved,
+        windows: [{ key: 'limit_5h', label: '5 小时窗口', usedPercent: 15, remainingPercent: 85, usedRatio: 0.15 }],
+        sources: [{ id: 'work', availability: 'available', selected: true }],
+        notes: [],
+      },
+    },
+    routes: {
+      '/api/quota/code': (body) => {
+        if (body?.action === 'refresh') {
+          if (mode === 'stale') {
+            return { state: { status: 'stale', selectedSource: 'work', observedAt: oldObserved, windows: [{ key: 'limit_5h', label: '5 小时窗口', usedPercent: 15, remainingPercent: 85, usedRatio: 0.15 }], sources: [{ id: 'work', availability: 'available', selected: true }], notes: [] } };
+          }
+          return { state: { status: 'ok', selectedSource: 'work', observedAt: new Date().toISOString(), windows: [{ key: 'limit_5h', label: '5 小时窗口', usedPercent: 55, remainingPercent: 45, usedRatio: 0.55 }], sources: [{ id: 'work', availability: 'available', selected: true }], notes: [] } };
+        }
+        return { state: env.getState().codeUsage };
+      },
+      '/api/quota/magpie': () => ({ state: { configured: false, status: 'not_read', notes: [], snapshot: null } }),
+      '/api/budget': () => ({ budget: { configured: null, status: {} } }),
+    },
+  });
+  try {
+    env.panel.render(env.getState());
+    await new Promise(resolve => setTimeout(resolve, 10));
+    // Stale reading triggers one auto-refresh, and rendering the same stale snapshot again does not loop.
+    assert.equal(env.calls.filter(c => c.path === '/api/quota/code' && c.method === 'POST').length, 1);
+    env.panel.render(env.getState());
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(env.calls.filter(c => c.path === '/api/quota/code' && c.method === 'POST').length, 1);
+
+    // Cooldown suppresses immediate focus re-trigger, while maxAgeMs: 0 refreshes aged reading.
+    mode = 'live';
+    await env.panel.maybeRefreshQuota({ maxAgeMs: 30_000 });
+    assert.equal(env.calls.filter(c => c.path === '/api/quota/code' && c.method === 'POST').length, 1);
+    await env.panel.maybeRefreshQuota({ maxAgeMs: 0 });
+    assert.equal(env.calls.filter(c => c.path === '/api/quota/code' && c.method === 'POST').length, 2);
+    assert.match(textOf(env.byId('plus-overview-account')), /55%/);
+  } finally { env.restore(); }
+});

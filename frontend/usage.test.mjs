@@ -123,6 +123,30 @@ test('a late quota refresh after reset cannot repopulate the old session', async
   assert.equal(env.nodes.get('quota-refresh').disabled, false);
 });
 
+test('quota-refresh button hides when no external balance sources exist and reload({ liveQuota: true }) refreshes configured sources', async () => {
+  const env = usagePanelEnv();
+  const calls = [];
+  let sources = [];
+  const panel = env.mount({
+    request(path, opts) {
+      calls.push({ path, method: opts?.method || 'GET' });
+      if (path === '/api/quota' || path === '/api/quota/refresh') return Promise.resolve({ records: [], sources });
+      return Promise.resolve({ records: [], buckets: [] });
+    },
+  });
+  await panel.reload({ liveQuota: true });
+  assert.equal(env.nodes.get('quota-refresh').hidden, true, 'hide external refresh button when no external sources exist');
+  assert.equal(calls.some(c => c.path === '/api/quota/refresh'), false);
+
+  sources = [{ sourceId: 'ds', sourceName: 'DeepSeek', status: 'ok', supported: true }];
+  await panel.reload();
+  assert.equal(env.nodes.get('quota-refresh').hidden, false, 'show external refresh button once a refreshable source exists');
+  assert.equal(calls.some(c => c.path === '/api/quota/refresh'), false);
+
+  await panel.reload({ liveQuota: true });
+  assert.equal(calls.filter(c => c.path === '/api/quota/refresh' && c.method === 'POST').length, 1);
+});
+
 test('quota source editor only exposes built-in official balance adapters without custom JSON path inputs', async () => {
   assert.equal(source.includes('quotaPathProblem'), false);
   assert.equal(source.includes('value="custom"'), false);

@@ -1901,6 +1901,9 @@ input:disabled, select:disabled, textarea:disabled { opacity: 0.55; cursor: not-
   .failover-row { grid-template-columns: 1fr; }
 }
 
+@keyframes kwp-spin { to { transform: rotate(360deg); } }
+.btn.is-spinning .icon { animation: kwp-spin 0.8s linear infinite; }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
 }

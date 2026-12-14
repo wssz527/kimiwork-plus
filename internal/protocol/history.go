@@ -40,6 +40,14 @@ func cleanOpenAIHistory(payload []byte, route string) []byte {
 		return payload
 	}
 	changed := false
+	thinkingEnabled, keepAllThinking, thinkingDisabled := false, false, false
+	steerStart := len(rows)
+	if route == ProtocolChat {
+		thinkingEnabled, keepAllThinking, thinkingDisabled = chatThinkingMode(document)
+		if !keepAllThinking && !thinkingDisabled {
+			steerStart = trailingSteerStart(rows)
+		}
+	}
 	cleanReasoning := route == ProtocolResponses
 	start := len(rows)
 	for i := len(rows) - 1; i >= 0; i-- {
@@ -59,12 +67,20 @@ func cleanOpenAIHistory(payload []byte, route string) []byte {
 			role, _ := rawString(item.values["role"])
 			switch role {
 			case "user":
-				cleanReasoning = true
+				if i < steerStart {
+					cleanReasoning = true
+				}
 			case "assistant":
 				if !candidate {
 					break
 				}
-				if edited, keep := cleanOpenAIAssistant(item, route, cleanReasoning); edited {
+				stripReasoning := cleanReasoning
+				if route == ProtocolChat && stripReasoning {
+					if keepAllThinking || (thinkingEnabled && hasChatToolCalls(item)) {
+						stripReasoning = false
+					}
+				}
+				if edited, keep := cleanOpenAIAssistant(item, route, stripReasoning); edited {
 					changed = true
 					if !keep {
 						continue
@@ -81,6 +97,60 @@ func cleanOpenAIHistory(payload []byte, route string) []byte {
 	}
 	document.SetRaw(field, historyRows(rows[start:]))
 	return document.Bytes()
+}
+
+func chatThinkingMode(document *Document) (enabled, keepAll, disabled bool) {
+	raw, ok := document.Get("thinking")
+	if !ok {
+		return false, false, false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if bytes.Equal(trimmed, []byte("true")) {
+		return true, false, false
+	}
+	if bytes.Equal(trimmed, []byte("false")) {
+		return false, false, true
+	}
+	obj, err := Object(trimmed)
+	if err != nil {
+		return false, false, false
+	}
+	typ, _ := rawString(obj.values["type"])
+	switch strings.ToLower(strings.TrimSpace(typ)) {
+	case "disabled":
+		return false, false, true
+	case "enabled":
+	default:
+		return false, false, false
+	}
+	if effort, ok := rawString(obj.values["effort"]); ok && offEfforts[strings.ToLower(strings.TrimSpace(effort))] {
+		return false, false, true
+	}
+	keep, _ := rawString(obj.values["keep"])
+	return true, strings.EqualFold(strings.TrimSpace(keep), "all"), false
+}
+
+// trailingSteerStart returns the index of trailing user message(s) injected
+// directly after a tool result in an unfinished tool-calling turn, or len(rows)
+// when the tail is not a mid-turn steer.
+func trailingSteerStart(rows []json.RawMessage) int {
+	i := len(rows) - 1
+	for i >= 0 && rowHasRole(rows[i], "user") {
+		i--
+	}
+	if i < len(rows)-1 && i >= 0 && rowHasRole(rows[i], "tool") {
+		return i + 1
+	}
+	return len(rows)
+}
+
+func rowHasRole(row json.RawMessage, want string) bool {
+	item, err := Object(row)
+	if err != nil {
+		return false
+	}
+	role, ok := rawString(item.values["role"])
+	return ok && role == want
 }
 
 func historyRows(rows []json.RawMessage) []byte {
@@ -177,9 +247,13 @@ func cleanOpenAIAssistant(item *Document, route string, cleanReasoning bool) (ed
 	return true, false
 }
 
-func hasChatAssistantPayload(item *Document) bool {
+func hasChatToolCalls(item *Document) bool {
 	var calls []json.RawMessage
-	if json.Unmarshal(item.values["tool_calls"], &calls) == nil && len(calls) > 0 {
+	return json.Unmarshal(item.values["tool_calls"], &calls) == nil && len(calls) > 0
+}
+
+func hasChatAssistantPayload(item *Document) bool {
+	if hasChatToolCalls(item) {
 		return true
 	}
 	for _, key := range []string{"function_call", "refusal", "audio"} {
