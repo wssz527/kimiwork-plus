@@ -30,6 +30,7 @@ type Runtime struct {
 	usage            *ledger.Ledger
 	quota            *quota.Accounts
 	budget           *budgetGate
+	alerts           *alertStore
 	instructionsPath string
 }
 
@@ -42,9 +43,9 @@ func NewRuntime(dir string, store *core.Store, keys KeyStore) (*Runtime, error) 
 	if err != nil {
 		return nil, err
 	}
-	r := &Runtime{store: store, keys: keys, token: token, usage: usage, instructionsPath: filepath.Join(dir, "shared-instructions.md"),
+	r := &Runtime{store: store, keys: keys, token: token, usage: usage, alerts: newAlertStore(), instructionsPath: filepath.Join(dir, "shared-instructions.md"),
 		budget: newBudgetGate(usage, nil)}
-	r.quota = quota.New(quota.Options{StateDir: filepath.Join(dir, "quota"), Credentials: r.credential})
+	r.quota = quota.New(quota.Options{StateDir: filepath.Join(dir, "quota"), Credentials: r.credential, TransportFor: r.quotaTransport})
 	d, _, err := store.Read()
 	if err != nil {
 		return nil, err
@@ -95,6 +96,22 @@ func (r *Runtime) credential(ref string) string {
 	}
 	return ""
 }
+func (r *Runtime) quotaTransport(ref, target string) (http.RoundTripper, error) {
+	d, _, err := r.store.Read()
+	if err != nil {
+		return nil, err
+	}
+	conn := findConnection(d, strings.TrimPrefix(ref, "connection:"))
+	if conn == nil {
+		return nil, errors.New("connection_unavailable")
+	}
+	client, err := proxyClientForConnection(d, r.keys, conn, target, "")
+	if err != nil {
+		return nil, err
+	}
+	return client.Transport, nil
+}
+
 func (r *Runtime) Apply(d core.Document) error {
 	if e := core.Validate(d); e != nil {
 		return e
@@ -136,7 +153,11 @@ func (r *Runtime) Apply(d core.Document) error {
 		for _, p := range core.Rows(c["protocols"]) {
 			protocols = append(protocols, core.String(p))
 		}
-		endpoint := protocol.Endpoint{ID: id, BaseURL: base, APIKey: key, Protocols: protocols, OptionalAPIKey: optionalKey}
+		effPolicy, effProxyURL, err := effectiveProxyForPolicy(d, r.keys, core.ConnectionProxyPolicy(c), base)
+		if err != nil {
+			continue
+		}
+		endpoint := protocol.Endpoint{ID: id, BaseURL: base, APIKey: key, Protocols: protocols, OptionalAPIKey: optionalKey, ProxyPolicy: effPolicy, ProxyURL: effProxyURL}
 		endpoint.SessionHeader, endpoint.UserAgent = presetRequestHeaders(base, preset)
 		endpoints = append(endpoints, endpoint)
 		contexts[id] = protocol.UsageContext{ConnectionID: optional(id), ProviderID: optional(core.String(c["providerPresetId"])), Account: optional(id), APIKeyID: optional(key)}
@@ -145,21 +166,41 @@ func (r *Runtime) Apply(d core.Document) error {
 	if e != nil {
 		return e
 	}
-	g, e := protocol.NewGateway(protocol.Config{Backend: backend, Key: r.token, Inflight: &r.inflight, KimiK3Compatibility: core.KimiK3Compatibility(d), InstructionsProvider: func() (string, error) { return core.ReadInstructions(r.instructionsPath) }, RecordRequests: true, UsageSink: protocol.UsageSinkFunc(r.record), Budget: r.budget, ResolveUsageContext: func(q protocol.UsageContextRequest) (protocol.UsageContext, error) {
-		c := protocol.UsageContext{}
-		if q.ConnectionID != nil {
-			c = contexts[*q.ConnectionID]
-		}
-		session := q.Headers["x-session-id"]
-		if session == "" {
-			session = q.Headers["session_id"]
-		}
-		if session == "" {
-			session = q.PromptCacheKey
-		}
-		c.ConversationID = optional(session)
-		return c, nil
-	}})
+	resCfg := core.ReadResilienceSettings(d)
+	resilience := protocol.ResiliencePolicy{
+		Enabled:        resCfg.Enabled,
+		RetryTransient: resCfg.RetryTransient,
+		NotifyErrors:   resCfg.NotifyErrors,
+	}
+	g, e := protocol.NewGateway(protocol.Config{
+		Backend: backend, Key: r.token, Inflight: &r.inflight,
+		KimiK3Compatibility:  core.KimiK3Compatibility(d),
+		InstructionsProvider: func() (string, error) { return core.ReadInstructions(r.instructionsPath) },
+		RecordRequests:       true,
+		UsageSink:            protocol.UsageSinkFunc(r.record),
+		Budget:               r.budget,
+		Resilience:           resilience,
+		OnAlert: func(alert protocol.GatewayAlert) {
+			if r.alerts != nil {
+				r.alerts.Record(alert, resilience.Enabled && resilience.NotifyErrors)
+			}
+			r.invalidateState("alerts")
+		},
+		ResolveUsageContext: func(q protocol.UsageContextRequest) (protocol.UsageContext, error) {
+			c := protocol.UsageContext{}
+			if q.ConnectionID != nil {
+				c = contexts[*q.ConnectionID]
+			}
+			session := q.Headers["x-session-id"]
+			if session == "" {
+				session = q.Headers["session_id"]
+			}
+			if session == "" {
+				session = q.PromptCacheKey
+			}
+			c.ConversationID = optional(session)
+			return c, nil
+		}})
 	if e != nil {
 		return e
 	}
@@ -254,6 +295,18 @@ func (r *Runtime) StateWithDoc(d core.Document, rev string) core.Document {
 		return nil
 	}
 	applied := rev == activeRev
+	if !applied && d != nil && active != nil {
+		// Native-only saves update TOML independently of the running gateway.
+		current := cloneDocument(d)
+		for _, key := range []string{"context", "kernelTuning"} {
+			if value, exists := active[key]; exists {
+				current[key] = value
+			} else {
+				delete(current, key)
+			}
+		}
+		applied = core.Revision(current) == activeRev
+	}
 	status := "applied"
 	if !applied {
 		status = "failed"
@@ -270,7 +323,7 @@ func (r *Runtime) StateWithDoc(d core.Document, rev string) core.Document {
 			apply["reason"] = "credentials_unavailable"
 		}
 	}
-	return core.Document{"metrics": g.Metrics(), "usage": r.usage.Status(), "modelSpeeds": r.usage.ModelSpeeds(), "budget": r.budget.budgetStatus(core.Rows(active["models"])), "connections": core.Document{"active": activeRows, "saved": savedRows, "restartRequired": !applied, "apply": apply}, "gateway": core.Document{"state": "running", "modelCount": len(core.Rows(active["models"])), "activeRequests": g.Inflight()}}
+	return core.Document{"metrics": g.Metrics(), "usage": r.usage.Status(), "modelSpeeds": r.usage.ModelSpeeds(), "recentAlerts": r.alerts.Recent(), "budget": r.budget.budgetStatus(core.Rows(active["models"])), "connections": core.Document{"active": activeRows, "saved": savedRows, "restartRequired": !applied, "apply": apply}, "gateway": core.Document{"state": "running", "modelCount": len(core.Rows(active["models"])), "activeRequests": g.Inflight()}}
 }
 func (r *Runtime) Action(ctx context.Context, path string, in core.Document) (any, error) {
 	switch path {

@@ -54,6 +54,12 @@ type Service struct {
 	NativeState func() core.Document
 	OnConfig    func(core.Document) error
 	OnClose     func(context.Context) error
+	// OnInjectionHotpatch is set when the native layer is attached. A hotpatch
+	// that replaced an injection payload calls it so the managed pages re-inject
+	// without waiting for a child restart.
+	OnInjectionHotpatch func()
+	BackupExportExtra   func() map[string]string
+	BackupImportExtra   func(map[string]string) error
 	// ScheduleAutoSync is set when the native layer is attached. It is told the
 	// document before and after every save that can change the Kimi catalog.
 	ScheduleAutoSync   func(path string, prev, next core.Document)
@@ -235,6 +241,12 @@ var statusByCode = map[string]int{
 	"context_window_exceeds_limit":            400,
 	"kimi_k3_model_id_conflict":               400,
 	"connection_protocol_required":            400,
+	"backup_passphrase_too_short":             400,
+	"backup_invalid_format":                   400,
+	"backup_wrong_passphrase":                 400,
+	"backup_too_large":                        413,
+	"conversation_records_missing":            404,
+	"workspace_path_missing":                  404,
 }
 
 func fail(w http.ResponseWriter, e error) {
@@ -375,6 +387,28 @@ var messageByCode = map[string]string{
 	"events_limit_reached":                     "同时连接的面板过多，请稍后重试。",
 	"hotpatch_invalid_model_hints":             "更新包中的模型列表有误，请等新版发布后重试。",
 	"hotpatch_invalid_compat_rules":            "更新包中的 Kimi 兼容设置有误，请等新版发布后重试。",
+	"invalid_proxy_url":                        "代理地址无效，请使用 http://、https:// 或 socks5:// 开头的有效地址。",
+	"invalid_proxy_policy":                     "网络出口策略无效，请选择跟随系统、强制直连或走指定代理。",
+	"invalid_proxy_settings":                   "网络代理参数无效，请检查后重试。",
+	"proxy_unavailable":                        "指定的代理地址或认证信息不可用，请在增强页重新保存。",
+	"invalid_resilience_settings":              "网关防断流设置参数无效，请检查后重试。",
+	"invalid_sidebar_menu_settings":            "侧边栏右键增强开关参数无效。",
+	"invalid_kernel_tuning":                    "内核调优参数无效，请检查范围后重试。",
+	"invalid_conversation_search":              "会话正文搜索参数无效，请输入不超过 200 字的关键词。",
+	"invalid_conversation_export":              "导出选项无效，请选择 Markdown 或 HTML 格式。",
+	"conversation_records_missing":             "这条会话还没有本地记录文件，暂时无法导出或复制路径。",
+	"workspace_path_missing":                   "这条会话没有记录本地工作目录。",
+	"backup_passphrase_too_short":              "加密口令至少需要 10 个字符，请避免只重复同一个字符。",
+	"backup_too_large":                         "备份文件超过 4 MB 限制，无法处理。",
+	"conversation_records_too_large":           "会话记录超过读取上限，无法完整导出。",
+	"conversation_records_unsafe":              "记录路径不在该会话目录内，或文件类型不受支持。",
+	"invalid_workspace_path":                   "工作目录路径无效，请检查会话的本地目录。",
+	"workspace_path_symlink":                   "工作目录指向符号链接，请在文件管理器中确认路径。",
+	"workspace_directory_missing":              "工作目录已移动或删除。",
+	"workspace_directory_unavailable":          "无法打开工作目录，请检查文件访问权限。",
+	"backup_invalid_format":                    "备份文件格式无效或已损坏，请确认选择了有效的 .kwp 文件。",
+	"backup_wrong_passphrase":                  "口令不正确或文件已损坏，请核对口令后重试。",
+	"invalid_backup_mode":                      "导入模式无效，请选择合并或覆盖。",
 }
 
 func message(code string) string {
@@ -465,9 +499,15 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		bodyLimit := 32 << 10
 		if r.URL.Path == "/api/work/conversations/rebind" {
 			bodyLimit = 2 << 20
+		} else if r.URL.Path == "/api/backup/import" {
+			bodyLimit = 8 << 20
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, int64(bodyLimit)+1)
 		b, e := io.ReadAll(r.Body)
+		if r.URL.Path == "/api/backup/import" && len(b) > bodyLimit {
+			fail(w, errors.New("backup_too_large"))
+			return
+		}
 		if e != nil || len(b) > bodyLimit || json.Unmarshal(b, &input) != nil || input == nil {
 			fail(w, errors.New("invalid_json"))
 			return
@@ -610,6 +650,9 @@ func (s *Service) action(ctx context.Context, method, path string, in core.Docum
 			return s.Extra(ctx, path, nil)
 		case "/api/providers":
 			return core.Providers(), nil
+		case "/api/proxy/system":
+			info := core.DetectSystemProxy(ctx)
+			return core.Document{"available": info.Available, "url": core.MaskProxyURL(info.URL), "source": info.Source}, nil
 		case "/api/service":
 			return s.lifecycleAction(ctx, core.Document{"action": "status-service"})
 		case "/api/updates/hotpatch":
@@ -638,11 +681,22 @@ func (s *Service) action(ctx context.Context, method, path string, in core.Docum
 			return s.hotpatchAction(ctx, path)
 		case "/api/updates/check", "/api/updates/download", "/api/updates/cancel", "/api/updates/rollback", "/api/updates/open-release", "/api/updates/settings":
 			return s.updatesAction(ctx, path, in)
-		case "/api/workspace", "/api/models", "/api/connections", "/api/connections/delete", "/api/subagents", "/api/translation", "/api/budget/save", "/api/integration-mode", "/api/kimi-k3-compatibility", "/api/auto-takeover":
+		case "/api/workspace", "/api/models", "/api/connections", "/api/connections/delete", "/api/subagents", "/api/translation", "/api/budget/save", "/api/integration-mode", "/api/kimi-k3-compatibility", "/api/auto-takeover", "/api/proxy", "/api/resilience", "/api/sidebar-menu":
 			return s.configure(path, in)
-		case "/api/actions", "/api/context", "/api/tools", "/api/web-tools", "/api/quota/code", "/api/quota/magpie", "/api/work/conversations/rebind":
+		case "/api/backup/export", "/api/backup/import":
+			return s.backupAction(ctx, path, in)
+		case "/api/gateway/credentials":
+			s.mu.RLock()
+			g := s.Gateway
+			s.mu.RUnlock()
+			tokenProvider, ok := g.(interface{ Token() string })
+			if !ok || tokenProvider.Token() == "" {
+				return nil, errors.New("gateway_unavailable")
+			}
+			return core.Document{"ok": true, "baseUrl": s.Endpoint.URL + "/v1", "apiKey": tokenProvider.Token()}, nil
+		case "/api/actions", "/api/context", "/api/kernel-tuning", "/api/tools", "/api/web-tools", "/api/quota/code", "/api/quota/magpie", "/api/work/conversations/rebind", "/api/work/conversations/search", "/api/work/conversations/export", "/api/work/conversations/open-workspace", "/api/accounts/quotas/refresh":
 			if s.Extra != nil {
-				if path != "/api/actions" {
+				if path == "/api/context" || path == "/api/kernel-tuning" || path == "/api/tools" || path == "/api/web-tools" || path == "/api/quota/code" || path == "/api/quota/magpie" || path == "/api/work/conversations/rebind" {
 					defer s.InvalidateState("policies")
 				}
 				return s.Extra(ctx, path, in)
@@ -692,7 +746,7 @@ func (s *Service) action(ctx context.Context, method, path string, in core.Docum
 			return core.Document{"operation": core.Document{"action": "stop-daemon", "state": "stopping"}}, nil
 		}
 	}
-	if method == "GET" && (path == "/api/quota/code" || path == "/api/quota/magpie" || path == "/api/accounts" || path == "/api/work/swarm" || path == "/api/work/conversations") && s.Extra != nil {
+	if method == "GET" && (path == "/api/quota/code" || path == "/api/quota/magpie" || path == "/api/accounts" || path == "/api/accounts/quotas" || path == "/api/work/swarm" || path == "/api/work/conversations") && s.Extra != nil {
 		return s.Extra(ctx, path, nil)
 	}
 	expected := map[string]string{"/api/usage/query": "POST", "/api/usage/export": "GET", "/api/usage/clear": "POST", "/api/quota": "GET", "/api/quota/refresh": "POST", "/api/quota/sources": "POST", "/api/budget": "GET"}
@@ -709,6 +763,9 @@ func (s *Service) action(ctx context.Context, method, path string, in core.Docum
 func (s *Service) configure(path string, in core.Document) (any, error) {
 	if path == "/api/translation" {
 		return s.saveTranslation(in)
+	}
+	if path == "/api/proxy" {
+		return s.saveProxy(in)
 	}
 	s.mutation.Lock()
 	defer s.mutation.Unlock()
@@ -815,6 +872,42 @@ func (s *Service) configure(path string, in core.Document) (any, error) {
 				return errors.New("invalid_auto_takeover")
 			}
 			d[core.AutoTakeoverKey] = enabled
+		case "/api/resilience":
+			if core.String(in["revision"]) == "" {
+				return core.ErrConflict
+			}
+			cur := core.ReadResilienceSettings(d)
+			if raw, exists := in["enabled"]; exists {
+				v, ok := raw.(bool)
+				if !ok {
+					return errors.New("invalid_resilience_settings")
+				}
+				cur.Enabled = v
+			}
+			if raw, exists := in["retryTransient"]; exists {
+				v, ok := raw.(bool)
+				if !ok {
+					return errors.New("invalid_resilience_settings")
+				}
+				cur.RetryTransient = v
+			}
+			if raw, exists := in["notifyErrors"]; exists {
+				v, ok := raw.(bool)
+				if !ok {
+					return errors.New("invalid_resilience_settings")
+				}
+				cur.NotifyErrors = v
+			}
+			return core.MergeResilienceSettings(d, cur)
+		case "/api/sidebar-menu":
+			if core.String(in["revision"]) == "" {
+				return core.ErrConflict
+			}
+			enabled, ok := in["enabled"].(bool)
+			if !ok {
+				return errors.New("invalid_sidebar_menu_settings")
+			}
+			return core.MergeSidebarMenuSettings(d, core.SidebarMenuSettings{Enabled: enabled})
 		}
 		return nil
 	})
@@ -1063,6 +1156,14 @@ func (s *Service) stateWithDoc(d core.Document, rev string) (core.Document, erro
 		"integrationMode":     core.IntegrationMode(d),
 		"kimiK3Compatibility": core.KimiK3Compatibility(d),
 		"autoTakeover":        core.AutoTakeover(d),
+		"proxy":               s.proxyState(d),
+		"resilience":          core.ReadResilienceSettings(d),
+		"recentAlerts":        []any{},
+		"kernelTuning": core.Document{
+			"policy":           core.Document{"imageMode": "inherit", "subagentMode": "inherit"},
+			"status":           "inherit",
+			"officialDefaults": officialKernelDefaults(),
+		},
 	}
 	for k, v := range gatewayState {
 		state[k] = v
@@ -1093,6 +1194,17 @@ func (s *Service) stateWithDoc(d core.Document, rev string) (core.Document, erro
 			runtimeState, reason = "disabled", "translation_disabled"
 		}
 		state["translation"] = s.translationState(d, settings, core.Document{"state": runtimeState, "reason": reason})
+	}
+	if _, exists := state["sidebarMenu"]; !exists {
+		sb := core.ReadSidebarMenuSettings(d)
+		sbState, sbReason := "inactive", "no_managed_child"
+		if !sb.Enabled {
+			sbState, sbReason = "disabled", "sidebar_menu_disabled"
+		}
+		state["sidebarMenu"] = core.Document{
+			"enabled": sb.Enabled,
+			"runtime": core.Document{"state": sbState, "reason": sbReason},
+		}
 	}
 	if s.Hotpatch != nil {
 		state["hotpatch"] = s.Hotpatch.Status()

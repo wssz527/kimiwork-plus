@@ -623,12 +623,16 @@ function validateConnectionDraft(draft, rows, providers, { originalId = null } =
   if (!keepsLegacy && (rawProtos.length !== 1 || protocols.length !== 1)) {
     errors.push(rawProtos.length > 1 ? '每家服务商只需选一种接口类型，请保留 Chat 或 Responses 其中之一。' : '请选择接口类型：Chat 或 Responses。');
   }
+  const proxyPolicy = ['system', 'direct', 'proxy'].includes(String(draft.proxyPolicy || '').trim())
+    ? String(draft.proxyPolicy).trim()
+    : '';
   return {
     errors,
     value: {
       id, name, ...(draft.providerPresetId ? { providerPresetId: draft.providerPresetId } : {}),
       baseURL: base.value || String(draft.baseURL || '').trim(), apiKeyEnv: keyEnv,
-      ...(protocols.length ? { protocols } : {}), apiKey: apiKey.trim(), legacy: false,
+      ...(protocols.length ? { protocols } : {}), apiKey: apiKey.trim(),
+      ...(proxyPolicy ? { proxyPolicy } : {}), legacy: false,
     },
   };
 }
@@ -645,6 +649,9 @@ function buildProbeBody(values, saved, providers, { protocolMode = 'auto', model
   if (!typedKey && !sameEndpoint && !allowsOptionalApiKey(optRef, base.value, providers)) {
     return { error: localPreset ? '当前地址不是本机地址（如 localhost 或 127.0.0.1），请填写 API Key 后再测试连接。' : '请先填入 API Key，连接测试只会使用你当前输入的这把密钥。' };
   }
+  const proxyPolicy = ['system', 'direct', 'proxy'].includes(String(values.proxyPolicy || '').trim())
+    ? String(values.proxyPolicy).trim()
+    : '';
   const body = {
     baseUrl: base.value,
     protocol: ['chat', 'responses', 'anthropic'].includes(protocolMode) ? protocolMode : 'auto',
@@ -652,6 +659,7 @@ function buildProbeBody(values, saved, providers, { protocolMode = 'auto', model
     ...(typedKey ? { apiKey: typedKey } : {}),
     ...(values.providerPresetId ? { presetId: values.providerPresetId } : {}),
     ...(sameEndpoint && saved.id ? { connectionId: saved.id } : {}),
+    ...(proxyPolicy ? { proxyPolicy } : {}),
     ...(model ? { model } : {}),
   };
   return { body, sameEndpoint, normalizedBaseURL: base.value };
@@ -704,7 +712,7 @@ async function probeAndMergeCatalog({
 
   if (!rawModels.length && !authBlocked && apiDiscovery && discoveryBody) {
     try {
-      const discRes = await requestFn(apiDiscovery, { method: 'POST', body: discoveryBody });
+      const discRes = await requestFn(apiDiscovery, { method: 'POST', body: body.proxyPolicy ? { ...discoveryBody, proxyPolicy: body.proxyPolicy } : discoveryBody });
       const disc = discRes?.discovery && typeof discRes.discovery === 'object' ? discRes.discovery : null;
       const discModels = Array.isArray(disc?.models) ? disc.models : (Array.isArray(discRes?.models) ? discRes.models : []);
       if (discModels.length) {

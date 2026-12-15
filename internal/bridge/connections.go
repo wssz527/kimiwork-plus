@@ -159,6 +159,9 @@ func collectCredentialRefs(d core.Document, refs map[string]bool, clearedTransla
 	if settings.APIKeyEnv != "" && !settings.APIKeyEnvDisabled && settings.APIKeyEnv != clearedTranslationEnv {
 		refs[settings.APIKeyEnv] = true
 	}
+	if proxyRef := core.ReadProxySettings(d).URLRef; proxyRef != "" {
+		refs[proxyRef] = true
+	}
 }
 func findRow(rows any, id string) core.Document {
 	for _, raw := range core.Rows(rows) {
@@ -191,6 +194,9 @@ func connectionRows(d core.Document, keys KeyStore) []any {
 		if err != nil {
 			row["credentialError"] = core.ErrorCode(err)
 			row["credentialRecovery"] = "resave-required"
+		}
+		if core.ConnectionProxyPolicy(c) == core.ProxyPolicyProxy && core.ReadProxySettings(d).Enabled && !core.IsProxyLoopback(core.String(c["baseURL"])) && resolveProxyURL(d, keys) == "" {
+			row["credentialError"] = "proxy_unavailable"
 		}
 		row["modelCount"] = modelCounts[core.String(c["id"])]
 		row["legacy"] = false

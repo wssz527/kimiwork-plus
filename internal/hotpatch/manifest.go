@@ -140,8 +140,22 @@ func parseManifest(data []byte) (Manifest, error) {
 }
 
 func (m Manifest) compatible(core string) bool {
-	return core == "development" || (validCoreVersion(core) && compareCoreVersions(core, m.MinCoreVersion) >= 0 &&
-		(m.MaxCoreVersion == "" || compareCoreVersions(core, m.MaxCoreVersion) <= 0))
+	if core == "development" {
+		return true
+	}
+	if !validCoreVersion(core) || !validCoreVersion(m.MinCoreVersion) || compareCoreVersions(core, m.MinCoreVersion) < 0 ||
+		(m.MaxCoreVersion != "" && (!validCoreVersion(m.MaxCoreVersion) || compareCoreVersions(core, m.MaxCoreVersion) > 0)) {
+		return false
+	}
+	const newPanel = "1.2.0-0"
+	if compareCoreVersions(core, newPanel) >= 0 && compareCoreVersions(m.MinCoreVersion, newPanel) < 0 {
+		for _, component := range m.Components {
+			if component == "frontend" || component == "injection" {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func validCoreVersion(v string) bool {

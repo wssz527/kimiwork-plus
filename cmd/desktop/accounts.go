@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -38,7 +39,45 @@ func trayAccountLabel(row bridge.AccountSummary) string {
 	return name
 }
 
+func (c accountTrayClient) quotaLabels(ctx context.Context) map[string]string {
+	var result struct {
+		Accounts []struct {
+			ID      string `json:"accountId"`
+			Status  string `json:"status"`
+			Windows []struct {
+				Key       string   `json:"key"`
+				Remaining *float64 `json:"remainingPercent"`
+			} `json:"windows"`
+		} `json:"accounts"`
+	}
+	if c.request(ctx, http.MethodGet, "/api/accounts/quotas", nil, &result) != nil {
+		return nil
+	}
+	labels := make(map[string]string, len(result.Accounts))
+	for _, account := range result.Accounts {
+		if account.Status != "ok" {
+			labels[account.ID] = " · 额度暂不可用"
+			continue
+		}
+		var monthly, fiveHours string
+		for _, window := range account.Windows {
+			if window.Remaining == nil || *window.Remaining < 0 || *window.Remaining > 100 {
+				continue
+			}
+			switch window.Key {
+			case "limit_month_total":
+				monthly = fmt.Sprintf(" · 本月余 %.0f%%", *window.Remaining)
+			case "limit_5h":
+				fiveHours = fmt.Sprintf(" · 5 小时余 %.0f%%", *window.Remaining)
+			}
+		}
+		labels[account.ID] = monthly + fiveHours
+	}
+	return labels
+}
+
 type trayAccounts struct {
+	quotaLabels      map[string]string
 	State            string                  `json:"state"`
 	Accounts         []bridge.AccountSummary `json:"accounts"`
 	CurrentID        string                  `json:"currentId"`
@@ -125,7 +164,7 @@ func (v *trayAccountsView) refresh(state trayAccounts, err error) {
 	} else {
 		for _, row := range state.Accounts {
 			id := row.ID
-			label := trayAccountLabel(row)
+			label := trayAccountLabel(row) + state.quotaLabels[row.ID]
 			item := v.menu.AddCheckbox(label, row.ID == state.CurrentID)
 			item.SetEnabled(row.ID != state.CurrentID && !state.Adding && state.RestoreAccountID == "")
 			item.OnClick(func(*application.Context) {

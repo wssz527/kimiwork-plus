@@ -18,7 +18,7 @@ import (
 // __kwgTranslationConfig / __kwgTranslationGeneration) and any edit here is a
 // protocol change, not a tweak.
 //
-//go:embed translation-renderer.v1.js
+//go:embed translation-renderer.v1.js sidebar-menu.v1.js
 var assets embed.FS
 
 // Asset is one versioned payload.
@@ -40,8 +40,10 @@ var ErrAssetMissing = errors.New("injection_asset_missing")
 var ErrContractMismatch = errors.New("injection_contract_mismatch")
 
 const (
-	rendererFile    = "translation-renderer.v1.js"
-	rendererVersion = 1
+	rendererFile       = "translation-renderer.v1.js"
+	rendererVersion    = 1
+	sidebarMenuFile    = "sidebar-menu.v1.js"
+	sidebarMenuVersion = 1
 )
 
 // requiredMarkers are the globals the payload must define for the CDP host to
@@ -55,15 +57,32 @@ var requiredMarkers = []string{
 	"__kwgTranslationGeneration",
 }
 
-var markerPatterns = func() []*regexp.Regexp {
-	patterns := make([]*regexp.Regexp, 0, len(requiredMarkers))
-	for _, marker := range requiredMarkers {
+var sidebarRequiredMarkers = []string{
+	"__kwgSidebarMenu",
+	"__kwgSidebarAction",
+	"__kwgSidebarReceive",
+	"__kwgSidebarGeneration",
+}
+
+func compileMarkerPatterns(markers []string) []*regexp.Regexp {
+	patterns := make([]*regexp.Regexp, 0, len(markers))
+	for _, marker := range markers {
 		patterns = append(patterns, regexp.MustCompile(`(?:^|[^\pL\pN_$])`+marker+`(?:$|[^\pL\pN_$])`))
 	}
 	return patterns
-}()
+}
+
+var (
+	markerPatterns        = compileMarkerPatterns(requiredMarkers)
+	sidebarMarkerPatterns = compileMarkerPatterns(sidebarRequiredMarkers)
+)
 
 var rendererOverride struct {
+	sync.RWMutex
+	read func() ([]byte, bool)
+}
+
+var sidebarMenuOverride struct {
 	sync.RWMutex
 	read func() ([]byte, bool)
 }
@@ -74,13 +93,27 @@ func SetTranslationRendererOverride(read func() ([]byte, bool)) {
 	rendererOverride.Unlock()
 }
 
-func ValidateTranslationRenderer(data []byte) error {
-	for i, pattern := range markerPatterns {
+func SetSidebarMenuRendererOverride(read func() ([]byte, bool)) {
+	sidebarMenuOverride.Lock()
+	sidebarMenuOverride.read = read
+	sidebarMenuOverride.Unlock()
+}
+
+func validateMarkers(data []byte, markers []string, patterns []*regexp.Regexp) error {
+	for i, pattern := range patterns {
 		if !pattern.Match(data) {
-			return fmt.Errorf("%w: %s", ErrContractMismatch, requiredMarkers[i])
+			return fmt.Errorf("%w: %s", ErrContractMismatch, markers[i])
 		}
 	}
 	return nil
+}
+
+func ValidateTranslationRenderer(data []byte) error {
+	return validateMarkers(data, requiredMarkers, markerPatterns)
+}
+
+func ValidateSidebarMenuRenderer(data []byte) error {
+	return validateMarkers(data, sidebarRequiredMarkers, sidebarMarkerPatterns)
 }
 
 // TranslationRenderer returns the active payload bytes and their descriptor.
@@ -90,7 +123,7 @@ func TranslationRenderer() ([]byte, Asset, error) {
 	rendererOverride.RUnlock()
 	if read != nil {
 		if data, ok := read(); ok && ValidateTranslationRenderer(data) == nil {
-			return data, describeRenderer(data), nil
+			return data, describeAsset(rendererFile, rendererVersion, data), nil
 		}
 	}
 	data, err := assets.ReadFile(rendererFile)
@@ -100,22 +133,46 @@ func TranslationRenderer() ([]byte, Asset, error) {
 	if err := ValidateTranslationRenderer(data); err != nil {
 		return nil, Asset{}, err
 	}
-	return data, describeRenderer(data), nil
+	return data, describeAsset(rendererFile, rendererVersion, data), nil
 }
 
-func describeRenderer(data []byte) Asset {
+// SidebarMenuRenderer returns the active sidebar context-menu payload bytes and their descriptor.
+func SidebarMenuRenderer() ([]byte, Asset, error) {
+	sidebarMenuOverride.RLock()
+	read := sidebarMenuOverride.read
+	sidebarMenuOverride.RUnlock()
+	if read != nil {
+		if data, ok := read(); ok && ValidateSidebarMenuRenderer(data) == nil {
+			return data, describeAsset(sidebarMenuFile, sidebarMenuVersion, data), nil
+		}
+	}
+	data, err := assets.ReadFile(sidebarMenuFile)
+	if err != nil {
+		return nil, Asset{}, fmt.Errorf("%w: %s", ErrAssetMissing, sidebarMenuFile)
+	}
+	if err := ValidateSidebarMenuRenderer(data); err != nil {
+		return nil, Asset{}, err
+	}
+	return data, describeAsset(sidebarMenuFile, sidebarMenuVersion, data), nil
+}
+
+func describeAsset(name string, version int, data []byte) Asset {
 	digest := sha256.Sum256(data)
-	return Asset{Name: rendererFile, Version: rendererVersion,
+	return Asset{Name: name, Version: version,
 		SHA256: hex.EncodeToString(digest[:]), Bytes: len(data)}
 }
 
 // Describe lists active payload descriptors without returning their bytes.
 func Describe() ([]Asset, error) {
-	_, asset, err := TranslationRenderer()
+	_, translationAsset, err := TranslationRenderer()
 	if err != nil {
 		return nil, err
 	}
-	out := []Asset{asset}
+	_, sidebarAsset, err := SidebarMenuRenderer()
+	if err != nil {
+		return nil, err
+	}
+	out := []Asset{translationAsset, sidebarAsset}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
 }

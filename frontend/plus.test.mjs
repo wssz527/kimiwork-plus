@@ -400,6 +400,26 @@ test('the budget form keeps one currency row and pairs each limit with its own a
   } finally { env.restore(); }
 });
 
+test('account refresh ignores a late allowance for the previous credential', async () => {
+  let resolveOld;
+  const first = new Promise(resolve => { resolveOld = resolve; });
+  let queries = 0;
+  const data = capturedAt => ({ accounts: { state: 'ready', currentId: 'a', accounts: [{ id: 'a', name: '账号', capturedAt }] } });
+  const reply = remainingPercent => ({ accounts: [{ accountId: 'a', status: 'ok', windows: [{ key: 'limit_5h', remainingPercent, usedPercent: 100 - remainingPercent }] }] });
+  const env = makePlus({ data: data(1), routes: { '/api/accounts/quotas': () => (++queries === 1 ? first : reply(77)) } });
+  try {
+    env.panel.render(env.getState(), { view: 'accounts' });
+    env.setState(data(2));
+    env.panel.render(env.getState(), { view: 'accounts' });
+    await new Promise(resolve => setImmediate(resolve));
+    resolveOld(reply(22));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(queries, 2);
+    assert.match(textOf(env.byId('plus-accounts-body')), /77%/);
+    assert.doesNotMatch(textOf(env.byId('plus-accounts-body')), /22%/);
+  } finally { env.restore(); }
+});
+
 test('a needsLogin flag belongs to its own account row only', async () => {
   const env = makePlus({
     data: {
@@ -1676,5 +1696,30 @@ test('stale quota auto-refreshes once and maybeRefreshQuota refreshes aged readi
     await env.panel.maybeRefreshQuota({ maxAgeMs: 0 });
     assert.equal(env.calls.filter(c => c.path === '/api/quota/code' && c.method === 'POST').length, 2);
     assert.match(textOf(env.byId('plus-overview-account')), /55%/);
+  } finally { env.restore(); }
+});
+
+
+test('closing the budget dialog discards unsaved limits before a switch change and rolls back a failed switch', async () => {
+  const saved = { currency: 'USD', enabled: false, daily: { limit: 10, action: 'block' } };
+  const env = makePlus({ routes: {
+    '/api/budget': () => ({ budget: { configured: saved, revision: 7, status: {} } }),
+    '/api/budget/save': () => { throw new Error('offline'); },
+  } });
+  try {
+    await env.panel.refresh();
+    const body = () => env.byId('plus-budget-body');
+    const input = type => controlsOf(body(), 'INPUT').find(el => el.type === type);
+    findButton(body(), '配置上限').listeners.click[0]();
+    const limit = input('number');
+    limit.value = '350';
+    limit.listeners.input[0]();
+    findButton(body(), '关闭').listeners.click[0]();
+    assert.equal(input('number').value, '10');
+    const toggle = input('checkbox');
+    toggle.checked = true;
+    await toggle.listeners.change[0]();
+    assert.equal(env.calls.find(call => call.path === '/api/budget/save').body.budget.daily.limit, 10);
+    assert.equal(input('checkbox').checked, false);
   } finally { env.restore(); }
 });

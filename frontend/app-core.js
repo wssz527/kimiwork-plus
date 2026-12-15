@@ -25,11 +25,24 @@ const API = {
   actions: '/api/actions',
   workConversations: '/api/work/conversations',
   rebindConversations: '/api/work/conversations/rebind',
+  conversationsSearch: '/api/work/conversations/search',
+  conversationsExport: '/api/work/conversations/export',
+  conversationsOpenWorkspace: '/api/work/conversations/open-workspace',
   providers: '/api/providers',
   modelSearch: '/api/model-search',
   discovery: '/api/discovery',
   context: '/api/context',
   tools: '/api/tools',
+  proxy: '/api/proxy',
+  proxySystem: '/api/proxy/system',
+  resilience: '/api/resilience',
+  sidebarMenu: '/api/sidebar-menu',
+  kernelTuning: '/api/kernel-tuning',
+  accountsQuotas: '/api/accounts/quotas',
+  accountsQuotasRefresh: '/api/accounts/quotas/refresh',
+  backupExport: '/api/backup/export',
+  backupImport: '/api/backup/import',
+  gatewayCredentials: '/api/gateway/credentials',
   integrationMode: '/api/integration-mode',
   autoTakeover: '/api/auto-takeover',
   diagnosticsExport: '/api/diagnostics/export',
@@ -93,7 +106,6 @@ const BUDGET_PRESETS = [
   { id: '350k', label: '350K', tokens: 350000 },
   { id: '600k', label: '600K', tokens: 600000 },
   { id: '1m', label: '1M', tokens: 1048576 },
-  { id: '2m', label: '2M', tokens: 2097152 },
   { id: 'full', label: '完整', tokens: null },
 ];
 
@@ -113,15 +125,16 @@ const UPSTREAM_REASON = {
   probe_missing_key: '还没有填写 API Key，请先填入后再测试连接。',
 };
 
-const VIEWS = ['overview', 'models', 'conversations', 'accounts', 'usage', 'maintenance'];
+const VIEWS = ['overview', 'models', 'enhancements', 'conversations', 'accounts', 'usage', 'maintenance'];
 
 const VIEW_COPY = {
   overview: { title: '总览', lede: '查看连接状态、当前账号、子代理与今日用量，一键打开 Kimi Work。' },
   models: { title: '模型', lede: '添加 AI 服务商、勾选想用的模型并分配子代理角色，保存后自动同步到 Kimi Work。' },
-  conversations: { title: '会话', lede: '查看 Kimi Work 本地对话，一键为已有会话更换模型或升级旧版本记录。' },
+  enhancements: { title: '增强', lede: '所有增强功能默认关闭或跟随官方默认，按需开启、即改即存。' },
+  conversations: { title: '会话', lede: '检索本机 Kimi Work 对话、复制会话 ID 与记录路径、导出 Markdown / HTML 或更换模型。' },
   accounts: { title: '账号', lede: '保存多个 Kimi 账号并随时一键切换，所有登录信息加密保存在本机。' },
   usage: { title: '用量', lede: '查看本机用量统计、服务商余额与费用上限保护。' },
-  maintenance: { title: '设置', lede: '切换工作模式、思考翻译与扩展工具、软件更新和故障排查。' },
+  maintenance: { title: '设置', lede: '连接与本机网关、跨设备加密迁移、外观皮肤、版本更新与诊断排障。' },
 };
 
 const VIEW_ALIASES = {
@@ -131,7 +144,12 @@ const VIEW_ALIASES = {
   providers: 'models',
   subagents: 'models',
   work: 'models',
-  enhancements: 'models',
+  enhancements: 'enhancements',
+  extensions: 'enhancements',
+  translation: 'enhancements',
+  tools: 'enhancements',
+  proxy: 'enhancements',
+  kernel: 'enhancements',
   accounts: 'accounts',
   account: 'accounts',
   conversations: 'conversations',
@@ -139,9 +157,6 @@ const VIEW_ALIASES = {
   sessions: 'conversations',
   session: 'conversations',
   rebind: 'conversations',
-  tools: 'maintenance',
-  extensions: 'maintenance',
-  translation: 'maintenance',
   settings: 'maintenance',
 };
 
@@ -776,6 +791,7 @@ const dom = {
   pmPaneModels: $('pm-pane-models'),
   pmPaneSettings: $('pm-pane-settings'),
   pmModelsHost: $('pm-models-host'),
+  pmManualCustomModel: $('pm-manual-custom-model'),
   ceName: $('ce-name'),
   ceId: $('ce-id'),
   cePreset: $('ce-preset'),
@@ -783,6 +799,7 @@ const dom = {
   ceBase: $('ce-base'),
   ceKey: $('ce-key'),
   ceKeyHint: $('ce-key-hint'),
+  ceProxyPolicy: $('ce-proxy-policy'),
   ceProtoAuto: $('ce-proto-auto'),
   ceChat: $('ce-chat'),
   ceResponses: $('ce-responses'),
@@ -997,6 +1014,7 @@ const state = {
   conversations: {
     list: null, loading: false, error: '', query: '', stale: false, pending: false,
     targets: {}, efforts: {}, selected: [], noConfirm: false, result: '', confirm: null, rowConfirm: null,
+    bodySearch: false, bodySearching: false, bodyMatches: null, exportKey: '', rebindKey: '',
   },
 };
 
@@ -1253,30 +1271,6 @@ function initSkin() {
   applySkin(stored === 'classic' ? 'classic' : 'kimi');
 }
 
-function syncMastheadHeight() {
-  if (typeof document.querySelector !== 'function') return;
-  const masthead = document.querySelector('.topbar') || document.querySelector('.masthead');
-  if (!masthead || typeof masthead.getBoundingClientRect !== 'function') return;
-  const height = Math.round(masthead.getBoundingClientRect().height);
-  if (!Number.isFinite(height) || height <= 0) return;
-  const style = document.documentElement?.style;
-  if (style && typeof style.setProperty === 'function') {
-    style.setProperty('--kwg-masthead-height', height + 'px');
-  }
-}
-
-let mastheadObserver = null;
-
-function observeMasthead() {
-  syncMastheadHeight();
-  if (typeof window.addEventListener === 'function') window.addEventListener('resize', syncMastheadHeight);
-  if (typeof ResizeObserver !== 'function' || typeof document.querySelector !== 'function') return;
-  const masthead = document.querySelector('.topbar') || document.querySelector('.masthead');
-  if (!masthead || mastheadObserver) return;
-  mastheadObserver = new ResizeObserver(syncMastheadHeight);
-  mastheadObserver.observe(masthead);
-}
-
 function initTheme() {
   let stored = null;
   try { stored = localStorage.getItem(THEME_STORE); } catch { stored = null; }
@@ -1398,7 +1392,7 @@ const GATE_COPY = {
   refused: {
     title: '无法确认页面访问权限',
     lede: '后台服务拒绝了本次访问，可能是页面地址已变化或后台服务已停止。',
-    note: '请从托盘重新打开；若持续出现，可在「设置 → 诊断排障」重启后台服务。',
+    note: '请从托盘重新打开；若持续出现，可在「设置 → 更新与诊断」重启后台服务。',
   },
 };
 
@@ -1499,7 +1493,6 @@ export {
   isInputActive,
   modelLabel,
   mountUsageRequests,
-  observeMasthead,
   postWailsMessage,
   readKey,
   reasonText,

@@ -1345,7 +1345,7 @@ test('usage.js filter selects only bind change (no duplicate input), debounce ra
   assert.equal(pending.length, 0);
 });
 
-test('growth.js providerDocument preserves official API key link DOM across unchanged polls and MCP confirm cancels on Escape', async () => {
+test('growth.js providerDocument preserves official API key link DOM across unchanged polls without retired MCP code', async () => {
   const nodes = new Map();
   const docListeners = {};
   const makeNode = (tag = 'div', id = '') => {
@@ -1422,19 +1422,10 @@ test('growth.js providerDocument preserves official API key link DOM across unch
     assert.equal(docNote.replaceCount, 2);
     assert.equal(docNote.children.find(n => n.tagName === 'A').href, 'https://platform.moonshot.cn/console/api-keys');
 
-    // MCP inline confirm cancels on Escape.
+    // v1.2 dropped the MCP panel: rendering maintenance must not fabricate MCP DOM or bind MCP listeners.
     render(data, { view: 'maintenance' });
-    const findBy = (root, pred) => {
-      if (!root) return null;
-      if (pred(root)) return root;
-      for (const c of root.children || []) { const hit = findBy(c, pred); if (hit) return hit; }
-      return null;
-    };
-    const removeBtn = findBy(nodes.get('mcp-list'), n => n.dataset?.mcpAction === 'remove');
-    await nodes.get('mcp-list').listeners.click[0]({ target: { closest: () => removeBtn } });
-    assert.ok(findBy(nodes.get('mcp-list'), n => n.dataset?.mcpAction === 'remove-confirm'));
-    docListeners.keydown[0]({ key: 'Escape', preventDefault() {} });
-    assert.equal(findBy(nodes.get('mcp-list'), n => n.dataset?.mcpAction === 'remove-confirm'), null);
+    assert.equal(nodes.has('mcp-list'), false, 'retired MCP DOM must not be fabricated');
+    assert.equal(growthSource.includes('mcp'), false, 'retired MCP code must be gone from growth.js');
   } finally {
     globalThis.document = prevDoc;
   }

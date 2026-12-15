@@ -66,6 +66,11 @@ func (n *Native) closeBackground(closed chan struct{}) {
 		n.autoTakeover.stop()
 	}
 	n.bgWG.Wait()
+	if n.controller != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		n.controller.DetachInjection(ctx)
+		cancel()
+	}
 	n.workUsage.Flush()
 	n.closeBYOK()
 	if n.web != nil {

@@ -86,9 +86,13 @@ func Detect(platform string, env map[string]string) []Installation {
 	if platform == "" {
 		platform = runtime.GOOS
 	}
+	return detectCandidates(platform, ArchiveCandidates(platform, env))
+}
+
+func detectCandidates(platform string, candidates []string) []Installation {
 	var out []Installation
 	seen := map[string]bool{}
-	for _, archive := range ArchiveCandidates(platform, env) {
+	for _, archive := range candidates {
 		key := strings.ToLower(archive)
 		if seen[key] {
 			continue

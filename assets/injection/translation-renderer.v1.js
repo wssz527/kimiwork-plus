@@ -60,8 +60,8 @@
   const CHAT_PATHS = [/^\/chat\/[A-Za-z0-9_-]{1,128}$/, /^\/chat\/history$/, /^\/$/];
 
   const CLASS = {
-    bar: `${NS}-bar`, btn: `${NS}-btn`, view: `${NS}-view-btn`, status: `${NS}-status`,
-    note: `${NS}-note`, translated: `${NS}-translated`, hiding: `${NS}-hiding-source`,
+    bar: `${NS}-bar`, pill: `${NS}-pill`, sep: `${NS}-sep`, btn: `${NS}-btn`, view: `${NS}-view-btn`,
+    status: `${NS}-status`, translated: `${NS}-translated`, hiding: `${NS}-hiding-source`,
     style: `${NS}-style`,
   };
   const ATTR = `data-${NS}`;
@@ -85,8 +85,7 @@
     'SPAN', 'CODE', 'A', 'STRONG', 'EM', 'B', 'I', 'U', 'S',
     'BR', 'HR', 'SVG', 'PATH', 'IMG', 'SMALL', 'SUB', 'SUP', 'MARK', 'TIME', 'KBD', 'WBR',
   ]);
-  const COLLAPSED_HINT = '展开后翻译';
-  const TRANSIENT_STATUSES = new Set([COLLAPSED_HINT, '正在展开…', '请先展开思考内容', '暂无可翻译内容']);
+  const TRANSIENT_STATUSES = new Set(['正在展开…', '请先展开思考内容', '暂无可翻译内容']);
   const ERROR_LABELS = {
     translation_timeout: '翻译超时，请重试',
     translation_aborted: '已取消',
@@ -148,8 +147,10 @@
       return wrap && wrap.parentNode === block ? wrap : null;
     },
     barAnchor(block) {
+      const wrap = block.querySelector('.think-body-wrap');
+      if (wrap && wrap.parentNode === block) return wrap;
       const summary = block.querySelector('.think-summary');
-      return summary && summary.parentNode === block ? summary : null;
+      return summary && summary.parentNode === block ? summary.nextSibling : null;
     },
   };
 
@@ -607,6 +608,7 @@
   function syncVisibility(ctx) {
     const expanded = ctx.surface.expanded(ctx.block);
     const show = state.settings.view === 'translated' && !!ctx.translation && expanded;
+    ctx.bar.hidden = !expanded;
     if (ctx.mirror) {
       ctx.mirror.hidden = !show;
       if (ctx.mirror.textContent !== ctx.translation) ctx.mirror.textContent = ctx.translation;
@@ -614,10 +616,7 @@
     if (show) ctx.block.classList.add(CLASS.hiding);
     else ctx.block.classList.remove(CLASS.hiding);
     ctx.rendered = show;
-    if (!expanded && !ctx.translation) {
-      if (!ctx.statusEl.textContent) setStatus(ctx, COLLAPSED_HINT, '');
-    } else if (ctx.statusEl.textContent === COLLAPSED_HINT
-      || (expanded && ctx.statusEl.textContent === '请先展开思考内容')) {
+    if (expanded && ctx.statusEl.textContent === '请先展开思考内容') {
       setStatus(ctx, '', '');
     }
     updateButtons(ctx);
@@ -663,17 +662,21 @@
     const style = doc.createElement('style');
     style.id = CLASS.style;
     style.textContent = `
-.${CLASS.bar}{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:6px 0 4px;padding:2px 0;font:12px/1.4 var(--font-ui,system-ui);color:var(--Labels-Secondary,#888)}
-.${CLASS.btn}{display:inline-flex;align-items:center;justify-content:center;min-height:28px;font:inherit;color:inherit;background:transparent;border:1px solid transparent;padding:0 10px;border-radius:6px;cursor:pointer;white-space:nowrap;user-select:none;transition:background-color .12s ease,color .12s ease,border-color .12s ease}
-.${CLASS.btn}:hover{background:var(--Fills-F2,rgba(128,128,128,.12));color:var(--Labels-Primary,inherit)}
+.${CLASS.bar}{display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:4px 0 6px;padding:0;font:11.5px/1 var(--font-ui,system-ui);color:var(--Labels-Secondary,#888)}
+.${CLASS.bar}[hidden]{display:none !important}
+.${CLASS.pill}{display:inline-flex;align-items:center;height:24px;padding:1px;gap:1px;border-radius:999px;background:var(--Fills-F2,rgba(128,128,128,.08));border:1px solid var(--Borders-B1,rgba(128,128,128,.14))}
+.${CLASS.sep}{display:inline-flex;align-items:center;color:var(--Labels-Secondary,#888);opacity:.45;padding:0 1px;font-size:10px;user-select:none;pointer-events:none}
+.${CLASS.btn}{display:inline-flex;align-items:center;justify-content:center;height:20px;min-height:20px;font:inherit;color:inherit;background:transparent;border:0;padding:0 8px;border-radius:999px;cursor:pointer;white-space:nowrap;user-select:none;transition:background-color .12s ease,color .12s ease}
+.${CLASS.btn}:hover{background:var(--Fills-F2,rgba(128,128,128,.14));color:var(--Labels-Primary,inherit)}
 .${CLASS.btn}:focus-visible{outline:2px solid var(--Labels-Primary,currentColor);outline-offset:1px}
-.${CLASS.btn}[aria-pressed="true"]{background:var(--Fills-F2,rgba(128,128,128,.14));border-color:var(--Borders-B1,rgba(128,128,128,.22));color:var(--Labels-Primary,inherit);font-weight:600}
-.${CLASS.status}{display:inline-flex;align-items:center;min-height:28px;opacity:.8;border:0;background:transparent;color:inherit;font:inherit;padding:0 4px}
+.${CLASS.btn}[aria-pressed="true"]{background:var(--Fills-F2,rgba(128,128,128,.16));color:var(--Labels-Primary,inherit);font-weight:600;box-shadow:0 0 0 1px var(--Borders-B1,rgba(128,128,128,.18))}
+.${CLASS.status}{display:inline-flex;align-items:center;min-height:24px;opacity:.8;border:0;background:transparent;color:inherit;font:inherit;padding:0 4px}
 .${CLASS.status}[data-state="error"]{color:var(--Labels-Danger,#b9433e);opacity:1}
 .${CLASS.status}[data-state="busy"]{opacity:.65}
-.${CLASS.note}{margin-left:auto;opacity:.6;font-size:12px;line-height:28px;white-space:nowrap}
 .${CLASS.hiding} > .think-body-wrap{display:none !important}
 .${CLASS.hiding} > .resize-container{display:none !important}
+.think-block:not(:has(> .think-summary[aria-expanded="true"])) > .${CLASS.bar}{display:none !important}
+.toolcall-container.thinking-container:not(.is-expanded) > .${CLASS.bar}{display:none !important}
 .think-block:not(:has(> .think-summary[aria-expanded="true"])) > .${CLASS.translated}{display:none !important}
 .toolcall-container.thinking-container:not(.is-expanded) > .${CLASS.translated}{display:none !important}
 .${CLASS.translated}{max-height:340px;overflow-y:auto;overscroll-behavior-y:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--markdown-B1_Content-font-size,14px);line-height:var(--markdown-B1_Content-line-height,1.65);color:var(--Labels-Primary,inherit)}
@@ -689,6 +692,8 @@
     const bar = doc.createElement('div');
     bar.className = CLASS.bar;
     bar.setAttribute(ATTR, 'bar');
+    bar.setAttribute('role', 'toolbar');
+    bar.setAttribute('aria-label', '思考翻译');
     const makeButton = (view, text) => {
       const button = doc.createElement('button');
       button.type = 'button';
@@ -698,6 +703,13 @@
       button.setAttribute('aria-pressed', String(view === state.settings.view));
       return button;
     };
+    const makeSep = (text) => {
+      const sep = doc.createElement('span');
+      sep.className = CLASS.sep;
+      sep.setAttribute('aria-hidden', 'true');
+      sep.textContent = text;
+      return sep;
+    };
     const translatedBtn = makeButton('translated', '译文');
     const originalBtn = makeButton('original', '原文');
     const retryBtn = doc.createElement('button');
@@ -705,16 +717,15 @@
     retryBtn.className = CLASS.btn;
     retryBtn.textContent = '重译';
 
+    const pill = doc.createElement('div');
+    pill.className = CLASS.pill;
+    pill.append(translatedBtn, makeSep('|'), originalBtn, makeSep('·'), retryBtn);
+
     const statusEl = doc.createElement('span');
     statusEl.className = CLASS.status;
     statusEl.setAttribute('role', 'status');
 
-    const note = doc.createElement('span');
-    note.className = CLASS.note;
-    note.textContent = 'KimiWork + 翻译';
-    note.title = '在 KimiWork + 设置页可更换翻译模型或关闭';
-
-    bar.append(translatedBtn, originalBtn, retryBtn, statusEl, note);
+    bar.append(pill, statusEl);
 
     // The bar goes above the reasoning content and below the surface's own
     // header, so the header keeps its click target and the controls stay with
@@ -862,6 +873,7 @@
     if (!ctx.block.isConnected) { drop(ctx); return; }
     const surface = ctx.surface;
     const expanded = surface.expanded(ctx.block);
+    ctx.bar.hidden = !expanded;
     if (!expanded && !ctx.source && !ctx.manualTrigger) {
       syncVisibility(ctx);
       return;

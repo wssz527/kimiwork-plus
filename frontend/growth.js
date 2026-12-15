@@ -35,7 +35,6 @@ const escapeMap = {
   translation_network_error: '无法连接翻译服务，请检查网络或代理设置。',
   translation_unavailable: '翻译服务当前不可用，请先确认 KimiWork + 后台服务正在运行。',
   translation_busy: '翻译请求排队较多，请稍后再试。',
-  native_mcp_timeout: 'MCP 操作超时，未自动重试，请稍后再试。',
   NO_KEY: '缺少面板会话密钥，请重新打开面板。',
   unauthorized: '面板会话密钥已失效，请重新打开面板。',
 };
@@ -45,22 +44,6 @@ const translationStateReasons = {
   translation_disabled: '思考翻译已关闭，不会改动 Kimi 页面内容。',
   no_managed_child: '重启一次 Kimi 即可启用页面翻译。',
   translation_waiting_view: '已准备好，打开 Kimi Work 对话页后会自动生效。',
-};
-const mcpTransportWords = {
-  stdio: '本地命令（stdio）',
-  http: '远程 HTTP',
-  sse: '远程 SSE',
-};
-const mcpResultWords = {
-  added: '已添加',
-  updated: '已更新',
-  removed: '已移除',
-  passed: '连接成功',
-  ok: '已完成',
-  failed: '未通过',
-  error: '操作失败',
-  unavailable: '接口不可用',
-  unsupported: '暂不支持',
 };
 
 function errorText(error) {
@@ -150,21 +133,6 @@ function canAutoSaveTranslation(draft) {
   return Boolean(draft.customEndpoint);
 }
 
-function mcpRows(value, pattern) {
-  const result = {};
-  for (const line of value.split('\n')) {
-    if (!line.trim()) continue;
-    const at = line.indexOf('=');
-    if (at < 1 || !pattern.test(line.slice(0, at))) throw Error('每行使用 NAME=value；名称需使用合法的变量名或请求头名称。');
-    result[line.slice(0, at)] = line.slice(at + 1);
-  }
-  return result;
-}
-
-function mcpNameValid(value) {
-  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(value);
-}
-
 function providerDocument(selectId, hintId, providers, openExternalUrl) {
   const select = $(selectId);
   const hint = $(hintId);
@@ -216,7 +184,6 @@ function mountGrowth({ request, getState, getProviders = () => null, refresh, no
     trCopiedApiKeyEnv: '', trCopiedEndpoint: '',
     trSaveSeq: 0, trSaving: false, trQueuedSave: null, trSavePromise: null,
     trRestartBtn: null, trRestartBound: false, trRestarting: false,
-    mcp: null, mcpConfirm: null, mcpConfirmTimer: null, mcpConfirmTrigger: null, busy: false,
     webDraft: null, webResult: null, webRenderSig: '',
     webSaveSeq: 0, webSaving: false, webQueuedSave: null, webSavePromise: null,
   };
@@ -598,207 +565,6 @@ function mountGrowth({ request, getState, getProviders = () => null, refresh, no
     } catch (error) { showError('tr-errors', errorText(error)); }
   }
 
-  function clearMcpConfirm({ restoreFocus = false } = {}) {
-    if (local.mcpConfirmTimer) {
-      clearTimeout(local.mcpConfirmTimer);
-      local.mcpConfirmTimer = null;
-    }
-    const trigger = local.mcpConfirmTrigger;
-    local.mcpConfirm = null;
-    local.mcpConfirmTrigger = null;
-    if (restoreFocus && trigger && typeof trigger.focus === 'function') {
-      try { trigger.focus(); } catch {}
-    }
-  }
-
-  function renderMcp(data) {
-    const tools = data.tools || { available: false, servers: [] };
-    text('mcp-state', tools.available ? `MCP 服务列表已读取，共 ${tools.servers.length} 个服务（仅查看列表，不会启动服务）。`
-      : `暂无法读取 MCP 配置：${tools.reason ? errorText({ code: tools.reason }) : '等待 Kimi 就绪'}。其他功能不受影响。`);
-    const list = $('mcp-list');
-    if (!list) return;
-    const signature = JSON.stringify([tools.available, tools.reason, tools.servers, local.busy, local.mcpConfirm]);
-    if (local.mcpKey === signature) return;
-    local.mcpKey = signature;
-    list.replaceChildren();
-    for (const server of tools.servers || []) {
-      const row = document.createElement('article');
-      row.className = 'mcp-row';
-      const title = document.createElement('h3');
-      title.textContent = server.name;
-      const detail = document.createElement('p');
-      const transportLabel = mcpTransportWords[server.transport] || server.transport || '未知方式';
-      detail.textContent = `${transportLabel} · ${server.enabled ? '已启用' : '已停用'} · ${server.command || server.url || '未提供连接信息'}`;
-      const meta = document.createElement('p');
-      meta.className = 'hint';
-      meta.textContent = `参数 ${server.argsCount ?? '—'} 项 · 环境变量 ${(server.envNames || []).join('、') || '无'} · 请求头 ${(server.headerNames || []).join('、') || '无'}`;
-      const actions = document.createElement('div');
-      actions.className = 'action-line action-line--start';
-      for (const [label, action] of [['编辑', 'edit'], [server.enabled ? '停用' : '启用', 'toggle'], ['删除', 'remove']]) {
-        const button = document.createElement('button');
-        button.type = 'button';
-        button.className = 'btn btn--quiet btn--sm';
-        button.textContent = label;
-        button.dataset.mcpAction = action;
-        button.dataset.mcpName = server.name;
-        button.disabled = local.busy;
-        actions.append(button);
-      }
-      row.append(title, detail, meta, actions);
-      if (local.mcpConfirm === server.name) {
-        const confirmBar = document.createElement('div');
-        confirmBar.className = 'inline-confirm';
-        confirmBar.setAttribute('role', 'region');
-        confirmBar.setAttribute('aria-label', '确认移除 MCP 服务');
-        confirmBar.dataset.mcpConfirmRow = server.name;
-        const prompt = document.createElement('p');
-        prompt.className = 'inline-confirm__text';
-        prompt.textContent = `确认从 Kimi 全局 MCP 配置中移除「${server.name}」？此操作不会卸载本地软件包（按 Esc 或 10 秒后自动取消）。`;
-        const confirmActions = document.createElement('div');
-        confirmActions.className = 'inline-confirm__actions';
-        const confirmBtn = document.createElement('button');
-        confirmBtn.type = 'button';
-        confirmBtn.className = 'btn btn--danger btn--sm';
-        confirmBtn.textContent = '确认移除';
-        confirmBtn.dataset.mcpAction = 'remove-confirm';
-        confirmBtn.dataset.mcpName = server.name;
-        confirmBtn.disabled = local.busy;
-        const cancelBtn = document.createElement('button');
-        cancelBtn.type = 'button';
-        cancelBtn.className = 'btn btn--quiet btn--sm';
-        cancelBtn.textContent = '取消';
-        cancelBtn.dataset.mcpAction = 'remove-cancel';
-        cancelBtn.dataset.mcpName = server.name;
-        confirmActions.append(confirmBtn, cancelBtn);
-        confirmBar.append(prompt, confirmActions);
-        row.append(confirmBar);
-      }
-      list.append(row);
-    }
-  }
-
-  function editMcp(server = null) {
-    local.mcp = server;
-    $('mcp-form').hidden = false;
-    $('mcp-form-title').textContent = server ? `编辑 ${server.name}` : '添加 MCP 服务';
-    $('mcp-name').value = server?.name || '';
-    $('mcp-name').readOnly = Boolean(server);
-    $('mcp-transport').value = server?.transport === 'sse' ? 'sse' : server?.transport === 'http' ? 'http' : 'stdio';
-    $('mcp-transport').disabled = Boolean(server);
-    $('mcp-command').value = server?.command || '';
-    $('mcp-args').value = '';
-    $('mcp-url').value = server?.url || '';
-    $('mcp-secrets').value = '';
-    const secretNames = server ? (server.transport === 'stdio' ? server.envNames : server.headerNames) || [] : [];
-    text('mcp-secrets-hint', server
-      ? `已有名称：${secretNames.join('、') || '无'}。留空会保留现有配置；若需修改请一次填完整组（不能遗漏已有项），保存后不会再显示原文。`
-      : '每行一个 NAME=value。保存后不会再显示原文；编辑已有服务时留空会保留原值。');
-    $('mcp-enabled').checked = server?.enabled !== false;
-    showError('mcp-errors', '');
-    syncMcpTransport();
-    $('mcp-name').focus();
-  }
-
-  function syncMcpTransport() {
-    const stdio = $('mcp-transport').value === 'stdio';
-    hidden('mcp-command-field', !stdio);
-    hidden('mcp-args-field', !stdio);
-    hidden('mcp-url-field', stdio);
-    text('mcp-secrets-label', stdio ? '环境变量（可选）' : '请求头（可选）');
-  }
-
-  async function mcpAction(action, name, trigger = null) {
-    if (local.busy) return;
-    const server = getState()?.tools?.servers?.find(row => row.name === name);
-    if (action === 'edit') { clearMcpConfirm(); renderMcp(getState()); editMcp(server); return; }
-    if (action === 'remove') {
-      clearMcpConfirm();
-      local.mcpConfirm = name;
-      local.mcpConfirmTrigger = trigger;
-      local.mcpConfirmTimer = setTimeout(() => {
-        if (local.mcpConfirm === name) {
-          local.mcpConfirm = null;
-          local.mcpConfirmTimer = null;
-          local.mcpConfirmTrigger = null;
-          const data = getState();
-          if (data) renderMcp(data);
-        }
-      }, 10000);
-      renderMcp(getState());
-      return;
-    }
-    if (action === 'remove-cancel') {
-      clearMcpConfirm({ restoreFocus: true });
-      renderMcp(getState());
-      return;
-    }
-    clearMcpConfirm();
-    const apiAction = action === 'remove-confirm' ? 'remove' : action;
-    local.busy = true;
-    showError('mcp-errors', '');
-    renderMcp(getState());
-    try {
-      const body = apiAction === 'toggle'
-        ? { action: 'update', name, patch: { enabled: !server.enabled } } : { action: apiAction, name };
-      const res = await request('/api/tools', { method: 'POST', body });
-      const data = getState();
-      if (data && res.tools) data.tools = res.tools;
-      renderMcp(getState());
-      const resultBox = $('mcp-result');
-      if (resultBox) {
-        hidden('mcp-result', false);
-        resultBox.replaceChildren();
-        const heading = document.createElement('strong');
-        const stateWord = mcpResultWords[res.result?.state] || '已处理';
-        heading.textContent = `${name}：${stateWord}`;
-        const names = document.createElement('p');
-        const reasonWord = res.result?.reason ? (escapeMap[res.result.reason] || mcpResultWords[res.result.reason] || '详见诊断信息') : '';
-        names.textContent = res.result?.tools?.length ? `工具：${res.result.tools.join('、')}` : `状态：${reasonWord || stateWord}`;
-        names.title = [res.result?.state, res.result?.reason].filter(Boolean).join(' · ');
-        resultBox.append(heading, names);
-      }
-      if (apiAction === 'remove') notify(`已从全局 MCP 配置中移除 ${name}。`, 'ok');
-    } catch (error) { showError('mcp-errors', errorText(error)); }
-    finally { local.busy = false; renderMcp(getState()); }
-  }
-
-  async function saveMcp(event) {
-    event.preventDefault();
-    showError('mcp-errors', '');
-    const previous = local.mcp;
-    const transport = $('mcp-transport').value;
-    const name = $('mcp-name').value;
-    if (!mcpNameValid(name)) { showError('mcp-errors', '名称须以字母或数字开头，只能含字母、数字、点、下划线与连字符，最长 64 字符。'); return; }
-    try {
-      const stdio = transport === 'stdio';
-      const payload = { name, transport, enabled: $('mcp-enabled').checked };
-      if (stdio) {
-        if (!$('mcp-command').value.trim()) throw Error('请填写本地命令。');
-        payload.command = $('mcp-command').value.trim();
-        if ($('mcp-args').value.trim()) payload.args = $('mcp-args').value.split('\n').filter(line => line.length > 0);
-      } else if (!previous || $('mcp-url').value.trim() !== previous.url) payload.url = $('mcp-url').value.trim();
-      if ($('mcp-secrets').value.trim()) {
-        const values = mcpRows($('mcp-secrets').value, stdio ? /^[A-Za-z_][A-Za-z0-9_]*$/ : /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/);
-        const existingNames = previous ? (stdio ? previous.envNames : previous.headerNames) || [] : [];
-        const missing = existingNames.filter(name => !Object.hasOwn(values, name) || values[name] === '');
-        if (missing.length) {
-          throw Error(`为避免误删已有配置，填写时必须包含所有已有名称的非空值：${missing.join('、')}。如果不想修改，请清空此输入框后保存，原值会保留。`);
-        }
-        payload[stdio ? 'env' : 'headers'] = values;
-      }
-      if (!previous && stdio) payload.args ||= [];
-      const res = await request('/api/tools', { method: 'POST', body: previous
-        ? { action: 'update', name: previous.name, patch: payload } : { action: 'add', server: payload } });
-      if (!res.result?.ok) throw Error(res.result?.reason || 'Kimi 未接受这份 MCP 设置，请检查字段格式。');
-      const data = getState();
-      if (data && res.tools) data.tools = res.tools;
-      hidden('mcp-form', true);
-      local.mcp = null;
-      renderMcp(getState());
-      notify('MCP 设置已保存（尚未启动服务）。', 'ok');
-    } catch (error) { showError('mcp-errors', errorText(error)); }
-  }
-
   function renderWeb(data) {
     const web = data?.webTools;
     if (!web) { text('web-state', '联网搜索状态尚未读取，请刷新面板。'); return; }
@@ -944,33 +710,6 @@ function mountGrowth({ request, getState, getProviders = () => null, refresh, no
   }
   $('tr-check')?.addEventListener('click', () => runAction?.('check-translation'));
   $('translation-panel')?.addEventListener('input', () => { syncTranslationUI(getState()); });
-  $('mcp-add')?.addEventListener('click', () => editMcp());
-  $('mcp-close')?.addEventListener('click', () => { hidden('mcp-form', true); local.mcp = null; });
-  $('mcp-cancel')?.addEventListener('click', () => { hidden('mcp-form', true); local.mcp = null; });
-  $('mcp-transport')?.addEventListener('change', syncMcpTransport);
-  $('mcp-form')?.addEventListener('submit', saveMcp);
-  $('mcp-list')?.addEventListener('click', event => {
-    const button = event.target.closest('[data-mcp-action]');
-    if (button) void mcpAction(button.dataset.mcpAction, button.dataset.mcpName, button);
-  });
-  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
-    document.addEventListener('keydown', event => {
-      if (event.key !== 'Escape') return;
-      if (local.mcpConfirm && !local.busy) {
-        event.preventDefault?.();
-        clearMcpConfirm({ restoreFocus: true });
-        const data = getState();
-        if (data) renderMcp(data);
-        return;
-      }
-      const mcpForm = $('mcp-form');
-      if (mcpForm && !mcpForm.hidden) {
-        event.preventDefault?.();
-        hidden('mcp-form', true);
-        local.mcp = null;
-      }
-    });
-  }
   $('web-provider')?.addEventListener('change', () => {
     const nextProvider = $('web-provider')?.value === 'tavily' ? 'tavily' : 'official';
     local.webDraft = nextProvider;
@@ -995,9 +734,8 @@ function mountGrowth({ request, getState, getProviders = () => null, refresh, no
 
   return function render(data, { view } = {}) {
     if (!data) return;
-    if (!view || view === 'maintenance') {
+    if (!view || view === 'maintenance' || view === 'enhancements') {
       renderTranslation(data);
-      renderMcp(data);
       renderWeb(data);
     }
     if (!view || view === 'models') {

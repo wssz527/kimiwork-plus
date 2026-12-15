@@ -4,6 +4,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 const rendererSource = readFileSync(new URL('../assets/injection/translation-renderer.v1.js', import.meta.url), 'utf8');
+const sidebarSource = readFileSync(new URL('../assets/injection/sidebar-menu.v1.js', import.meta.url), 'utf8');
 
 function matchesCompoundSelector(el, selector) {
   if (!el || el.nodeType !== 1) return false;
@@ -101,6 +102,11 @@ function createFakeDom() {
     }
     get parentElement() {
       return this.parentNode && this.parentNode.nodeType === 1 ? this.parentNode : null;
+    }
+    get nextSibling() {
+      if (!this.parentNode) return null;
+      const idx = this.parentNode.childNodes.indexOf(this);
+      return idx >= 0 && idx + 1 < this.parentNode.childNodes.length ? this.parentNode.childNodes[idx + 1] : null;
     }
     get isConnected() {
       let cur = this;
@@ -218,6 +224,7 @@ function createFakeDom() {
     }
   }
 
+  const docListeners = new Map();
   const doc = {
     documentElement: new FakeElement('html'),
     head: new FakeElement('head'),
@@ -236,8 +243,19 @@ function createFakeDom() {
     },
     querySelectorAll: (sel) => doc.body.querySelectorAll(sel),
     querySelector: (sel) => doc.body.querySelector(sel),
-    addEventListener() {},
-    removeEventListener() {},
+    addEventListener(event, fn) {
+      const list = docListeners.get(event) || [];
+      list.push(fn);
+      docListeners.set(event, list);
+    },
+    removeEventListener(event, fn) {
+      const list = docListeners.get(event) || [];
+      docListeners.set(event, list.filter((item) => item !== fn));
+    },
+    dispatchEvent(evt) {
+      const list = [...(docListeners.get(evt?.type) || [])];
+      for (const fn of list) fn(evt);
+    },
   };
   doc.documentElement.append(doc.head, doc.body);
 
@@ -407,7 +425,7 @@ function createHarness({ href = 'file:///Applications/Kimi.app/Contents/Resource
   return { doc, clock, requests, contextObj, boot, makeWorkBlock, notifyMutations };
 }
 
-test('collapsed Work block displays hint and clicking translated or retry auto-expands and dispatches translation', async () => {
+test('collapsed Work block hides toolbar below summary and expanding reveals toolbar and dispatches translation', async () => {
   const h = createHarness();
   const item = h.makeWorkBlock({
     expanded: false,
@@ -423,12 +441,22 @@ test('collapsed Work block displays hint and clicking translated or retry auto-e
 
   const bar = item.block.querySelector('.kwg-bar');
   assert.ok(bar, 'toolbar is mounted on collapsed thinking block');
+  assert.equal(bar.hidden, true, 'toolbar must be hidden while collapsed');
+  assert.ok(
+    item.block.childNodes.indexOf(bar) > item.block.childNodes.indexOf(item.summary),
+    'Work toolbar must be placed after .think-summary, never above it',
+  );
+  assert.equal(
+    item.block.childNodes.indexOf(bar) + 1,
+    item.block.childNodes.indexOf(item.wrap),
+    'Work toolbar must sit immediately before .think-body-wrap',
+  );
   const statusEl = bar.querySelector('.kwg-status');
   const buttons = bar.querySelectorAll('button');
   const translatedBtn = buttons[0];
   const retryBtn = buttons[2];
 
-  assert.equal(statusEl.textContent, '展开后翻译');
+  assert.equal(statusEl.textContent, '', 'collapsed block must not display 展开后翻译 hint');
   assert.equal(h.requests.length, 0);
 
   translatedBtn.click();
@@ -439,6 +467,7 @@ test('collapsed Work block displays hint and clicking translated or retry auto-e
   assert.equal(statusEl.dataset.state, 'busy');
 
   await h.clock.advance(1200);
+  assert.equal(bar.hidden, false, 'toolbar must become visible once expanded');
   assert.equal(h.requests.length, 1, 'dispatches __kwgTranslate after expand and quiet window');
   assert.equal(h.requests[0].text, 'First analyze the issue, then verify the fix.');
   assert.equal(h.requests[0].generation, 7);
@@ -453,10 +482,11 @@ test('collapsed Work block displays hint and clicking translated or retry auto-e
   assert.equal(item.block.classList.contains('kwg-hiding-source'), true);
   assert.equal(statusEl.textContent, '');
 
-  // Collapse the block again, then click 重译 to verify retry also auto-expands and re-requests
+  // Collapse the block again: both toolbar and mirror hide completely.
   item.summary.click();
   await h.clock.advance(500);
   assert.equal(item.summary.getAttribute('aria-expanded'), 'false');
+  assert.equal(bar.hidden, true, 'toolbar must hide again when re-collapsed');
   assert.equal(mirror.hidden, true);
 
   retryBtn.click();
@@ -465,6 +495,7 @@ test('collapsed Work block displays hint and clicking translated or retry auto-e
   assert.equal(statusEl.textContent, '正在展开…');
 
   await h.clock.advance(1200);
+  assert.equal(bar.hidden, false);
   assert.equal(h.requests.length, 2, 'dispatches fresh translation after retry expands block');
   assert.equal(h.requests[1].text, 'First analyze the issue, then verify the fix.');
 });
@@ -480,7 +511,8 @@ test('collapsed Work block without expandable summary shows explicit prompt inst
   const bar1 = unclickable.block.querySelector('.kwg-bar');
   const status1 = bar1.querySelector('.kwg-status');
   const translated1 = bar1.querySelectorAll('button')[0];
-  assert.equal(status1.textContent, '展开后翻译');
+  assert.equal(bar1.hidden, true);
+  assert.equal(status1.textContent, '');
 
   translated1.click();
   assert.equal(status1.textContent, '请先展开思考内容');
@@ -556,13 +588,13 @@ test('localized Chinese labels render for translation_busy, translation_disabled
     ['translation_invalid_config', '请检查翻译设置'],
   ];
 
-  const noteEl = bar.querySelector('.kwg-note');
-  assert.equal(noteEl?.textContent, 'KimiWork + 翻译');
+  assert.equal(bar.querySelector('.kwg-note'), null, 'watermark note must be removed');
+  assert.equal(bar.getAttribute('aria-label'), '思考翻译');
   const styleEl = h.doc.getElementById('kwg-style');
   assert.ok(styleEl);
-  assert.match(styleEl.textContent, /min-height:28px/);
-  assert.match(styleEl.textContent, /padding:0 10px/);
-  assert.match(styleEl.textContent, /gap:6px/);
+  assert.match(styleEl.textContent, /height:24px/);
+  assert.match(styleEl.textContent, /\.think-block:not\(:has\(> \.think-summary\[aria-expanded="true"\]\)\) > \.kwg-bar\{display:none !important\}/);
+  assert.match(styleEl.textContent, /\.toolcall-container\.thinking-container:not\(\.is-expanded\) > \.kwg-bar\{display:none !important\}/);
 
   for (let i = 0; i < expected.length; i += 1) {
     const [code, label] = expected[i];
@@ -608,7 +640,8 @@ test('collapsed Chat thinking block auto-expands via .toolcall-title-container a
   const statusEl = bar.querySelector('.kwg-status');
   const translatedBtn = bar.querySelectorAll('button')[0];
 
-  assert.equal(statusEl.textContent, '展开后翻译');
+  assert.equal(bar.hidden, true, 'collapsed Chat toolbar must be hidden');
+  assert.equal(statusEl.textContent, '');
   assert.equal(h.requests.length, 0);
 
   translatedBtn.click();
@@ -617,6 +650,7 @@ test('collapsed Chat thinking block auto-expands via .toolcall-title-container a
   assert.equal(statusEl.textContent, '正在展开…');
 
   await h.clock.advance(200);
+  assert.equal(bar.hidden, false, 'expanded Chat toolbar must be visible');
   assert.equal(h.requests.length, 1);
   assert.equal(h.requests[0].text, 'Chat thinking text kept in collapsed DOM.');
 });
@@ -782,4 +816,139 @@ test('toolbar pointer/click events stop propagation so clicking controls never c
     assert.equal(stopped, true, `button ${type} must stop propagation`);
     assert.equal(prevented, true, `button ${type} must prevent default`);
   }
+});
+
+test('Work block without .think-body-wrap still mounts toolbar after .think-summary', () => {
+  const h = createHarness();
+  const block = h.doc.createElement('div');
+  block.className = 'think-block';
+  const summary = h.doc.createElement('button');
+  summary.className = 'think-summary';
+  summary.setAttribute('aria-expanded', 'true');
+  const tail = h.doc.createElement('div');
+  tail.className = 'other-sibling';
+  block.append(summary, tail);
+  h.doc.body.appendChild(block);
+
+  h.boot();
+  const bar = block.querySelector('.kwg-bar');
+  assert.ok(bar);
+  assert.equal(bar.hidden, false);
+  assert.equal(block.childNodes.indexOf(summary), 0);
+  assert.equal(block.childNodes.indexOf(bar), 1);
+  assert.equal(block.childNodes.indexOf(tail), 2);
+});
+
+test('sidebar-menu injects actions on Work contextmenu, calls host binding, copies and cleans up on stop', async () => {
+  const { doc, FakeMutationObserver, notifyMutations } = createFakeDom();
+  const clock = createClock();
+  const actions = [];
+  const clipboardWrites = [];
+  const contextObj = {
+    document: doc,
+    location: { href: 'file:///Applications/Kimi.app/Contents/Resources/app/kimi-agent.html' },
+    URL,
+    Date: clock.FakeDate,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    MutationObserver: FakeMutationObserver,
+    navigator: {
+      clipboard: {
+        writeText(text) {
+          clipboardWrites.push(text);
+          return Promise.resolve();
+        },
+      },
+    },
+    __kwgSidebarGeneration: 9,
+    __kwgSidebarAction(raw) {
+      actions.push(JSON.parse(raw));
+    },
+  };
+  contextObj.globalThis = contextObj;
+  contextObj.window = contextObj;
+  contextObj.top = contextObj;
+  const ctx = vm.createContext(contextObj);
+
+  const bootStatus = vm.runInContext(sidebarSource, ctx);
+  assert.equal(bootStatus.state, 'active');
+  assert.equal(typeof contextObj.__kwgSidebarMenu?.stop, 'function');
+  assert.equal(typeof contextObj.__kwgSidebarMenu?.status, 'function');
+  assert.equal(typeof contextObj.__kwgSidebarReceive, 'function');
+
+  const row = doc.createElement('div');
+  row.setAttribute('data-conversation-key', 'conv-abc-123');
+  const titleSpan = doc.createElement('span');
+  titleSpan.textContent = '示例会话';
+  row.appendChild(titleSpan);
+  doc.body.appendChild(row);
+
+  doc.dispatchEvent({ type: 'contextmenu', target: titleSpan });
+
+  const menu = doc.createElement('div');
+  menu.setAttribute('role', 'menu');
+  const delBtn = doc.createElement('button');
+  delBtn.textContent = '删除';
+  menu.appendChild(delBtn);
+  doc.body.appendChild(menu);
+  notifyMutations([{ type: 'childList', target: doc.body, addedNodes: [menu], removedNodes: [] }]);
+
+  const injected = menu.querySelectorAll('[data-kwg-sidebar="1"]');
+  assert.equal(injected.length, 3, 'separator + 2 action buttons injected');
+  // Re-notifying the same menu must not duplicate items.
+  notifyMutations([{ type: 'childList', target: doc.body, addedNodes: [menu], removedNodes: [] }]);
+  assert.equal(menu.querySelectorAll('[data-kwg-sidebar="1"]').length, 3);
+
+  const copyIdBtn = menu.querySelector('[data-kwg-action="copy_id"]');
+  const copyPathBtn = menu.querySelector('[data-kwg-action="copy_path"]');
+  assert.equal(copyIdBtn?.textContent, '复制会话 ID');
+  assert.equal(copyPathBtn?.textContent, '复制记录路径（wire.jsonl）');
+
+  copyIdBtn.click();
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].type, 'copy_id');
+  assert.equal(actions[0].conversationKey, 'conv-abc-123');
+  assert.equal(actions[0].generation, 9);
+
+  contextObj.__kwgSidebarReceive(actions[0].id, { ok: true, text: 'conv-abc-123', label: '已复制会话 ID' });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(clipboardWrites, ['conv-abc-123']);
+  const toast = doc.getElementById('kwg-sidebar-toast');
+  assert.equal(toast?.textContent, '已复制会话 ID');
+
+  // Toast self-dismisses after 1.8s.
+  await clock.advance(1850);
+  assert.equal(doc.getElementById('kwg-sidebar-toast'), null);
+
+  // When host already copied to clipboard (no text or copied: true), only show toast.
+  copyPathBtn.click();
+  assert.equal(actions.length, 2);
+  assert.equal(actions[1].type, 'copy_path');
+  contextObj.__kwgSidebarReceive(actions[1].id, { ok: true, copied: true, text: '/tmp/wire.jsonl', label: '已复制记录路径' });
+  await clock.advance(10);
+  assert.deepEqual(clipboardWrites, ['conv-abc-123'], 'must not overwrite clipboard when host already copied');
+  assert.equal(doc.getElementById('kwg-sidebar-toast')?.textContent, '已复制记录路径');
+
+  // stop() removes all injected nodes and style.
+  const stopped = contextObj.__kwgSidebarMenu.stop();
+  assert.equal(stopped.state, 'inactive');
+  assert.equal(doc.querySelectorAll('[data-kwg-sidebar]').length, 0);
+  assert.equal(doc.getElementById('kwg-sidebar-style'), null);
+});
+
+test('sidebar-menu stays inactive off Work surface or in subframe', () => {
+  const { doc, FakeMutationObserver } = createFakeDom();
+  const contextObj = {
+    document: doc,
+    location: { href: 'https://www.kimi.com/chat/abc123' },
+    URL,
+    MutationObserver: FakeMutationObserver,
+  };
+  contextObj.globalThis = contextObj;
+  contextObj.window = contextObj;
+  contextObj.top = contextObj;
+  const ctx = vm.createContext(contextObj);
+  const status = vm.runInContext(sidebarSource, ctx);
+  assert.equal(status.state, 'inactive');
+  assert.equal(doc.getElementById('kwg-sidebar-style'), null);
 });

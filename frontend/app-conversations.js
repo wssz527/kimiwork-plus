@@ -1,4 +1,4 @@
-import { $, API, MODEL_ALIAS_PREFIXES, MODEL_ALIAS_UUID_PREFIX, dom, reasonText, request, setHidden, setText, showToast, state, stripModelAliasPrefix } from './app-core.js';
+import { $, API, MODEL_ALIAS_PREFIXES, MODEL_ALIAS_UUID_PREFIX, dom, fmtCount, fmtK, reasonText, request, setHidden, setText, showToast, state, stripModelAliasPrefix } from './app-core.js';
 import { savedIntegrationMode } from './app-overview.js';
 import { loadState } from './app.js';
 import { sanitizeReasonFallback } from './connection-form.js';
@@ -137,15 +137,264 @@ function mountConversationsPage() {
   const ui = {
     guide: dom.convGuide, guideText: dom.convGuideText, refresh: dom.convRefresh, status: dom.convStatus,
     result: dom.convResult, query: dom.convQ, queryClear: $('conv-q-clear'), count: dom.convCount,
+    bodyToggle: $('conv-body-search-toggle'), bodyGo: $('conv-body-search-go'),
     list: dom.convList, empty: dom.convEmpty, emptyNote: dom.convEmptyNote,
     migration: dom.convMigrationTip, migrationText: dom.convMigrationText, migrateAll: dom.convMigrateAll,
     batch: dom.convBatch || $('conv-batch'), batchClear: dom.convBatchClear || $('conv-batch-clear'),
     batchModel: dom.convBatchModel, batchEffort: dom.convBatchEffort, batchGo: dom.convBatchGo,
     batchMigrate: dom.convBatchMigrate, batchNote: dom.convBatchNote,
     confirm: dom.convConfirm, confirmText: dom.convConfirmText, confirmSubmit: dom.convConfirmSubmit, confirmCancel: dom.convConfirmCancel,
+    exportModal: $('conv-export-modal'), exportSub: $('conv-export-sub'), exportClose: $('conv-export-close'),
+    exportFormat: $('conv-export-format'), exportThinking: $('conv-export-thinking'),
+    exportTools: $('conv-export-tools'), exportRedact: $('conv-export-redact'),
+    exportStatus: $('conv-export-status'), exportCopy: $('conv-export-copy'), exportSave: $('conv-export-save'),
+    rebindModal: $('conv-rebind-modal'), rebindSub: $('conv-rebind-sub'), rebindClose: $('conv-rebind-close'),
+    rebindCancel: $('conv-rebind-cancel'), rebindModel: $('conv-rebind-model'), rebindEffort: $('conv-rebind-effort'),
+    rebindNote: $('conv-rebind-note'), rebindNoConfirmWrap: $('conv-rebind-noconfirm-wrap'),
+    rebindNoConfirm: $('conv-rebind-noconfirm'), rebindSubmit: $('conv-rebind-submit'),
   };
 
   let lastSignature = '', selectionClearSeq = 0, escBound = false;
+  let exportFormatValue = 'markdown';
+  let exportBusy = false;
+  let searchSeq = 0, exportSeq = 0;
+  let searchController;
+
+  function cancelBodySearch() {
+    searchSeq++;
+    searchController?.abort();
+    searchController = null;
+    const c = state.conversations;
+    if (c.bodySearching || c.bodyMatches) setStatus(conversationListStatus(currentList()));
+    c.bodySearching = false;
+    c.bodyMatches = null;
+    if (ui.bodyGo) { ui.bodyGo.disabled = false; setText(ui.bodyGo, '检索正文'); }
+  }
+
+  async function copyTextValue(text, okMsg) {
+    const val = String(text || '').trim();
+    if (!val) { showToast('当前条目没有可复制的内容。', 'warn'); return false; }
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(val);
+        showToast(okMsg || '已复制到剪贴板', 'ok');
+        return true;
+      }
+      if (typeof document !== 'undefined' && document.body && typeof document.createElement === 'function') {
+        const area = document.createElement('textarea');
+        area.value = val;
+        area.setAttribute('readonly', 'true');
+        area.className = 'sr-only';
+        document.body.append(area);
+        try {
+          area.select();
+          if (document.execCommand?.('copy')) { showToast(okMsg || '已复制到剪贴板', 'ok'); return true; }
+        } finally {
+          area.remove();
+        }
+      }
+    } catch { /* fallback below */ }
+    showToast('无法写入系统剪贴板，请手动复制。', 'error');
+    return false;
+  }
+
+  function buildHighlightedSnippet(snippet, needle) {
+    const p = el('p', 'conv-snippet');
+    const text = String(snippet || '').trim();
+    const q = String(needle || '').trim();
+    if (!text) return p;
+    if (!q) { p.textContent = text; return p; }
+    const lower = text.toLowerCase();
+    const qLower = q.toLowerCase();
+    let idx = 0;
+    while (idx < text.length) {
+      const hit = lower.indexOf(qLower, idx);
+      if (hit < 0) { p.append(document.createTextNode(text.slice(idx))); break; }
+      if (hit > idx) p.append(document.createTextNode(text.slice(idx, hit)));
+      const mark = document.createElement('mark');
+      mark.textContent = text.slice(hit, hit + q.length);
+      p.append(mark);
+      idx = hit + q.length;
+    }
+    return p;
+  }
+
+  function formatUsageTag(conv) {
+    const tokens = Number(conv?.totalTokens || 0);
+    const reqs = Number(conv?.requestCount || 0);
+    if (tokens <= 0 && reqs <= 0) return '';
+    const bits = [];
+    if (tokens > 0) bits.push(fmtK(tokens) + ' tokens');
+    if (reqs > 0) bits.push(fmtCount(reqs) + ' 次请求');
+    if (typeof conv?.estimatedCost === 'number' && Number.isFinite(conv.estimatedCost) && conv.estimatedCost > 0) {
+      const cur = conv.currency;
+      const prefix = cur === 'CNY' ? '¥' : cur === 'USD' ? '$' : cur ? cur + ' ' : '预估费用 ';
+      bits.push(prefix + conv.estimatedCost.toFixed(conv.estimatedCost < 0.1 ? 4 : 2));
+    }
+    return bits.join(' · ');
+  }
+
+  function closeExportModal() {
+    exportSeq++;
+    state.conversations.exportKey = '';
+    setHidden(ui.exportModal, true);
+  }
+
+  function openExportModal(conv) {
+    if (!ui.exportModal || !conv) return;
+    state.conversations.exportKey = conv.conversationKey;
+    exportFormatValue = 'markdown';
+    setText(ui.exportSub, '导出《' + (conv.title || '未命名会话') + '》：默认仅保留用户提问与助手答复，并自动脱敏密钥与个人路径。');
+    if (ui.exportFormat?.querySelectorAll) {
+      ui.exportFormat.querySelectorAll('[data-export-fmt]').forEach((btn) => {
+        btn.setAttribute('aria-pressed', String(btn.dataset.exportFmt === 'markdown'));
+      });
+    }
+    if (ui.exportThinking) ui.exportThinking.checked = false;
+    if (ui.exportTools) ui.exportTools.checked = false;
+    if (ui.exportRedact) ui.exportRedact.checked = true;
+    setHidden(ui.exportStatus, true);
+    setText(ui.exportStatus, '');
+    setHidden(ui.exportModal, false);
+  }
+
+  async function runExport(saveToFile) {
+    const key = state.conversations.exportKey;
+    if (!key || exportBusy) return;
+    const seq = ++exportSeq;
+    const format = exportFormatValue;
+    exportBusy = true;
+    if (ui.exportCopy) ui.exportCopy.disabled = true;
+    if (ui.exportSave) ui.exportSave.disabled = true;
+    setHidden(ui.exportStatus, false);
+    setText(ui.exportStatus, saveToFile ? '正在生成并保存到下载目录…' : '正在生成导出内容…');
+    try {
+      const res = await request(API.conversationsExport, {
+        method: 'POST',
+        body: {
+          conversationKey: key,
+          format,
+          includeThinking: Boolean(ui.exportThinking?.checked),
+          includeTools: Boolean(ui.exportTools?.checked),
+          redactSecrets: ui.exportRedact ? Boolean(ui.exportRedact.checked) : true,
+          saveToFile: Boolean(saveToFile),
+        },
+      });
+      if (seq !== exportSeq) return;
+      if (saveToFile) {
+        const savedPath = res?.savedPath || res?.path || '';
+        setText(ui.exportStatus, savedPath ? '已保存至：' + savedPath : '导出文件已保存。');
+        showToast(savedPath ? '会话已保存至 ' + savedPath : '会话导出完成。', 'ok');
+      } else {
+        const ok = await copyTextValue(res?.content || '', format === 'html' ? '已复制排版 HTML 到剪贴板' : '已复制 Markdown 到剪贴板');
+        if (seq !== exportSeq) return;
+        setText(ui.exportStatus, ok ? '已复制到剪贴板，可直接粘贴分享。' : '生成成功，但未能写入系统剪贴板。');
+      }
+    } catch (error) {
+      if (seq !== exportSeq) return;
+      const msg = sanitizeReasonFallback(error?.message || '') || '导出会话失败，请确认本机记录文件完整后重试。';
+      setText(ui.exportStatus, msg);
+      showToast(msg, 'error');
+    } finally {
+      exportBusy = false;
+      if (ui.exportCopy) ui.exportCopy.disabled = false;
+      if (ui.exportSave) ui.exportSave.disabled = false;
+    }
+  }
+
+  function closeRebindModal() {
+    state.conversations.rebindKey = '';
+    setHidden(ui.rebindModal, true);
+  }
+
+  function syncRebindModalEfforts(models, selectedAlias, key) {
+    const model = models.find((m) => m.alias === selectedAlias) || null;
+    const choices = effortChoices(model);
+    const savedEffort = state.conversations.efforts[key];
+    const currentEffort = savedEffort !== undefined && choices.values.includes(savedEffort) ? savedEffort : choices.fallback;
+    syncSelectOptions(ui.rebindEffort, choices.options, currentEffort);
+    if (ui.rebindEffort) ui.rebindEffort.disabled = !model || model.sourceKind === 'official';
+  }
+
+  function openRebindModal(conv) {
+    if (!ui.rebindModal || !conv) return;
+    const list = currentList();
+    const models = modelsOf(list);
+    if (!models.length) { showToast('当前还没有可切换的模型，请先到「模型」页启用第三方模型。', 'warn'); return; }
+    const key = conv.conversationKey;
+    state.conversations.rebindKey = key;
+    const currentLabel = humanizeConversationModel(conv.modelAlias, models, state.data?.models, conv.migrationTargetAlias);
+    setText(ui.rebindSub, '《' + (conv.title || '未命名会话') + '》 · 当前模型：' + currentLabel);
+    const selectedAlias = (state.conversations.targets[key] && state.conversations.targets[key] !== conv.modelAlias && models.some((m) => m.alias === state.conversations.targets[key]))
+      ? state.conversations.targets[key]
+      : (models.find((m) => m.alias !== conv.modelAlias)?.alias || '');
+    const opts = models.map((m) => ({
+      value: m.alias,
+      disabled: m.alias === conv.modelAlias,
+      label: humanizeConversationModel(m.alias, models, state.data?.models),
+    }));
+    syncSelectOptions(ui.rebindModel, opts, selectedAlias);
+    syncRebindModalEfforts(models, selectedAlias, key);
+    const running = list?.kimiRunning === true;
+    setText(ui.rebindNote, running
+      ? 'Kimi Work 正在运行：点击确认后将自动安全关闭并重开 Kimi（约 2–3 秒）保存修改，请先确认没有正在生成的回复。'
+      : 'Kimi Work 当前未运行：更换会直接写入，下次打开 Kimi 即可接着原对话继续。');
+    setHidden(ui.rebindNoConfirmWrap, !running);
+    if (ui.rebindNoConfirm) ui.rebindNoConfirm.checked = Boolean(state.conversations.noConfirm);
+    if (ui.rebindSubmit) ui.rebindSubmit.disabled = !selectedAlias || selectedAlias === conv.modelAlias || !canSwitchConversations(list);
+    setHidden(ui.rebindModal, false);
+    ui.rebindModel?.focus?.({ preventScroll: true });
+  }
+
+  async function runBodySearch() {
+    const q = String(state.conversations.query || '').trim();
+    if (!q) {
+      state.conversations.bodyMatches = null;
+      renderList();
+      return;
+    }
+    cancelBodySearch();
+    const seq = searchSeq;
+    searchController = new AbortController();
+    state.conversations.bodySearching = true;
+    setStatus('正在扫描本地对话正文…');
+    if (ui.bodyGo) { ui.bodyGo.disabled = true; setText(ui.bodyGo, '检索中…'); }
+    try {
+      const res = await request(API.conversationsSearch, { method: 'POST', signal: searchController.signal, body: { query: q, limit: 40 } });
+      if (seq !== searchSeq) return;
+      const matches = new Map();
+      const rows = Array.isArray(res?.matches) ? res.matches : (Array.isArray(res?.results) ? res.results : []);
+      for (const item of rows) {
+        const ck = item?.conversationKey || item?.key || '';
+        if (ck) matches.set(ck, { snippet: item.snippet || '', matchCount: Number(item.matchCount || 1) });
+      }
+      state.conversations.bodyMatches = matches;
+      setStatus(matches.size
+        ? '正文检索命中 ' + matches.size + ' 个会话（关键词：' + q + '）。'
+        : '本地对话正文中未找到「' + q + '」。');
+    } catch (error) {
+      if (seq !== searchSeq) return;
+      const msg = sanitizeReasonFallback(error?.message || '') || '正文检索未完成，请稍后重试。';
+      showToast(msg, 'error');
+      setStatus(msg);
+    } finally {
+      if (seq === searchSeq) {
+        searchController = null;
+        state.conversations.bodySearching = false;
+        if (ui.bodyGo) { ui.bodyGo.disabled = false; setText(ui.bodyGo, '检索正文'); }
+        renderList();
+      }
+    }
+  }
+
+  function anyModalOpen() {
+    return Boolean((ui.exportModal && !ui.exportModal.hidden) || (ui.rebindModal && !ui.rebindModal.hidden));
+  }
+
+  function closeModals() {
+    closeExportModal();
+    closeRebindModal();
+  }
   const setStatus = (text) => setText(ui.status, text);
   const currentList = () => state.conversations.list;
   const modelsOf = (list) => (list && Array.isArray(list.models) ? list.models : []);
@@ -172,8 +421,13 @@ function mountConversationsPage() {
     const list = currentList();
     if (!list || !Array.isArray(list.conversations)) return [];
     const needle = String(state.conversations.query || '').trim().toLowerCase();
+    if (state.conversations.bodySearch && state.conversations.bodyMatches instanceof Map) {
+      return list.conversations.filter((r) => state.conversations.bodyMatches.has(r.conversationKey));
+    }
     return !needle ? list.conversations : list.conversations.filter((r) =>
-      String(r.title || '').toLowerCase().includes(needle) || String(r.workspacePath || '').toLowerCase().includes(needle));
+      String(r.title || '').toLowerCase().includes(needle)
+      || String(r.workspacePath || '').toLowerCase().includes(needle)
+      || String(r.conversationId || r.conversationKey || '').toLowerCase().includes(needle));
   }
 
   function closeRowConfirms() {
@@ -278,6 +532,10 @@ function mountConversationsPage() {
     }
     const meta = el('p', 'conv-meta');
     meta.append(workspace, el('span', 'conv-sep', ' · '), time);
+    const usageText = formatUsageTag(conversation);
+    if (usageText) {
+      meta.append(el('span', 'conv-sep', ' · '), el('span', 'mono conv-usage-tag', usageText));
+    }
 
     const badge = el('span', 'tag conv-badge', humanizeConversationModel(conversation.modelAlias, models, state.data?.models, conversation.migrationTargetAlias));
     badge.dataset.convCurrent = key;
@@ -287,7 +545,60 @@ function mountConversationsPage() {
     const main = el('div', 'conv-main');
     main.append(titleRow, meta, modelLine);
     if (conversation.modelAlias === 'k2d8-preview' && savedIntegrationMode(state.data) === 'gateway' && state.data?.integration?.mode !== 'direct') {
-      main.append(el('p', 'hint conv-model-hint', '当前对话由 K2.8 Preview 创建：在 Kimi 菜单里需先切到 K3 或 K3.1 Pro 再选第三方模型；点右侧「切换模型」可一步直接换好。'));
+      main.append(el('p', 'hint conv-model-hint', '当前对话由 K2.8 Preview 创建：在 Kimi 菜单里需先切到 K3 或 K3.1 Pro 再选第三方模型；点右侧「换模型」可一步直接换好。'));
+    }
+    const bodyMatch = state.conversations.bodySearch && state.conversations.bodyMatches instanceof Map
+      ? state.conversations.bodyMatches.get(key)
+      : null;
+    if (bodyMatch?.snippet) {
+      main.append(buildHighlightedSnippet(bodyMatch.snippet, state.conversations.query));
+    }
+
+    if (ui.rebindModal) {
+      const actions = el('div', 'conv-actions conv-actions--assets');
+      const copyIdBtn = el('button', 'btn btn--quiet btn--sm', '复制 ID');
+      copyIdBtn.type = 'button';
+      copyIdBtn.dataset.convCopyId = key;
+      const copyIdVal = conversation.conversationId || key;
+      copyIdBtn.disabled = !copyIdVal;
+      copyIdBtn.title = copyIdVal ? '复制会话 ID：' + copyIdVal : '暂未获取到会话 ID';
+      copyIdBtn.addEventListener('click', () => { void copyTextValue(copyIdVal, '已复制会话 ID'); });
+
+      const copyPathBtn = el('button', 'btn btn--quiet btn--sm', '复制路径');
+      copyPathBtn.type = 'button';
+      copyPathBtn.dataset.convCopyPath = key;
+      copyPathBtn.disabled = !conversation.kernelRecordsPath;
+      copyPathBtn.title = conversation.kernelRecordsPath || '未找到会话记录文件路径';
+      copyPathBtn.addEventListener('click', () => { void copyTextValue(conversation.kernelRecordsPath, '已复制会话记录路径'); });
+
+      const exportBtn = el('button', 'btn btn--quiet btn--sm', '导出');
+      exportBtn.type = 'button';
+      exportBtn.dataset.convExport = key;
+      exportBtn.addEventListener('click', () => openExportModal(conversation));
+
+      const openWsBtn = el('button', 'btn btn--quiet btn--sm', '目录');
+      openWsBtn.type = 'button';
+      openWsBtn.dataset.convOpenWs = key;
+      openWsBtn.disabled = !conversation.workspacePath;
+      openWsBtn.title = conversation.workspacePath ? '打开工作目录：' + conversation.workspacePath : '未记录工作目录';
+      openWsBtn.addEventListener('click', async () => {
+        try {
+          await request(API.conversationsOpenWorkspace, { method: 'POST', body: { conversationKey: key } });
+          showToast('已在文件管理器打开工作目录', 'ok');
+        } catch (error) {
+          showToast(sanitizeReasonFallback(error?.message || '') || '无法打开该工作目录，可能已被移动或删除。', 'error');
+        }
+      });
+
+      const rebindBtn = el('button', 'btn btn--outline btn--sm conv-switch', '换模型');
+      rebindBtn.type = 'button';
+      rebindBtn.dataset.convSwitch = key;
+      rebindBtn.disabled = !switchable || !models.length;
+      rebindBtn.addEventListener('click', () => openRebindModal(conversation));
+
+      actions.append(copyIdBtn, copyPathBtn, exportBtn, openWsBtn, rebindBtn);
+      row.append(checkLabel, main, actions);
+      return row;
     }
 
     const selectedAlias = state.conversations.targets[key] || models.find((m) => m.alias !== conversation.modelAlias)?.alias || '';
@@ -342,11 +653,15 @@ function mountConversationsPage() {
     const empty = Boolean(list) && rows.length === 0;
     setHidden(ui.empty, !empty);
     if (empty && ui.emptyNote) setText(ui.emptyNote, total ? '没有匹配的会话，换一个关键词试试。' : '还没有可切换的会话，请先在 Kimi Work 中开始一段对话。');
+    const matchKeys = state.conversations.bodyMatches instanceof Map
+      ? Array.from(state.conversations.bodyMatches.entries()).map(([k, v]) => [k, v.snippet])
+      : null;
     const sig = JSON.stringify([
       list?.application || null, list?.reason || null, list?.kimiRunning || false,
-      canSwitchConversations(list), savedIntegrationMode(state.data), state.data?.integration?.mode || '', state.conversations.query,
+      canSwitchConversations(list), savedIntegrationMode(state.data), state.data?.integration?.mode || '',
+      state.conversations.query, state.conversations.bodySearch === true, matchKeys,
       models.map((m) => [m.alias, m.displayName || m.name || '', m.sourceKind, m.defaultEffort || '', m.supportEfforts || []]),
-      rows.map((r) => [r.conversationKey, r.title || '', r.modelAlias || '', r.updatedAtMs || 0, r.migrationTargetAlias || '']),
+      rows.map((r) => [r.conversationKey, r.title || '', r.modelAlias || '', r.updatedAtMs || 0, r.migrationTargetAlias || '', r.totalTokens || 0, r.requestCount || 0, r.estimatedCost, r.currency, r.workspacePath, r.conversationId, r.kernelRecordsPath || '']),
     ]);
     if (!sectionChanged('conversations-list', sig)) return;
     const scrollTop = ui.list.scrollTop || 0;
@@ -359,7 +674,6 @@ function mountConversationsPage() {
     const switchable = canSwitchConversations(list), batchModel = batchModelOf(list);
     const showBatch = selected.size > 0 || Boolean(state.conversations.confirm);
     setHidden(ui.batch, !showBatch);
-    if (ui.list?.style) ui.list.style.paddingBottom = showBatch ? '84px' : '';
     if (ui.batchClear) ui.batchClear.disabled = state.conversations.pending === true;
     if (ui.batchGo) {
       ui.batchGo.disabled = !switchable || !switchKeys(selected, batchModel, list).length;
@@ -442,6 +756,7 @@ function mountConversationsPage() {
   async function submitSwitch(keys, model, thinkingLevel, { migrate = false } = {}) {
     const c = state.conversations, list = currentList(), key = state.key;
     const current = () => state.key === key && state.conversations === c;
+    if (c.pending) return;
     if (!canSwitchConversations(list)) { hideConfirm(); render(); showToast(conversationListStatus(list), 'warn'); return; }
     if (migrate) { if (!migrationMatches(list).count || (model && !matchedCountForModel(model, list))) return; }
     else { keys = switchKeys(keys, model, list); if (!keys.length) return; }
@@ -498,6 +813,7 @@ function mountConversationsPage() {
   }
 
   const clearQuery = (focus = false) => {
+    cancelBodySearch();
     state.conversations.query = '';
     if (ui.query) ui.query.value = '';
     setHidden(ui.queryClear, true);
@@ -506,9 +822,81 @@ function mountConversationsPage() {
   };
 
   ui.refresh?.addEventListener('click', () => { void load(); });
-  ui.query?.addEventListener('input', () => { state.conversations.query = ui.query.value; setHidden(ui.queryClear, !state.conversations.query); renderList(); });
-  ui.query?.addEventListener('keydown', (e) => { if (!isComposingEnter(e) && e.key === 'Escape' && state.conversations.query) { e.stopPropagation(); clearQuery(); } });
+  ui.query?.addEventListener('input', () => {
+    state.conversations.query = ui.query.value;
+    cancelBodySearch();
+    setHidden(ui.queryClear, !state.conversations.query);
+    renderList();
+  });
+  ui.query?.addEventListener('keydown', (e) => {
+    if (isComposingEnter(e)) return;
+    if (e.key === 'Escape' && state.conversations.query) { e.stopPropagation(); clearQuery(); return; }
+    if (e.key === 'Enter' && state.conversations.bodySearch && state.conversations.query.trim()) {
+      e.preventDefault();
+      void runBodySearch();
+    }
+  });
   ui.queryClear?.addEventListener('click', () => clearQuery(true));
+  ui.bodyToggle?.addEventListener('click', () => {
+    state.conversations.bodySearch = !state.conversations.bodySearch;
+    ui.bodyToggle.setAttribute('aria-pressed', String(state.conversations.bodySearch));
+    setHidden(ui.bodyGo, !state.conversations.bodySearch);
+    if (!state.conversations.bodySearch) {
+      cancelBodySearch();
+      setStatus(conversationListStatus(currentList()));
+      renderList();
+    } else if (state.conversations.query.trim()) {
+      void runBodySearch();
+    } else {
+      ui.query?.focus?.({ preventScroll: true });
+    }
+  });
+  ui.bodyGo?.addEventListener('click', () => { void runBodySearch(); });
+
+  ui.exportClose?.addEventListener('click', closeExportModal);
+  ui.exportModal?.addEventListener('click', (e) => { if (e.target === ui.exportModal) closeExportModal(); });
+  ui.exportFormat?.addEventListener('click', (e) => {
+    const btn = e.target?.closest?.('[data-export-fmt]');
+    if (!btn) return;
+    exportFormatValue = btn.dataset.exportFmt === 'html' ? 'html' : 'markdown';
+    ui.exportFormat.querySelectorAll('[data-export-fmt]').forEach((node) => {
+      node.setAttribute('aria-pressed', String(node.dataset.exportFmt === exportFormatValue));
+    });
+  });
+  ui.exportCopy?.addEventListener('click', () => { void runExport(false); });
+  ui.exportSave?.addEventListener('click', () => { void runExport(true); });
+
+  ui.rebindClose?.addEventListener('click', closeRebindModal);
+  ui.rebindCancel?.addEventListener('click', closeRebindModal);
+  ui.rebindModal?.addEventListener('click', (e) => { if (e.target === ui.rebindModal) closeRebindModal(); });
+  ui.rebindModel?.addEventListener('change', () => {
+    const key = state.conversations.rebindKey;
+    if (!key) return;
+    const conv = (currentList()?.conversations || []).find((r) => r.conversationKey === key);
+    const models = modelsOf(currentList());
+    state.conversations.targets[key] = ui.rebindModel.value;
+    delete state.conversations.efforts[key];
+    syncRebindModalEfforts(models, ui.rebindModel.value, key);
+    if (ui.rebindSubmit) {
+      ui.rebindSubmit.disabled = !ui.rebindModel.value || (conv && ui.rebindModel.value === conv.modelAlias) || !canSwitchConversations(currentList());
+    }
+  });
+  ui.rebindEffort?.addEventListener('change', () => {
+    if (state.conversations.rebindKey) state.conversations.efforts[state.conversations.rebindKey] = ui.rebindEffort.value;
+  });
+  ui.rebindSubmit?.addEventListener('click', () => {
+    const key = state.conversations.rebindKey;
+    const list = currentList();
+    const conv = (list?.conversations || []).find((r) => r.conversationKey === key);
+    const model = modelsOf(list).find((m) => m.alias === ui.rebindModel?.value) || null;
+    if (!conv || !model) { showToast('请先选择目标模型。', 'error'); return; }
+    if (!canSwitchConversations(list)) { showToast(conversationListStatus(list), 'warn'); return; }
+    if (model.alias === conv.modelAlias) return;
+    if (list.kimiRunning && ui.rebindNoConfirm) state.conversations.noConfirm = ui.rebindNoConfirm.checked;
+    const effort = ui.rebindEffort?.value ?? '';
+    closeRebindModal();
+    void submitSwitch([key], model, effort);
+  });
   ui.batchModel?.addEventListener('change', () => { state.conversations.batchModel = ui.batchModel.value; state.conversations.batchEffort = undefined; renderBatch(); });
   ui.batchEffort?.addEventListener('change', () => { state.conversations.batchEffort = ui.batchEffort.value; });
   ui.batchClear?.addEventListener('click', () => {
@@ -553,7 +941,7 @@ function mountConversationsPage() {
   ui.confirmCancel?.addEventListener('click', () => hideConfirm());
 
   function userBusyInConversations() {
-    if (state.conversations.confirm || state.conversations.rowConfirm) return true;
+    if (state.conversations.confirm || state.conversations.rowConfirm || anyModalOpen()) return true;
     if (ui.list?.querySelectorAll) for (const host of ui.list.querySelectorAll('[data-conv-confirm]')) if (host && host.hidden !== true) return true;
     const active = typeof document !== 'undefined' ? document.activeElement : null;
     return Boolean(active && (ui.list?.contains?.(active) || [ui.query, ui.queryClear, ui.batchModel, ui.batchEffort, ui.batchClear].includes(active)));
@@ -564,6 +952,14 @@ function mountConversationsPage() {
       next?.kimiProcess?.running, next?.kimiProcess?.state, next?.integrationMode, next?.integration?.mode, next?.integration?.state, next?.integration?.imported]);
     if (sig === lastSignature) return;
     const changed = lastSignature !== '';
+    if (changed && (JSON.parse(lastSignature)[1] ?? '') !== (next?.accounts?.currentId ?? '')) {
+      cancelBodySearch();
+      closeModals();
+      state.conversations.selected = [];
+      state.conversations.list = null;
+      hideConfirm();
+      renderList();
+    }
     lastSignature = sig;
     const list = currentList(), prevApp = list ? list.application : '';
     if (list) {
@@ -600,7 +996,9 @@ function mountConversationsPage() {
     },
     refresh: () => load({ preserveSelection: true }),
     onState,
-    reset() { lastSignature = ''; },
+    anyModalOpen,
+    closeModals,
+    reset() { lastSignature = ''; cancelBodySearch(); closeModals(); },
   };
 }
 

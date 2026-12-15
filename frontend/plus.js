@@ -221,11 +221,11 @@
 
         const track = node('div', 'quota-track plus-progress');
         const agentSeg = node('span', 'quota-seg quota-seg--agent');
-        agentSeg.style.width = agentUsed.toFixed(1) + '%';
+        agentSeg.setAttribute('data-fill', (agentUsed).toFixed(1).padStart(4, '0'));
         track.append(agentSeg);
         if (hasCode) {
           const codeSeg = node('span', 'quota-seg quota-seg--code');
-          codeSeg.style.width = codeUsed.toFixed(1) + '%';
+          codeSeg.setAttribute('data-fill', (codeUsed).toFixed(1).padStart(4, '0'));
           track.append(codeSeg);
         }
         row.append(track);
@@ -291,7 +291,7 @@
     if (used !== null) {
       const bar = node('div', 'quota-track plus-progress');
       const fill = node('span', 'quota-seg quota-seg--code');
-      fill.style.width = Math.max(0, Math.min(100, number(window.usedPercent) || 0)) + '%';
+      fill.setAttribute('data-fill', (Math.max(0, Math.min(100, number(window.usedPercent) || 0))).toFixed(1).padStart(4, '0'));
       bar.append(fill);
       row.append(bar);
     }
@@ -625,7 +625,7 @@
       if (amount !== null && limit !== null && limit > 0) {
         const bar = node('div', 'plus-progress');
         const fill = node('span');
-        fill.style.width = Math.max(0, Math.min(100, (amount / limit) * 100)) + '%';
+        fill.setAttribute('data-fill', (Math.max(0, Math.min(100, (amount / limit) * 100))).toFixed(1).padStart(4, '0'));
         bar.append(fill);
         row.append(bar);
       }
@@ -635,7 +635,7 @@
       if (used !== null) {
         const bar = node('div', 'plus-progress');
         const fill = node('span');
-        fill.style.width = Math.max(0, Math.min(100, used)) + '%';
+        fill.setAttribute('data-fill', (Math.max(0, Math.min(100, used))).toFixed(1).padStart(4, '0'));
         bar.append(fill);
         row.append(bar);
       }
@@ -736,7 +736,128 @@
   };
 
   const account = { busy: null, confirm: null, error: null, opWaiter: null };
+  const accountQuotas = { loading: false, byId: {}, fetchedAt: 0, error: '', identity: '', generation: 0 };
+
+  function resetAccountQuotas(identity = '') {
+    Object.assign(accountQuotas, { identity, loading: false, byId: {}, fetchedAt: 0, error: '', generation: accountQuotas.generation + 1 });
+    const button = $('plus-accounts-quota-refresh');
+    if (button) { button.disabled = false; button.textContent = '刷新余量'; }
+  }
   let openAccounts = () => {};
+
+  const ACCOUNT_QUOTA_TTL_MS = 5 * 60 * 1000;
+
+  async function loadAccountQuotas({ force = false } = {}) {
+    if (accountQuotas.loading) return;
+    const now = Date.now();
+    if (!force && accountQuotas.fetchedAt > 0 && (now - accountQuotas.fetchedAt) < ACCOUNT_QUOTA_TTL_MS) return;
+    const generation = ++accountQuotas.generation;
+    accountQuotas.loading = true;
+    accountQuotas.error = '';
+    const refreshBtn = $('plus-accounts-quota-refresh');
+    if (refreshBtn) { refreshBtn.disabled = true; refreshBtn.textContent = '正在刷新余量…'; }
+    renderAccountsManagement(stateData());
+    try {
+      const res = force
+        ? await request('/api/accounts/quotas/refresh', { method: 'POST', body: {} })
+        : await request('/api/accounts/quotas');
+      if (generation !== accountQuotas.generation) return;
+      const nextMap = {};
+      for (const entry of (Array.isArray(res?.accounts) ? res.accounts : [])) {
+        if (entry && entry.accountId) nextMap[textOf(entry.accountId)] = entry;
+      }
+      accountQuotas.byId = nextMap;
+      accountQuotas.fetchedAt = Date.now();
+    } catch (error) {
+      if (generation !== accountQuotas.generation) return;
+      accountQuotas.error = error?.message || '读取多账号余量失败';
+      accountQuotas.byId = {};
+      accountQuotas.fetchedAt = Date.now();
+      if (force) notify(accountQuotas.error, 'error');
+    } finally {
+      if (generation !== accountQuotas.generation) return;
+      accountQuotas.loading = false;
+      if (refreshBtn) { refreshBtn.disabled = false; refreshBtn.textContent = '刷新余量'; }
+      renderAccountsManagement(stateData());
+    }
+  }
+
+  function renderAccountQuotaStrip(accountId) {
+    const entry = accountQuotas.byId[accountId] || null;
+    if (!entry) {
+      if (accountQuotas.loading) {
+        return node('div', 'acct-quota acct-quota--muted', '正在读取该账号套餐余量…');
+      }
+      return accountQuotas.error ? node('div', 'acct-quota acct-quota--warn', '余量读取失败，请刷新重试。') : null;
+    }
+    const status = textOf(entry.status);
+    if (status === 'not_configured') {
+      return node('div', 'acct-quota acct-quota--muted', '这个账号尚未保存查询额度所需的登录信息。');
+    }
+    if (status === 'expired') {
+      return node('div', 'acct-quota acct-quota--warn', '该账号登录状态已失效，重新登录后可查看余量');
+    }
+    if (status === 'credentials_unavailable') {
+      return node('div', 'acct-quota acct-quota--muted', '暂无法读取本地加密登录状态');
+    }
+    if (status !== 'ok') {
+      const reason = codeReasonText(textOf(entry.errorReason));
+      return node('div', 'acct-quota acct-quota--warn', '余量读取失败' + (reason ? '（' + reason + '）' : ''));
+    }
+    const windows = Array.isArray(entry.windows) ? entry.windows : [];
+    if (!windows.length) {
+      return node('div', 'acct-quota acct-quota--muted', '暂未返回可用额度窗口');
+    }
+    const box = node('div', 'acct-quota');
+    const byKey = new Map(windows.map(w => [textOf(w.key), w]));
+    const monthTotal = byKey.get('limit_month_total');
+    const monthCode = byKey.get('limit_month_code');
+    const fiveHour = byKey.get('limit_5h');
+    const week = byKey.get('limit_7d');
+
+    const appendMiniBar = (title, win, stackedCodeWin = null) => {
+      const usedNum = number(win.usedPercent);
+      const remText = percent(win.remainingPercent);
+      const usedText = percent(win.usedPercent);
+      const row = node('div', 'acct-quota__row');
+      const head = node('div', 'acct-quota__head');
+      head.append(node('span', 'acct-quota__label', title));
+      const right = node('span', 'acct-quota__val');
+      const reset = time(win.resetAt);
+      const pieces = [];
+      if (remText !== null) pieces.push('余 ' + remText);
+      else if (usedText !== null) pieces.push('已用 ' + usedText);
+      if (reset) pieces.push('重置 ' + reset);
+      right.textContent = pieces.join(' · ') || '未提供';
+      head.append(right);
+      row.append(head);
+      if (usedNum !== null) {
+        const track = node('div', 'acct-quota__track');
+        const clamped = Math.max(0, Math.min(100, usedNum));
+        if (stackedCodeWin && number(stackedCodeWin.usedPercent) !== null) {
+          const codeUsed = Math.max(0, Math.min(clamped, number(stackedCodeWin.usedPercent)));
+          const agentUsed = Math.max(0, clamped - codeUsed);
+          const segA = node('span', 'quota-seg quota-seg--agent');
+          segA.setAttribute('data-fill', (agentUsed).toFixed(1).padStart(4, '0'));
+          const segC = node('span', 'quota-seg quota-seg--code');
+          segC.setAttribute('data-fill', (codeUsed).toFixed(1).padStart(4, '0'));
+          track.append(segA, segC);
+        } else {
+          const seg = node('span', 'quota-seg quota-seg--code');
+          seg.setAttribute('data-fill', (clamped).toFixed(1).padStart(4, '0'));
+          track.append(seg);
+        }
+        row.append(track);
+      }
+      box.append(row);
+    };
+
+    if (monthTotal) appendMiniBar('月总额度', monthTotal, monthCode);
+    else if (monthCode) appendMiniBar('月度 Code 额度', monthCode);
+    if (week) appendMiniBar(textOf(week.label) || '每周窗口', week);
+    if (fiveHour) appendMiniBar(textOf(fiveHour.label) || '5 小时窗口', fiveHour);
+    return box;
+  }
 
   function accountsOf(data) {
     const raw = data && data.accounts;
@@ -1220,6 +1341,10 @@
       account.busy,
       account.confirm,
       account.error,
+      accountQuotas.loading,
+      accountQuotas.fetchedAt,
+      accountQuotas.error,
+      Object.keys(accountQuotas.byId).length,
     ]);
     if (slot.dataset.signature === mgmtSig) return;
     slot.dataset.signature = mgmtSig;
@@ -1301,6 +1426,8 @@
         hint.dataset.health = tokenNotice.level;
         main.append(hint);
       }
+      const quotaStrip = renderAccountQuotaStrip(id);
+      if (quotaStrip) main.append(quotaStrip);
       item.append(main);
 
       const actions = node('div', 'plus-account__actions');
@@ -1381,7 +1508,7 @@
 
   /* ---------- 预算保护 ---------- */
 
-  const budget = { view: null, saving: false, form: null, errors: [], sequence: 0 };
+  const budget = { view: null, saving: false, form: null, errors: [], sequence: 0, modalOpen: false };
   const CURRENCIES = ['CNY', 'USD', 'EUR', 'JPY', 'HKD', 'GBP'];
 
   async function loadBudget() {
@@ -1417,6 +1544,14 @@
       monthly: limitOf('monthly'),
       dirty: false,
     };
+  }
+
+  function closeBudget() {
+    if (!budget.modalOpen || budget.saving) return;
+    budget.modalOpen = false;
+    budget.form = budgetFormFrom(budget.view);
+    budget.errors = [];
+    renderBudget();
   }
 
   function renderBudget() {
@@ -1493,18 +1628,94 @@
     return box;
   }
 
+  function formatBudgetSummaryLine(form) {
+    if (!form) return '尚未配置限额';
+    const cur = form.currency || 'CNY';
+    const fmtSide = (name, row) => {
+      const val = String(row?.limit ?? '').trim();
+      if (!val) return name + '不限';
+      const actionWord = row.action === 'block' ? '拒绝新请求' : '仅提醒';
+      return name + ' ' + val + ' ' + cur + '（' + actionWord + '）';
+    };
+    return cur + ' · ' + fmtSide('每日', form.daily) + ' · ' + fmtSide('每月', form.monthly);
+  }
+
   function renderBudgetForm() {
     const form = budget.form;
     const box = node('div', 'plus-budget-form');
     if (!form) return box;
 
-    const enabled = node('label', 'check');
+    const group = node('div', 'setting-group');
+
+    // Row 1: Instant switch for budget protection
+    const enableRow = node('div', 'setting-row');
+    const enableInfo = node('div', 'setting-row__info');
+    enableInfo.append(
+      node('strong', 'setting-row__title', '启用费用上限保护'),
+      node('p', 'setting-row__desc', '按本机用量与模型参考单价估算；开启后达到设定限额时提醒或拦截新请求。'),
+    );
+    const enableControls = node('div', 'setting-row__controls');
+    const switchLabel = node('label', 'kwp-switch');
+    switchLabel.setAttribute('aria-label', '启用费用上限保护');
     const box1 = doc().createElement('input');
     box1.type = 'checkbox';
     box1.checked = form.enabled;
-    box1.addEventListener('change', () => { form.enabled = box1.checked; form.dirty = true; renderBudget(); });
-    enabled.append(box1, node('span', null, '启用预算保护'));
+    box1.disabled = budget.saving || budget.modalOpen;
+    box1.addEventListener('change', () => {
+      if (budget.modalOpen || budget.saving) return;
+      budget.form = budgetFormFrom(budget.view);
+      budget.form.enabled = box1.checked;
+      budget.form.dirty = true;
+      return saveBudget();
+    });
+    switchLabel.append(box1, node('span', 'kwp-switch__track'));
+    enableControls.append(switchLabel);
+    enableRow.append(enableInfo, enableControls);
+    group.append(enableRow);
 
+    // Row 2: Currency & Limit summary row opening centered modal
+    const configRow = node('div', 'setting-row');
+    const configInfo = node('div', 'setting-row__info');
+    configInfo.append(
+      node('strong', 'setting-row__title', '币种与限额配置'),
+      node('p', 'setting-row__desc', formatBudgetSummaryLine(form)),
+    );
+    const configControls = node('div', 'setting-row__controls');
+    configControls.append(button('配置上限', {
+      className: 'btn btn--outline btn--sm',
+      disabled: budget.saving,
+      onClick: () => { budget.modalOpen = true; renderBudget(); },
+    }));
+    configRow.append(configInfo, configControls);
+    group.append(configRow);
+    box.append(group);
+
+    // Centered Modal Dialog for editing limits (kept inside #plus-budget-body for clean scoping)
+    const modal = node('div', 'kwp-modal');
+    modal.id = 'plus-budget-modal';
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    modal.setAttribute('aria-label', '配置费用上限');
+    modal.hidden = !budget.modalOpen;
+    modal.addEventListener('click', event => {
+      if (event.target === modal) closeBudget();
+    });
+
+    const dialog = node('div', 'kwp-modal__dialog');
+    const head = node('div', 'kwp-modal__head');
+    const headCopy = node('div');
+    headCopy.append(
+      node('h3', null, '配置费用上限保护'),
+      node('p', 'hint', '留空表示不限制对应周期；修改完成后点击「保存预算」生效。'),
+    );
+    const closeBtn = button('关闭', {
+      className: 'btn btn--quiet btn--sm',
+      disabled: budget.saving,
+      onClick: closeBudget,
+    });
+    head.append(headCopy, closeBtn);
+
+    const modalBody = node('div', 'kwp-modal__body');
     const grid = node('div', 'field-row');
     grid.append(
       field('货币', selectField(CURRENCIES.map(code => [code, code]), form.currency, value => { form.currency = value; form.dirty = true; }), 'field--wide'),
@@ -1517,19 +1728,22 @@
       );
     }
 
-    const line = node('div', 'action-line action-line--start');
-    line.append(
-      button('保存预算', { className: 'btn btn--primary btn--sm', onClick: saveBudget }),
-      button('还原为已保存值', { className: 'btn btn--quiet btn--sm', onClick: () => { budget.form = budgetFormFrom(budget.view); budget.errors = []; renderBudget(); } }),
-      button('清除预算设置', { className: 'btn btn--quiet btn--sm', onClick: clearBudget }),
-    );
-    line.append(node('span', 'draft', form.dirty ? '有未保存的修改' : '与已保存值一致'));
-
     const errors = node('p', 'errors');
     errors.hidden = !budget.errors.length;
     errors.replaceChildren(...budget.errors.map(message => node('p', null, message)));
 
-    box.append(enabled, grid, errors, line);
+    const line = node('div', 'action-line action-line--start');
+    line.append(
+      button('保存预算', { className: 'btn btn--primary btn--sm', disabled: budget.saving, onClick: saveBudget }),
+      button('还原为已保存值', { className: 'btn btn--quiet btn--sm', disabled: budget.saving, onClick: () => { budget.form = budgetFormFrom(budget.view); budget.errors = []; renderBudget(); } }),
+      button('清除预算设置', { className: 'btn btn--quiet btn--sm', disabled: budget.saving, onClick: clearBudget }),
+    );
+    line.append(node('span', 'draft', form.dirty ? '有未保存的修改' : '与已保存值一致'));
+
+    modalBody.append(grid, errors, line);
+    dialog.append(head, modalBody);
+    modal.append(dialog);
+    box.append(modal);
     return box;
   }
 
@@ -1598,13 +1812,16 @@
     budget.sequence++;
     budget.saving = true;
     budget.errors = [];
+    renderBudget();
     try {
       const result = await request('/api/budget/save', { method: 'POST', body: {
         revision: view && view.revision !== undefined ? view.revision : null, budget: policy,
       } });
       await readSavedBudget(result);
+      budget.modalOpen = false;
       notify('预算设置已保存。', 'ok');
     } catch (error) {
+      if (!budget.modalOpen) budget.form = budgetFormFrom(budget.view);
       budget.errors = [error.message || '保存失败'];
       notify(error.message || '预算保存失败', 'error');
     } finally {
@@ -1631,6 +1848,7 @@
         revision: view && view.revision !== undefined ? view.revision : null, budget: null,
       } });
       await readSavedBudget(result);
+      budget.modalOpen = false;
       notify('预算设置已清除；不再限制新请求。', 'ok');
     } catch (error) {
       budget.errors = [error.message || '清除失败'];
@@ -1716,6 +1934,11 @@
 
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       document.addEventListener('keydown', event => {
+        if (event.key === 'Escape' && budget.modalOpen && !budget.saving) {
+          event.preventDefault?.();
+          closeBudget();
+          return;
+        }
         if (event.key === 'Escape' && account.confirm) {
           event.preventDefault?.();
           account.confirm = null;
@@ -1741,9 +1964,17 @@
             maybeAutoRefreshCode(code.state);
           }
         }
+        const book = accountsOf(current);
+        const identity = JSON.stringify([book?.currentId, book?.accounts.map(row => [row.id, row.capturedAt])]);
+        if (identity !== accountQuotas.identity) {
+          resetAccountQuotas(identity);
+          if (view === 'accounts' && book?.accounts.length) void loadAccountQuotas();
+        }
         renderAccountsBar(current);
         if (!view || view === 'overview') renderAccountsOverview(current);
-        if (!view || view === 'accounts' || view === 'maintenance') renderAccountsManagement(current);
+        if (!view || view === 'accounts' || view === 'maintenance') {
+          renderAccountsManagement(current);
+        }
         if (current && (!view || view === 'subagents' || view === 'work' || view === 'maintenance')) renderCapabilities(current);
         if (current?.budget && (!view || view === 'usage') && budget.view?.status?.state !== 'error') renderBudgetSummary(current.budget);
       },
@@ -1757,6 +1988,9 @@
         renderCapabilities(stateData());
       },
       maybeRefreshQuota,
+      closeBudget,
+      loadAccountQuotas,
+      resetAccountQuotas,
     };
   }
 
@@ -1845,7 +2079,13 @@
     const head = node('div', 'band__head');
     head.append(node('div'));
     head.firstChild.append(node('h2', null, '多账号管理'));
-    head.firstChild.append(node('p', null, '保存多个 Kimi Work 账号并随时切换，登录信息仅加密保存在本机。Kimi Work 未运行时也可提前选好默认账号，下次打开自动登录。'));
+    head.firstChild.append(node('p', null, '保存多个 Kimi Work 账号并随时切换，切号前直接查看各账号套餐余量；登录信息仅加密保存在本机。'));
+    const refreshQuotasBtn = button('刷新余量', {
+      className: 'btn btn--outline btn--sm',
+      onClick: () => { void loadAccountQuotas({ force: true }); },
+    });
+    refreshQuotasBtn.id = 'plus-accounts-quota-refresh';
+    head.append(refreshQuotasBtn);
     section.append(head);
     const body = node('div');
     body.id = 'plus-accounts-body';

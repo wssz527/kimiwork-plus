@@ -1377,6 +1377,7 @@ test('switching the private panel session clears the visible catalogue query and
     'const usagePanel = { reset() {} };',
     'const resetModelSignature = () => {}, resetRecentSignature = () => {}, resetSubagentSignatures = () => {}, resetIntegrationModeSignature = () => {}, clearDisconnectConfirm = () => {}, refreshServiceStatus = () => {};',
     'const stateSync = { resetCapabilities() {} };',
+    'const plusPanel = { resetAccountQuotas() {} };',
     sourceFunction('adoptLocationKey'),
     'return adoptLocationKey;',
   ].join('\n');
@@ -1401,6 +1402,7 @@ function rotatedKeyHarness(loadState, calls) {
   const code = [
     'const resetModelSignature = () => {}, resetRecentSignature = () => {}, resetSubagentSignatures = () => {}, resetIntegrationModeSignature = () => {}, clearDisconnectConfirm = () => {}, refreshServiceStatus = () => {};',
     'const stateSync = { resetCapabilities() {} };',
+    'const plusPanel = { resetAccountQuotas() {} };',
     sourceFunction('adoptLocationKey'),
     'return adoptLocationKey;',
   ].join('\n');
@@ -1619,11 +1621,12 @@ test('the model form keeps identity fields up front and folds context, output an
   assert.ok(advancedEnd > advanced, 'advanced drawer must close after its fields');
   assert.equal(form.includes('id="m-advanced"'), false, 'the old m-advanced wrapper is gone');
   for (const id of ['m-connection', 'm-upstream', 'm-name', 'm-tools', 'm-reasoning', 'm-vision', 'm-video',
-    'm-budget-group', 'm-budget-2m', 'm-context', 'm-output', 'm-effort-field', 'm-default']) {
+    'm-budget-group', 'm-budget-1m', 'm-context', 'm-output', 'm-effort-field', 'm-default']) {
     const position = form.indexOf(`id="${id}"`);
     assert.ok(position >= 0, 'missing ' + id);
-    assert.ok(position < advanced, id + ' must stay immediately accessible in the inline dropdown form');
+    assert.ok(position < advanced, id + ' must stay immediately accessible in the modal editor');
   }
+  assert.equal(form.includes('id="m-budget-2m"'), false, '2M context shortcut button must not exist in v1.2');
   for (const id of ['m-pricing-field', 'm-failover-field']) {
     const position = form.indexOf(`id="${id}"`);
     assert.ok(position >= 0, 'missing ' + id);
@@ -1632,29 +1635,38 @@ test('the model form keeps identity fields up front and folds context, output an
   assert.match(htmlSource, /<details[^>]*id="model-advanced-details"[^>]*>\s*<summary>/);
 });
 
-test('index.html lays out six top-level tabs, two-tab models, four-tab settings, standalone conversations and translation contract', () => {
-  for (const id of ['nav-overview', 'nav-models', 'nav-conversations', 'nav-accounts', 'nav-usage', 'nav-maintenance']) {
+test('index.html lays out seven top-level tabs, two-tab models, three-tab settings, standalone enhancements/conversations and translation contract', () => {
+  for (const id of ['nav-overview', 'nav-models', 'nav-enhancements', 'nav-conversations', 'nav-accounts', 'nav-usage', 'nav-maintenance']) {
     assert.ok(htmlSource.includes(`id="${id}"`), 'missing top tab ' + id);
   }
-  const navOrder = ['nav-overview', 'nav-models', 'nav-conversations', 'nav-accounts', 'nav-usage', 'nav-maintenance']
+  const navOrder = ['nav-overview', 'nav-models', 'nav-enhancements', 'nav-conversations', 'nav-accounts', 'nav-usage', 'nav-maintenance']
     .map((id) => htmlSource.indexOf(`id="${id}"`));
   for (let i = 1; i < navOrder.length; i++) {
-    assert.ok(navOrder[i - 1] < navOrder[i], 'masthead tabs must preserve fixed six-entry order');
+    assert.ok(navOrder[i - 1] < navOrder[i], 'masthead tabs must preserve fixed seven-entry order');
   }
   assert.equal(htmlSource.includes('id="nav-subagents"'), false, 'subagents stay in models');
   assert.match(htmlSource, /id="nav-models"[^>]*>[\s\S]{0,160}模型[\s\S]{0,80}id="nav-model-count"/);
+  assert.match(htmlSource, /id="nav-enhancements"[^>]*>[\s\S]{0,160}增强[\s\S]{0,80}id="nav-enhancements-count"/);
   assert.match(htmlSource, /id="nav-maintenance"[^>]*>[\s\S]{0,160}id="nav-update-dot"/);
   assert.equal(htmlSource.includes('id="nav-work"'), false);
   assert.equal(htmlSource.includes('id="nav-extensions"'), false);
   assert.equal(htmlSource.includes('id="kimi-k3-setting"'), false, 'the manual K3 switch is gone');
   assert.ok(htmlSource.includes('id="native-troubleshoot"'));
   assert.ok(htmlSource.indexOf('id="native-troubleshoot"') < htmlSource.indexOf('id="native-sync"'));
+  assert.ok(htmlSource.includes('id="view-enhancements"'));
   assert.ok(htmlSource.includes('id="view-conversations"'));
   assert.ok(htmlSource.includes('id="view-maintenance"'));
   assert.ok(htmlSource.includes('id="conv-list"'));
   assert.ok(htmlSource.includes('id="conv-migration-tip"'));
   assert.ok(htmlSource.includes('id="conv-batch"'));
   assert.ok(htmlSource.includes('id="conv-batch-clear"'));
+  assert.ok(htmlSource.includes('id="conv-body-search-toggle"'));
+  assert.ok(htmlSource.includes('id="conv-export-modal"'));
+  assert.ok(htmlSource.includes('id="conv-rebind-modal"'));
+  assert.ok(htmlSource.includes('id="whatsnew-backdrop"'));
+  assert.ok(htmlSource.includes('id="backup-export-modal"'));
+  assert.ok(htmlSource.includes('id="backup-import-modal"'));
+  assert.ok(htmlSource.includes('id="diagnostics-modal"'));
   assert.ok(htmlSource.includes('id="update-banner"'));
   assert.ok(htmlSource.includes('id="update-banner-primary"'));
   assert.ok(htmlSource.includes('id="overview-switch-mode"'));
@@ -1665,15 +1677,16 @@ test('index.html lays out six top-level tabs, two-tab models, four-tab settings,
   assert.equal(cssSource.includes('overflow: clip'), false, 'styles.css must avoid overflow: clip on root');
   assert.match(cssSource, /\.shell\s*\{[^}]*position:\s*fixed;[^}]*inset:\s*0;/);
   for (const id of ['models-tab-providers', 'models-tab-subagents', 'models-pane-providers', 'models-pane-subagents',
-    'settings-tab-connection', 'settings-tab-extensions', 'settings-tab-updates', 'settings-tab-diagnostics',
-    'settings-pane-connection', 'settings-pane-extensions', 'settings-pane-updates', 'settings-pane-diagnostics']) {
-    assert.ok(htmlSource.includes(`id="${id}"`), 'missing v1.1.15 subtab element: ' + id);
+    'settings-tab-connection', 'settings-tab-data', 'settings-tab-updates',
+    'settings-pane-connection', 'settings-pane-data', 'settings-pane-updates']) {
+    assert.ok(htmlSource.includes(`id="${id}"`), 'missing v1.2 subtab element: ' + id);
   }
   const modelsIdx = htmlSource.indexOf('id="view-models"');
+  const enhIdx = htmlSource.indexOf('id="view-enhancements"');
   const convIdx = htmlSource.indexOf('id="view-conversations"');
   const accountsIdx = htmlSource.indexOf('id="view-accounts"');
   const maintenanceIdx = htmlSource.indexOf('id="view-maintenance"');
-  const modelsSlice = htmlSource.slice(modelsIdx, convIdx);
+  const modelsSlice = htmlSource.slice(modelsIdx, enhIdx);
   assert.ok(modelsSlice.includes('id="connections-panel"'));
   assert.ok(modelsSlice.includes('id="catalog-panel"'));
   assert.ok(modelsSlice.includes('id="restart-panel"'));
@@ -1692,23 +1705,25 @@ test('index.html lays out six top-level tabs, two-tab models, four-tab settings,
   const maintenanceSlice = htmlSource.slice(maintenanceIdx);
   assert.ok(maintenanceSlice.includes('id="native-panel"'));
   assert.equal(maintenanceSlice.includes('id="conversations-panel"'), false, 'conversations moved to its own top-level view');
-  assert.ok(maintenanceSlice.includes('id="tr-body"'));
-  assert.equal(maintenanceSlice.includes('id="tr-keyenv"'), false, 'tr-keyenv must be removed');
-  assert.ok(maintenanceSlice.includes('id="tr-restart-enable"'));
-  assert.ok(maintenanceSlice.includes('id="tr-save-row"'));
-  assert.match(maintenanceSlice, /<details[^>]*id="tr-preview-box"/);
-  assert.match(maintenanceSlice, /id="tr-custom-details"><summary>自定义接口参数与密钥<\/summary>/);
+  assert.ok(htmlSource.includes('id="tr-body"'));
+  assert.equal(htmlSource.includes('id="tr-keyenv"'), false, 'tr-keyenv must be removed');
+  assert.ok(htmlSource.includes('id="tr-restart-enable"'));
+  assert.ok(htmlSource.includes('id="tr-save-row"'));
+  assert.match(htmlSource, /<details[^>]*id="tr-preview-box"/);
+  assert.match(htmlSource, /id="tr-custom-details"><summary>自定义接口参数与密钥<\/summary>/);
+  assert.equal(htmlSource.includes('id="mcp-panel"'), false, 'dead legacy mcp-panel removed in v1.2');
 
   const form = htmlSource.slice(htmlSource.indexOf('id="model-form"'), htmlSource.indexOf('id="model-errors"'));
   const advanced = form.indexOf('id="model-advanced-details"');
   assert.ok(advanced >= 0, 'missing model-advanced-details');
   assert.match(form.slice(advanced, form.indexOf('</summary>', advanced)), /更多选项（接口格式、参考单价、备用服务商）/);
   for (const id of ['m-name', 'm-connection', 'm-candidates', 'm-upstream', 'm-tools', 'm-reasoning', 'm-vision', 'm-video',
-    'm-budget-128', 'm-budget-1m', 'm-budget-2m', 'm-context', 'm-output', 'm-effort-field', 'm-default']) {
+    'm-budget-128', 'm-budget-1m', 'm-context', 'm-output', 'm-effort-field', 'm-default']) {
     const position = form.indexOf(`id="${id}"`);
     assert.ok(position >= 0, 'missing ' + id);
-    assert.ok(position < advanced, id + ' must stay immediately accessible in the inline dropdown editor');
+    assert.ok(position < advanced, id + ' must stay immediately accessible in the modal editor');
   }
+  assert.equal(form.includes('id="m-budget-2m"'), false, '2M shortcut button removed in v1.2');
   for (const id of ['m-price-input', 'm-failover-rows']) {
     const position = form.indexOf(`id="${id}"`);
     assert.ok(position >= 0, 'missing ' + id);
@@ -1721,11 +1736,12 @@ test('index.html lays out six top-level tabs, two-tab models, four-tab settings,
   assert.match(htmlSource, /<th scope="col" class="col-route">[^<]+<\/th>/);
   assert.equal(htmlSource.includes('<th scope="col">模型 ID</th>'), false);
   assert.match(htmlSource, /id="model-body"/);
-  // New overhaul contracts: 2 skins only (kimi + classic), 5 settings subtabs, context policy presets, Cmd+K palette.
+  // v1.2 contracts: 2 skins only (kimi + classic), 3 settings subtabs, context policy presets, Cmd+K palette, gateway copy row.
   assert.ok(htmlSource.includes('data-skin-choice="kimi"'));
   assert.ok(htmlSource.includes('data-skin-choice="classic"'));
   assert.equal(htmlSource.includes('data-skin-choice="graphite"'), false);
-  assert.ok(htmlSource.includes('id="settings-tab-appearance"'));
+  assert.ok(htmlSource.includes('id="settings-tab-data"'));
+  assert.ok(htmlSource.includes('id="settings-gw-url"'));
   assert.ok(htmlSource.includes('id="context-policy-panel"'));
   assert.ok(htmlSource.includes('id="cmdk-backdrop"'));
   assert.ok(htmlSource.includes('id="native-restore-btn"'));
@@ -1759,8 +1775,8 @@ test('overhaul VM: disconnected state surfaces recover-integration and healthy u
   assert.match(healthyUnmanaged.word, /第三方模型正常/);
 });
 
-test('overhaul model capabilities: 2M preset and video input modality round-trip cleanly', () => {
-  assert.ok(core.BUDGET_PRESETS.some((p) => p.id === '2m' && p.tokens === 2097152));
+test('overhaul model capabilities: 1M max preset (no 2M shortcut) and manual numeric context + video modality round-trip cleanly', () => {
+  assert.equal(core.BUDGET_PRESETS.some((p) => p.id === '2m'), false, '2M shortcut preset must not exist in v1.2');
   assert.ok(core.BUDGET_PRESETS.some((p) => p.id === '1m' && p.tokens === 1048576));
   assert.ok(core.BUDGET_PRESETS.some((p) => p.id === '128k' && p.tokens === 131072));
   assert.equal(form.hasVideoModality(['text', 'image', 'video']), true);
@@ -1769,14 +1785,14 @@ test('overhaul model capabilities: 2M preset and video input modality round-trip
     connectionId: 'conn',
     upstreamModelId: 'gemini-2.5-pro',
     protocol: 'responses',
-    contextWindow: 2097152,
+    contextWindow: 1500000,
     tools: true,
     reasoning: true,
     vision: true,
     video: true,
   }, { existing: null, routeIdFn: (c, u) => `${c}/${u}` });
   assert.deepEqual(built.inputModalities, ['text', 'image', 'video']);
-  assert.equal(built.contextWindow, 2097152);
+  assert.equal(built.contextWindow, 1500000);
 });
 
 test('computeOverviewIssue prioritizes gateway, connection apply, integration and recent failures', () => {
@@ -4309,24 +4325,24 @@ test('settings and preview migration copy avoid misleading keychain wording', ()
   assert.doesNotMatch(nodes['migration-note'].textContent, /钥匙串/);
 });
 
-test('the settings page keeps daily service actions in updates and moves service troubleshooting into diagnostics', () => {
+test('the settings page organizes autostart in data tab and updates/troubleshooting + diagnostics modal in updates tab', () => {
+  const dataStart = htmlSource.indexOf('id="settings-pane-data"');
   const updatesStart = htmlSource.indexOf('id="settings-pane-updates"');
-  const diagStart = htmlSource.indexOf('id="settings-pane-diagnostics"');
-  assert.ok(updatesStart >= 0 && diagStart > updatesStart);
-  const updatesPane = htmlSource.slice(updatesStart, diagStart);
-  for (const id of ['update-panel', 'service-enable', 'service-disable', 'settings-reopen-guide']) {
-    assert.ok(updatesPane.includes(`id="${id}"`), id + ' belongs to the updates pane');
+  const diagModalStart = htmlSource.indexOf('id="diagnostics-modal"');
+  assert.ok(dataStart >= 0 && updatesStart > dataStart && diagModalStart > updatesStart);
+  const dataPane = htmlSource.slice(dataStart, updatesStart);
+  for (const id of ['backup-panel', 'appearance-panel', 'service-autostart-toggle', 'service-enable', 'service-disable']) {
+    assert.ok(dataPane.includes(`id="${id}"`), id + ' belongs to the data & appearance pane');
   }
-  assert.equal(updatesPane.includes('id="service-troubleshoot"'), false, 'service troubleshooting moved to diagnostics pane');
-  const diagPane = htmlSource.slice(diagStart);
-  const troubleshoot = diagPane.indexOf('id="service-troubleshoot"');
-  assert.ok(troubleshoot >= 0, 'missing service-troubleshoot in diagnostics pane');
-  for (const id of ['preview-service-note', 'daemon-restart', 'service-register', 'service-stop', 'service-uninstall',
-    'plus-capabilities-host', 'compat-diagnostics-panel', 'diagnostics-export', 'overview-records']) {
-    assert.ok(diagPane.includes(`id="${id}"`), id + ' belongs to the diagnostics pane');
+  const updatesPane = htmlSource.slice(updatesStart, htmlSource.indexOf('</section>\n    </main>', updatesStart));
+  for (const id of ['update-panel', 'hotpatch-panel', 'service-troubleshoot', 'settings-open-whatsnew', 'settings-reopen-guide', 'daemon-restart', 'diagnostics-export', 'diagnostics-open-modal']) {
+    assert.ok(updatesPane.includes(`id="${id}"`), id + ' belongs to the updates & diagnostics pane');
   }
-  assert.equal(diagPane.includes('<details class="overview-records" id="diagnostics-details">'), false,
-    'diagnostics-details is directly expanded inside the diagnostics tab');
+  const diagModal = htmlSource.slice(diagModalStart, htmlSource.indexOf('id="whatsnew-backdrop"', diagModalStart));
+  for (const id of ['service-register', 'service-stop', 'service-uninstall',
+    'plus-capabilities-host', 'compat-diagnostics-panel', 'overview-records']) {
+    assert.ok(diagModal.includes(`id="${id}"`), id + ' belongs to the centered diagnostics modal');
+  }
 });
 
 test('release running service is recognized as managed backend for connection apply', () => {
@@ -5157,11 +5173,14 @@ test('app.js enforces single visibilitychange listener, external adoptState on m
   assert.equal(source.includes('dom.legacyPanel'), false);
 });
 
-test('growth.js replaces MCP window.confirm with inline confirm and opens https links via POST /api/open-url', async () => {
+test('growth.js drops the retired MCP panel code, keeps translation/web rows working, and opens https links via POST /api/open-url', async () => {
   const growthSource = readFileSync(new URL('./growth.js', import.meta.url), 'utf8');
   assert.equal(growthSource.includes('window.confirm'), false);
   assert.equal(growthSource.includes("target = '_blank'"), false);
   assert.equal(growthSource.includes('target="_blank"'), false);
+  /* v1.2 移除了官方已内置的 MCP 管理 DOM；growth.js 不应再残留 mcp-* 死代码。 */
+  assert.equal(growthSource.includes('mcp'), false, 'retired MCP code must be fully removed from growth.js');
+  assert.equal(growthSource.includes('/api/tools'), false, 'retired MCP /api/tools calls must be gone from growth.js');
 
   const elements = new Map();
   const makeNode = (tag = 'div', id = '') => {
@@ -5228,59 +5247,15 @@ test('growth.js replaces MCP window.confirm with inline confirm and opens https 
     });
 
     render(data);
-    // MCP inline remove flow: first click opens confirm bar without calling /api/tools.
+    // No mcp-list stub: mountGrowth must not create MCP DOM or call /api/tools on render.
     const findBy = (root, pred) => {
       if (!root) return null;
       if (pred(root)) return root;
       for (const c of root.children || []) { const hit = findBy(c, pred); if (hit) return hit; }
       return null;
     };
-    const removeBtn = findBy(elements.get('mcp-list'), n => n.dataset?.mcpAction === 'remove');
-    assert.ok(removeBtn);
-    await elements.get('mcp-list').listeners.click[0]({ target: { closest: () => removeBtn } });
-    assert.equal(calls.some(c => c.path === '/api/tools'), false);
-    const confirmBtn = findBy(elements.get('mcp-list'), n => n.dataset?.mcpAction === 'remove-confirm');
-    assert.ok(confirmBtn);
-    assert.match(confirmBtn.className, /btn--danger/);
-    await elements.get('mcp-list').listeners.click[0]({ target: { closest: () => confirmBtn } });
-    assert.equal(calls.some(c => c.path === '/api/tools' && c.opts?.body?.action === 'remove'), true);
-
-    // Re-entrant clicks while MCP request is in flight must be ignored and confirm bar must collapse immediately.
-    data.tools = { available: true, servers: [{ name: 'git', transport: 'stdio', enabled: true, command: 'npx' }] };
-    let resolveInFlight;
-    const prevToolsCount = calls.filter(c => c.path === '/api/tools').length;
-    let blockTools = true;
-    const guardedRender = mod.KimiWorkGrowth.mountGrowth({
-      request: (path, opts) => {
-        calls.push({ path, opts });
-        if (path === '/api/tools' && blockTools) {
-          return new Promise((resolve) => {
-            resolveInFlight = () => resolve({ tools: { available: true, servers: [] }, result: { state: 'removed' } });
-          });
-        }
-        return Promise.resolve({ ok: true });
-      },
-      getState: () => data,
-      getProviders: () => providers,
-      refresh: async () => {},
-      notify: (msg, tone) => toasts.push({ msg, tone }),
-      runAction: async () => {},
-    });
-    guardedRender(data);
-    const rmBtn2 = findBy(elements.get('mcp-list'), n => n.dataset?.mcpAction === 'remove' && n.dataset?.mcpName === 'git');
-    assert.ok(rmBtn2);
-    await elements.get('mcp-list').listeners.click.at(-1)({ target: { closest: () => rmBtn2 } });
-    const cfBtn2 = findBy(elements.get('mcp-list'), n => n.dataset?.mcpAction === 'remove-confirm' && n.dataset?.mcpName === 'git');
-    assert.ok(cfBtn2);
-    const pendingPromise = elements.get('mcp-list').listeners.click.at(-1)({ target: { closest: () => cfBtn2 } });
-    // Before request resolves, confirm bar must already be collapsed and duplicate clicks ignored.
-    assert.equal(findBy(elements.get('mcp-list'), n => n.dataset?.mcpAction === 'remove-confirm'), null);
-    assert.equal(findBy(elements.get('mcp-list'), n => n.dataset?.mcpAction === 'remove').disabled, true);
-    await elements.get('mcp-list').listeners.click.at(-1)({ target: { closest: () => cfBtn2 } });
-    assert.equal(calls.filter(c => c.path === '/api/tools').length, prevToolsCount + 1);
-    blockTools = false;
-    resolveInFlight();
-    await pendingPromise;
+    assert.equal(elements.has('mcp-list'), false, 'render must not fabricate MCP DOM');
+    assert.equal(calls.some(c => c.path === '/api/tools'), false, 'render must not call the retired /api/tools MCP API');
 
     // External API key link calls POST /api/open-url instead of target="_blank".
     const docNote = elements.get('provider-document-ob-preset');
@@ -5304,7 +5279,7 @@ test('growth.js replaces MCP window.confirm with inline confirm and opens https 
   }
 });
 
-test('renderAll and setView render the six-entry shell, map legacy aliases, and pass the view to plusPanel', () => {
+test('renderAll and setView render the seven-entry shell, map legacy aliases, and pass the view to plusPanel', () => {
   const calls = [];
   const state = { data: { revision: 'r1' }, view: 'overview', key: 'k', composing: true, onboard: {}, dirtyViews: new Set() };
   const dom = { viewTitle: {}, viewLede: {} };
@@ -5321,6 +5296,7 @@ test('renderAll and setView render the six-entry shell, map legacy aliases, and 
   const VIEW_COPY = {
     overview: { title: '总览', lede: '' },
     models: { title: '模型', lede: '' },
+    enhancements: { title: '增强', lede: '' },
     conversations: { title: '会话', lede: '' },
     accounts: { title: '账号', lede: '' },
     usage: { title: '用量', lede: '' },
@@ -5361,8 +5337,11 @@ test('renderAll and setView render the six-entry shell, map legacy aliases, and 
     return { setView, renderAll, VIEWS, VIEW_ALIASES };
   `)(state, dom, calls, VIEW_COPY);
 
-  assert.deepEqual(api.VIEWS, ['overview', 'models', 'conversations', 'accounts', 'usage', 'maintenance']);
+  assert.deepEqual(api.VIEWS, ['overview', 'models', 'enhancements', 'conversations', 'accounts', 'usage', 'maintenance']);
   assert.equal(api.VIEW_ALIASES.subagents, 'models');
+  assert.equal(api.VIEW_ALIASES.extensions, 'enhancements');
+  assert.equal(api.VIEW_ALIASES.translation, 'enhancements');
+  assert.equal(api.VIEW_ALIASES.tools, 'enhancements');
   assert.equal(api.VIEW_ALIASES.conversations, 'conversations');
   assert.equal(api.VIEW_ALIASES.sessions, 'conversations');
   assert.equal(api.VIEW_ALIASES.rebind, 'conversations');
@@ -5954,11 +5933,11 @@ test('app.js exposes the tray navigation hooks and only scrolls .main', () => {
   assert.match(block, /scrollMainToElement\(panel\)/);
   assert.doesNotMatch(block, /scrollIntoView/);
   assert.match(block, /focus\(\{ preventScroll: true \}\)/);
-  assert.match(appText, /window\.__kwpOpenConversations\s*=\s*\(\)\s*=>\s*\{\s*setView\('conversations'\)/);
+  assert.match(appText, /window\.__kwpOpenConversations\s*=\s*\(\)\s*=>\s*\{\s*closeOverlays\(\);\s*setView\('conversations'\)/);
   assert.ok(htmlSource.includes('id="settings-tab-connection"'));
-  assert.ok(htmlSource.includes('id="settings-tab-extensions"'));
+  assert.ok(htmlSource.includes('id="settings-tab-data"'));
   assert.ok(htmlSource.includes('id="settings-tab-updates"'));
-  assert.ok(htmlSource.includes('id="settings-tab-diagnostics"'));
+  assert.ok(htmlSource.includes('id="nav-enhancements"'));
   assert.match(htmlSource, /id="conversations-panel"/);
   assert.match(htmlSource, /id="update-panel"/);
   assert.match(htmlSource, /id="upd-check"/);
@@ -9330,4 +9309,35 @@ test('v1.1.18 compatibility contract, degraded dual actions, recover-integration
     integration: { imported: true, applied: true, adopted: true, desktop: { managed: true }, autoSync: { state: 'synced' } },
   });
   assert.equal(workFoot.hidden, true, 'ready state hides recover-integration button on Work card');
+});
+
+
+test('stored settings routes migrate once and respect a newer session view', async () => {
+  for (const tab of ['extensions', 'tools', 'translation']) {
+    const saved = new Map([['kwg.panel.view', 'settings'], ['kwg.panel.subtabs', JSON.stringify({ maintenance: tab })]]);
+    const session = new Map();
+    const storage = map => ({ getItem: name => map.get(name) ?? null, setItem: (name, value) => map.set(name, value) });
+    const bridge = () => ({ localStorage: storage(saved), sessionStorage: storage(session) });
+    const { core } = await bootPanel(bridge);
+    assert.equal(core.state.view, 'enhancements');
+    assert.equal(core.state.subtabs.maintenance, 'connection');
+    session.set('kwg.panel.view', 'sessions');
+    assert.equal((await bootPanel(bridge)).core.state.view, 'conversations');
+  }
+});
+
+test('resetting to the system proxy survives provider validation and probing', () => {
+  const saved = { id: 'example', name: 'Example', baseURL: 'https://provider.invalid/v1', apiKeySet: true, protocols: ['responses', 'chat'], proxyPolicy: 'direct' };
+  const { errors, value } = form.validateConnectionDraft({ ...saved, proxyPolicy: 'system' }, [saved], [], { originalId: saved.id });
+  assert.deepEqual(errors, []);
+  assert.equal(value.proxyPolicy, 'system');
+  assert.equal(form.buildProbeBody(value, saved, []).body.proxyPolicy, 'system');
+});
+
+test('panel rendering obeys the self-only style and script policy', () => {
+  const files = ['./app-enhancements.js', './whats-new.js', './usage.js', './plus.js'];
+  const panel = [source, htmlSource, growthSource, ...files.map(file => readFileSync(new URL(file, import.meta.url), 'utf8'))];
+  for (const text of panel) {
+    assert.equal(/\s(?:style|onclick)\s*=|\.style\s*[.=[]|\.setAttribute\(\s*['"](?:style|onclick)['"]/i.exec(text)?.[0], undefined);
+  }
 });

@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/wssz527/kimiwork-plus/assets/injection"
 )
 
 // fakePage answers CDP calls the way the official renderer would, so the host's
@@ -23,6 +26,9 @@ type fakePage struct {
 	statusReply   map[string]any
 	attachFailure bool
 	navigateOn    bool
+	// chatSurface overrides the receipt the chat target answers with, so a fake
+	// that serves both page targets can keep both receipts valid at once.
+	chatSurface string
 
 	// actions models the official preload API the CDP actions call. It is off by
 	// default so every existing test keeps the behaviour it was written for.
@@ -257,6 +263,15 @@ func (p *fakePage) handle(write func(string)) func(string) {
 				p.onEvaluate(expression)
 			}
 			switch {
+			case strings.Contains(expression, "__kwgSidebarGeneration"):
+				// The sidebar-menu injection evaluates its whole preamble+payload
+				// source and expects a sidebar status receipt back.
+				reply := map[string]any{"version": 1, "state": "active", "surface": "work",
+					"top": true, "injectedMenus": 1}
+				if p.surface != "work" {
+					reply["state"] = "inactive"
+				}
+				result["result"] = reply
 			case strings.Contains(expression, "status()"),
 				strings.Contains(expression, "__kwgTranslationGeneration"):
 				// The status call and the injection receipt are answered the
@@ -264,6 +279,13 @@ func (p *fakePage) handle(write func(string)) func(string) {
 				reply := p.statusReply
 				if reply == nil {
 					reply = map[string]any{"version": 1, "state": "active", "surface": p.surface,
+						"top": true, "structure": "matched", "blocks": 3, "seenBlocks": 3}
+				}
+				// The fake serves both page targets from one surface field; a
+				// per-target override lets a session classified as chat answer as
+				// chat instead of failing every receipt.
+				if chatSurface := p.chatSurface; chatSurface != "" && strings.HasPrefix(request.SessionID, "session-chat") {
+					reply = map[string]any{"version": 1, "state": "active", "surface": chatSurface,
 						"top": true, "structure": "matched", "blocks": 3, "seenBlocks": 3}
 				}
 				result["result"] = reply
@@ -1609,5 +1631,254 @@ func TestFailedInjectionPreflightPreservesGeneration(t *testing.T) {
 	}
 	if session.Generation() != generation || session.ScriptID() != script {
 		t.Fatalf("failed preflight changed generation or script: %d %q", session.Generation(), session.ScriptID())
+	}
+}
+
+// TestRefreshPayloadsReachesTheNextSync pins the hotpatch contract: swapping the
+// payload bytes must re-inject on the next Sync under a new generation, withdraw
+// the previous new-document script, and leave no settings change behind. A call
+// with identical bytes must change nothing.
+func TestRefreshPayloadsReachesTheNextSync(t *testing.T) {
+	page := &fakePage{surface: "work", chatSurface: "chat"}
+	harness := newHarness(t, page)
+	host := NewHost(harness.pipe, InjectionOptions{Payload: testPayload, Revision: "rev-1",
+		Settings: map[string]any{"enabled": true, "provider": "bing", "targetLanguage": "zh"}})
+	t.Cleanup(func() { host.DetachAll(context.Background()) })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	sessions, err := host.Sync(ctx)
+	if err != nil || len(sessions) == 0 {
+		t.Fatalf("initial sync: %v", err)
+	}
+	session := sessions[0]
+	generation := session.Generation()
+	first := page.injections
+
+	// Identical bytes are a no-op.
+	if host.RefreshPayloads(testPayload, "") {
+		t.Fatal("identical payload bytes reported a change")
+	}
+	same, err := host.Sync(ctx)
+	if err != nil || len(same) == 0 {
+		t.Fatalf("sync after no-op refresh: %v", err)
+	}
+	sameWork := workSession(t, same)
+	if sameWork.Generation() != generation {
+		t.Fatal("a no-op refresh disturbed the attached session")
+	}
+	if page.injections != first {
+		t.Fatal("a no-op refresh re-injected")
+	}
+
+	// New bytes invalidate the acknowledgement and the next Sync re-injects.
+	patched := testPayload + "\n// hotpatched\n"
+	if !host.RefreshPayloads(patched, "") {
+		t.Fatal("changed payload bytes were not applied")
+	}
+	if host.Options().Payload != patched {
+		t.Fatal("the host options do not carry the patched payload")
+	}
+	sessions, err = host.Sync(ctx)
+	if err != nil || len(sessions) == 0 {
+		t.Fatalf("sync after refresh: %v", err)
+	}
+	session = workSession(t, sessions)
+	if session.Generation() != generation+1 {
+		t.Fatalf("generation after refresh = %d, want %d", session.Generation(), generation+1)
+	}
+	page.mu.Lock()
+	first, injections := first, page.injections
+	page.mu.Unlock()
+	if injections <= first {
+		t.Fatal("the patched payload never reached the page")
+	}
+	if page.removals == 0 {
+		t.Fatal("the previous new-document script was left installed")
+	}
+	if session.RevisionSnapshot() != "rev-1" {
+		t.Fatal("a payload refresh must not touch the settings revision")
+	}
+	page.mu.Lock()
+	source := page.lastSource
+	page.mu.Unlock()
+	if !strings.Contains(source, "// hotpatched") {
+		t.Fatal("the page was injected with the old source")
+	}
+}
+
+// TestRefreshSidebarPayloadInvalidatesOnlyTheSidebar pins the Work-only half of
+// the hotpatch channel: new sidebar bytes clear the sidebar acknowledgement (and
+// re-inject it on a Work page) without re-injecting translation.
+func TestRefreshSidebarPayloadInvalidatesOnlyTheSidebar(t *testing.T) {
+	page := &fakePage{surface: "work"}
+	harness := newHarness(t, page)
+	host := NewHost(harness.pipe, InjectionOptions{Payload: testPayload, Revision: "rev-1",
+		SidebarPayload: sidebarTestPayload, SidebarEnabled: true})
+	t.Cleanup(func() { host.DetachAll(context.Background()) })
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	sessions, err := host.Sync(ctx)
+	if err != nil || len(sessions) == 0 {
+		t.Fatalf("initial sync: %v", err)
+	}
+	session := workSession(t, sessions)
+	if !session.SidebarApplied() {
+		t.Fatal("the sidebar payload was not mounted")
+	}
+	generation := session.Generation()
+
+	patchedSidebar := sidebarTestPayload + "\n// hotpatched\n"
+	if !host.RefreshPayloads("", patchedSidebar) {
+		t.Fatal("changed sidebar bytes were not applied")
+	}
+	sessions, err = host.Sync(ctx)
+	if err != nil || len(sessions) == 0 {
+		t.Fatalf("sync after sidebar refresh: %v", err)
+	}
+	session = workSession(t, sessions)
+	if !session.SidebarApplied() {
+		t.Fatal("the patched sidebar payload was not re-mounted")
+	}
+	if session.Generation() != generation {
+		t.Fatal("a sidebar-only refresh re-injected the translation payload")
+	}
+	if session.SidebarInjectedMenus() < 1 {
+		t.Fatal("the patched sidebar payload did not report injected menus")
+	}
+}
+
+const sidebarTestPayload = `
+globalThis.__kwgSidebarMenu = {
+  status: () => ({version: 1, state: 'active', surface: 'work', top: true, injectedMenus: 1}),
+  configure: () => ({version: 1, state: 'inactive', surface: 'work', top: true}),
+  stop: () => ({version: 1, state: 'inactive', surface: 'work', top: true}),
+};
+globalThis.__kwgSidebarAction = () => {};
+globalThis.__kwgSidebarReceive = () => {};
+`
+
+// TestControllerRefreshInjectionPayloads pins the bridge-facing contract: the
+// controller re-reads the active payloads (which a hotpatch override serves) and
+// pushes changed bytes into the host without touching the settings scope. An
+// unreadable sidebar payload must not block a translation update, and a no-op
+// refresh must report false.
+func TestControllerRefreshInjectionPayloads(t *testing.T) {
+	page := &fakePage{surface: "work", chatSurface: "chat"}
+	harness := newHarness(t, page)
+	controller, err := NewController(ControllerSettings{StateDir: t.TempDir(),
+		Translation: TranslationSettings{Enabled: true, Provider: "bing", TargetLanguage: "zh"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	originalTranslation, originalSidebar := translationPayload, sidebarPayload
+	translationPayload = func() ([]byte, injection.Asset, error) {
+		return []byte(testPayload), injection.Asset{Name: "translation-renderer.v1.js"}, nil
+	}
+	sidebarPayload = func() ([]byte, injection.Asset, error) {
+		return []byte(sidebarTestPayload), injection.Asset{Name: "sidebar-menu.v1.js"}, nil
+	}
+	t.Cleanup(func() {
+		translationPayload = originalTranslation
+		sidebarPayload = originalSidebar
+	})
+
+	if controller.RefreshInjectionPayloads() {
+		t.Fatal("a refresh without a host reported a change")
+	}
+	child := &Child{pipe: harness.pipe, exitWait: make(chan struct{})}
+	if err := controller.attachChild(context.Background(), child, controller.Settings().Translation); err != nil {
+		t.Fatalf("attachChild: %v", err)
+	}
+	t.Cleanup(func() { _ = controller.Stop(context.Background()) })
+
+	// Same bytes: no change.
+	if controller.RefreshInjectionPayloads() {
+		t.Fatal("identical payloads reported a change")
+	}
+
+	// The override now serves patched bytes; the refresh must reach the page.
+	translationPayload = func() ([]byte, injection.Asset, error) {
+		return []byte(testPayload + "\n// hotpatched\n"), injection.Asset{Name: "translation-renderer.v1.js"}, nil
+	}
+	sidebarPayload = func() ([]byte, injection.Asset, error) {
+		return nil, injection.Asset{}, os.ErrNotExist
+	}
+	if !controller.RefreshInjectionPayloads() {
+		t.Fatal("patched payload bytes were not applied")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	sessions, err := controller.host.Sync(ctx)
+	if err != nil || len(sessions) == 0 {
+		t.Fatalf("sync after controller refresh: %v", err)
+	}
+	session := workSession(t, sessions)
+	page.mu.Lock()
+	source := page.lastSource
+	page.mu.Unlock()
+	if !strings.Contains(source, "// hotpatched") {
+		t.Fatal("the patched translation payload never reached the page")
+	}
+	if session.RevisionSnapshot() == "" {
+		t.Fatal("the settings scope was cleared by a payload refresh")
+	}
+}
+
+func TestWithdrawSingleEnhancementIsolatesBindings(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	harness := newHarness(t, &fakePage{surface: "work"})
+	calls := make(chan string, 8)
+	finished := make(chan string, 8)
+	handler := func(ctx context.Context, _ *SurfaceSession, _ int, id string, _ any) {
+		calls <- id
+		<-ctx.Done()
+		finished <- id
+	}
+	host := NewHost(harness.pipe, InjectionOptions{Payload: testPayload, Revision: "rev", SidebarEnabled: true, SidebarPayload: sidebarTestPayload, OnSidebarAction: handler, OnReply: handler})
+	defer host.DetachAll(context.Background())
+	sessions, err := host.Sync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := workSession(t, sessions)
+	send := func(name, id string) {
+		host.handleEvent(session, Event{Method: "Runtime.bindingCalled", SessionID: session.SessionID, Params: map[string]any{"name": name, "executionContextId": session.ContextID(), "payload": `{"id":"` + id + `"}`}})
+	}
+	expect := func(ch chan string, id string) {
+		t.Helper()
+		select {
+		case got := <-ch:
+			if got != id {
+				t.Fatalf("got %s want %s", got, id)
+			}
+		case <-ctx.Done():
+			t.Fatal("timeout", id)
+		}
+	}
+	send(BindingName, "translation")
+	expect(calls, "translation")
+	send(SidebarBindingName, "sidebar")
+	expect(calls, "sidebar")
+	host.ConfigureSidebar(false, "")
+	host.WithdrawSidebar(ctx)
+	expect(finished, "sidebar")
+	send(SidebarBindingName, "late")
+	host.ConfigureSidebar(true, sidebarTestPayload)
+	if _, err := host.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	send(SidebarBindingName, "new")
+	expect(calls, "new")
+	host.Configure(map[string]any{"enabled": false}, "off")
+	host.WithdrawTranslation(ctx)
+	expect(finished, "translation")
+	send(BindingName, "late-translation")
+	host.DetachAll(ctx)
+	expect(finished, "new")
+	select {
+	case id := <-calls:
+		t.Fatalf("disabled binding %s", id)
+	default:
 	}
 }

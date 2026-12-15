@@ -1,0 +1,525 @@
+package core
+
+import (
+	"encoding/hex"
+	"errors"
+	"net"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+)
+
+const (
+	ProxySettingsKey       = "proxy"
+	ResilienceSettingsKey  = "resilience"
+	SidebarMenuSettingsKey = "sidebarMenu"
+
+	ProxyPolicySystem = "system"
+	ProxyPolicyDirect = "direct"
+	ProxyPolicyProxy  = "proxy"
+)
+
+type ProxySettings struct {
+	Enabled bool   `json:"enabled"`
+	URL     string `json:"url"`
+	URLRef  string `json:"urlRef,omitempty"`
+}
+
+// ProxyHasAuth reports whether a proxy URL carries userinfo credentials.
+func ProxyHasAuth(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	parsed, err := url.Parse(trimmed)
+	return err == nil && parsed.User != nil
+}
+
+type ResilienceSettings struct {
+	Enabled        bool `json:"enabled"`
+	RetryTransient bool `json:"retryTransient"`
+	NotifyErrors   bool `json:"notifyErrors"`
+}
+
+type SidebarMenuSettings struct {
+	Enabled bool `json:"enabled"`
+}
+
+type SystemProxyInfo struct {
+	URL       string `json:"url"`
+	Source    string `json:"source"`
+	Available bool   `json:"available"`
+}
+
+// ValidateProxyURL validates an optional proxy URL. Empty string is accepted;
+// non-empty values must use http/https/socks5/socks5h with a valid host and
+// optional port, and must not contain control characters.
+func ValidateProxyURL(raw string) (string, error) {
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return "", errors.New("invalid_proxy_url")
+		}
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if len(trimmed) > 2048 || strings.Contains(trimmed, "#") {
+		return "", errors.New("invalid_proxy_url")
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return "", errors.New("invalid_proxy_url")
+	}
+	switch parsed.Scheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return "", errors.New("invalid_proxy_url")
+	}
+	if parsed.Opaque != "" || parsed.RawQuery != "" || parsed.ForceQuery {
+		return "", errors.New("invalid_proxy_url")
+	}
+	if parsed.Path != "" && parsed.Path != "/" {
+		return "", errors.New("invalid_proxy_url")
+	}
+	if parsed.Host == "" || strings.HasSuffix(parsed.Host, ":") {
+		return "", errors.New("invalid_proxy_url")
+	}
+	host := parsed.Hostname()
+	if !validProxyHostname(host) {
+		return "", errors.New("invalid_proxy_url")
+	}
+	if portText := parsed.Port(); portText != "" {
+		port, err := strconv.Atoi(portText)
+		if err != nil || port < 1 || port > 65535 {
+			return "", errors.New("invalid_proxy_url")
+		}
+	}
+	if parsed.Path == "/" {
+		parsed.Path = ""
+		parsed.RawPath = ""
+	}
+	return parsed.String(), nil
+}
+
+func validProxyHostname(host string) bool {
+	if host == "" || host == "." {
+		return false
+	}
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	if strings.ContainsAny(host, " \t\r\n/\\?#@%[]") || strings.Contains(host, "..") {
+		return false
+	}
+	for _, r := range host {
+		if r < 0x21 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// MaskProxyURL hides both username and password from a proxy URL for logs and
+// UI status displays while keeping the scheme and host readable.
+func MaskProxyURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if parsed, err := url.Parse(trimmed); err == nil && parsed.Scheme != "" && parsed.Host != "" {
+		if parsed.User != nil {
+			mask := "***"
+			if _, hasPass := parsed.User.Password(); hasPass {
+				mask = "***:***"
+			}
+			out := parsed.Scheme + "://" + mask + "@" + parsed.Host
+			if parsed.Path != "" && parsed.Path != "/" {
+				out += parsed.Path
+			}
+			return out
+		}
+		if parsed.Path == "/" {
+			parsed.Path = ""
+			parsed.RawPath = ""
+		}
+		return parsed.String()
+	}
+	if idx := strings.LastIndexByte(trimmed, '@'); idx >= 0 {
+		if schemeEnd := strings.Index(trimmed, "://"); schemeEnd >= 0 && schemeEnd+3 <= idx {
+			return trimmed[:schemeEnd+3] + "***@" + trimmed[idx+1:]
+		}
+		return "***@" + trimmed[idx+1:]
+	}
+	return trimmed
+}
+
+// ValidateProxyPolicy checks an optional per-connection proxy policy field.
+// Absent/nil/empty values are allowed and default to ProxyPolicySystem.
+func ValidateProxyPolicy(raw any) (string, error) {
+	if raw == nil {
+		return "", nil
+	}
+	policy, ok := raw.(string)
+	if !ok {
+		return "", errors.New("invalid_proxy_policy")
+	}
+	switch policy {
+	case "", ProxyPolicySystem, ProxyPolicyDirect, ProxyPolicyProxy:
+		return policy, nil
+	default:
+		return "", errors.New("invalid_proxy_policy")
+	}
+}
+
+// ConnectionProxyPolicy returns the effective proxy policy for a connection row,
+// defaulting to ProxyPolicySystem when omitted or empty.
+func ConnectionProxyPolicy(c map[string]any) string {
+	if c == nil {
+		return ProxyPolicySystem
+	}
+	switch String(c["proxyPolicy"]) {
+	case ProxyPolicyDirect:
+		return ProxyPolicyDirect
+	case ProxyPolicyProxy:
+		return ProxyPolicyProxy
+	default:
+		return ProxyPolicySystem
+	}
+}
+
+func ValidProxyReference(ref string) bool {
+	id, ok := strings.CutPrefix(ref, "proxy-")
+	if !ok || len(id) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(id)
+	return err == nil
+}
+
+func IsMaskedProxyURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.User == nil || u.User.Username() != "***" {
+		return false
+	}
+	password, present := u.User.Password()
+	return !present || password == "***"
+}
+
+func validateProxyDocument(raw any, normalize bool) error {
+	if raw == nil {
+		return nil
+	}
+	obj := Object(raw)
+	if obj == nil {
+		return errors.New("invalid_proxy_settings")
+	}
+	for key, val := range obj {
+		switch key {
+		case "enabled":
+			if val != nil {
+				if _, ok := val.(bool); !ok {
+					return errors.New("invalid_proxy_settings")
+				}
+			}
+		case "url":
+			if val != nil {
+				s, ok := val.(string)
+				if !ok {
+					return errors.New("invalid_proxy_url")
+				}
+				clean, err := ValidateProxyURL(s)
+				if err != nil {
+					return err
+				}
+				if normalize {
+					if ProxyHasAuth(clean) && (!IsMaskedProxyURL(clean) || !ValidProxyReference(String(obj["urlRef"]))) {
+						return errors.New("invalid_proxy_settings")
+					}
+					obj["url"] = clean
+				}
+			}
+		case "urlRef":
+			if val != nil {
+				s, ok := val.(string)
+				if !ok || (s != "" && !ValidProxyReference(s)) {
+					return errors.New("invalid_proxy_settings")
+				}
+			}
+		default:
+			return errors.New("invalid_proxy_settings")
+		}
+	}
+	return nil
+}
+
+func validateResilienceDocument(raw any) error {
+	if raw == nil {
+		return nil
+	}
+	obj := Object(raw)
+	if obj == nil {
+		return errors.New("invalid_resilience_settings")
+	}
+	for key, val := range obj {
+		switch key {
+		case "enabled", "retryTransient", "notifyErrors":
+			if val != nil {
+				if _, ok := val.(bool); !ok {
+					return errors.New("invalid_resilience_settings")
+				}
+			}
+		default:
+			return errors.New("invalid_resilience_settings")
+		}
+	}
+	return nil
+}
+
+func validateSidebarMenuDocument(raw any) error {
+	if raw == nil {
+		return nil
+	}
+	obj := Object(raw)
+	if obj == nil {
+		return errors.New("invalid_sidebar_menu_settings")
+	}
+	for key, val := range obj {
+		switch key {
+		case "enabled":
+			if val != nil {
+				if _, ok := val.(bool); !ok {
+					return errors.New("invalid_sidebar_menu_settings")
+				}
+			}
+		default:
+			return errors.New("invalid_sidebar_menu_settings")
+		}
+	}
+	return nil
+}
+
+func ReadProxySettings(d Document) ProxySettings {
+	var out ProxySettings
+	if d == nil {
+		return out
+	}
+	obj := Object(d[ProxySettingsKey])
+	if obj == nil {
+		return out
+	}
+	out.Enabled, _ = obj["enabled"].(bool)
+	if clean, err := ValidateProxyURL(String(obj["url"])); err == nil {
+		out.URL = clean
+	}
+	out.URLRef = strings.TrimSpace(String(obj["urlRef"]))
+	return out
+}
+
+func MergeProxySettings(d Document, in ProxySettings) error {
+	if d == nil {
+		return errors.New("invalid_proxy_settings")
+	}
+	cleanURL, err := ValidateProxyURL(in.URL)
+	if err != nil {
+		return err
+	}
+	ref := strings.TrimSpace(in.URLRef)
+	if (ref != "" && !ValidProxyReference(ref)) || (ProxyHasAuth(cleanURL) && (!IsMaskedProxyURL(cleanURL) || ref == "")) {
+		return errors.New("invalid_proxy_settings")
+	}
+	if !in.Enabled && cleanURL == "" && ref == "" {
+		delete(d, ProxySettingsKey)
+		return nil
+	}
+	entry := map[string]any{
+		"enabled": in.Enabled,
+		"url":     cleanURL,
+	}
+	if ref != "" {
+		entry["urlRef"] = ref
+	}
+	d[ProxySettingsKey] = entry
+	return nil
+}
+
+func ReadResilienceSettings(d Document) ResilienceSettings {
+	var out ResilienceSettings
+	if d == nil {
+		return out
+	}
+	obj := Object(d[ResilienceSettingsKey])
+	if obj == nil {
+		return out
+	}
+	out.Enabled, _ = obj["enabled"].(bool)
+	out.RetryTransient, _ = obj["retryTransient"].(bool)
+	out.NotifyErrors, _ = obj["notifyErrors"].(bool)
+	return out
+}
+
+func MergeResilienceSettings(d Document, in ResilienceSettings) error {
+	if d == nil {
+		return errors.New("invalid_resilience_settings")
+	}
+	if !in.Enabled && !in.RetryTransient && !in.NotifyErrors {
+		delete(d, ResilienceSettingsKey)
+		return nil
+	}
+	d[ResilienceSettingsKey] = map[string]any{
+		"enabled":        in.Enabled,
+		"retryTransient": in.RetryTransient,
+		"notifyErrors":   in.NotifyErrors,
+	}
+	return nil
+}
+
+func ReadSidebarMenuSettings(d Document) SidebarMenuSettings {
+	var out SidebarMenuSettings
+	if d == nil {
+		return out
+	}
+	obj := Object(d[SidebarMenuSettingsKey])
+	if obj == nil {
+		return out
+	}
+	out.Enabled, _ = obj["enabled"].(bool)
+	return out
+}
+
+func MergeSidebarMenuSettings(d Document, in SidebarMenuSettings) error {
+	if d == nil {
+		return errors.New("invalid_sidebar_menu_settings")
+	}
+	if !in.Enabled {
+		delete(d, SidebarMenuSettingsKey)
+		return nil
+	}
+	d[SidebarMenuSettingsKey] = map[string]any{
+		"enabled": true,
+	}
+	return nil
+}
+
+func IsProxyLoopback(target string) bool {
+	u, err := url.Parse(target)
+	return err == nil && proxyLoopbackHost(u.Hostname())
+}
+
+func SystemProxyForTarget(target string) string {
+	u, err := url.Parse(target)
+	if err != nil || u.Hostname() == "" || proxyLoopbackHost(u.Hostname()) {
+		return ""
+	}
+	// Leave environment proxy routing, including NO_PROXY, to net/http.
+	name := strings.ToUpper(u.Scheme) + "_PROXY"
+	if os.Getenv(name) != "" || os.Getenv(strings.ToLower(name)) != "" {
+		return ""
+	}
+	return platformProxyForTarget(u)
+}
+
+func detectEnvProxy() SystemProxyInfo {
+	for _, key := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"} {
+		raw := strings.TrimSpace(os.Getenv(key))
+		if raw == "" {
+			continue
+		}
+		candidate := raw
+		if !strings.Contains(candidate, "://") {
+			candidate = "http://" + candidate
+		}
+		if clean, err := ValidateProxyURL(candidate); err == nil && clean != "" {
+			return SystemProxyInfo{URL: clean, Source: "env", Available: true}
+		}
+	}
+	return SystemProxyInfo{}
+}
+
+func parseScutilProxyOutput(output string) SystemProxyInfo {
+	return scutilProxyFor(output, nil)
+}
+
+func scutilProxyFor(output string, target *url.URL) SystemProxyInfo {
+	values := make(map[string]string)
+	depth := 0
+	exceptions := false
+	for _, line := range strings.Split(output, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		opens := strings.Count(trimmed, "{")
+		closes := strings.Count(trimmed, "}")
+		if depth == 1 {
+			exceptions = strings.HasPrefix(trimmed, "ExceptionsList :") && opens == 1
+			if key, val, ok := strings.Cut(trimmed, ":"); ok && opens == 0 && closes == 0 {
+				values[strings.TrimSpace(key)] = strings.TrimSpace(val)
+			}
+		} else if depth == 2 && exceptions && target != nil {
+			if _, val, ok := strings.Cut(trimmed, ":"); ok {
+				host := strings.ToLower(target.Hostname())
+				pattern := strings.ToLower(strings.TrimSpace(val))
+				_, network, err := net.ParseCIDR(pattern)
+				if matchProxyOverride(pattern, host) || (err == nil && network.Contains(net.ParseIP(host))) {
+					return SystemProxyInfo{}
+				}
+			}
+		}
+		depth += opens - closes
+		if depth < 0 {
+			depth = 0
+		}
+	}
+	if target != nil {
+		if values["ExcludeSimpleHostnames"] == "1" && !strings.ContainsAny(target.Hostname(), ".:") {
+			return SystemProxyInfo{}
+		}
+		if target.Scheme == "https" {
+			delete(values, "HTTPEnable")
+		} else {
+			delete(values, "HTTPSEnable")
+		}
+	}
+	if values["HTTPEnable"] == "1" {
+		if u := buildDetectedProxyURL("http", values["HTTPProxy"], values["HTTPPort"]); u != "" {
+			return SystemProxyInfo{URL: u, Source: "scutil", Available: true}
+		}
+	}
+	if values["HTTPSEnable"] == "1" {
+		if u := buildDetectedProxyURL("http", values["HTTPSProxy"], values["HTTPSPort"]); u != "" {
+			return SystemProxyInfo{URL: u, Source: "scutil", Available: true}
+		}
+	}
+	if values["SOCKSEnable"] == "1" {
+		if u := buildDetectedProxyURL("socks5", values["SOCKSProxy"], values["SOCKSPort"]); u != "" {
+			return SystemProxyInfo{URL: u, Source: "scutil", Available: true}
+		}
+	}
+	return SystemProxyInfo{}
+}
+
+func buildDetectedProxyURL(defaultScheme, host, port string) string {
+	host = strings.TrimSpace(host)
+	port = strings.TrimSpace(port)
+	if host == "" {
+		return ""
+	}
+	candidate := host
+	if !strings.Contains(candidate, "://") {
+		if port != "" && port != "0" {
+			candidate = defaultScheme + "://" + net.JoinHostPort(host, port)
+		} else {
+			if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+				host = "[" + host + "]"
+			}
+			candidate = defaultScheme + "://" + host
+		}
+	}
+	clean, err := ValidateProxyURL(candidate)
+	if err != nil {
+		return ""
+	}
+	return clean
+}

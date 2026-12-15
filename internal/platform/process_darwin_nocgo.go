@@ -10,6 +10,10 @@ import (
 	"time"
 )
 
+func BinaryPIDs(paths []string) ([]int, bool) {
+	return nil, false
+}
+
 func processExecutable(pid int) (string, bool) {
 	if pid <= 0 {
 		return "", false

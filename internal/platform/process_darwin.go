@@ -5,7 +5,32 @@ package platform
 // #include <libproc.h>
 import "C"
 
-import "unsafe"
+import (
+	"os"
+	"slices"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
+)
+
+// BinaryPIDs matches executable images, independent of argv[0] and process titles.
+func BinaryPIDs(paths []string) ([]int, bool) {
+	processes, err := unix.SysctlKinfoProcSlice("kern.proc.uid", os.Getuid())
+	if err != nil {
+		return nil, false
+	}
+	var matches []int
+	for _, proc := range processes {
+		pid := int(proc.Proc.P_pid)
+		if pid <= 0 || pid == os.Getpid() {
+			continue
+		}
+		if path, ok := processExecutable(pid); ok && slices.Contains(paths, path) {
+			matches = append(matches, pid)
+		}
+	}
+	return matches, true
+}
 
 func processExecutable(pid int) (string, bool) {
 	if pid <= 0 {

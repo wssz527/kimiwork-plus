@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/wssz527/kimiwork-plus/internal/core"
 	"github.com/wssz527/kimiwork-plus/internal/kimi"
@@ -31,6 +33,7 @@ type nativeQuota struct {
 	settingsReason   string
 	magpieConfigured bool
 	magpieKey        string
+	magpieTransport  http.RoundTripper
 }
 
 type visibleQuotaKeys struct{ KeyStore }
@@ -234,6 +237,11 @@ func (q *nativeQuota) magpieOptions(settings quotaSettings) (quota.MagpieOptions
 	if _, err := quota.NormalizeMagpieBase(options.BaseURL); err != nil {
 		return options, err
 	}
+	options.HTTPClient, err = proxyClientForConnection(d, q.service.Keys, row, options.BaseURL, "")
+	if err != nil {
+		return options, err
+	}
+	options.HTTPClient.Timeout = 5 * time.Second
 	options.APIKey, err = credentialFor(row, q.service.Keys)
 	return options, err
 }
@@ -265,6 +273,10 @@ func (q *nativeQuota) Action(ctx context.Context, path string, in core.Document)
 		q.mu.Lock()
 		defer q.mu.Unlock()
 		q.settings, q.magpie, q.magpieKey, q.settingsReason = settings, reader, options.APIKey, ""
+		q.magpieTransport = nil
+		if options.HTTPClient != nil {
+			q.magpieTransport = options.HTTPClient.Transport
+		}
 		q.magpieConfigured = true
 		return core.Document{"state": q.magpieStateLocked()}, nil
 	}
@@ -284,14 +296,18 @@ func (q *nativeQuota) Action(ctx context.Context, path string, in core.Document)
 			q.mu.Unlock()
 			return nil, err
 		}
-		if reader == nil || options.APIKey != key || strings.TrimSuffix(reader.Endpoint(), quota.MagpieQuotasPath) != options.BaseURL {
+		var transport http.RoundTripper
+		if options.HTTPClient != nil {
+			transport = options.HTTPClient.Transport
+		}
+		if reader == nil || options.APIKey != key || transport != q.magpieTransport || strings.TrimSuffix(reader.Endpoint(), quota.MagpieQuotasPath) != options.BaseURL {
 			reader, err = quota.NewMagpie(options)
 			if err != nil {
 				return nil, err
 			}
 		}
 		q.mu.Lock()
-		q.magpie, q.magpieKey, q.settingsReason = reader, options.APIKey, ""
+		q.magpie, q.magpieKey, q.settingsReason, q.magpieTransport = reader, options.APIKey, "", transport
 		q.mu.Unlock()
 	}
 	if reader == nil {

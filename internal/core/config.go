@@ -214,6 +214,9 @@ func validate(d Document, normalize bool) error {
 		if _, e := ParseConnectionProtocols(c); e != nil {
 			return e
 		}
+		if _, e := ValidateProxyPolicy(c["proxyPolicy"]); e != nil {
+			return e
+		}
 		connections[id] = c
 		envs[env] = true
 	}
@@ -259,6 +262,15 @@ func validate(d Document, normalize bool) error {
 		}
 	}
 	if err := validateBudgetDocument(d["budget"]); err != nil {
+		return err
+	}
+	if err := validateProxyDocument(d[ProxySettingsKey], normalize); err != nil {
+		return err
+	}
+	if err := validateResilienceDocument(d[ResilienceSettingsKey]); err != nil {
+		return err
+	}
+	if err := validateSidebarMenuDocument(d[SidebarMenuSettingsKey]); err != nil {
 		return err
 	}
 	if err := validateCompatibleModelIDs(models); err != nil {
@@ -562,7 +574,7 @@ func DeleteConnection(d Document, id string, cascade bool) (ConnectionRemoval, e
 	return result, nil
 }
 
-var connectionMergeFields = map[string]bool{"id": true, "name": true, "providerPresetId": true, "baseURL": true, "apiKeyEnv": true, "protocols": true}
+var connectionMergeFields = map[string]bool{"id": true, "name": true, "providerPresetId": true, "baseURL": true, "apiKeyEnv": true, "protocols": true, "proxyPolicy": true}
 
 func MergeConnections(d Document, input []any) (map[string]*string, error) {
 	out := make([]any, 0, len(input))
@@ -623,6 +635,23 @@ func MergeConnections(d Document, input []any) (map[string]*string, error) {
 				rows = append(rows, protocol)
 			}
 			c["protocols"] = rows
+		}
+		if rawPolicy, provided := row["proxyPolicy"]; provided {
+			policy, e := ValidateProxyPolicy(rawPolicy)
+			if e != nil {
+				return nil, e
+			}
+			if policy == "" {
+				delete(c, "proxyPolicy")
+			} else {
+				c["proxyPolicy"] = policy
+			}
+		} else if old := existing[id]; old != nil {
+			if oldPolicy, ok := old["proxyPolicy"]; ok && oldPolicy != nil {
+				if policy, e := ValidateProxyPolicy(oldPolicy); e == nil && policy != "" {
+					c["proxyPolicy"] = policy
+				}
+			}
 		}
 		env := String(c["apiKeyEnv"])
 		if env == "" {

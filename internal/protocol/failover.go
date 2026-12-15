@@ -4,8 +4,13 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
+	"net/http"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -34,9 +39,98 @@ func singleCandidateTransientStatus(status int) bool {
 	return status == 502 || status == 503 || status == 529
 }
 
-const singleCandidateRetryDelay = 150 * time.Millisecond
+// ResiliencePolicy configures opt-in transient retry rescue and human-readable
+// upstream error alerts. Zero value keeps legacy gateway behavior unchanged.
+type ResiliencePolicy struct {
+	Enabled        bool `json:"enabled"`
+	RetryTransient bool `json:"retryTransient"`
+	NotifyErrors   bool `json:"notifyErrors"`
+}
+
+// GatewayAlert is a human-readable notification describing a failed upstream
+// call or a recovered transient retry. It never carries raw prompts or keys.
+type GatewayAlert struct {
+	At           string `json:"at"`
+	Code         string `json:"code"`
+	HTTPStatus   int    `json:"httpStatus,omitempty"`
+	Model        string `json:"model,omitempty"`
+	ConnectionID string `json:"connectionId,omitempty"`
+	Title        string `json:"title"`
+	Message      string `json:"message"`
+	ActionHint   string `json:"actionHint,omitempty"`
+	Recovered    bool   `json:"recovered,omitempty"`
+}
+
+const (
+	singleCandidateRetryDelay = 150 * time.Millisecond
+	resilienceMaxRetries      = 2
+	resilienceMaxRetryBudget  = 15 * time.Second
+	maxAlertBodyBytes         = 16 << 10
+)
+
+func resilienceTransientStatus(status int) bool {
+	return status == http.StatusTooManyRequests ||
+		status == http.StatusBadGateway ||
+		status == http.StatusServiceUnavailable ||
+		status == 529
+}
+
+func parseRetryAfter(raw string, now time.Time) time.Duration {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(trimmed); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		if secs > int(resilienceMaxRetryBudget/time.Second) {
+			return resilienceMaxRetryBudget + time.Second
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if when, err := http.ParseTime(trimmed); err == nil {
+		if d := when.Sub(now); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+func defaultRetryBackoff(attempt int, retryAfter time.Duration) time.Duration {
+	delay := time.Second
+	if attempt >= 2 {
+		delay = 3 * time.Second
+	}
+	if retryAfter > 0 {
+		delay = retryAfter
+	}
+	return delay
+}
+
+func nextResilienceDelay(attempt int, retryAfter, remaining time.Duration, override func(int, time.Duration) time.Duration) (time.Duration, bool) {
+	if remaining <= 0 || retryAfter > remaining {
+		return 0, false
+	}
+	var delay time.Duration
+	if override != nil {
+		delay = override(attempt, retryAfter)
+	} else {
+		delay = defaultRetryBackoff(attempt, retryAfter)
+	}
+	if delay < 0 {
+		delay = 0
+	}
+	if delay > remaining {
+		delay = remaining
+	}
+	return delay, true
+}
 
 func waitSingleRetryBackoff(ctx context.Context, delay time.Duration) bool {
+	if delay <= 0 {
+		return ctx.Err() == nil
+	}
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
@@ -45,6 +139,143 @@ func waitSingleRetryBackoff(ctx context.Context, delay time.Duration) bool {
 	case <-timer.C:
 		return true
 	}
+}
+
+// ClassifyUpstreamAlert maps an upstream HTTP error response or transport error
+// into an actionable, human-readable GatewayAlert.
+func ClassifyUpstreamAlert(status int, body []byte, err error, model, connID string) *GatewayAlert {
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
+	if err == nil && (status == 0 || (status >= 200 && status < 300)) {
+		return nil
+	}
+	alert := &GatewayAlert{
+		At:           time.Now().UTC().Format(time.RFC3339),
+		HTTPStatus:   status,
+		Model:        model,
+		ConnectionID: connID,
+	}
+	text := strings.ToLower(extractAlertSearchText(body))
+	label := model
+	if label == "" {
+		label = "当前模型"
+	}
+
+	switch {
+	case status == http.StatusPaymentRequired || (status >= 400 && containsAny(text, "insufficient_balance", "insufficient_quota", "insufficient credit", "quota exceeded", "exceeded your current quota", "low balance", "balance is too low", "balance insufficient", "out of credits", "余额不足")):
+		alert.Code = "insufficient_balance"
+		alert.Title = "服务商余额不足"
+		alert.Message = fmt.Sprintf("模型 %s 调用失败（HTTP %d），服务商账户余额或配额不足。", label, status)
+		alert.ActionHint = "请前往服务商控制台检查账户余额或额度，或切换到备用服务商。"
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+		alert.Code = "auth_failed"
+		alert.Title = "API Key 失效或无权限"
+		alert.Message = fmt.Sprintf("模型 %s 鉴权失败（HTTP %d），API Key 可能已失效或无权访问该模型。", label, status)
+		alert.ActionHint = "请在连接设置中检查并重新填写有效的 API Key，确认账号已开通对应模型权限。"
+	case status == http.StatusTooManyRequests:
+		alert.Code = "rate_limited"
+		alert.Title = "触发服务商限流"
+		alert.Message = fmt.Sprintf("模型 %s 请求频率触发服务商限流（HTTP 429）。", label)
+		alert.ActionHint = "请稍后重试、降低并发频率，或为该模型配置备用连接。"
+	case status == http.StatusBadRequest && containsAny(text, "image", "vision", "multimodal"):
+		alert.Code = "vision_unsupported"
+		alert.Title = "当前模型不支持图片输入"
+		alert.Message = fmt.Sprintf("模型 %s 拒绝了包含图片或多模态内容的请求（HTTP 400）。", label)
+		alert.ActionHint = "请移除对话中的图片附件，或切换到支持视觉输入的模型。"
+	case status == http.StatusBadRequest && containsAny(text, "context_length", "maximum context", "too long", "token limit"):
+		alert.Code = "context_exceeded"
+		alert.Title = "对话长度超出模型上限"
+		alert.Message = fmt.Sprintf("模型 %s 的上下文长度已超过上限（HTTP 400）。", label)
+		alert.ActionHint = "请开启新对话、精简历史上下文，或切换到更大上下文窗口的模型。"
+	case status == http.StatusBadRequest && containsAny(text, "tool", "function"):
+		alert.Code = "tools_unsupported"
+		alert.Title = "当前模型不支持工具调用"
+		alert.Message = fmt.Sprintf("模型 %s 不支持当前请求的工具调用参数（HTTP 400）。", label)
+		alert.ActionHint = "请切换到支持工具调用的模型，或在模型设置中关闭工具能力。"
+	case status >= 500 || err != nil:
+		alert.Code = "upstream_unavailable"
+		alert.Title = "服务商暂时不可用"
+		if status >= 500 {
+			alert.Message = fmt.Sprintf("模型 %s 上游服务暂时异常（HTTP %d）。", label, status)
+		} else if errors.Is(err, context.DeadlineExceeded) {
+			alert.Message = fmt.Sprintf("模型 %s 请求超时，上游服务响应过慢或不可达。", label)
+		} else {
+			alert.Message = fmt.Sprintf("无法连接到模型 %s 对应的上游服务，请检查网络或代理设置。", label)
+		}
+		alert.ActionHint = "请稍后重试，或检查网络连接、代理设置与备用服务商配置。"
+	default:
+		alert.Code = "upstream_error"
+		alert.Title = "服务商返回错误"
+		alert.Message = fmt.Sprintf("模型 %s 请求被服务商拒绝（HTTP %d）。", label, status)
+		alert.ActionHint = "请检查模型参数与服务商状态。"
+	}
+	return alert
+}
+
+func extractAlertSearchText(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+	if len(body) > maxAlertBodyBytes {
+		body = body[:maxAlertBodyBytes]
+	}
+	var parts []string
+	var envelope struct {
+		Error   json.RawMessage `json:"error"`
+		Code    string          `json:"code"`
+		Type    string          `json:"type"`
+		Message string          `json:"message"`
+		Detail  string          `json:"detail"`
+	}
+	if json.Unmarshal(body, &envelope) == nil {
+		for _, s := range []string{envelope.Code, envelope.Type, envelope.Message, envelope.Detail} {
+			if s != "" {
+				parts = append(parts, s)
+			}
+		}
+		if len(envelope.Error) > 0 {
+			var errText string
+			if json.Unmarshal(envelope.Error, &errText) == nil && errText != "" {
+				parts = append(parts, errText)
+			} else {
+				var nested struct {
+					Code    string `json:"code"`
+					Type    string `json:"type"`
+					Message string `json:"message"`
+				}
+				if json.Unmarshal(envelope.Error, &nested) == nil {
+					for _, s := range []string{nested.Code, nested.Type, nested.Message} {
+						if s != "" {
+							parts = append(parts, s)
+						}
+					}
+				}
+			}
+		}
+	}
+	parts = append(parts, string(body))
+	return strings.Join(parts, " ")
+}
+
+func containsAny(haystack string, needles ...string) bool {
+	for _, needle := range needles {
+		if strings.Contains(haystack, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func recoveredAlertMessage(model string, retries, fromStatus int) string {
+	label := model
+	if label == "" {
+		label = "当前模型"
+	}
+	if fromStatus > 0 {
+		return fmt.Sprintf("模型 %s 遇到瞬时错误（HTTP %d），已自动重试 %d 次并恢复成功。", label, fromStatus, retries)
+	}
+	return fmt.Sprintf("模型 %s 遇到网络瞬断，已自动重试 %d 次并恢复成功。", label, retries)
 }
 
 // A failed exchange can return *url.Error after the vendor has consumed the
@@ -56,6 +287,10 @@ func retryableError(err error) bool {
 	}
 	// A cancellation or deadline is the caller's decision, not a broken route.
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var connected *connectedError
+	if errors.As(err, &connected) {
 		return false
 	}
 	var preSend *preSendError
@@ -107,6 +342,10 @@ type attempt struct {
 	// unavailable is true when no configured connection exists in this process,
 	// which is a local configuration answer rather than a transport failure.
 	unavailable bool
+	// recovered records whether resilience transient retry rescued this request.
+	recovered           bool
+	recoveredRetries    int
+	recoveredFromStatus int
 }
 
 // tryCandidates forwards one request through the model's ordered candidates.
@@ -144,6 +383,10 @@ func (g *Gateway) tryCandidates(ctx context.Context, route string, document *Doc
 	}
 	retried := false
 	singleRetried := false
+	resilienceRetry := g.config.Resilience.Enabled && g.config.Resilience.RetryTransient
+	resilienceRetries := 0
+	retryDeadline := time.Now().Add(resilienceMaxRetryBudget)
+	recoveredFromStatus := 0
 	for index := 0; index < len(live); index++ {
 		candidate := live[index]
 		// The exact model name is set per attempt: a standby may front the same
@@ -165,6 +408,31 @@ func (g *Gateway) tryCandidates(ctx context.Context, route string, document *Doc
 			PromptCacheKey: promptCacheKey, sessionDocument: document})
 		if err != nil {
 			result.failure = err
+			if resilienceRetry {
+				if ctx.Err() == nil && retryableError(err) {
+					if index < len(live)-1 {
+						retried = true
+						continue
+					}
+					if resilienceRetries < resilienceMaxRetries {
+						nextAttempt := resilienceRetries + 1
+						if delay, ok := nextResilienceDelay(nextAttempt, 0, time.Until(retryDeadline), g.config.RetryBackoff); ok {
+							resilienceRetries++
+							recoveredFromStatus = 0
+
+							if waitSingleRetryBackoff(ctx, delay) {
+								index = -1
+								continue
+							}
+							result.failure = ctx.Err()
+						}
+					}
+				}
+				if retried {
+					result.failoverFrom = &primary
+				}
+				return result
+			}
 			if ctx.Err() == nil && retryableError(err) && len(live) == 1 && !singleRetried {
 				singleRetried = true
 				if waitSingleRetryBackoff(ctx, singleCandidateRetryDelay) {
@@ -182,6 +450,46 @@ func (g *Gateway) tryCandidates(ctx context.Context, route string, document *Doc
 			continue
 		}
 		result.failure = nil
+		if resilienceRetry {
+			if RetryableStatus(reply.Status) && index < len(live)-1 {
+				_ = reply.Body.Close()
+				retried = true
+				continue
+			}
+			if ctx.Err() == nil && resilienceTransientStatus(reply.Status) && resilienceRetries < resilienceMaxRetries {
+				retryAfter := parseRetryAfter(reply.Header.Get("Retry-After"), g.config.Now())
+				nextAttempt := resilienceRetries + 1
+				if delay, ok := nextResilienceDelay(nextAttempt, retryAfter, time.Until(retryDeadline), g.config.RetryBackoff); ok {
+					recoveredFromStatus = reply.Status
+					_ = reply.Body.Close()
+					resilienceRetries++
+
+					if waitSingleRetryBackoff(ctx, delay) {
+						index = -1
+						continue
+					}
+					result.failure = ctx.Err()
+					result.response = nil
+					if retried {
+						result.failoverFrom = &primary
+					}
+					return result
+				}
+			}
+			if retried && RetryableStatus(reply.Status) {
+				result.exhausted = true
+			}
+			if retried && (result.connectionID == nil || *result.connectionID != primary || result.exhausted) {
+				result.failoverFrom = &primary
+			}
+			if resilienceRetries > 0 && reply.Status >= 200 && reply.Status < 300 {
+				result.recovered = true
+				result.recoveredRetries = resilienceRetries
+				result.recoveredFromStatus = recoveredFromStatus
+			}
+			result.response = reply
+			return result
+		}
 		if len(live) == 1 && !singleRetried && ctx.Err() == nil && singleCandidateTransientStatus(reply.Status) {
 			_ = reply.Body.Close()
 			singleRetried = true

@@ -29,7 +29,7 @@ function openDatabase(request) {
     const columns = new Set(db.prepare('PRAGMA table_info(conversations)').all().map(row => row.name));
     const required = ['agent_id', 'conversation_key', 'title', 'first_user_text', 'workspace_path', 'updated_at_ms', 'extra_json'];
     if (!table || !required.every(column => columns.has(column))) fail('conversation_database_schema_unsupported');
-    return { db, visibleWhere: visibleWhereClause(columns.has('kernel_records_path')) };
+    return { db, columns, visibleWhere: visibleWhereClause(columns.has('kernel_records_path')) };
   } catch (error) {
     db.close();
     throw error;
@@ -42,7 +42,8 @@ function visibleWhereClause(hasKernelRecordsPath) {
     : "(json_extract(extra_json, '$.onboardingImport') IS NULL OR json_type(extra_json, '$.onboardingImport.completedAt') = 'text')";
   return [
     "agent_id = 'main'",
-    "conversation_key IS NOT NULL AND conversation_key <> ''",
+    "typeof(conversation_key) = 'text' AND length(CAST(conversation_key AS BLOB)) BETWEEN 1 AND 4096",
+    "COALESCE(length(CAST(extra_json AS BLOB)), 0) <= 1048576",
     "CASE WHEN json_valid(extra_json) THEN json_type(extra_json, '$.temporaryConversation') IS NULL ELSE 1 END",
     `CASE WHEN json_valid(extra_json) THEN ${onboarding} ELSE 1 END`,
     "CASE WHEN json_valid(extra_json) THEN (json_type(extra_json, '$.forkCreation') IS NULL OR json_extract(extra_json, '$.forkCreation.state') = 'ready') ELSE 1 END",
@@ -57,8 +58,8 @@ function parsePreferences(extra) {
   try {
     const preferences = JSON.parse(extra || '{}')?.runtimePreferences;
     return {
-      modelAlias: typeof preferences?.modelAlias === 'string' ? preferences.modelAlias : '',
-      thinkingLevel: typeof preferences?.thinkingLevel === 'string' ? preferences.thinkingLevel : '',
+      modelAlias: typeof preferences?.modelAlias === 'string' && preferences.modelAlias.length <= 4096 ? preferences.modelAlias : '',
+      thinkingLevel: typeof preferences?.thinkingLevel === 'string' && preferences.thinkingLevel.length <= 128 ? preferences.thinkingLevel : '',
     };
   } catch {
     return { modelAlias: '', thinkingLevel: '' };
@@ -94,7 +95,7 @@ function migrationMatcher(request) {
   };
 }
 
-function listConversations(db, request, visibleWhere) {
+function listConversations(db, request, visibleWhere, columns) {
   const migration = migrationMatcher(request);
   const migrationCounts = Object.create(null);
   if (request.migrations?.length) {
@@ -103,14 +104,26 @@ function listConversations(db, request, visibleWhere) {
       if (target) migrationCounts[target] = (migrationCounts[target] || 0) + 1;
     }
   }
-  const rows = db.prepare(`SELECT conversation_key, title, substr(first_user_text, 1, 240) AS first_user_text,
-    workspace_path, updated_at_ms, extra_json FROM conversations
+  const optionalColumn = (name) => (columns && columns.has(name)
+    ? `CASE WHEN typeof(${name}) = 'text' AND length(CAST(${name} AS BLOB)) <= 8192 THEN ${name} ELSE '' END AS ${name}`
+    : `'' AS ${name}`);
+  const rows = db.prepare(`SELECT conversation_key,
+    ${optionalColumn('conversation_id')},
+    ${optionalColumn('kernel_session_id')},
+    ${optionalColumn('kernel_session_dir')},
+    ${optionalColumn('kernel_records_path')},
+    substr(CAST(title AS TEXT), 1, 1024) AS title, substr(CAST(first_user_text AS TEXT), 1, 240) AS first_user_text,
+    ${optionalColumn('workspace_path')}, updated_at_ms, extra_json FROM conversations
     WHERE ${visibleWhere}
-    ORDER BY updated_at_ms DESC, conversation_key LIMIT ?`).all(request.limit);
-  return { migrationCounts, conversations: rows.map(row => {
+    ORDER BY updated_at_ms DESC, conversation_key LIMIT ?`).iterate(request.limit);
+  return { migrationCounts, conversations: Array.from(rows, row => {
     const preferences = parsePreferences(row.extra_json);
     return {
       conversationKey: row.conversation_key,
+      conversationId: typeof row.conversation_id === 'string' ? row.conversation_id : '',
+      kernelSessionId: typeof row.kernel_session_id === 'string' ? row.kernel_session_id : '',
+      kernelSessionDir: typeof row.kernel_session_dir === 'string' ? row.kernel_session_dir : '',
+      kernelRecordsPath: typeof row.kernel_records_path === 'string' ? row.kernel_records_path : '',
       title: row.title,
       firstUserText: row.first_user_text,
       workspacePath: row.workspace_path,
@@ -240,7 +253,7 @@ function recoverPendingJournal(db, agentDirectory, visibleWhere) {
     removeJournal(journalPath);
     return { recovered: 'rolled_back' };
   }
-  const read = db.prepare(`SELECT extra_json FROM conversations WHERE ${visibleWhere} AND conversation_key = ?`);
+  const read = db.prepare(`SELECT extra_json FROM conversations WHERE ${visibleWhere} AND conversation_key = ? LIMIT 2`);
   let committedChange = false;
   let anyStillOld = false;
   const matchingEntries = [];
@@ -286,7 +299,7 @@ function rebindConversations(db, request, visibleWhere) {
   let committed = false;
   db.exec('BEGIN IMMEDIATE');
   try {
-    const read = db.prepare(`SELECT extra_json FROM conversations WHERE ${visibleWhere} AND conversation_key = ?`);
+    const read = db.prepare(`SELECT extra_json FROM conversations WHERE ${visibleWhere} AND conversation_key = ? LIMIT 2`);
     const normalizedExtra = `CASE WHEN json_type(COALESCE(NULLIF(extra_json, ''), '{}'), '$.runtimePreferences') = 'null'
       THEN json_set(COALESCE(NULLIF(extra_json, ''), '{}'), '$.runtimePreferences', json('{}'))
       ELSE COALESCE(NULLIF(extra_json, ''), '{}') END`;
@@ -394,10 +407,10 @@ function rebindConversations(db, request, visibleWhere) {
 }
 
 function main(request) {
-  const { db, visibleWhere } = openDatabase(request);
+  const { db, columns, visibleWhere } = openDatabase(request);
   try {
     if (request.operation === 'recover') return recoverPendingJournal(db, request.agentDirectory, visibleWhere);
-    if (request.operation === 'list') return listConversations(db, request, visibleWhere);
+    if (request.operation === 'list') return listConversations(db, request, visibleWhere, columns);
     return rebindConversations(db, request, visibleWhere);
   } finally {
     db.close();

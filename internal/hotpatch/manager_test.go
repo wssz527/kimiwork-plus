@@ -76,12 +76,29 @@ func testManifest(priv ed25519.PrivateKey, archive []byte, version string, compo
 	}
 }
 
+func TestUpgradeRejectsUnboundedLegacyScripts(t *testing.T) {
+	for _, component := range []string{"frontend", "injection", "providers", "compat"} {
+		m := Manifest{MinCoreVersion: "1.1.24", Components: []string{component}}
+		for _, ver := range []string{"1.2.0-preview.1", "1.2.0"} {
+			if m.compatible(ver) != (component == "providers" || component == "compat") {
+				t.Fatalf("unexpected %s compatibility on %s", component, ver)
+			}
+		}
+		m.MinCoreVersion = "1.2.0-preview.1"
+		if !m.compatible("1.2.0") {
+			t.Fatalf("rejected current %s", component)
+		}
+	}
+}
+
 func TestApplyRestartUpgradeAndRollback(t *testing.T) {
 	pub, priv := testKeys(t)
 	const script = "__kwgTranslation;__kwgTranslate;__kwgTranslationReceive;__kwgTranslationConfig;__kwgTranslationGeneration;"
+	const sidebar = "__kwgSidebarMenu;__kwgSidebarAction;__kwgSidebarReceive;__kwgSidebarGeneration;"
 	first := testArchive(t,
 		archiveEntry{"frontend/index.html", testIndex, tar.TypeReg},
 		archiveEntry{"frontend/app.js", "oldBundle()", tar.TypeReg},
+		archiveEntry{sidebarPath, sidebar, tar.TypeReg},
 		archiveEntry{rendererPath, script, tar.TypeReg},
 		archiveEntry{"providers/providers.json", `{"presets":[{}]}`, tar.TypeReg},
 		archiveEntry{"providers/model-hints.json", `[]`, tar.TypeReg},
@@ -120,6 +137,7 @@ func TestApplyRestartUpgradeAndRollback(t *testing.T) {
 	}{
 		{testIndex, func() ([]byte, bool) { return mgr.ReadFrontend("index.html") }},
 		{script, func() ([]byte, bool) { return mgr.ReadInjection("translation-renderer.v1.js") }},
+		{sidebar, func() ([]byte, bool) { return mgr.ReadInjection("sidebar-menu.v1.js") }},
 		{`{"presets":[{}]}`, mgr.ReadProviders}, {`[]`, mgr.ReadModelHints}, {`{}`, mgr.ReadCompatRules},
 	} {
 		data, ok := tc.read()
@@ -334,6 +352,7 @@ func TestArchiveExcludesUnsafeAndOversizedEntries(t *testing.T) {
 		{"providers", "providers/model-hints.json", `null`},
 		{"compat", "compat/compat-rules.json", `[]`},
 		{"injection", rendererPath, "__kwgTranslationReceive;__kwgTranslationConfig;__kwgTranslationGeneration;__kwgTranslate;"},
+		{"injection", sidebarPath, "__kwgSidebarMenu;__kwgSidebarAction;__kwgSidebarReceive;"},
 	} {
 		if err := ValidateArchive(testArchive(t, archiveEntry{tc.name, tc.body, tar.TypeReg}), []string{tc.component}); err == nil {
 			t.Errorf("accepted invalid %s", tc.name)

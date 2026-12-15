@@ -30,6 +30,8 @@ type ProbeRequest struct {
 	PublicModels            bool
 	CatalogProtocols        []string
 	TranslatesAllTextModels bool
+	ProxyPolicy             string
+	ProxyURL                string
 }
 
 type ProbeModel struct {
@@ -130,7 +132,11 @@ func Probe(ctx context.Context, in ProbeRequest) (result ProbeResult) {
 		result.Reason = "probe_missing_key"
 		return result
 	}
-	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client, err := HTTPClientForProxy(base, in.ProxyPolicy, in.ProxyURL, nil)
+	if err != nil {
+		result.Reason = err.Error()
+		return result
+	}
 	protocols := probeProtocols(in)
 	catalogCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
 	resp, err := probeHTTP(catalogCtx, client, in, protocols[0], modelsURL, nil)

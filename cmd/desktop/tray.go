@@ -463,7 +463,18 @@ func (t *trayController) open() {
 		defer t.loading.Store(false)
 		ctx, cancel := context.WithTimeout(context.Background(), trayFetchTimeout)
 		defer cancel()
+		quotas := make(chan map[string]string, 1)
+		go func() {
+			quotaCtx, stop := context.WithTimeout(context.Background(), 17*time.Second)
+			defer stop()
+			quotas <- t.client.quotaLabels(quotaCtx)
+		}()
 		snapshot := fetchTraySnapshot(ctx, t.client)
+		select {
+		case snapshot.accounts.quotaLabels = <-quotas:
+		case <-time.After(80 * time.Millisecond):
+		case <-ctx.Done():
+		}
 		application.InvokeSync(func() {
 			t.updates.refresh(snapshot.updates, snapshot.updatesErr)
 			t.accounts.refresh(snapshot.accounts, snapshot.accountsErr)

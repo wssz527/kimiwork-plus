@@ -40,8 +40,8 @@ if [ "$CHANNEL" != "stable" ]; then
   MANIFEST_NAME="hotpatch-manifest-${CHANNEL}.json"
 fi
 
-FILES=(providers/providers.json injection/translation-renderer.v1.js)
-SOURCES=(internal/core/providers.json assets/injection/translation-renderer.v1.js)
+FILES=(providers/providers.json injection/translation-renderer.v1.js injection/sidebar-menu.v1.js)
+SOURCES=(internal/core/providers.json assets/injection/translation-renderer.v1.js assets/injection/sidebar-menu.v1.js)
 if [ -f internal/core/model-hints.json ]; then
   FILES+=(providers/model-hints.json)
   SOURCES+=(internal/core/model-hints.json)

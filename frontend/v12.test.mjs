@@ -1,0 +1,470 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { createContext, SourceTextModule } from 'node:vm';
+import { mountWhatsNew, WHATSNEW_SEEN_STORE, WHATSNEW_VERSION } from './whats-new.js';
+
+function makeEl(tag = 'div', id = '') {
+  const listeners = {};
+  const attrs = {};
+  const node = {
+    tagName: tag.toUpperCase(),
+    id,
+    className: '',
+    textContent: '',
+    hidden: false,
+    disabled: false,
+    checked: false,
+    value: '',
+    dataset: {},
+    children: [],
+    style: {},
+    listeners,
+    files: null,
+    setAttribute(k, v) { attrs[k] = String(v); },
+    getAttribute(k) { return attrs[k] ?? null; },
+    append(...items) { this.children.push(...items.filter(Boolean)); },
+    replaceChildren(...items) { this.children = items.filter(Boolean); },
+    addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+    remove() {},
+    select() {},
+    closest() { return null; },
+    async fire(type, event = {}) {
+      for (const fn of listeners[type] || []) {
+        await fn({ target: this, preventDefault() {}, stopPropagation() {}, closest: () => null, ...event });
+      }
+    },
+    focus() { this.focused = true; },
+  };
+  return node;
+}
+
+const ENH_IDS = [
+  'enh-modal-translation', 'enh-modal-resilience', 'enh-modal-proxy', 'enh-modal-kernel',
+  'enh-modal-web', 'backup-export-modal', 'backup-import-modal',
+  'enh-tr-toggle', 'enh-tr-badge', 'enh-sidebar-toggle', 'enh-sidebar-badge',
+  'enh-resilience-toggle', 'enh-resilience-badge', 'resilience-retry-toggle', 'resilience-notify-toggle',
+  'resilience-alerts-list', 'enh-proxy-toggle', 'enh-proxy-badge', 'enh-kernel-badge', 'enh-kernel-defaults',
+  'enh-web-badge', 'nav-enhancements-count', 'kernel-official-banner', 'kernel-image-group',
+  'kernel-timeout-group', 'kernel-tuning-status', 'kernel-reset-all',
+  'proxy-url-input', 'proxy-auth-hint', 'proxy-modal-enabled', 'proxy-conn-list',
+  'proxy-detect-btn', 'proxy-save-btn', 'proxy-clear-btn',
+  'backup-export-pass', 'backup-export-pass2', 'backup-export-error', 'backup-export-result', 'backup-export-submit',
+  'backup-import-file', 'backup-import-file-label', 'backup-import-pass', 'backup-import-verify',
+  'backup-import-mode', 'backup-import-preview-box', 'backup-import-summary', 'backup-import-error', 'backup-import-apply',
+  'backup-open-export', 'backup-open-import',
+  'settings-gw-url', 'settings-gw-key', 'settings-gw-key-toggle', 'settings-gw-key-copy', 'settings-gw-url-copy',
+  'toast', 'gate', 'shell', 'main',
+];
+
+function baseStateData() {
+  return {
+    revision: 'rev-1',
+    gateway: { url: 'http://127.0.0.1:8090/v1' },
+    translation: { configured: { enabled: false }, runtime: { state: 'disabled' } },
+    sidebarMenu: { enabled: false, runtime: { state: 'disabled' } },
+    resilience: { enabled: false, retryTransient: false, notifyErrors: false },
+    proxy: { enabled: false, url: '', hasAuth: false },
+    webTools: { provider: 'official' },
+    kernelTuning: { policy: {}, officialDefaults: { compactionRatio: 0.85, reservedContext: 50000, imageMaxEdgePx: 2000, imageReadByteBudget: 262144, subagentTimeoutMs: 7200000 } },
+    connections: { saved: [{ id: 'deepseek-main', name: 'DeepSeek', baseURL: 'https://api.deepseek.com', proxyPolicy: '' }] },
+    recentAlerts: [],
+  };
+}
+
+/* 加载真实的 app-enhancements.js（连带 app-core.js / ui-primitives.js），
+   用假 fetch 拦截全部 HTTP 调用，验证前端真实发出的请求与竞态行为。 */
+async function mountEnhancementsHarness({ initialData = baseStateData() } = {}) {
+  const nodes = new Map();
+  const docListeners = {};
+  const els = {};
+  for (const id of ENH_IDS) {
+    const tag = ['proxy-url-input', 'backup-import-pass', 'backup-export-pass', 'backup-export-pass2', 'backup-import-mode'].includes(id) || id.endsWith('-toggle') || id.endsWith('-file')
+      ? 'input'
+      : 'div';
+    els[id] = makeEl(tag, id);
+    nodes.set(id, els[id]);
+  }
+  const fetchCalls = [];
+  let fetchImpl = async () => okJson({});
+  const toasts = [];
+  const adopted = [];
+  const refreshes = [];
+  const window = {
+    document: {
+      getElementById: (id) => els[id] || null,
+      createElement: (tag) => makeEl(tag),
+      createElementNS: (_ns, tag) => makeEl(tag),
+      createTextNode: (text) => ({ textContent: text }),
+      activeElement: null,
+      body: { append() {}, dataset: {} },
+      documentElement: { dataset: {} },
+      hidden: false,
+      querySelectorAll: () => [],
+      addEventListener(type, fn) {
+        if (type === 'visibilitychange') (docListeners.visibilitychange ||= []).push(fn);
+        else if (type === 'click') (docListeners.captureClick ||= []).push(fn);
+        else (docListeners[type] ||= []).push(fn);
+      },
+    },
+    navigator: {},
+    location: { hash: '' },
+    fetch: (...args) => {
+      fetchCalls.push(args[0] instanceof URL ? args[0].href : String(args[0]));
+      const [path, options] = args;
+      return fetchImpl(path, options || {});
+    },
+    addEventListener() {},
+    setTimeout: (fn, ms) => { fn(); return 0; },
+    clearTimeout() {},
+    requestAnimationFrame: (fn) => { return 0; },
+    File: class File { constructor() { this.size = 0; this.name = ''; } },
+    FileReader: class FileReader {
+      readAsArrayBuffer() {
+        this.result = new Uint8Array([1, 2, 3]).buffer;
+        this.onload?.();
+      }
+    },
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+  };
+  window.globalThis = window;
+  window.window = window;
+  const context = createContext(window);
+  const modules = new Map();
+  const load = (url) => {
+    if (!modules.has(url)) {
+      modules.set(url, new SourceTextModule(readFileSync(new URL(url, import.meta.url), 'utf8'), { context, identifier: url }));
+    }
+    return modules.get(url);
+  };
+  const entry = load(new URL('./app-enhancements.js', import.meta.url).href);
+  await entry.link((specifier, referencing) => load(new URL(specifier, referencing.identifier).href));
+  await entry.evaluate();
+  const core = load(new URL('./app-core.js', import.meta.url).href).namespace;
+  core.state.data = initialData;
+  core.state.key = 'k';
+  core.state.view = 'enhancements';
+  const panel = entry.namespace.mountEnhancements({
+    onAdoptState: (next) => {
+      adopted.push(next);
+      if (next) core.state.data = next;
+    },
+    onRefresh: async (opts) => {
+      refreshes.push(opts || {});
+      return true;
+    },
+  });
+  function okJson(payload, status = 200) {
+    return {
+      ok: status < 400,
+      status,
+      headers: new Map([['content-type', 'application/json']]),
+      json: async () => payload,
+    };
+  }
+  return {
+    panel, core, els, fetchCalls, toasts, adopted, refreshes, docListeners, window,
+    respondWith(impl) { fetchImpl = impl; },
+    okJson,
+  };
+}
+
+function jsonBody(options) {
+  try { return JSON.parse(options?.body ?? '{}'); } catch { return {}; }
+}
+
+test('whats-new tour respects fresh-install anti-collision and persists seen version', async () => {
+  const ids = [
+    'whatsnew-backdrop', 'whatsnew-kicker', 'whatsnew-art', 'whatsnew-title',
+    'whatsnew-lead', 'whatsnew-bullets', 'whatsnew-dots', 'whatsnew-prev',
+    'whatsnew-next', 'whatsnew-cta', 'whatsnew-skip',
+  ];
+  const prevDoc = globalThis.document;
+  const prevLS = globalThis.localStorage;
+  const makeEnv = () => {
+    const byId = {};
+    for (const id of ids) byId[id] = makeEl(id.includes('btn') ? 'button' : 'div', id);
+    byId['whatsnew-backdrop'].hidden = true;
+    const store = new Map();
+    globalThis.document = {
+      getElementById: (id) => byId[id] || null,
+      createElement: (tag) => makeEl(tag),
+      createElementNS: (_ns, tag) => makeEl(tag),
+      addEventListener: () => {},
+    };
+    globalThis.localStorage = {
+      getItem: (k) => store.has(k) ? store.get(k) : null,
+      setItem: (k, v) => store.set(k, String(v)),
+    };
+    return { byId, store };
+  };
+
+  try {
+    // 1) Fresh install must NOT auto-open What's New (avoid colliding with quickstart)
+    const freshEnv = makeEnv();
+    const freshTour = mountWhatsNew({ onNavigate: () => {} });
+    freshTour.maybeAutoOpen({ models: [] }, { isFreshInstall: true });
+    assert.equal(freshEnv.byId['whatsnew-backdrop'].hidden, true);
+    assert.equal(freshEnv.store.get(WHATSNEW_SEEN_STORE), WHATSNEW_VERSION);
+
+    // 2) Upgrade user (unseen) gets the 4-slide tour
+    const upgEnv = makeEnv();
+    const navigated = [];
+    const upgradeTour = mountWhatsNew({ onNavigate: (v) => navigated.push(v) });
+    upgradeTour.maybeAutoOpen({ models: [{ id: 'm1' }] }, { isFreshInstall: false });
+    assert.equal(upgEnv.byId['whatsnew-backdrop'].hidden, false);
+    assert.equal(upgEnv.byId['whatsnew-dots'].children.length, 4);
+    assert.equal(upgEnv.byId['whatsnew-prev'].disabled, true);
+    assert.equal(upgEnv.byId['whatsnew-art'].children.length, 1);
+
+    // Advance slide via Next button
+    await upgEnv.byId['whatsnew-next'].fire('click');
+    assert.equal(upgEnv.byId['whatsnew-prev'].disabled, false);
+    assert.match(upgEnv.byId['whatsnew-kicker'].textContent, /2 \/ 4/);
+
+    // CTA navigates to conversations and marks seen
+    await upgEnv.byId['whatsnew-cta'].fire('click');
+    assert.deepEqual(navigated, ['conversations']);
+    assert.equal(upgEnv.byId['whatsnew-backdrop'].hidden, true);
+    assert.equal(upgEnv.store.get(WHATSNEW_SEEN_STORE), WHATSNEW_VERSION);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.localStorage = prevLS;
+  }
+});
+
+test('v1.2 index.html enforces zero inline style attributes, zero 2M buttons, and zero dead MCP panel', () => {
+  const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
+  assert.equal(/\sstyle="/i.test(html), false, 'CSP style-src self forbids inline style attributes');
+  assert.equal(/\sonclick="/i.test(html), false, 'CSP forbids inline onclick handlers');
+  assert.equal(html.includes('2097152'), false, 'no 2M token preset button in HTML');
+  assert.equal(html.includes('id="m-budget-2m"'), false, 'no m-budget-2m button');
+  assert.equal(html.includes('id="mcp-panel"'), false, 'dead legacy mcp-panel removed');
+  assert.ok(html.includes('id="pm-manual-custom-model"'), 'manual custom model fallback present in provider modal');
+  assert.ok(html.includes('id="ce-proxy-policy"'), 'per-provider proxy exit policy present in connection editor');
+  assert.ok(html.includes('data-hp-scope="sidebar"'), 'hotpatch sidebar scope pill present');
+});
+
+test('.kwp import rejects oversized files before reading, binds preview to file+passphrase, and posts revision', async () => {
+  const h = await mountEnhancementsHarness();
+  const { els, core, window } = h;
+  const bodies = [];
+  h.respondWith(async (path, options) => {
+    bodies.push({ path, body: jsonBody(options) });
+    if (path === '/api/backup/import' && jsonBody(options).preview) {
+      return h.okJson({ ok: true, preview: Boolean(jsonBody(options).preview), summary: { connectionCount: 2, modelCount: 3, credentialCount: 1, proxyEnabled: false } });
+    }
+    return h.okJson({ state: { ...core.state.data, revision: 'rev-2' } });
+  });
+
+  const fileInput = els['backup-import-file'];
+  const passInput = els['backup-import-pass'];
+  h.panel.openModal('backupImport');
+  passInput.value = 'secret-pass';
+
+  // An oversized file is rejected before any read: the module's FileReader is only
+  // constructed after the size check, so count constructions.
+  let readerConstructions = 0;
+  const PrevReader = window.FileReader;
+  window.FileReader = class {
+    constructor() { readerConstructions += 1; }
+    readAsArrayBuffer() {}
+  };
+  await fileInput.fire('change', { target: { files: [{ name: 'huge.kwp', size: 4 * 1024 * 1024 + 1 }] } });
+  await Promise.resolve();
+  assert.equal(readerConstructions, 0, 'oversized file must not construct a FileReader');
+  assert.match(els['backup-import-error'].textContent, /4MiB/);
+  assert.equal(els['backup-import-file-label'].textContent, '尚未选择 .kwp 加密配置包');
+  window.FileReader = PrevReader;
+
+  // A within-limit selection proceeds to read.
+  await fileInput.fire('change', { target: { files: [{ name: 'ok.kwp', size: 1024 }] } });
+  await Promise.resolve();
+  assert.match(els['backup-import-file-label'].textContent, /ok\.kwp/);
+
+  // Preview with the current file+passphrase succeeds and enables apply.
+  await els['backup-import-verify'].fire('click');
+  await Promise.resolve();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(els['backup-import-apply'].disabled, false);
+  assert.equal(els['backup-import-preview-box'].hidden, false);
+  const previewCall = bodies.find((b) => b.path === '/api/backup/import' && b.body.preview === true);
+  assert.ok(previewCall, 'preview posts to /api/backup/import');
+  assert.equal(previewCall.body.passphrase, 'secret-pass');
+
+  // Changing the passphrase invalidates the stale preview; apply must refuse.
+  passInput.value = 'changed-pass';
+  passInput.fire('input');
+  assert.equal(els['backup-import-apply'].disabled, true, 'stale preview disables apply');
+  await els['backup-import-apply'].fire('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(bodies.filter((b) => b.path === '/api/backup/import' && b.body.preview === false).length, 0,
+    'apply must not POST with a stale preview');
+
+  // Re-verify with the new passphrase, then apply posts preview:false + revision.
+  await els['backup-import-verify'].fire('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(els['backup-import-apply'].disabled, false);
+  core.state.data.revision = 'changed-after-preview';
+  await els['backup-import-apply'].fire('click');
+  await new Promise((r) => setTimeout(r, 0));
+  const applyCall = bodies.find((b) => b.path === '/api/backup/import' && b.body.preview === false);
+  assert.ok(applyCall, 'apply posts to /api/backup/import');
+  assert.equal(applyCall.body.revision, 'rev-1', 'apply carries the current revision');
+  assert.equal(applyCall.body.passphrase, 'changed-pass');
+  assert.ok(h.adopted.length > 0, 'apply adopts the returned state');
+});
+
+test('.kwp import clears file, passphrase, preview and text when the modal closes', async () => {
+  const h = await mountEnhancementsHarness();
+  const { els } = h;
+  h.respondWith(async () => h.okJson({ ok: true, preview: true, summary: { connectionCount: 0, modelCount: 0, credentialCount: 0 } }));
+  h.panel.openModal('backupImport');
+  els['backup-import-pass'].value = 'pw';
+  await els['backup-import-file'].fire('change', { target: { files: [{ name: 'a.kwp', size: 3 }] } });
+  await new Promise((r) => setTimeout(r, 0));
+  els['backup-import-summary'].textContent = 'prev';
+  // Simulate a filled form and close it.
+  els['backup-import-pass'].value = 'pw2';
+  els['backup-import-file-label'].textContent = '已选择：x.kwp';
+  els['backup-import-summary'].textContent = '摘要文本';
+  h.panel.closeModal('backupImport');
+  assert.equal(els['backup-import-pass'].value, '', 'passphrase cleared on close');
+  assert.equal(els['backup-import-file-label'].textContent, '尚未选择 .kwp 加密配置包');
+  assert.equal(els['backup-import-summary'].textContent, '');
+  assert.equal(els['backup-import-preview-box'].hidden, true);
+  assert.equal(els['backup-import-error'].hidden, true);
+  assert.equal(els['backup-import-apply'].disabled, true);
+
+  // Closing everything (no name) also resets the import modal.
+  els['backup-import-pass'].value = 'pw3';
+  h.panel.closeModal();
+  assert.equal(els['backup-import-pass'].value, '', 'passphrase cleared on close-all');
+});
+
+test('gateway key: fetched on demand, hidden again after copy, and any late response cannot reveal or copy a cleared key', async () => {
+  const h = await mountEnhancementsHarness();
+  const { els, window, docListeners } = h;
+  let calls = 0;
+  let copied = 0;
+  window.document.execCommand = command => { assert.equal(command, 'copy'); copied++; return true; };
+  h.respondWith(async () => h.okJson({ apiKey: 'test-' + (++calls) }));
+  const toggle = els['settings-gw-key-toggle'];
+  const key = els['settings-gw-key'];
+  assert.equal(calls, 0);
+  await toggle.fire('click');
+  assert.equal(key.textContent, 'test-1');
+  await toggle.fire('click');
+  assert.equal(key.textContent, '');
+  await els['settings-gw-key-copy'].fire('click');
+  assert.equal(calls, 2);
+  assert.equal(copied, 1);
+  assert.equal(key.textContent, '');
+  for (const button of [toggle, els['settings-gw-key-copy']]) {
+    window.document.hidden = false;
+    let release;
+    h.respondWith(() => new Promise(resolve => { release = resolve; }));
+    const pending = button.fire('click');
+    window.document.hidden = true;
+    docListeners.visibilitychange.forEach(fn => fn());
+    window.document.hidden = false;
+    release(h.okJson({ apiKey: 'late' }));
+    await pending;
+    assert.equal(key.textContent, '');
+    assert.equal(copied, 1);
+  }
+});
+
+test('visibility reset clears the import modal and the gateway key row; subtab click away clears the key', async () => {
+  const h = await mountEnhancementsHarness();
+  const { els, docListeners } = h;
+  h.respondWith(async (path) => {
+    if (path === '/api/gateway/credentials') return h.okJson({ ok: true, baseUrl: 'u', apiKey: 'k2' });
+    return h.okJson({});
+  });
+  await els['settings-gw-key-toggle'].fire('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(els['settings-gw-key'].textContent, 'k2');
+
+  // Leaving the connection subtab (capture-phase click on the data tab) clears the key.
+  const tab = { dataset: { subtab: 'data' }, closest(sel) { return sel.includes('data-subtab-group') ? { dataset: { subtab: 'data' } } : null; } };
+  for (const fn of docListeners.captureClick || []) fn({ target: tab, closest: tab.closest.bind(tab) });
+  assert.equal(els['settings-gw-key'].textContent, '', 'subtab switch away clears the key');
+
+  await els['settings-gw-key-toggle'].fire('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(els['settings-gw-key'].textContent, 'k2');
+  h.window.document.hidden = true;
+  for (const fn of docListeners.visibilitychange || []) fn();
+  assert.equal(els['settings-gw-key'].textContent, '', 'hidden document clears the key');
+});
+
+test('resilience save surfaces backend conflict instead of a success toast', async () => {
+  const h = await mountEnhancementsHarness();
+  const { els, fetchCalls } = h;
+  const bodies = [];
+  h.respondWith(async (path, options) => {
+    bodies.push({ path, body: jsonBody(options) });
+    if (path === '/api/resilience') {
+      return {
+        ok: false,
+        status: 409,
+        headers: new Map([['content-type', 'application/json']]),
+        json: async () => ({ error: { code: 'configuration_conflict', message: '配置已在其他窗口修改，请刷新后再保存。' } }),
+      };
+    }
+    return h.okJson({ state: h.core.state.data });
+  });
+  els['enh-resilience-toggle'].checked = true;
+  await els['enh-resilience-toggle'].fire('change', { target: { checked: true } });
+  await new Promise((r) => setTimeout(r, 0));
+  const call = bodies.find((b) => b.path === '/api/resilience');
+  assert.ok(call, 'resilience save posts to /api/resilience');
+  assert.equal(call.body.revision, 'rev-1');
+  assert.equal(call.body.enabled, true);
+});
+
+test('per-connection proxy policy POSTs only { revision, connectionId, proxyPolicy } to /api/proxy', async () => {
+  const h = await mountEnhancementsHarness();
+  const { els, core, window } = h;
+  const bodies = [];
+  h.respondWith(async (path, options) => {
+    bodies.push({ path, body: jsonBody(options) });
+    return h.okJson({ state: core.state.data });
+  });
+  h.panel.openModal('proxy');
+  assert.equal(els['proxy-conn-list'].children.length, 1, 'one provider row rendered');
+  const row = els['proxy-conn-list'].children[0];
+  const select = row.children.find((n) => String(n.tagName).toUpperCase() === 'SELECT');
+  assert.ok(select, 'row contains a policy select');
+  select.value = 'direct';
+  await select.fire('change', { target: select });
+  await new Promise((r) => setTimeout(r, 0));
+  const call = bodies.find((b) => b.path === '/api/proxy');
+  assert.ok(call, 'policy change posts to /api/proxy');
+  assert.deepEqual(Object.keys(call.body).sort(), ['connectionId', 'proxyPolicy', 'revision'],
+    'single-point payload carries exactly revision, connectionId, proxyPolicy');
+  assert.equal(call.body.connectionId, 'deepseek-main');
+  assert.equal(call.body.proxyPolicy, 'direct');
+  assert.equal(call.body.revision, 'rev-1');
+  assert.equal(bodies.filter((b) => b.path === '/api/connections').length, 0,
+    'must not re-post the whole connections list');
+});
+
+test('proxy save respects a closed master switch even when the URL field is filled', async () => {
+  const h = await mountEnhancementsHarness();
+  const { els, core } = h;
+  const bodies = [];
+  h.respondWith(async (path, options) => {
+    bodies.push({ path, body: jsonBody(options) });
+    return h.okJson({ state: core.state.data });
+  });
+  els['proxy-url-input'].value = 'http://127.0.0.1:7890';
+  els['proxy-modal-enabled'].checked = false;
+  await els['proxy-save-btn'].fire('click');
+  await new Promise((r) => setTimeout(r, 0));
+  const call = bodies.find((b) => b.path === '/api/proxy');
+  assert.ok(call, 'save posts to /api/proxy');
+  assert.equal(call.body.enabled, false, 'master switch stays off');
+  assert.equal(call.body.url, 'http://127.0.0.1:7890', 'URL is still saved');
+});

@@ -26,7 +26,8 @@ func TestMatchingBinaryPIDsHandlesLiteralPlusAndSpaces(t *testing.T) {
 	}, "\n")
 
 	got := matchingBinaryPIDs(psOut, target, 107)
-	want := []int{101, 102}
+	// The comm column contains only the executable path, even when it includes spaces.
+	want := []int{101}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("matchingBinaryPIDs() = %v, want %v", got, want)
 	}
@@ -84,5 +85,18 @@ func TestStopTargetDesktopTerminatesAppBundleWithPlusInPath(t *testing.T) {
 	joined := strings.Join(logs, "\n")
 	if !strings.Contains(joined, "stopped desktop processes cleanly via SIGTERM") {
 		t.Fatalf("expected clean SIGTERM diagnostic log, got: %s", joined)
+	}
+}
+
+func TestFindProcessPIDsDoesNotTrustArgvZero(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "Kimi Work+.app", "Contents", "MacOS", "KimiWorkPlus")
+	cmd := exec.Command("/bin/sleep", "15")
+	cmd.Args[0] = target
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+	if matches := findProcessPIDsForBinary(target); len(matches) != 0 {
+		t.Fatalf("unrelated process matched by argv: %v", matches)
 	}
 }

@@ -76,10 +76,10 @@ type CodeUsageOptions struct {
 	WorkQuota     func(ctx context.Context) []CodeUsageWindow
 	LocalKey      func() string
 	StateDir      string
-	HTTPClient  *http.Client
-	Now         func() int64
-	TimeoutMS   int64
-	FreshnessMS int64
+	HTTPClient    *http.Client
+	Now           func() int64
+	TimeoutMS     int64
+	FreshnessMS   int64
 	// ThrottleMS: negative disables, zero means the default.
 	ThrottleMS int64
 }
@@ -189,11 +189,11 @@ type codeAttempt struct {
 }
 
 type CodeUsage struct {
-	mu           sync.Mutex
-	refreshMu    sync.Mutex
-	probeMu      sync.Mutex
-	keyMu        sync.Mutex
-	selectionMu  sync.Mutex
+	mu            sync.Mutex
+	refreshMu     sync.Mutex
+	probeMu       sync.Mutex
+	keyMu         sync.Mutex
+	selectionMu   sync.Mutex
 	keys          KeyStore
 	providerKey   func() string
 	providerLabel func() string
@@ -695,17 +695,42 @@ func (c *CodeUsage) request(ctx context.Context, key string) (any, string, *int)
 	if c.client == nil {
 		return nil, "network_error", nil
 	}
+	return fetchCodeUsageRaw(ctx, c.client, key)
+}
+
+func fetchCodeUsageRaw(ctx context.Context, client *http.Client, key string) (any, string, *int) {
+	if client == nil {
+		client = &http.Client{Timeout: 8 * time.Second}
+	}
 	request, err := http.NewRequestWithContext(ctx, "GET", CodeUsageEndpoint, nil)
 	if err != nil {
 		return nil, "network_error", nil
 	}
 	request.Header.Set("Accept", "application/json")
 	request.Header.Set("Authorization", "Bearer "+key)
-	document, code, status := doJSONRequest(c.client, request, "network_error")
+	document, code, status := doJSONRequest(client, request, "network_error")
 	if status != nil && *status == http.StatusNotFound {
 		code = "usage_endpoint_unavailable"
 	}
 	return document, code, status
+}
+
+// FetchCodeUsageForKey queries Kimi Code's subscription allowance endpoint once
+// for an arbitrary API key without mutating any persistent CodeUsage state.
+func FetchCodeUsageForKey(ctx context.Context, client *http.Client, apiKey string) (CodeUsagePayload, string, *int) {
+	key, ok := readSecret(apiKey)
+	if !ok {
+		return CodeUsagePayload{}, "missing_credential", nil
+	}
+	doc, code, status := fetchCodeUsageRaw(ctx, client, key)
+	if code != "" {
+		return CodeUsagePayload{}, code, status
+	}
+	parsed, parseErr := ParseCodeUsageReply(doc)
+	if parseErr != "" {
+		return CodeUsagePayload{}, parseErr, status
+	}
+	return parsed, "", status
 }
 
 // --- refresh ---------------------------------------------------------------

@@ -750,6 +750,9 @@ func TestStartRecordsAManagedChildExit(t *testing.T) {
 // child of this controller is idempotent, but an official Kimi this controller
 // did not start is still refused and never signalled.
 func TestStartStillRefusesAnUnmanagedKimi(t *testing.T) {
+	if os.Getenv("KIMI_SKIP_LIVE") == "1" {
+		t.Skip("live probe disabled")
+	}
 	state := DetectState(context.Background(), ProbeOptions{})
 	if state.Installation == nil || state.Application != Running {
 		t.Skip("no running official Kimi on this host")

@@ -253,6 +253,8 @@ func TestPropertyFailoverPreSendBoundary(t *testing.T) {
 		{&net.OpError{Op: "dial", Err: io.EOF}, true},
 		{&net.DNSError{Err: "missing host"}, true},
 		{tls.RecordHeaderError{}, true},
+		{&connectedError{tls.RecordHeaderError{}}, false},
+		{&connectedError{&net.OpError{Op: "dial", Err: io.EOF}}, false},
 		{&net.OpError{Op: "read", Err: io.ErrUnexpectedEOF}, false},
 		{io.EOF, false}, {context.Canceled, false}, {context.DeadlineExceeded, false},
 	} {

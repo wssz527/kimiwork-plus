@@ -90,6 +90,7 @@ type Record struct {
 	// user can see which route is broken without reading a log.
 	Attempts     int     `json:"attempts,omitempty"`
 	FailoverFrom *string `json:"failoverFrom,omitempty"`
+	Recovered    bool    `json:"recovered,omitempty"`
 
 	// PriceSource and EstimatedCost are what the budget table made of this
 	// request. Both stay nil when it could not be priced, which is a fact the
@@ -231,6 +232,14 @@ type Config struct {
 	// because a conversation bound while it was on must stay routable after the
 	// opt-in is turned off.
 	KimiK3Compatibility bool
+	// Resilience enables opt-in transient retry backoff and human-readable
+	// upstream error alerts. Zero value keeps legacy gateway behavior unchanged.
+	Resilience ResiliencePolicy
+	// OnAlert receives asynchronous human-readable alerts when enabled.
+	OnAlert func(GatewayAlert)
+	// RetryBackoff optionally overrides the default transient retry backoff
+	// schedule (1s -> 3s, honoring Retry-After within 15s total budget).
+	RetryBackoff func(attempt int, retryAfter time.Duration) time.Duration
 	// Now is injectable for tests.
 	Now func() time.Time
 }
@@ -856,6 +865,12 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, record *Record
 			refuse(http.StatusServiceUnavailable, "connection_unavailable")
 		default:
 			g.connectionFailure(w, record, failure, r.Context(), ctx)
+			if g.notifyAlertsEnabled() && (r.Context() == nil || r.Context().Err() == nil) && !errors.Is(failure, context.Canceled) {
+				if alert := ClassifyUpstreamAlert(0, nil, failure, selected.ID, connIDOf(chosen.connectionID)); alert != nil {
+					alert.At = g.config.Now().UTC().Format(time.RFC3339)
+					g.emitAlert(alert)
+				}
+			}
 		}
 		// A request that lost every candidate is reported as that outcome, not as
 		// the last candidate's own error, so the panel can say what happened.
@@ -866,6 +881,23 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, record *Record
 	}
 	upstream := chosen.response
 	defer func() { _ = upstream.Body.Close() }()
+	if chosen.recovered && upstream.Status >= 200 && upstream.Status < 300 {
+		if record != nil {
+			record.Recovered = true
+		}
+		if g.notifyAlertsEnabled() {
+			g.emitAlert(&GatewayAlert{
+				At:           g.config.Now().UTC().Format(time.RFC3339),
+				Code:         "transient_recovered",
+				HTTPStatus:   chosen.recoveredFromStatus,
+				Model:        selected.ID,
+				ConnectionID: connIDOf(chosen.connectionID),
+				Title:        "请求瞬断已自动恢复",
+				Message:      recoveredAlertMessage(selected.ID, chosen.recoveredRetries, chosen.recoveredFromStatus),
+				Recovered:    true,
+			})
+		}
+	}
 	if record != nil {
 		record.Side = SideUpstream
 		record.Status = upstream.Status
@@ -954,12 +986,24 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request, record *Record
 						record.Outcome = string(OutcomeFailed)
 					}
 				}
+				if g.notifyAlertsEnabled() && upstream.Status >= 200 && upstream.Status < 300 && r.Context().Err() == nil && !errors.Is(readErr, context.Canceled) {
+					if alert := ClassifyUpstreamAlert(0, nil, readErr, selected.ID, connIDOf(chosen.connectionID)); alert != nil {
+						alert.At = g.config.Now().UTC().Format(time.RFC3339)
+						g.emitAlert(alert)
+					}
+				}
 				return usageContext
 			}
 			break
 		}
 	}
 	if failureScan != nil {
+		if g.notifyAlertsEnabled() && r.Context().Err() == nil {
+			if alert := ClassifyUpstreamAlert(upstream.Status, failureScan.body, nil, selected.ID, connIDOf(chosen.connectionID)); alert != nil {
+				alert.At = g.config.Now().UTC().Format(time.RFC3339)
+				g.emitAlert(alert)
+			}
+		}
 		if typ := failureScan.Finish(); typ != "" && record != nil {
 			record.UpstreamErrorType = typ
 		}
@@ -1184,6 +1228,32 @@ func newUUID() string {
 	buf[8] = buf[8]&0x3f | 0x80
 	encoded := hex.EncodeToString(buf[:])
 	return encoded[0:8] + "-" + encoded[8:12] + "-" + encoded[12:16] + "-" + encoded[16:20] + "-" + encoded[20:]
+}
+
+func connIDOf(id *string) string {
+	if id == nil {
+		return ""
+	}
+	return *id
+}
+
+func (g *Gateway) notifyAlertsEnabled() bool {
+	return g.config.Resilience.Enabled && g.config.Resilience.NotifyErrors && g.config.OnAlert != nil
+}
+
+func (g *Gateway) emitAlert(alert *GatewayAlert) {
+	if alert == nil || !g.notifyAlertsEnabled() {
+		return
+	}
+	cb := g.config.OnAlert
+	copied := *alert
+	if copied.At == "" {
+		copied.At = g.config.Now().UTC().Format(time.RFC3339)
+	}
+	go func() {
+		defer func() { _ = recover() }()
+		cb(copied)
+	}()
 }
 
 // Listen binds the gateway to loopback on the requested port and returns the

@@ -504,31 +504,11 @@ function renderModels() {
   modelSignature = sig;
   if (!data) { dom.modelBody?.replaceChildren(); return; }
   const scrollTop = dom.modelTableWrap ? dom.modelTableWrap.scrollTop : 0;
-  // Park inspector safely before rebuilding tbody so editing row never destroys it.
+  // Keep inspector parked in workbench as a centered modal overlay rather than an inline table row.
   if (dom.inspector && dom.workbench && dom.inspector.parentNode !== dom.workbench) {
     dom.workbench.append(dom.inspector);
   }
-  const rows = [];
-  let mountedInline = false;
-  for (const model of filtered) {
-    rows.push(buildModelRow(model));
-    if (state.editor && state.editor.originalId === model.id && dom.inspector) {
-      const editorRow = document.createElement('tr');
-      editorRow.className = 'model-editor-row';
-      editorRow.dataset.editorFor = model.id;
-      const cell = document.createElement('td');
-      cell.colSpan = 7;
-      cell.append(dom.inspector);
-      editorRow.append(cell);
-      rows.push(editorRow);
-      mountedInline = true;
-    }
-  }
-  if (state.editor && state.editor.originalId && !mountedInline && dom.inspector) {
-    setHidden(dom.inspector, true);
-  } else if (state.editor && mountedInline && dom.inspector) {
-    setHidden(dom.inspector, false);
-  }
+  const rows = filtered.map((model) => buildModelRow(model));
   dom.modelBody?.replaceChildren(...rows);
   if (dom.modelTableWrap) dom.modelTableWrap.scrollTop = scrollTop;
   if (state.deleteId && dom.modelBody?.querySelector) {
@@ -1087,15 +1067,15 @@ function renderBudgetControls(editor) {
 function renderEditor() {
   const editor = state.editor;
   if (!editor) {
-    if (dom.inspector && dom.workbench && dom.inspector.parentNode !== dom.workbench) {
+    if (dom.inspector && dom.workbench && dom.inspector.parentNode !== dom.workbench && typeof dom.workbench.append === 'function') {
       dom.workbench.append(dom.inspector);
     }
     setHidden(dom.inspector, true);
     if (dom.workbench) dom.workbench.dataset.open = 'false';
     return;
   }
-  if (!editor.originalId && dom.inspector && dom.workbench && dom.workbench.firstChild !== dom.inspector) {
-    dom.workbench.prepend(dom.inspector);
+  if (dom.inspector && dom.workbench && dom.inspector.parentNode !== dom.workbench && typeof dom.workbench.append === 'function') {
+    dom.workbench.append(dom.inspector);
   }
   setHidden(dom.inspector, false);
   if (dom.workbench) dom.workbench.dataset.open = 'true';

@@ -431,3 +431,17 @@ func TestAutoTakeoverDoesNotSkipHealthyUnmanagedWhenRouteCleanupPending(t *testi
 	f.c.wg.Wait()
 	f.expect(t, true, "recovered", "", 1)
 }
+
+func TestAutoTakeoverRechecksHealthImmediatelyBeforeRestart(t *testing.T) {
+	f := newTakeoverFixture(t, true)
+	f.c.graceWindow = 0
+	var checks atomic.Int32
+	f.c.integrationStatus = func(context.Context) *kimi.IntegrationResult {
+		return &kimi.IntegrationResult{State: kimi.IntegrationReady, Applied: checks.Add(1) > 1}
+	}
+	f.observe(17)
+	f.c.wg.Wait()
+	if checks.Load() < 2 || f.calls.Load() != 0 {
+		t.Fatal("restarted after integration recovered")
+	}
+}

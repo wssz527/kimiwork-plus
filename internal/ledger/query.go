@@ -367,16 +367,16 @@ type Bucket struct {
 
 // Summary aggregates the filtered set.
 type Summary struct {
-	Requests          int            `json:"requests"`
-	RequestsWithUsage int            `json:"requestsWithUsage"`
-	Errors            int            `json:"errors"`
-	ByStatus          map[string]int `json:"byStatus"`
-	InputTokens       *int64         `json:"inputTokens"`
-	OutputTokens      *int64         `json:"outputTokens"`
-	TotalTokens       *int64         `json:"totalTokens"`
-	CacheReadTokens   *int64         `json:"cacheReadTokens"`
-	CacheWriteTokens  *int64         `json:"cacheWriteTokens"`
-	EstimatedCost     *float64       `json:"estimatedCost"`
+	Requests                     int            `json:"requests"`
+	RequestsWithUsage            int            `json:"requestsWithUsage"`
+	Errors                       int            `json:"errors"`
+	ByStatus                     map[string]int `json:"byStatus"`
+	InputTokens                  *int64         `json:"inputTokens"`
+	OutputTokens                 *int64         `json:"outputTokens"`
+	TotalTokens                  *int64         `json:"totalTokens"`
+	CacheReadTokens              *int64         `json:"cacheReadTokens"`
+	CacheWriteTokens             *int64         `json:"cacheWriteTokens"`
+	EstimatedCost                *float64       `json:"estimatedCost"`
 	PriceSources                 []string       `json:"priceSources"`
 	AverageLatencyMS             *int64         `json:"averageLatencyMs"`
 	AverageFirstByteMS           *int64         `json:"averageFirstByteMs"`
@@ -656,12 +656,12 @@ func (t totals) apply(bucket *Bucket) {
 
 type summaryTotals struct {
 	totals
-	summary                       Summary
-	latency, latencySamples       int64
-	firstByte, firstByteSamples   int64
-	speedTokens, speedDurationMS  int64
-	speedSamples                  int
-	priceSources                  map[string]bool
+	summary                      Summary
+	latency, latencySamples      int64
+	firstByte, firstByteSamples  int64
+	speedTokens, speedDurationMS int64
+	speedSamples                 int
+	priceSources                 map[string]bool
 }
 
 func newSummary() summaryTotals {
@@ -853,6 +853,86 @@ func cloneModelSpeeds(src map[string]ModelSpeed) map[string]ModelSpeed {
 			FirstByteSamples:             item.FirstByteSamples,
 		}
 	}
+	return out
+}
+
+// ConversationTotal aggregates token volume, request count, and estimated cost
+// observed for one conversation key/ID in the ledger.
+type ConversationTotal struct {
+	TotalTokens   int64   `json:"totalTokens"`
+	RequestCount  int     `json:"requestCount"`
+	EstimatedCost float64 `json:"estimatedCost"`
+	PriceSource   string  `json:"-"`
+	MixedPrices   bool    `json:"-"`
+}
+
+func (t *ConversationTotal) Add(other ConversationTotal) {
+	t.TotalTokens += other.TotalTokens
+	t.RequestCount += other.RequestCount
+	if t.MixedPrices || other.MixedPrices || (t.EstimatedCost > 0 && other.EstimatedCost > 0 && t.PriceSource != other.PriceSource) {
+		t.MixedPrices, t.PriceSource, t.EstimatedCost = true, "", 0
+		return
+	}
+	if other.EstimatedCost > 0 {
+		t.PriceSource = other.PriceSource
+		t.EstimatedCost += other.EstimatedCost
+	}
+}
+
+// ConversationTotals returns generation-cached per-conversation usage totals.
+func (l *Ledger) ConversationTotals() map[string]ConversationTotal {
+	gen := l.Generation()
+	l.convTotalMu.Lock()
+	if l.convTotalValid && l.convTotalGen == gen {
+		out := make(map[string]ConversationTotal, len(l.convTotalCache))
+		for k, v := range l.convTotalCache {
+			out[k] = v
+		}
+		l.convTotalMu.Unlock()
+		return out
+	}
+	l.convTotalMu.Unlock()
+
+	computed := map[string]ConversationTotal{}
+	l.mu.RLock()
+	computedGen := l.generation
+	for _, record := range l.records {
+		convID := deref(record.ConversationID)
+		if convID == "" {
+			continue
+		}
+		item := computed[convID]
+		item.RequestCount++
+		if record.TotalTokens != nil && *record.TotalTokens > 0 {
+			item.TotalTokens += *record.TotalTokens
+		} else {
+			var sum int64
+			if record.InputTokens != nil && *record.InputTokens > 0 {
+				sum += *record.InputTokens
+			}
+			if record.OutputTokens != nil && *record.OutputTokens > 0 {
+				sum += *record.OutputTokens
+			}
+			item.TotalTokens += sum
+		}
+		if record.EstimatedCost != nil && *record.EstimatedCost > 0 {
+			item.Add(ConversationTotal{EstimatedCost: *record.EstimatedCost, PriceSource: deref(record.PriceSource)})
+		}
+		computed[convID] = item
+	}
+	l.mu.RUnlock()
+
+	l.convTotalMu.Lock()
+	if !l.convTotalValid || computedGen >= l.convTotalGen {
+		l.convTotalGen = computedGen
+		l.convTotalCache = computed
+		l.convTotalValid = true
+	}
+	out := make(map[string]ConversationTotal, len(computed))
+	for k, v := range computed {
+		out[k] = v
+	}
+	l.convTotalMu.Unlock()
 	return out
 }
 

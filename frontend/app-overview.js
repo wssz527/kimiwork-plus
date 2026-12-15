@@ -315,10 +315,13 @@ function renderAutoTakeover(data) {
 function renderOverview(data, { view } = {}) {
   const showOverview = !view || view === 'overview';
   const showMaintenance = !view || view === 'maintenance';
+  const showEnhancements = !view || view === 'enhancements';
+  if (showEnhancements || showMaintenance) {
+    renderContextPolicy(data);
+  }
   if (showMaintenance) {
     setText($('native-state'), nativeConnectionText(data));
     renderAutoTakeover(data);
-    renderContextPolicy(data);
     const scope = desktopScopeInfo(data);
     setHidden(dom.nativeRemote, !scope);
     if (scope) {
@@ -675,15 +678,16 @@ async function copyCompatFingerprint(data = state.data) {
       const area = document.createElement('textarea');
       area.value = text;
       area.setAttribute('readonly', 'true');
-      area.style.position = 'fixed';
-      area.style.opacity = '0';
+      area.className = 'sr-only';
       document.body.append(area);
-      area.select();
-      const copied = typeof document.execCommand === 'function' && document.execCommand('copy');
-      area.remove();
-      if (copied) {
-        showToast('已复制脱敏诊断信息', 'ok');
-        return true;
+      try {
+        area.select();
+        if (document.execCommand?.('copy')) {
+          showToast('已复制脱敏诊断信息', 'ok');
+          return true;
+        }
+      } finally {
+        area.remove();
       }
     }
   } catch { /* fallback below */ }
@@ -1798,18 +1802,18 @@ function renderUpdates(data) {
       progressWrap.hidden = false;
       if (st === 'downloading') {
         const pct = Math.max(0, Math.min(100, Number(updates.progress?.percent || 0)));
-        progressBar.style.width = pct + '%';
+        progressBar.setAttribute('data-fill', (pct).toFixed(1).padStart(4, '0'));
         const written = fmtBytes(updates.progress?.written || 0) || '0 B';
         const total = updates.progress?.total ? ' / ' + fmtBytes(updates.progress.total) : '';
         setText(progressLabel, `正在下载安装包：${pct}%（${written}${total}）`);
       } else if (st === 'verifying') {
-        progressBar.style.width = '100%';
+        progressBar.setAttribute('data-fill', '100.0');
         setText(progressLabel, '下载完成，正在验证安装包安全性与完整性…');
       } else if (st === 'waiting_idle') {
-        progressBar.style.width = '100%';
+        progressBar.setAttribute('data-fill', '100.0');
         setText(progressLabel, updates.idleReason || '正在等待当前对话空闲后再安装更新…');
       } else {
-        progressBar.style.width = '100%';
+        progressBar.setAttribute('data-fill', '100.0');
         setText(progressLabel, '正在安装新版本并重启 KimiWork +，几秒后自动恢复连接…');
       }
     } else {
@@ -2164,7 +2168,9 @@ function renderPreviewLifecycle(data) {
   ]);
   if (!sectionChanged('preview-lifecycle', lifecycleSig)) return;
 
-  setText($('preview-service-state'), data.service?.state === 'running' ? '运行中' : '状态未确认');
+  const svcState = $('preview-service-state');
+  setText(svcState, data.service?.state === 'running' ? '运行中' : '状态未确认');
+  if (svcState?.dataset) svcState.dataset.tone = data.service?.state === 'running' ? 'ok' : 'neutral';
   const operation = data.service?.operation;
   const busy = operation && ['pending', 'running'].includes(operation.phase);
   setText($('preview-service-sub'), busy
@@ -2172,6 +2178,12 @@ function renderPreviewLifecycle(data) {
     : data.service?.loginStartup === 'enabled'
       ? '已开启开机自动启动；关闭窗口不会停止后台服务'
       : '未开启开机自动启动；关闭窗口不会停止后台服务');
+
+  const autoStartToggle = $('service-autostart-toggle');
+  if (autoStartToggle) {
+    autoStartToggle.checked = data.service?.loginStartup === 'enabled';
+    autoStartToggle.disabled = Boolean(busy);
+  }
 
   const register = $('service-register');
   if (register) {
@@ -2380,6 +2392,7 @@ export {
   exportDiagnostics,
   hotpatchAction,
   isInFlight,
+  isQuickstartDismissed,
   overviewState,
   previewServiceAction,
   reconcileGlobalBanners,

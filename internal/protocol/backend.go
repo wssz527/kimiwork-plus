@@ -49,6 +49,8 @@ type Endpoint struct {
 	SessionHeader  string
 	UserAgent      string
 	OptionalAPIKey bool
+	ProxyPolicy    string
+	ProxyURL       string
 }
 
 // declaredProtocol is the one wire this connection's supplier speaks. An empty
@@ -130,13 +132,7 @@ type HTTPBackend struct {
 	now func() int64
 }
 
-var defaultBackendClient = func() *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.MaxIdleConns = 128
-	transport.MaxIdleConnsPerHost = 32
-	transport.IdleConnTimeout = 90 * time.Second
-	return &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-}()
+var defaultBackendClient = &http.Client{Transport: defaultBackendTransport, CheckRedirect: refuseRedirect}
 
 // NewBackend builds a backend from a validated catalog and endpoint table.
 // `key` is the map key for the legacy block: the empty string.
@@ -155,6 +151,19 @@ func NewBackend(endpoints []Endpoint, models []Model) (*HTTPBackend, error) {
 		}
 		copied := endpoint
 		copied.BaseURL = base
+		if normPolicy, err := validateProxyPolicy(copied.ProxyPolicy); err != nil {
+			return nil, err
+		} else {
+			copied.ProxyPolicy = normPolicy
+		}
+		copied.ProxyURL = strings.TrimSpace(copied.ProxyURL)
+		if copied.ProxyURL != "" && !isLoopbackProxyTarget(base) {
+			parsedProxy, err := parseProxyURL(copied.ProxyURL)
+			if err != nil {
+				return nil, err
+			}
+			copied.ProxyURL = parsedProxy.String()
+		}
 		copied.OptionalAPIKey = copied.OptionalAPIKey && IsLoopbackBaseURL(base)
 		if copied.OptionalAPIKey && copied.APIKey == "local" {
 			copied.APIKey = ""
@@ -260,7 +269,7 @@ func (b *HTTPBackend) Request(ctx context.Context, route string, payload []byte,
 		return nil, err
 	}
 	b.requestHeaders(request, endpoint, options, payload, false)
-	reply, err := b.do(request)
+	reply, err := b.do(request, endpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -418,6 +427,10 @@ func upstreamWire(route string, model *Model, endpoint *Endpoint) string {
 	return route
 }
 
+type connectedError struct{ error }
+
+func (e *connectedError) Unwrap() error { return e.error }
+
 type preSendError struct {
 	err error
 }
@@ -425,7 +438,36 @@ type preSendError struct {
 func (e *preSendError) Error() string { return e.err.Error() }
 func (e *preSendError) Unwrap() error { return e.err }
 
-func (b *HTTPBackend) do(request *http.Request) (*http.Response, error) {
+func (b *HTTPBackend) clientFor(endpoint *Endpoint) (*http.Client, error) {
+	if endpoint == nil {
+		if b.client != nil {
+			return b.client, nil
+		}
+		return defaultBackendClient, nil
+	}
+	if b.client != nil && b.client != defaultBackendClient {
+		baseTransport, ok := b.client.Transport.(*http.Transport)
+		if !ok {
+			return b.client, nil
+		}
+		if endpoint.ProxyPolicy == "" && endpoint.ProxyURL == "" {
+			return b.client, nil
+		}
+		client, err := HTTPClientForProxy(endpoint.BaseURL, endpoint.ProxyPolicy, endpoint.ProxyURL, baseTransport)
+		if err != nil {
+			return nil, err
+		}
+		client.Timeout = b.client.Timeout
+		return client, nil
+	}
+	return HTTPClientForProxy(endpoint.BaseURL, endpoint.ProxyPolicy, endpoint.ProxyURL, nil)
+}
+
+func (b *HTTPBackend) do(request *http.Request, endpoint *Endpoint) (*http.Response, error) {
+	client, err := b.clientFor(endpoint)
+	if err != nil {
+		return nil, err
+	}
 	var gotConn atomic.Bool
 	trace := &httptrace.ClientTrace{
 		GotConn: func(httptrace.GotConnInfo) {
@@ -433,10 +475,13 @@ func (b *HTTPBackend) do(request *http.Request) (*http.Response, error) {
 		},
 	}
 	traced := request.WithContext(httptrace.WithClientTrace(request.Context(), trace))
-	reply, err := b.client.Do(traced)
+	reply, err := client.Do(traced)
 	if err != nil {
 		var urlErr *url.Error
-		if !gotConn.Load() && errors.As(err, &urlErr) {
+		if gotConn.Load() {
+			return nil, &connectedError{err}
+		}
+		if _, ok := client.Transport.(*http.Transport); ok && errors.As(err, &urlErr) {
 			return nil, &preSendError{err: err}
 		}
 		return nil, err
@@ -463,7 +508,7 @@ func (b *HTTPBackend) anthropic(ctx context.Context, route string, payload []byt
 		return nil, err
 	}
 	b.requestHeaders(request, endpoint, options, payload, true)
-	reply, err := b.do(request)
+	reply, err := b.do(request, endpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -539,7 +584,7 @@ func (b *HTTPBackend) responsesFromChat(ctx context.Context, payload []byte, opt
 		return nil, err
 	}
 	b.requestHeaders(request, endpoint, options, payload, false)
-	reply, err := b.do(request)
+	reply, err := b.do(request, endpoint)
 	if err != nil {
 		return nil, err
 	}

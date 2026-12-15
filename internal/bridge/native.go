@@ -38,6 +38,7 @@ type Native struct {
 	profileMu              sync.Mutex
 	profileReason          string
 	service                *Service
+	gateway                *Runtime
 	controller             *kimi.Controller
 	process                core.Document
 	contract               *kimi.ContractResult
@@ -66,6 +67,7 @@ type Native struct {
 	workCapabilities   kimi.WorkCapabilities
 	quota              *nativeQuota
 	accounts           *accountManager
+	accountQuotas      *accountQuotaCache
 	accountActivation  core.Document
 	accountReason      string
 	accountSyncID      string
@@ -135,7 +137,7 @@ func AttachNative(ctx context.Context, s *Service, gateway *Runtime) (*Native, e
 	}
 	capabilities := kimi.ProbeWorkCapabilities(install)
 	policies.capabilities = capabilities.Subagents
-	n := &Native{service: s, controller: controller, policies: policies, process: core.Document{"running": nil, "state": "unknown"}, compatibility: initialCompatibilityReport(), jobs: make(chan struct{}, 2), workCapabilities: capabilities}
+	n := &Native{service: s, gateway: gateway, controller: controller, policies: policies, process: core.Document{"running": nil, "state": "unknown"}, compatibility: initialCompatibilityReport(), jobs: make(chan struct{}, 2), workCapabilities: capabilities, accountQuotas: newAccountQuotaCache()}
 	n.autoLaunch = n.startManagedOfficial
 	n.autoOpenWork = controller.OpenWork
 	n.diagnostics = newDiagnosticsLog(s.StateDir)
@@ -152,6 +154,9 @@ func AttachNative(ctx context.Context, s *Service, gateway *Runtime) (*Native, e
 	s.OnClose = n.Close
 	n.autoTakeover = newAutoTakeoverCoordinator(n)
 	controller.SetTranslationHandler(n.translate)
+	controller.SetSidebarMenuHandler(n.handleSidebarMenuAction)
+	s.BackupExportExtra = n.exportWebProvider
+	s.BackupImportExtra = n.importWebProviderLocked
 	d, _, e := s.Store.Read()
 	if e != nil {
 		return nil, e
@@ -177,6 +182,11 @@ func AttachNative(ctx context.Context, s *Service, gateway *Runtime) (*Native, e
 	gateway.invalidate = s.InvalidateState
 	gateway.mu.Unlock()
 	s.NativeState = n.State
+	s.OnInjectionHotpatch = func() {
+		if n.controller.RefreshInjectionPayloads() {
+			n.invalidateState("integration")
+		}
+	}
 	s.ScheduleAutoSync = n.ScheduleAutoSync
 	s.autoSync = n.autoSync
 	s.Extra = func(ctx context.Context, path string, in core.Document) (any, error) {
@@ -187,6 +197,8 @@ func AttachNative(ctx context.Context, s *Service, gateway *Runtime) (*Native, e
 			return n.diagnosticsExport(), nil
 		case "/api/context":
 			return s.saveNativeContext(n.policies, in)
+		case "/api/kernel-tuning":
+			return s.saveNativeKernelTuning(n.policies, in)
 		case "/api/tools":
 			return n.toolsAction(ctx, in)
 		case "/api/web-tools":
@@ -199,12 +211,22 @@ func AttachNative(ctx context.Context, s *Service, gateway *Runtime) (*Native, e
 			return res, err
 		case "/api/accounts":
 			return core.Document{"accounts": n.accountsState()}, nil
+		case "/api/accounts/quotas":
+			return n.readAccountQuotas(ctx, false)
+		case "/api/accounts/quotas/refresh":
+			return n.readAccountQuotas(ctx, true)
 		case "/api/work/swarm":
 			return n.readSwarm(ctx)
 		case "/api/work/conversations":
 			return n.readWorkConversations(ctx)
 		case "/api/work/conversations/rebind":
 			return n.rebindWorkConversations(ctx, in)
+		case "/api/work/conversations/search":
+			return n.searchWorkConversations(ctx, in)
+		case "/api/work/conversations/export":
+			return n.exportWorkConversation(ctx, in)
+		case "/api/work/conversations/open-workspace":
+			return n.openWorkConversationWorkspace(ctx, in)
 		case "/api/usage/query", "/api/usage/export":
 			if n.workUsage != nil {
 				if n.workUsage.Sync() > 0 {
@@ -251,6 +273,7 @@ func (n *Native) Configure(d core.Document) error {
 		settings.ConversationDirectSpec = buildDirectSpecForPlan(buildDirectPlan(d))
 	}
 	settings.Translation = kimi.TranslationSettings{Enabled: translation.Enabled, Provider: translation.Provider, TargetLanguage: translation.TargetLanguage, View: translation.View}
+	settings.SidebarMenu = core.ReadSidebarMenuSettings(d).Enabled
 	if e := n.controller.Configure(settings); e != nil {
 		return e
 	}
@@ -358,7 +381,7 @@ func (n *Native) watchStep(ctx context.Context, configObserved os.FileInfo) os.F
 		n.observeAccounts(ctx)
 	}
 	after := n.controller.Status(ctx)
-	if before.State != after.State || before.ManagedPID != after.ManagedPID || !reflect.DeepEqual(before.Integration, after.Integration) || !reflect.DeepEqual(before.Translation, after.Translation) {
+	if before.State != after.State || before.ManagedPID != after.ManagedPID || !reflect.DeepEqual(before.Integration, after.Integration) || !reflect.DeepEqual(before.Translation, after.Translation) || !reflect.DeepEqual(before.SidebarMenu, after.SidebarMenu) {
 		n.invalidateState("integration")
 	}
 	accounts := n.accountsState()
@@ -706,6 +729,16 @@ func (n *Native) StateWithDoc(d core.Document, _ string) core.Document {
 			out["translation"] = n.service.translationState(d, c, status.Translation)
 		}
 	}
+	if d != nil {
+		sb := core.ReadSidebarMenuSettings(d)
+		var sbRuntime any = core.Document{"state": "disabled", "reason": "sidebar_menu_disabled"}
+		if status.SidebarMenu != nil {
+			sbRuntime = status.SidebarMenu
+		} else if sb.Enabled {
+			sbRuntime = core.Document{"state": "inactive", "reason": "no_managed_child"}
+		}
+		out["sidebarMenu"] = core.Document{"enabled": sb.Enabled, "runtime": sbRuntime}
+	}
 	return out
 }
 func integrationDocument(value kimi.IntegrationResult) core.Document {
@@ -886,6 +919,12 @@ func (n *Native) Action(ctx context.Context, in core.Document) (any, error) {
 						n.mu.Unlock()
 					}
 					_ = n.reconfigurePoliciesFromStore()
+				}
+				n.mu.Lock()
+				cache := n.accountQuotas
+				n.mu.Unlock()
+				if cache != nil {
+					cache.invalidate("")
 				}
 				n.refreshAccountQuota(deadline)
 			}

@@ -77,6 +77,8 @@ type ControllerSettings struct {
 	ProfileMode string
 	// Translation configures the renderer injection.
 	Translation TranslationSettings
+	// SidebarMenu enables the Work-only sidebar right-click menu enhancement.
+	SidebarMenu bool
 	// Executor bounds the contract probe.
 	Executor ExecutorConfig
 	// IntegrationMode selects how models reach Kimi. Empty means the gateway,
@@ -121,6 +123,25 @@ type TranslationReply struct {
 // the host, the binding and the reply plumbing; the caller only answers.
 type TranslationHandler func(ctx context.Context, reply TranslationReply) (any, error)
 
+// SidebarMenuRequest is one sidebar right-click action issued by the Work page.
+type SidebarMenuRequest struct {
+	SessionID       string
+	Generation      int
+	ID              string
+	Type            string
+	ConversationKey string
+}
+
+// SidebarMenuHandler answers sidebar menu actions such as copy_id and copy_path.
+type SidebarMenuHandler func(ctx context.Context, req SidebarMenuRequest) (any, error)
+
+// SidebarMenuStatus reports the runtime status of the Work sidebar-menu injection.
+type SidebarMenuStatus struct {
+	State         string `json:"state"`
+	Reason        string `json:"reason,omitempty"`
+	InjectedMenus int    `json:"injectedMenus,omitempty"`
+}
+
 // ControllerStatus is the read-only snapshot the bridge exposes.
 type ControllerStatus struct {
 	State          ControllerState    `json:"state"`
@@ -131,6 +152,7 @@ type ControllerStatus struct {
 	Native         *NativeState       `json:"native,omitempty"`
 	Integration    *IntegrationResult `json:"integration,omitempty"`
 	Translation    *TranslationStatus `json:"translation,omitempty"`
+	SidebarMenu    *SidebarMenuStatus `json:"sidebarMenu,omitempty"`
 	Bridge         *BridgeDescriptor  `json:"bridge,omitempty"`
 	Profile        string             `json:"profile,omitempty"`
 }
@@ -177,9 +199,11 @@ type Controller struct {
 	bridge           *BridgeHost
 	actions          PageActions
 	handler          TranslationHandler
+	sidebarHandler   SidebarMenuHandler
 	native           *NativeState
 	integration      *IntegrationResult
 	translation      *TranslationStatus
+	sidebarMenu      *SidebarMenuStatus
 	startedAt        time.Time
 	// beforeReconcileHook runs between reading the generation and entering the
 	// reconcile critical section. It is a test seam for the window a Configure
@@ -224,6 +248,13 @@ func (c *Controller) SetTranslationHandler(handler TranslationHandler) {
 	c.handler = handler
 }
 
+// SetSidebarMenuHandler installs the caller's handler for Work sidebar menu actions.
+func (c *Controller) SetSidebarMenuHandler(handler SidebarMenuHandler) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.sidebarHandler = handler
+}
+
 // Settings returns the current configuration.
 func (c *Controller) Settings() ControllerSettings {
 	c.mu.Lock()
@@ -254,6 +285,7 @@ func (c *Controller) Configure(settings ControllerSettings) error {
 	c.mu.Lock()
 	previousTranslation := c.settings.Translation
 	previousEnabled := previousTranslation.Enabled
+	previousSidebar := c.settings.SidebarMenu
 	c.settings = settings
 	c.settingsGen++
 	actions := c.actions
@@ -266,6 +298,13 @@ func (c *Controller) Configure(settings ControllerSettings) error {
 		// Configure takes the host's own lock and invalidates the sessions whose
 		// scope changed, so this cannot race a concurrent Sync.
 		host.Configure(translationPublic(settings.Translation), settings.Translation.Revision())
+		var sbPayload string
+		if settings.SidebarMenu {
+			if data, _, err := sidebarPayload(); err == nil {
+				sbPayload = string(data)
+			}
+		}
+		host.ConfigureSidebar(settings.SidebarMenu, sbPayload)
 		if settings.Translation.Enabled && previousEnabled &&
 			previousTranslation.Revision() == settings.Translation.Revision() &&
 			previousTranslation.View != settings.Translation.View && host.HasSessions() {
@@ -276,18 +315,64 @@ func (c *Controller) Configure(settings ControllerSettings) error {
 			host.ApplySettings(applyCtx)
 			cancel()
 		}
-		if !settings.Translation.Enabled && (previousEnabled || host.HasSessions()) {
+		if !settings.Translation.Enabled && !settings.SidebarMenu && (previousEnabled || previousSidebar || host.HasSessions()) {
 			withdrawCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			host.WithdrawAll(withdrawCtx)
 			c.conversationRead.invalidate()
 			cancel()
-			status := TranslationStatus{State: "inactive", Reason: "translation_disabled"}
+			tStatus := TranslationStatus{State: "inactive", Reason: "translation_disabled"}
+			sStatus := SidebarMenuStatus{State: "inactive", Reason: "sidebar_menu_disabled"}
 			c.mu.Lock()
-			c.translation = &status
+			c.translation = &tStatus
+			c.sidebarMenu = &sStatus
 			c.mu.Unlock()
+		} else {
+			if !settings.Translation.Enabled && previousEnabled && host.HasSessions() {
+				withdrawCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				host.WithdrawTranslation(withdrawCtx)
+				cancel()
+				tStatus := TranslationStatus{State: "inactive", Reason: "translation_disabled"}
+				c.mu.Lock()
+				c.translation = &tStatus
+				c.mu.Unlock()
+			}
+			if !settings.SidebarMenu && previousSidebar && host.HasSessions() {
+				withdrawCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				host.WithdrawSidebar(withdrawCtx)
+				cancel()
+				sStatus := SidebarMenuStatus{State: "inactive", Reason: "sidebar_menu_disabled"}
+				c.mu.Lock()
+				c.sidebarMenu = &sStatus
+				c.mu.Unlock()
+			}
 		}
 	}
 	return nil
+}
+
+// RefreshInjectionPayloads pushes a hotpatched renderer into attached pages
+// without touching the settings scope or the revision. It fetches both payloads
+// through the active asset readers (which the hotpatch override serves), keeps
+// a payload whose bytes did not change, and lets the host invalidate the
+// acknowledgements only when something actually moved.
+func (c *Controller) RefreshInjectionPayloads() bool {
+	c.mu.Lock()
+	host := c.host
+	c.mu.Unlock()
+	if host == nil {
+		return false
+	}
+	translationBytes, _, err := translationPayload()
+	if err != nil {
+		return false
+	}
+	sidebarBytes, _, err := sidebarPayload()
+	if err != nil {
+		// A sidebar asset that cannot be read must not block the translation
+		// update; an empty string keeps the current sidebar payload.
+		sidebarBytes = nil
+	}
+	return host.RefreshPayloads(string(translationBytes), string(sidebarBytes))
 }
 
 // beginConfigWrite ends the previous configuration generation and waits for any
@@ -325,7 +410,7 @@ func (c *Controller) Status(ctx context.Context) ControllerStatus {
 	c.mu.Lock()
 	status := ControllerStatus{
 		State: c.state, Reason: c.reason, Contract: BridgeContractGeneration,
-		Native: c.native, Integration: c.integration, Translation: c.translation,
+		Native: c.native, Integration: c.integration, Translation: c.translation, SidebarMenu: c.sidebarMenu,
 	}
 	if c.child != nil {
 		status.ManagedPID = c.child.PID()
@@ -700,6 +785,11 @@ func (c *Controller) attachChild(ctx context.Context, child *Child, translation 
 	// outside the lock lets a concurrent Tick create one first, and the
 	// unconditional assignment here would then replace it without ever detaching
 	// its event loop — two readers on one pipe for the life of the child.
+	sbBytes, _, sbErr := sidebarPayload()
+	sbPayloadStr := ""
+	if sbErr == nil {
+		sbPayloadStr = string(sbBytes)
+	}
 	c.mu.Lock()
 	if c.child != nil && c.child != child {
 		// A child this controller does not hold must not be given a host: the
@@ -712,32 +802,51 @@ func (c *Controller) attachChild(ctx context.Context, child *Child, translation 
 	// configuration the child was started with. Using the caller's argument
 	// would publish a scope a concurrent Configure already replaced.
 	translation = c.settings.Translation
+	sidebarEnabled := c.settings.SidebarMenu
 	host := c.host
 	if host == nil {
 		host = NewHost(child.Pipe(), InjectionOptions{
-			Payload:  string(payload),
-			Revision: translation.Revision(),
-			Settings: translationPublic(translation),
-			OnReply:  c.onReply,
+			Payload:         string(payload),
+			Revision:        translation.Revision(),
+			Settings:        translationPublic(translation),
+			OnReply:         c.onReply,
+			SidebarPayload:  sbPayloadStr,
+			SidebarEnabled:  sidebarEnabled,
+			OnSidebarAction: c.onSidebarAction,
 		})
 		c.host = host
 	}
 	c.mu.Unlock()
 
-	if !translation.Enabled {
+	if !translation.Enabled && !sidebarEnabled {
 		// Control-only launch keeps the host alive (not stopped) so enabling
-		// translation at runtime can attach and deliver replies without restart.
+		// translation or sidebar menu at runtime can attach without restart.
 		status := TranslationStatus{State: "inactive", Reason: "translation_disabled"}
+		sbStatus := SidebarMenuStatus{State: "inactive", Reason: "sidebar_menu_disabled"}
 		c.mu.Lock()
 		c.translation = &status
+		c.sidebarMenu = &sbStatus
 		c.mu.Unlock()
 		c.setState(StateReady, c.startNativeBridge(child))
 		return nil
 	}
 	if _, err := host.Sync(ctx); err != nil {
-		status := TranslationStatus{State: "failed", Reason: firstNonEmpty(safeReason(err), "translation_attach_failed")}
+		reason := firstNonEmpty(safeReason(err), "translation_attach_failed")
 		c.mu.Lock()
-		c.translation = &status
+		if translation.Enabled {
+			status := TranslationStatus{State: "failed", Reason: reason}
+			c.translation = &status
+		} else {
+			status := TranslationStatus{State: "inactive", Reason: "translation_disabled"}
+			c.translation = &status
+		}
+		if sidebarEnabled {
+			sbStatus := SidebarMenuStatus{State: "failed", Reason: reason}
+			c.sidebarMenu = &sbStatus
+		} else {
+			sbStatus := SidebarMenuStatus{State: "inactive", Reason: "sidebar_menu_disabled"}
+			c.sidebarMenu = &sbStatus
+		}
 		c.mu.Unlock()
 		c.setState(StateReady, c.startNativeBridge(child))
 		return nil
@@ -948,21 +1057,26 @@ func (c *Controller) Tick(ctx context.Context) TranslationStatus {
 	host := c.host
 	child := c.child
 	translation := c.settings.Translation
+	sidebarEnabled := c.settings.SidebarMenu
 	c.mu.Unlock()
 
 	if child == nil {
 		return TranslationStatus{State: "inactive", Reason: "no_managed_child"}
 	}
-	if !translation.Enabled {
+	if !translation.Enabled && !sidebarEnabled {
 		if host != nil && host.HasSessions() {
 			host.WithdrawAll(ctx)
 		}
-		// Nothing is injected while translation is off, and the surface report
-		// must not claim a translation that was never applied.
+		// Nothing is injected while both enhancements are off, and the surface report
+		// must not claim an enhancement that was never applied.
 		status := TranslationStatus{State: "inactive", Reason: "translation_disabled"}
+		sbStatus := SidebarMenuStatus{State: "inactive", Reason: "sidebar_menu_disabled"}
 		c.mu.Lock()
 		if c.child == child && !c.settings.Translation.Enabled {
 			c.translation = &status
+		}
+		if c.child == child && !c.settings.SidebarMenu {
+			c.sidebarMenu = &sbStatus
 		}
 		c.mu.Unlock()
 		return status
@@ -978,48 +1092,65 @@ func (c *Controller) Tick(ctx context.Context) TranslationStatus {
 			c.mu.Unlock()
 			return status
 		}
+		sbBytes, _, sbErr := sidebarPayload()
+		sbPayloadStr := ""
+		if sbErr == nil {
+			sbPayloadStr = string(sbBytes)
+		}
 		c.mu.Lock()
-		if c.child == child && c.host == nil && c.settings.Translation.Enabled {
+		if c.child == child && c.host == nil && (c.settings.Translation.Enabled || c.settings.SidebarMenu) {
 			liveTranslation := c.settings.Translation
+			liveSidebar := c.settings.SidebarMenu
 			// NewHost must be built under the same lock that publishes it: two
 			// concurrent Ticks would otherwise both see host == nil and the loser
 			// would leave a detached host whose event loop still reads the pipe.
 			c.host = NewHost(child.Pipe(), InjectionOptions{
-				Payload:  string(payload),
-				Revision: liveTranslation.Revision(),
-				Settings: translationPublic(liveTranslation),
-				OnReply:  c.onReply,
+				Payload:         string(payload),
+				Revision:        liveTranslation.Revision(),
+				Settings:        translationPublic(liveTranslation),
+				OnReply:         c.onReply,
+				SidebarPayload:  sbPayloadStr,
+				SidebarEnabled:  liveSidebar,
+				OnSidebarAction: c.onSidebarAction,
 			})
 		}
 		host = c.host
 		stillSameChild := c.child == child
-		stillEnabled := stillSameChild && c.settings.Translation.Enabled
+		stillAnyEnabled := stillSameChild && (c.settings.Translation.Enabled || c.settings.SidebarMenu)
+		stillTransEnabled := stillSameChild && c.settings.Translation.Enabled
 		c.mu.Unlock()
 		if !stillSameChild {
 			return TranslationStatus{State: "inactive", Reason: "no_managed_child"}
 		}
-		// The child is still the one this Tick started with, so a disabled
-		// translation is the answer even when a concurrent Configure also cleared
-		// the host: reporting `no_managed_child` would claim the opposite.
-		if !stillEnabled {
+		if !stillAnyEnabled {
 			return TranslationStatus{State: "inactive", Reason: "translation_disabled"}
 		}
 		if host == nil {
-			// A concurrent retire cleared the host for this child. There is
-			// nothing to sync, and the next Tick builds the replacement.
 			return TranslationStatus{State: "inactive", Reason: "no_managed_child"}
 		}
+		translation.Enabled = stillTransEnabled
 	}
 	sessions, err := host.Sync(ctx)
 	if err != nil {
 		status := TranslationStatus{State: "failed", Reason: safeReason(err)}
+		sbStatus := SidebarMenuStatus{State: "failed", Reason: safeReason(err)}
 		c.mu.Lock()
-		stillActive := c.child == child && c.host == host && c.settings.Translation.Enabled
-		if stillActive {
+		stillTrans := c.child == child && c.host == host && c.settings.Translation.Enabled
+		stillSide := c.child == child && c.host == host && c.settings.SidebarMenu
+		if stillTrans {
 			c.translation = &status
+		} else if c.child == child {
+			disabled := TranslationStatus{State: "inactive", Reason: "translation_disabled"}
+			c.translation = &disabled
+		}
+		if stillSide {
+			c.sidebarMenu = &sbStatus
+		} else if c.child == child {
+			disabled := SidebarMenuStatus{State: "inactive", Reason: "sidebar_menu_disabled"}
+			c.sidebarMenu = &disabled
 		}
 		c.mu.Unlock()
-		if !stillActive {
+		if !stillTrans {
 			return TranslationStatus{State: "inactive", Reason: "translation_disabled"}
 		}
 		return status
@@ -1027,6 +1158,8 @@ func (c *Controller) Tick(ctx context.Context) TranslationStatus {
 	status := TranslationStatus{Surfaces: map[string]SurfaceSummary{}}
 	active := 0
 	failed := 0
+	sbStatus := SidebarMenuStatus{State: "inactive", Reason: "sidebar_menu_waiting_work"}
+	sbSeenWork := false
 	for _, session := range sessions {
 		blocks, seen := session.Counts()
 		summary := SurfaceSummary{State: session.State(), Structure: session.Structure(),
@@ -1039,6 +1172,19 @@ func (c *Controller) Tick(ctx context.Context) TranslationStatus {
 			failed++
 		}
 		status.Generation = session.Generation()
+		if session.Surface == "work" {
+			sbSeenWork = true
+			if session.SidebarFailed() {
+				sbStatus = SidebarMenuStatus{State: "failed", Reason: "sidebar_menu_attach_failed"}
+			} else if session.SidebarState() == "active" {
+				sbStatus = SidebarMenuStatus{State: "active", InjectedMenus: session.SidebarInjectedMenus()}
+			} else {
+				sbStatus = SidebarMenuStatus{State: "attaching", Reason: "sidebar_menu_waiting_work"}
+			}
+		}
+	}
+	if !sbSeenWork {
+		sbStatus = SidebarMenuStatus{State: "inactive", Reason: "sidebar_menu_waiting_work"}
 	}
 	switch {
 	case failed > 0:
@@ -1054,23 +1200,32 @@ func (c *Controller) Tick(ctx context.Context) TranslationStatus {
 	}
 	c.mu.Lock()
 	childMatch := c.child == child && c.host == host
-	enabledNow := c.settings.Translation.Enabled
-	if childMatch && enabledNow {
-		c.translation = &status
+	transEnabledNow := c.settings.Translation.Enabled
+	sideEnabledNow := c.settings.SidebarMenu
+	if childMatch {
+		if transEnabledNow {
+			c.translation = &status
+		} else {
+			disabled := TranslationStatus{State: "inactive", Reason: "translation_disabled"}
+			c.translation = &disabled
+		}
+		if sideEnabledNow {
+			c.sidebarMenu = &sbStatus
+		} else {
+			disabled := SidebarMenuStatus{State: "inactive", Reason: "sidebar_menu_disabled"}
+			c.sidebarMenu = &disabled
+		}
 	}
 	c.mu.Unlock()
 	if !childMatch {
 		return TranslationStatus{State: "inactive", Reason: "no_managed_child"}
 	}
-	if !enabledNow {
+	if !transEnabledNow && !sideEnabledNow {
 		host.WithdrawAll(ctx)
-		disabled := TranslationStatus{State: "inactive", Reason: "translation_disabled"}
-		c.mu.Lock()
-		if c.child == child && c.host == host && !c.settings.Translation.Enabled {
-			c.translation = &disabled
-		}
-		c.mu.Unlock()
-		return disabled
+		return TranslationStatus{State: "inactive", Reason: "translation_disabled"}
+	}
+	if !transEnabledNow {
+		return TranslationStatus{State: "inactive", Reason: "translation_disabled"}
 	}
 	return status
 }
@@ -1314,6 +1469,22 @@ func (c *Controller) StartBridge(ctx context.Context, actions PageActions) error
 	return nil
 }
 
+func (c *Controller) DetachInjection(ctx context.Context) {
+	c.lifecycle.Lock()
+	defer c.lifecycle.Unlock()
+	c.mu.Lock()
+	host := c.host
+	c.mu.Unlock()
+	if host != nil {
+		host.DetachAll(ctx)
+		c.mu.Lock()
+		if c.host == host {
+			c.host = nil
+		}
+		c.mu.Unlock()
+	}
+}
+
 // Close releases everything this controller owns.
 func (c *Controller) Close(ctx context.Context) error {
 	return c.Stop(ctx)
@@ -1475,8 +1646,48 @@ func (s ControllerStatus) String() string {
 	return strings.Join(parts, " ")
 }
 
+func (c *Controller) onSidebarAction(ctx context.Context, session *SurfaceSession, generation int, id string, value any) {
+	c.mu.Lock()
+	handler := c.sidebarHandler
+	host := c.host
+	c.mu.Unlock()
+	if host == nil {
+		return
+	}
+	raw, _ := value.(map[string]any)
+	var answer any
+	if handler == nil || raw == nil {
+		answer = map[string]any{"ok": false, "error": "sidebar_unavailable"}
+	} else {
+		req := SidebarMenuRequest{
+			SessionID:       session.SessionID,
+			Generation:      generation,
+			ID:              id,
+			Type:            stringField(raw, "type"),
+			ConversationKey: stringField(raw, "conversationKey"),
+		}
+		res, err := handler(ctx, req)
+		if err != nil {
+			answer = map[string]any{"ok": false, "error": stableErrorCode(err, "sidebar_action_failed")}
+		} else {
+			answer = res
+		}
+	}
+	replyCtx, cancel := context.WithTimeout(context.Background(), host.callTimeout())
+	defer cancel()
+	_ = host.ReplySidebar(replyCtx, session, generation, id, answer)
+}
+
 var translationPayload = func() ([]byte, injection.Asset, error) {
 	data, asset, err := injection.TranslationRenderer()
+	if err != nil {
+		return nil, injection.Asset{}, errors.New("injection_payload_unavailable")
+	}
+	return data, asset, nil
+}
+
+var sidebarPayload = func() ([]byte, injection.Asset, error) {
+	data, asset, err := injection.SidebarMenuRenderer()
 	if err != nil {
 		return nil, injection.Asset{}, errors.New("injection_payload_unavailable")
 	}

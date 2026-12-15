@@ -153,6 +153,7 @@ type contextReceiptFile struct {
 	Written          map[string]string `json:"written,omitempty"`
 	Original         map[string]string `json:"original,omitempty"`
 	HeaderEOLPatched bool              `json:"headerEolPatched,omitempty"`
+	ExistingHeader   bool              `json:"existingHeader,omitempty"`
 }
 
 type contextBlockRef struct {
@@ -168,7 +169,7 @@ type contextReceiptState struct {
 
 func (c *ContextPolicyConfig) readReceipt() contextReceiptState {
 	value, file := readTOMLReceipt(c.receipt, func(value contextReceiptFile) bool {
-		return value.SchemaVersion == 1 && uuidPattern.MatchString(value.OwnerID) && value.KimiDir != "" && value.ConfigPath != ""
+		return value.SchemaVersion == 1 && uuidPattern.MatchString(value.OwnerID) && value.KimiDir == c.paths.homeDir && value.ConfigPath == c.paths.configPath
 	})
 	return contextReceiptState{kind: file.kind, raw: file.raw, value: value}
 }
@@ -588,6 +589,10 @@ func (c *ContextPolicyConfig) applyTable(snapshot contextScan, policy *ContextPo
 			out = append(out, line)
 		}
 		if !inserted && i == snapshot.headerAt && len(inserts) > 0 {
+			if out[len(out)-1].eol == "" {
+				out[len(out)-1].eol = eol
+				headerEOLPatched = true
+			}
 			for _, text := range inserts {
 				out = append(out, tomlLine{text: text, eol: eol})
 			}
@@ -614,7 +619,8 @@ func (c *ContextPolicyConfig) applyTable(snapshot contextScan, policy *ContextPo
 	}
 	next := &contextReceiptFile{SchemaVersion: 1, OwnerID: c.ownerID, KimiDir: c.paths.homeDir,
 		ConfigPath: c.paths.configPath, Layout: "table", Values: values, Written: written,
-		Original: original, HeaderEOLPatched: headerEOLPatched}
+		Original: original, HeaderEOLPatched: headerEOLPatched,
+		ExistingHeader: snapshot.headerAt >= 0 && (receipt.kind != "valid" || receipt.value.ExistingHeader)}
 	previous := c.readReceipt()
 	if failure := c.writeReceipt(next); failure != "" {
 		return ContextStatus{State: NativeStateConflict, Reason: failure}
@@ -662,7 +668,7 @@ func (c *ContextPolicyConfig) release(snapshot contextScan) ContextStatus {
 	// Table layout: put back every key this module replaced, and delete the ones
 	// it added.
 	lines := append([]tomlLine(nil), snapshot.lines...)
-	var remove []int
+	remove := map[int]bool{}
 	for _, field := range contextFieldNames {
 		entry, present := snapshot.entries[field]
 		if !present {
@@ -674,16 +680,18 @@ func (c *ContextPolicyConfig) release(snapshot contextScan) ContextStatus {
 		if original, kept := receipt.value.Original[field]; kept && original != contextOriginalAbsent {
 			lines[entry.line] = tomlLine{text: original, eol: snapshot.lines[entry.line].eol}
 		} else {
-			remove = append(remove, entry.line)
+			remove[entry.line] = true
 		}
 	}
-	for i := len(remove) - 1; i >= 0; i-- {
-		lines = append(lines[:remove[i]], lines[remove[i]+1:]...)
+	for i := len(lines) - 1; i >= 0; i-- {
+		if remove[i] {
+			lines = append(lines[:i], lines[i+1:]...)
+		}
 	}
-	// A [loop_control] header this module added is removed again once it holds
-	// nothing: leaving it behind would be a change to the file we cannot
-	// attribute to anything.
-	for i := 0; i < len(lines); i++ {
+	if receipt.value.ExistingHeader && receipt.value.HeaderEOLPatched && snapshot.headerAt >= 0 && snapshot.headerAt == len(lines)-1 {
+		lines[snapshot.headerAt].eol = ""
+	}
+	for i := 0; !receipt.value.ExistingHeader && i < len(lines); i++ {
 		if strings.TrimSpace(lines[i].text) != "["+contextTable+"]" {
 			continue
 		}
@@ -765,3 +773,5 @@ func renderContextBlock(policy *ContextPolicy) []string {
 func contextAsSubagentScan(scan contextScan) subagentScan {
 	return subagentScan{raw: scan.raw, lines: scan.lines, block: scan.block}
 }
+
+func (p ContextPolicy) Valid() bool { _, ok := normalizeContextPolicy(p); return ok }

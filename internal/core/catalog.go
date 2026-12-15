@@ -200,6 +200,15 @@ var discoveryClient = http.Client{
 }
 
 func Discover(ctx context.Context, base, key, presetID string) (Document, error) {
+	return DiscoverWithClient(ctx, base, key, presetID, nil)
+}
+
+func DiscoverWithClient(ctx context.Context, base, key, presetID string, client *http.Client) (Document, error) {
+	if client == nil {
+		client = &discoveryClient
+	}
+	ctx, cancel := context.WithTimeout(ctx, discoveryClient.Timeout)
+	defer cancel()
 	base, e := BaseURL(base)
 	if e != nil {
 		return nil, e
@@ -230,7 +239,7 @@ func Discover(ctx context.Context, base, key, presetID string) (Document, error)
 		req.Header.Set("User-Agent", ua)
 	}
 	req.Header.Set("Accept", "application/json")
-	res, e := discoveryClient.Do(req)
+	res, e := client.Do(req)
 	if e != nil {
 		reason := "discovery_unavailable"
 		if ctx.Err() != nil {

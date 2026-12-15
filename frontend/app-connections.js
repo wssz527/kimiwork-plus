@@ -63,6 +63,7 @@ function connectionDraftRow(row) {
     baseURL: row.baseURL || '',
     apiKeyEnv: row.apiKeyEnv || '',
     protocols: Array.isArray(row.protocols) ? row.protocols.slice() : null,
+    proxyPolicy: ['direct', 'proxy'].includes(row.proxyPolicy) ? row.proxyPolicy : '',
     legacy: Boolean(row.legacy),
     modelCount: Number.isInteger(row.modelCount) ? row.modelCount : null,
     apiKeySet: row.apiKeySet === true,
@@ -140,7 +141,7 @@ function connectionsSignature(rows) {
   if (!Array.isArray(rows)) return '';
   return JSON.stringify(rows.map((r) => [r.legacy ? 'legacy' : 'named', r.id, r.name,
     r.providerPresetId || '', r.baseURL, r.apiKeyEnv || '',
-    (r.protocols || []).slice().sort().join(','), r.credentialError || '', r.apiKey ? 'with-key' : '']));
+    (r.protocols || []).slice().sort().join(','), r.proxyPolicy || '', r.credentialError || '', r.apiKey ? 'with-key' : '']));
 }
 
 const savedConnectionsSignature = (data) => connectionsSignature(connectionDraftFrom(data));
@@ -149,10 +150,13 @@ const connectionsDirty = () => connectionsSignature(state.conns.draft || []) !==
 function connectionPayload(rows) {
   return (rows || []).filter((r) => !r.legacy).map((r) => {
     const proto = connectionProtocol(r);
+    const proxyPolicy = ['system', 'direct', 'proxy'].includes(r.proxyPolicy) ? r.proxyPolicy : '';
     return {
       id: r.id, name: r.name, ...(r.providerPresetId ? { providerPresetId: r.providerPresetId } : {}),
       baseURL: r.baseURL, ...(r.apiKeyEnv ? { apiKeyEnv: r.apiKeyEnv } : {}),
-      ...(proto ? { protocols: [proto] } : {}), ...(r.apiKey ? { apiKey: r.apiKey } : {}),
+      ...(proto ? { protocols: [proto] } : {}),
+      ...(proxyPolicy ? { proxyPolicy } : {}),
+      ...(r.apiKey ? { apiKey: r.apiKey } : {}),
     };
   });
 }
@@ -179,7 +183,7 @@ function openConnectionEditor(row) {
     baseRow: row ? connectionDraftRow(row) : null,
     draft: row
       ? { ...connectionDraftRow(row), apiKey: '', secretSet: row.apiKeySet === true, upstreamProtocol: upstream }
-      : { id: '', name: '', providerPresetId: '', baseURL: '', apiKeyEnv: '', protocols: null, upstreamProtocol: '', legacy: false, modelCount: null, apiKeySet: false, credentialError: '', apiKey: '', secretSet: false },
+      : { id: '', name: '', providerPresetId: '', baseURL: '', apiKeyEnv: '', protocols: null, proxyPolicy: '', upstreamProtocol: '', legacy: false, modelCount: null, apiKeySet: false, credentialError: '', apiKey: '', secretSet: false },
     protocolMode: row ? (upstream === 'anthropic' ? 'anthropic' : (singleProto || '')) : 'auto',
     probeResult: null, discoveredCount: 0, keyEdited: false, errors: [],
   };
@@ -216,6 +220,7 @@ function connEditorDirty() {
   if ((editing.draft.name || '') !== (editing.baseRow.name || '')) return true;
   if ((editing.draft.baseURL || '') !== (editing.baseRow.baseURL || '')) return true;
   if ((editing.draft.providerPresetId || '') !== (editing.baseRow.providerPresetId || '')) return true;
+  if ((editing.draft.proxyPolicy || 'system') !== (editing.baseRow.proxyPolicy || 'system')) return true;
   const curProto = connectionProtocol(editing.draft) || '';
   const baseProto = connectionProtocol(editing.baseRow) || '';
   if (curProto !== baseProto) return true;
@@ -233,6 +238,10 @@ function readConnectionEditor() {
   editing.draft.providerPresetId = rawPreset === 'custom' ? '' : rawPreset;
   editing.draft.baseURL = dom.ceBase ? dom.ceBase.value : editing.draft.baseURL;
   editing.draft.apiKey = dom.ceKey ? dom.ceKey.value : editing.draft.apiKey;
+  if (dom.ceProxyPolicy) {
+    const rawPolicy = dom.ceProxyPolicy.value;
+    editing.draft.proxyPolicy = ['direct', 'proxy'].includes(rawPolicy) ? rawPolicy : 'system';
+  }
   if (dom.ceAnthropic?.checked) { editing.protocolMode = 'anthropic'; editing.draft.protocols = ['chat']; editing.draft.upstreamProtocol = 'anthropic'; }
   else if (dom.ceChat?.checked) { editing.protocolMode = 'chat'; editing.draft.protocols = ['chat']; editing.draft.upstreamProtocol = ''; }
   else if (dom.ceResponses?.checked) { editing.protocolMode = 'responses'; editing.draft.protocols = ['responses']; editing.draft.upstreamProtocol = ''; }
@@ -1588,6 +1597,10 @@ function renderConnectionEditor({ force = false } = {}) {
   if (dom.ceId) dom.ceId.disabled = Boolean(editing.originalId);
   syncVal(dom.ceBase, draft.baseURL || '');
   syncVal(dom.ceKeyEnv, draft.apiKeyEnv || '');
+  if (dom.ceProxyPolicy && (force || !isInputActive(dom.ceProxyPolicy))) {
+    const nextPolicy = ['direct', 'proxy'].includes(draft.proxyPolicy) ? draft.proxyPolicy : 'system';
+    if (dom.ceProxyPolicy.value !== nextPolicy) dom.ceProxyPolicy.value = nextPolicy;
+  }
 
   const draftProto = connectionProtocol(draft);
   const mode = editing.protocolMode || (draft.upstreamProtocol === 'anthropic' ? 'anthropic' : (draftProto || ''));

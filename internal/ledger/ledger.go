@@ -293,10 +293,14 @@ type Ledger struct {
 	readFailed        bool
 	writeIssue        string
 	lastWriteAt       *string
-	speedMu           sync.Mutex
-	speedGen          uint64
-	speedCacheValid   bool
-	speedCache        map[string]ModelSpeed
+	speedMu            sync.Mutex
+	speedGen           uint64
+	speedCacheValid    bool
+	speedCache         map[string]ModelSpeed
+	convTotalMu        sync.Mutex
+	convTotalGen       uint64
+	convTotalValid     bool
+	convTotalCache     map[string]ConversationTotal
 }
 
 // New loads the history from disk. A missing file is the normal first run, not

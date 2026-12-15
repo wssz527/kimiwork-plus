@@ -62,6 +62,16 @@ type SurfaceSession struct {
 	seenBlocks      int
 	failed          bool
 	pendingContexts map[string]int
+
+	sidebarBindingContextID int
+	sidebarScriptID         string
+	sidebarGeneration       int
+	sidebarApplied          bool
+	sidebarInjectedURL      string
+	sidebarState            string
+	sidebarInjectedMenus    int
+	sidebarFailed           bool
+
 	// retired closes when the host lets this session go: the target left the
 	// surface or the view was withdrawn. A reply in flight listens to it, so a
 	// page that is no longer attached cannot keep a provider call alive.
@@ -131,6 +141,49 @@ func (s *SurfaceSession) ScriptID() string {
 	return s.scriptID
 }
 
+// SidebarScriptID is the new-document sidebar-menu script this session installed, if any.
+func (s *SurfaceSession) SidebarScriptID() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sidebarScriptID
+}
+
+// SidebarState reports the last observed state of the sidebar-menu injection on this session.
+func (s *SurfaceSession) SidebarState() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sidebarState
+}
+
+// SidebarInjectedMenus reports how many context menus the sidebar enhancement augmented.
+func (s *SurfaceSession) SidebarInjectedMenus() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sidebarInjectedMenus
+}
+
+// SidebarFailed reports whether the last sidebar-menu injection attempt failed.
+func (s *SurfaceSession) SidebarFailed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sidebarFailed
+}
+
+// SidebarApplied reports whether the sidebar payload is mounted and acknowledged.
+func (s *SurfaceSession) SidebarApplied() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sidebarApplied
+}
+
+// RevisionSnapshot returns the acknowledged settings scope, for tests that must
+// prove a payload swap left the settings alone.
+func (s *SurfaceSession) RevisionSnapshot() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.revision
+}
+
 // DefaultReplyTimeout bounds one provider call from a renderer request. It is
 // not the CDP budget: a custom model provider is allowed 60-120 seconds, and the
 // renderer waits 150 seconds for the answer, so the local transport timeout must
@@ -149,6 +202,12 @@ type InjectionOptions struct {
 	// OnReply is called for each binding payload the page sends, with the
 	// generation that was live when the request arrived.
 	OnReply func(ctx context.Context, session *SurfaceSession, generation int, id string, value any)
+	// SidebarPayload is the optional Work-only sidebar context-menu payload.
+	SidebarPayload string
+	// SidebarEnabled controls whether SidebarPayload is mounted on Work pages.
+	SidebarEnabled bool
+	// OnSidebarAction is called for each __kwgSidebarAction binding payload on Work pages.
+	OnSidebarAction func(ctx context.Context, session *SurfaceSession, generation int, id string, value any)
 	// CallTimeout bounds one CDP call.
 	CallTimeout time.Duration
 	// ReplyTimeout bounds one OnReply call. It is separate from CallTimeout
@@ -190,6 +249,8 @@ type Host struct {
 	// disabling translation or retiring the host cancels an upstream request
 	// that would otherwise run to its full provider deadline.
 	cancelBindings chan struct{}
+	cancelSidebar  chan struct{}
+	sidebarSlots   chan struct{}
 	// withdrawing is closed from the moment a withdrawal starts until it
 	// completes, and open otherwise. A context wait selects on it: the batch
 	// channel alone only interrupts the wait that was current when the withdrawal
@@ -214,7 +275,7 @@ func NewHost(pipe *Pipe, options InjectionOptions) *Host {
 	host := &Host{pipe: pipe, options: options, sessions: map[string]*SurfaceSession{},
 		replySlots: make(chan struct{}, 8), busyReplySlots: make(chan struct{}, 4),
 		stopCh: make(chan struct{}), loopDone: make(chan struct{}),
-		cancelBindings: make(chan struct{}), withdrawing: make(chan struct{}),
+		cancelBindings: make(chan struct{}), cancelSidebar: make(chan struct{}), sidebarSlots: make(chan struct{}, 4), withdrawing: make(chan struct{}),
 		contextWaiters: map[*SurfaceSession][]chan int{}}
 	// One permanent reader for unsolicited events. Without it, navigation and
 	// binding messages would only be seen while a context wait happened to be
@@ -252,6 +313,32 @@ func (h *Host) Configure(settings map[string]any, revision string) {
 	if previous == revision {
 		return
 	}
+	h.invalidateInjectionLocked(true, false)
+}
+
+// ConfigureSidebar updates the Work-only sidebar context-menu enhancement independently
+// from translation settings. Changing the enabled state or payload invalidates the
+// sidebar acknowledgement on existing sessions without disturbing translation.
+func (h *Host) ConfigureSidebar(enabled bool, payload string) {
+	h.optionsMu.Lock()
+	changed := h.options.SidebarEnabled != enabled || (enabled && payload != "" && h.options.SidebarPayload != payload)
+	h.options.SidebarEnabled = enabled
+	if payload != "" {
+		h.options.SidebarPayload = payload
+	}
+	h.optionsMu.Unlock()
+
+	if !changed {
+		return
+	}
+	h.invalidateInjectionLocked(false, true)
+}
+
+// invalidateInjectionLocked clears every session's acknowledgement for the
+// channels whose options changed, so the next Sync re-injects exactly what the
+// caller replaced and leaves the other channel's acknowledged page alone.
+// Callers must already have written the new options under optionsMu.
+func (h *Host) invalidateInjectionLocked(translation, sidebar bool) {
 	h.mu.Lock()
 	sessions := make([]*SurfaceSession, 0, len(h.sessions))
 	for _, session := range h.sessions {
@@ -260,10 +347,48 @@ func (h *Host) Configure(settings map[string]any, revision string) {
 	h.mu.Unlock()
 	for _, session := range sessions {
 		session.mu.Lock()
-		session.revision = ""
-		session.appliedSettings = ""
+		if translation {
+			session.revision = ""
+			session.appliedSettings = ""
+		}
+		if sidebar {
+			session.sidebarApplied = false
+		}
 		session.mu.Unlock()
 	}
+}
+
+// RefreshPayloads swaps the translation and sidebar payloads for newer bytes
+// without disturbing the settings scope. It is how a hotpatch reaches pages the
+// managed child is already serving: the next Sync sees the cleared
+// acknowledgements, re-injects the new source under a new generation, and the
+// payload's own retirePrevious removes what the old run left in the page.
+//
+// A caller passes the fresh payloads; empty strings keep the current value.
+// Replacing the payload without invalidating the sessions would leave pages
+// running the previous script until the child restarts, which defeats the
+// hotpatch channel.
+func (h *Host) RefreshPayloads(payload, sidebar string) bool {
+	h.syncMu.Lock()
+	defer h.syncMu.Unlock()
+	if payload == "" && sidebar == "" {
+		return false
+	}
+	h.optionsMu.Lock()
+	payloadChanged := payload != "" && payload != h.options.Payload
+	sidebarChanged := sidebar != "" && sidebar != h.options.SidebarPayload
+	if payload != "" {
+		h.options.Payload = payload
+	}
+	if sidebar != "" {
+		h.options.SidebarPayload = sidebar
+	}
+	h.optionsMu.Unlock()
+	if !payloadChanged && !sidebarChanged {
+		return false
+	}
+	h.invalidateInjectionLocked(payloadChanged, sidebarChanged)
+	return true
 }
 
 func (h *Host) callTimeout() time.Duration {
@@ -283,10 +408,13 @@ func (h *Host) replyTimeout() time.Duration {
 // be configured from the settings of one Configure call while carrying the
 // revision of another: that pair would look applied and never heal.
 type settingsSnapshot struct {
-	settings map[string]any
-	revision string
-	payload  string
-	enabled  bool
+	settings           map[string]any
+	revision           string
+	payload            string
+	enabled            bool
+	translationDesired bool
+	sidebarEnabled     bool
+	sidebarPayload     string
 }
 
 func (h *Host) snapshot() settingsSnapshot {
@@ -296,15 +424,30 @@ func (h *Host) snapshot() settingsSnapshot {
 	for key, value := range h.options.Settings {
 		settings[key] = value
 	}
-	enabled, _ := settings["enabled"].(bool)
-	return settingsSnapshot{settings: settings, revision: h.options.Revision,
-		payload: h.options.Payload, enabled: enabled}
+	enabledVal, hasEnabled := settings["enabled"]
+	enabled, _ := enabledVal.(bool)
+	translationDesired := h.options.Payload != "" && (!hasEnabled || enabled)
+	return settingsSnapshot{
+		settings:           settings,
+		revision:           h.options.Revision,
+		payload:            h.options.Payload,
+		enabled:            enabled,
+		translationDesired: translationDesired,
+		sidebarEnabled:     h.options.SidebarEnabled && h.options.SidebarPayload != "",
+		sidebarPayload:     h.options.SidebarPayload,
+	}
 }
 
 func (h *Host) onReplyHandler() func(context.Context, *SurfaceSession, int, string, any) {
 	h.optionsMu.RLock()
 	defer h.optionsMu.RUnlock()
 	return h.options.OnReply
+}
+
+func (h *Host) onSidebarHandler() func(context.Context, *SurfaceSession, int, string, any) {
+	h.optionsMu.RLock()
+	defer h.optionsMu.RUnlock()
+	return h.options.OnSidebarAction
 }
 
 // eventLoop routes every unsolicited CDP message to the session it belongs to.
@@ -349,7 +492,6 @@ func (h *Host) eventLoop() {
 	}
 }
 
-// awaitMainContext releases a waiter when the session's main world appears.
 // awaitMainContext registers a waiter for the session's main world.
 func (h *Host) awaitMainContext(session *SurfaceSession) chan int {
 	waiter := make(chan int, 1)
@@ -444,7 +586,11 @@ func (h *Host) Sync(ctx context.Context) ([]*SurfaceSession, error) {
 		if targetID == "" {
 			continue
 		}
-		current[targetID] = ClassifySurface("page", targetURL)
+		surface := ClassifySurface("page", targetURL)
+		if !snap.translationDesired && !(snap.sidebarEnabled && surface == "work") {
+			continue
+		}
+		current[targetID] = surface
 	}
 
 	h.mu.Lock()
@@ -467,7 +613,10 @@ func (h *Host) Sync(ctx context.Context) ([]*SurfaceSession, error) {
 	for _, target := range targets {
 		targetID, _ := target["targetId"].(string)
 		targetURL, _ := target["url"].(string)
-		surface := current[targetID]
+		surface, wanted := current[targetID]
+		if !wanted {
+			continue
+		}
 
 		h.mu.Lock()
 		session := h.sessions[targetID]
@@ -488,53 +637,55 @@ func (h *Host) Sync(ctx context.Context) ([]*SurfaceSession, error) {
 			h.mu.Unlock()
 		}
 
-		// Compare the full URL so a changed query can trigger a new injection,
-		// and treat a session without a main world as needing one: a cleared
-		// context must be rebound even when the URL and the scope are unchanged.
-		session.mu.Lock()
-		moved := targetURL != session.injectedURL
-		acknowledged := session.revision == snap.revision
-		contextID := session.mainContextID
-		applied := session.appliedSettings
-		session.mu.Unlock()
-		needsInjection := moved || !acknowledged || contextID <= 0
+		if snap.translationDesired {
+			// Compare the full URL so a changed query can trigger a new injection,
+			// and treat a session without a main world as needing one: a cleared
+			// context must be rebound even when the URL and the scope are unchanged.
+			session.mu.Lock()
+			moved := targetURL != session.injectedURL
+			acknowledged := session.revision == snap.revision
+			contextID := session.mainContextID
+			applied := session.appliedSettings
+			session.mu.Unlock()
+			needsInjection := moved || !acknowledged || contextID <= 0
 
-		wantConfig, configErr := json.Marshal(h.rendererConfigFor(snap, session.Surface))
-		if needsInjection {
-			if err := h.inject(ctx, session, snap, targetURL); err != nil {
+			wantConfig, configErr := json.Marshal(h.rendererConfigFor(snap, session.Surface))
+			if needsInjection {
+				if err := h.inject(ctx, session, snap, targetURL); err != nil {
+					session.mu.Lock()
+					session.revision = ""
+					session.appliedSettings = ""
+					session.state = "failed"
+					session.failed = true
+					session.mu.Unlock()
+				}
+			} else if configErr != nil || applied != string(wantConfig) {
+				// A live update that failed — the page was mid-navigation, the
+				// provider of the CDP call timed out — is retried here instead of
+				// leaving the page on the previous view until it navigates.
+				_ = h.applySessionSettings(ctx, session, snap)
+			} else if status, err := h.status(ctx, session.SessionID, contextID); err != nil || !validStatus(status, surface) {
 				session.mu.Lock()
 				session.revision = ""
 				session.appliedSettings = ""
 				session.state = "failed"
 				session.failed = true
 				session.mu.Unlock()
-				sessions = append(sessions, session)
-				continue
+			} else {
+				session.mu.Lock()
+				session.state = stringField(status, "state")
+				session.structure = stringField(status, "structure")
+				session.blocks = intField(status, "blocks")
+				session.seenBlocks = intField(status, "seenBlocks")
+				session.failed = false
+				session.mu.Unlock()
 			}
-		} else if configErr != nil || applied != string(wantConfig) {
-			// A live update that failed — the page was mid-navigation, the
-			// provider of the CDP call timed out — is retried here instead of
-			// leaving the page on the previous view until it navigates.
-			_ = h.applySessionSettings(ctx, session, snap)
-			sessions = append(sessions, session)
-			continue
-		} else if status, err := h.status(ctx, session.SessionID, contextID); err != nil || !validStatus(status, surface) {
-			session.mu.Lock()
-			session.revision = ""
-			session.appliedSettings = ""
-			session.state = "failed"
-			session.failed = true
-			session.mu.Unlock()
-			sessions = append(sessions, session)
-			continue
 		} else {
-			session.mu.Lock()
-			session.state = stringField(status, "state")
-			session.structure = stringField(status, "structure")
-			session.blocks = intField(status, "blocks")
-			session.seenBlocks = intField(status, "seenBlocks")
-			session.failed = false
-			session.mu.Unlock()
+			h.withdrawTranslationOnSession(ctx, session, snap)
+		}
+
+		if session.Surface == "work" {
+			h.syncSidebarOnSession(ctx, session, snap, targetURL)
 		}
 		sessions = append(sessions, session)
 	}
@@ -576,9 +727,286 @@ func (h *Host) detach(ctx context.Context, session *SurfaceSession) error {
 		_, _ = h.pipe.Send(ctx, "Page.removeScriptToEvaluateOnNewDocument",
 			map[string]any{"identifier": scriptID}, session.SessionID, h.callTimeout())
 	}
+	if sidebarScriptID := session.SidebarScriptID(); sidebarScriptID != "" {
+		_, _ = h.pipe.Send(ctx, "Page.removeScriptToEvaluateOnNewDocument",
+			map[string]any{"identifier": sidebarScriptID}, session.SessionID, h.callTimeout())
+	}
 	_, err := h.pipe.Send(ctx, "Target.detachFromTarget",
 		map[string]any{"sessionId": session.SessionID}, "", h.callTimeout())
 	return err
+}
+
+func (h *Host) ensureSessionWorld(ctx context.Context, session *SurfaceSession) (int, error) {
+	if _, err := h.pipe.Send(ctx, "Page.enable", map[string]any{}, session.SessionID, h.callTimeout()); err != nil {
+		return 0, err
+	}
+	session.mu.Lock()
+	mainFrameID := session.mainFrameID
+	session.mu.Unlock()
+	if mainFrameID == "" {
+		tree, err := h.pipe.Send(ctx, "Page.getFrameTree", map[string]any{}, session.SessionID, h.callTimeout())
+		if err != nil {
+			return 0, err
+		}
+		mainFrameID = nestedString(tree.Result, "frameTree", "frame", "id")
+		if mainFrameID == "" {
+			return 0, ErrRendererUnconfirmed
+		}
+		session.mu.Lock()
+		session.mainFrameID = mainFrameID
+		session.mu.Unlock()
+	}
+	session.mu.Lock()
+	enabled := session.runtimeEnabled
+	session.mu.Unlock()
+	if !enabled {
+		if _, err := h.pipe.Send(ctx, "Runtime.enable", map[string]any{}, session.SessionID, h.callTimeout()); err != nil {
+			return 0, err
+		}
+		session.mu.Lock()
+		session.runtimeEnabled = true
+		session.mu.Unlock()
+	}
+	contextID, err := h.waitForMainContext(ctx, session)
+	if err != nil {
+		return 0, err
+	}
+	session.mu.Lock()
+	session.mainContextID = contextID
+	session.mu.Unlock()
+	return contextID, nil
+}
+
+func validSidebarStatus(status map[string]any) bool {
+	if status == nil {
+		return false
+	}
+	version, _ := status["version"].(float64)
+	if int(version) != 1 {
+		return false
+	}
+	switch stringField(status, "state") {
+	case "active", "inactive":
+	default:
+		return false
+	}
+	if stringField(status, "surface") != "work" {
+		return false
+	}
+	top, ok := status["top"].(bool)
+	return ok && top
+}
+
+func (h *Host) sidebarScript(snap settingsSnapshot, generation int) string {
+	return "globalThis.__kwgSidebarGeneration=" + fmt.Sprint(generation) + ";\n" +
+		"globalThis.__kwgSidebarConfig={\"enabled\":true};\n" + snap.sidebarPayload
+}
+
+func (h *Host) syncSidebarOnSession(ctx context.Context, session *SurfaceSession, snap settingsSnapshot, targetURL string) {
+	if !snap.sidebarEnabled {
+		h.withdrawSidebarOnSession(ctx, session)
+		return
+	}
+	session.mu.Lock()
+	applied := session.sidebarApplied
+	moved := targetURL != session.sidebarInjectedURL
+	contextID := session.mainContextID
+	session.mu.Unlock()
+	if !applied || moved || contextID <= 0 {
+		if err := h.injectSidebar(ctx, session, snap, targetURL); err != nil {
+			session.mu.Lock()
+			session.sidebarApplied = false
+			session.sidebarState = "failed"
+			session.sidebarFailed = true
+			session.mu.Unlock()
+		}
+		return
+	}
+	value, err := h.Evaluate(ctx, session.SessionID, "globalThis.__kwgSidebarMenu?.status()", contextID)
+	status, ok := value.(map[string]any)
+	if err != nil || !ok || !validSidebarStatus(status) || stringField(status, "state") != "active" {
+		session.mu.Lock()
+		session.sidebarApplied = false
+		session.sidebarState = "failed"
+		session.sidebarFailed = true
+		session.mu.Unlock()
+		return
+	}
+	session.mu.Lock()
+	session.sidebarState = stringField(status, "state")
+	session.sidebarInjectedMenus = intField(status, "injectedMenus")
+	session.sidebarFailed = false
+	session.mu.Unlock()
+}
+
+func (h *Host) injectSidebar(ctx context.Context, session *SurfaceSession, snap settingsSnapshot, targetURL string) error {
+	contextID, err := h.ensureSessionWorld(ctx, session)
+	if err != nil {
+		return err
+	}
+	session.mu.Lock()
+	injection := session.sidebarGeneration + 1
+	bindingStale := session.sidebarBindingContextID != contextID
+	previous := session.sidebarScriptID
+	session.mu.Unlock()
+	if bindingStale {
+		if _, err := h.pipe.Send(ctx, "Runtime.addBinding",
+			map[string]any{"name": SidebarBindingName, "executionContextId": contextID},
+			session.SessionID, h.callTimeout()); err != nil {
+			return err
+		}
+		session.mu.Lock()
+		session.sidebarBindingContextID = contextID
+		session.mu.Unlock()
+	}
+	if previous != "" {
+		_, _ = h.pipe.Send(ctx, "Page.removeScriptToEvaluateOnNewDocument",
+			map[string]any{"identifier": previous}, session.SessionID, h.callTimeout())
+	}
+	source := h.sidebarScript(snap, injection)
+	session.mu.Lock()
+	session.sidebarGeneration = injection
+	session.mu.Unlock()
+	script, err := h.pipe.Send(ctx, "Page.addScriptToEvaluateOnNewDocument",
+		map[string]any{"source": source}, session.SessionID, h.callTimeout())
+	if err != nil {
+		return err
+	}
+	session.mu.Lock()
+	session.sidebarScriptID = stringField(script.Result, "identifier")
+	session.mu.Unlock()
+	value, err := h.Evaluate(ctx, session.SessionID, source, contextID)
+	if err != nil {
+		return err
+	}
+	status, ok := value.(map[string]any)
+	if !ok || !validSidebarStatus(status) {
+		return ErrRendererUnconfirmed
+	}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if session.sidebarGeneration != injection || session.mainContextID != contextID {
+		return ErrRendererUnconfirmed
+	}
+	session.sidebarState = stringField(status, "state")
+	session.sidebarInjectedMenus = intField(status, "injectedMenus")
+	session.sidebarApplied = true
+	session.sidebarInjectedURL = targetURL
+	session.sidebarFailed = false
+	return nil
+}
+
+func (h *Host) withdrawTranslationOnSession(ctx context.Context, session *SurfaceSession, snap settingsSnapshot) {
+	session.mu.Lock()
+	contextID := session.mainContextID
+	scriptID := session.scriptID
+	had := scriptID != "" || session.revision != "" || session.appliedSettings != ""
+	if had {
+		session.generation++
+	}
+	session.scriptID = ""
+	session.revision = ""
+	session.appliedSettings = ""
+	session.state = ""
+	session.failed = false
+	session.mu.Unlock()
+	if !had {
+		return
+	}
+	disabled := make(map[string]any, len(snap.settings)+1)
+	for key, value := range snap.settings {
+		disabled[key] = value
+	}
+	disabled["enabled"] = false
+	encoded, _ := json.Marshal(disabled)
+	cleanCtx, cancel := context.WithTimeout(context.Background(), h.callTimeout())
+	defer cancel()
+	if contextID > 0 {
+		_, _ = h.Evaluate(cleanCtx, session.SessionID,
+			"globalThis.__kwgTranslation?.configure("+string(encoded)+")", contextID)
+	}
+	if scriptID != "" {
+		_, _ = h.pipe.Send(cleanCtx, "Page.removeScriptToEvaluateOnNewDocument",
+			map[string]any{"identifier": scriptID}, session.SessionID, h.callTimeout())
+	}
+}
+
+func (h *Host) withdrawSidebarOnSession(ctx context.Context, session *SurfaceSession) {
+	session.mu.Lock()
+	contextID := session.mainContextID
+	scriptID := session.sidebarScriptID
+	had := scriptID != "" || session.sidebarApplied
+	if had {
+		session.sidebarGeneration++
+	}
+	session.sidebarScriptID = ""
+	session.sidebarApplied = false
+	session.sidebarInjectedURL = ""
+	session.sidebarState = ""
+	session.sidebarInjectedMenus = 0
+	session.sidebarFailed = false
+	session.mu.Unlock()
+	if !had {
+		return
+	}
+	cleanCtx, cancel := context.WithTimeout(context.Background(), h.callTimeout())
+	defer cancel()
+	if contextID > 0 {
+		_, _ = h.Evaluate(cleanCtx, session.SessionID, "globalThis.__kwgSidebarMenu?.stop()", contextID)
+	}
+	if scriptID != "" {
+		_, _ = h.pipe.Send(cleanCtx, "Page.removeScriptToEvaluateOnNewDocument",
+			map[string]any{"identifier": scriptID}, session.SessionID, h.callTimeout())
+	}
+}
+
+// WithdrawSidebar removes the sidebar context-menu enhancement from attached sessions
+// without disturbing active translation sessions.
+func (h *Host) WithdrawSidebar(ctx context.Context) {
+	h.mu.Lock()
+	h.cancelSidebarLocked()
+	h.mu.Unlock()
+	h.syncMu.Lock()
+	defer h.syncMu.Unlock()
+	h.mu.Lock()
+	sessions := make([]*SurfaceSession, 0, len(h.sessions))
+	for _, session := range h.sessions {
+		sessions = append(sessions, session)
+	}
+	h.mu.Unlock()
+	for _, session := range sessions {
+		h.withdrawSidebarOnSession(ctx, session)
+	}
+}
+
+// WithdrawTranslation removes translation from attached sessions while preserving
+// active Work sidebar-menu sessions (detaching non-Work sessions such as Chat).
+func (h *Host) WithdrawTranslation(ctx context.Context) {
+	h.mu.Lock()
+	h.cancelPendingBindingsLocked()
+	h.mu.Unlock()
+
+	h.syncMu.Lock()
+	defer h.syncMu.Unlock()
+	h.mu.Lock()
+	sessions := make([]*SurfaceSession, 0, len(h.sessions))
+	for _, session := range h.sessions {
+		sessions = append(sessions, session)
+	}
+	h.mu.Unlock()
+	snap := h.snapshot()
+	for _, session := range sessions {
+		h.withdrawTranslationOnSession(ctx, session, snap)
+		if session.Surface != "work" || !snap.sidebarEnabled {
+			cleanCtx, cancel := context.WithTimeout(context.Background(), h.callTimeout())
+			_ = h.detach(cleanCtx, session)
+			cancel()
+			h.mu.Lock()
+			delete(h.sessions, session.TargetID)
+			session.retire()
+			h.mu.Unlock()
+		}
+	}
 }
 
 // inject installs the binding, the new-document script and the in-page payload.
@@ -689,7 +1117,7 @@ func (h *Host) inject(ctx context.Context, session *SurfaceSession, snap setting
 	// A navigation, load or cleared world during the evaluation moved the
 	// session to a new generation. Its receipt describes the document that was
 	// replaced, so it is not accepted.
-	if session.generation != injection {
+	if session.generation != injection || session.mainContextID != contextID {
 		return ErrRendererUnconfirmed
 	}
 	session.state = stringField(status, "state")
@@ -844,9 +1272,13 @@ func (h *Host) handleEvent(session *SurfaceSession, event Event) {
 		session.revision = ""
 		session.appliedSettings = ""
 		session.state = ""
+		session.sidebarApplied = false
+		session.sidebarState = ""
 		session.mu.Unlock()
 	case "Runtime.bindingCalled":
-		h.deliverBinding(session, event)
+		if event.SessionID == session.SessionID {
+			h.deliverBinding(session, event)
+		}
 	}
 }
 
@@ -889,9 +1321,12 @@ func (h *Host) dropContext(session *SurfaceSession, id int) {
 	// would look applied and skip the binding the new world needs.
 	session.mainContextID = 0
 	session.bindingContextID = 0
+	session.sidebarBindingContextID = 0
 	session.revision = ""
 	session.appliedSettings = ""
 	session.state = ""
+	session.sidebarApplied = false
+	session.sidebarState = ""
 }
 
 func (h *Host) dropWorld(session *SurfaceSession) {
@@ -899,9 +1334,12 @@ func (h *Host) dropWorld(session *SurfaceSession) {
 	defer session.mu.Unlock()
 	session.mainContextID = 0
 	session.bindingContextID = 0
+	session.sidebarBindingContextID = 0
 	session.revision = ""
 	session.appliedSettings = ""
 	session.state = ""
+	session.sidebarApplied = false
+	session.sidebarState = ""
 }
 
 // deliverBinding forwards one renderer request. Every reply is bound to the
@@ -909,7 +1347,12 @@ func (h *Host) dropWorld(session *SurfaceSession) {
 // request came from, so a late answer cannot be delivered into a document that
 // replaced it.
 func (h *Host) deliverBinding(session *SurfaceSession, event Event) {
-	if stringField(event.Params, "name") != BindingName {
+	name := stringField(event.Params, "name")
+	if name == SidebarBindingName {
+		h.deliverSidebarBinding(session, event)
+		return
+	}
+	if name != BindingName {
 		return
 	}
 	contextID, ok := numberField(event.Params["executionContextId"])
@@ -961,7 +1404,7 @@ func (h *Host) deliverBinding(session *SurfaceSession, event Event) {
 	// The liveness check and the batch read happen under one lock: a withdrawal
 	// that lands between them would hand this reply the fresh, open batch and let
 	// a request for a page nobody shows any more run to its full deadline.
-	batch, live := h.acquireBindingBatch(session)
+	batch, live := h.acquireBindingBatch(session, false)
 	if !live {
 		return
 	}
@@ -1025,6 +1468,103 @@ func (h *Host) Reply(ctx context.Context, session *SurfaceSession, generation in
 		return ErrRendererUnconfirmed
 	}
 	expression := "globalThis.__kwgTranslationReceive?.(" + string(encodedID) + "," + string(encodedValue) + ")"
+	_, err = h.Evaluate(ctx, session.SessionID, expression, contextID)
+	return err
+}
+
+func (h *Host) deliverSidebarBinding(session *SurfaceSession, event Event) {
+	if session.Surface != "work" {
+		return
+	}
+	contextID, ok := numberField(event.Params["executionContextId"])
+	if !ok {
+		return
+	}
+	session.mu.Lock()
+	expected := session.mainContextID
+	if session.sidebarBindingContextID != expected || session.sidebarScriptID == "" {
+		session.mu.Unlock()
+		return
+	}
+	generation := session.sidebarGeneration
+	session.mu.Unlock()
+	if int(contextID) != expected || expected == 0 {
+		return
+	}
+	payload := stringField(event.Params, "payload")
+	var raw map[string]any
+	if json.Unmarshal([]byte(payload), &raw) != nil || raw == nil {
+		return
+	}
+	idValue, ok := raw["id"]
+	if !ok || idValue == nil {
+		return
+	}
+	if text, isString := idValue.(string); isString && text == "" {
+		return
+	}
+	if rawGeneration, hasGeneration := raw["generation"]; hasGeneration {
+		stamped, ok := numberField(rawGeneration)
+		if !ok || float64(int(stamped)) != stamped || int(stamped) != generation {
+			return
+		}
+	}
+	handler := h.onSidebarHandler()
+	if handler == nil {
+		return
+	}
+	id := fmt.Sprint(idValue)
+	batch, live := h.acquireBindingBatch(session, true)
+	if !live {
+		return
+	}
+	select {
+	case <-h.pipe.Done():
+		return
+	default:
+	}
+	select {
+	case h.sidebarSlots <- struct{}{}:
+	default:
+		return
+	}
+	go func() {
+		defer func() { <-h.sidebarSlots }()
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		go func() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-batch:
+			case <-session.retired:
+			case <-h.stopCh:
+			case <-h.pipe.Done():
+			}
+			cancel()
+		}()
+		handler(ctx, session, generation, id, raw)
+	}()
+}
+
+// ReplySidebar delivers a host answer to the Work sidebar-menu enhancement.
+func (h *Host) ReplySidebar(ctx context.Context, session *SurfaceSession, generation int, id string, value any) error {
+	h.mu.Lock()
+	live := h.sessions[session.TargetID] == session && !h.stopped
+	h.mu.Unlock()
+	session.mu.Lock()
+	current := session.sidebarGeneration
+	contextID := session.mainContextID
+	session.mu.Unlock()
+	if !live || current != generation || contextID == 0 {
+		return nil
+	}
+	encodedID, _ := json.Marshal(id)
+	encodedValue, err := json.Marshal(value)
+	if err != nil {
+		return ErrRendererUnconfirmed
+	}
+	expression := "globalThis." + SidebarReceiveName + "?.(" + string(encodedID) + "," + string(encodedValue) + ")"
 	_, err = h.Evaluate(ctx, session.SessionID, expression, contextID)
 	return err
 }
@@ -1186,6 +1726,7 @@ func (h *Host) withdraw(ctx context.Context, stop bool) {
 		h.stopOnce.Do(func() { close(h.stopCh) })
 	}
 	h.beginWithdrawalLocked()
+	h.cancelSidebarLocked()
 	h.cancelPendingBindingsLocked()
 	h.mu.Unlock()
 
@@ -1216,12 +1757,20 @@ func (h *Host) withdraw(ctx context.Context, stop bool) {
 	for _, session := range sessions {
 		session.mu.Lock()
 		contextID := session.mainContextID
+		hadSidebar := session.sidebarApplied || session.sidebarScriptID != ""
 		session.appliedSettings = ""
 		session.revision = ""
+		session.sidebarApplied = false
+		session.sidebarInjectedURL = ""
+		session.sidebarState = ""
 		session.mu.Unlock()
 		cleanCtx, cancel := context.WithTimeout(context.Background(), h.callTimeout())
 		_, _ = h.Evaluate(cleanCtx, session.SessionID,
 			"globalThis.__kwgTranslation?.configure("+string(encoded)+")", contextID)
+		if hadSidebar {
+			_, _ = h.Evaluate(cleanCtx, session.SessionID,
+				"globalThis.__kwgSidebarMenu?.stop()", contextID)
+		}
 		err := h.detach(cleanCtx, session)
 		cancel()
 
@@ -1257,17 +1806,30 @@ func (h *Host) cancelPendingBindingsLocked() {
 	h.cancelBindings = make(chan struct{})
 }
 
+func (h *Host) cancelSidebarLocked() {
+	if h.cancelSidebar != nil {
+		close(h.cancelSidebar)
+	}
+	h.cancelSidebar = make(chan struct{})
+}
+
 // acquireBindingBatch validates that the session is still attached and returns
 // the batch a reply dispatched now belongs to, under a single lock. A withdrawal
 // therefore either happens before this call (and the reply is refused) or after
 // it (and the reply is cancelled with the batch).
-func (h *Host) acquireBindingBatch(session *SurfaceSession) (<-chan struct{}, bool) {
+func (h *Host) acquireBindingBatch(session *SurfaceSession, sidebar bool) (<-chan struct{}, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.stopped || h.sessions[session.TargetID] != session {
 		return nil, false
 	}
-	return h.cancelBindings, true
+	h.optionsMu.RLock()
+	defer h.optionsMu.RUnlock()
+	if sidebar {
+		return h.cancelSidebar, h.options.SidebarEnabled && h.options.SidebarPayload != ""
+	}
+	enabled, explicit := h.options.Settings["enabled"]
+	return h.cancelBindings, h.options.Payload != "" && (!explicit || enabled == true)
 }
 
 // currentCancelBindings returns the live batch. It is what a context wait
@@ -1375,6 +1937,15 @@ const ReceiveName = "__kwgTranslationReceive"
 
 // EngineName is the namespace the renderer installs itself under.
 const EngineName = "__kwgTranslation"
+
+// SidebarBindingName is the CDP binding the Work sidebar-menu payload calls.
+const SidebarBindingName = "__kwgSidebarAction"
+
+// SidebarReceiveName is the global the host calls to answer a sidebar-menu action.
+const SidebarReceiveName = "__kwgSidebarReceive"
+
+// SidebarEngineName is the namespace the sidebar-menu payload installs itself under.
+const SidebarEngineName = "__kwgSidebarMenu"
 
 // SourceHasContract reports whether a payload still declares the protocol this
 // host speaks. It is a cheap guard against shipping a mismatched asset.

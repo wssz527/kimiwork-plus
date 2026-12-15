@@ -47,7 +47,17 @@ func (s *Service) discover(ctx context.Context, in core.Document) (any, error) {
 			}
 		}
 	}
-	result, e := core.Discover(ctx, base, key, preset)
+	overridePolicy := core.String(in["proxyPolicy"])
+	if overridePolicy != "" {
+		if _, e = core.ValidateProxyPolicy(overridePolicy); e != nil {
+			return nil, e
+		}
+	}
+	client, e := proxyClientForConnection(d, s.Keys, saved, base, overridePolicy)
+	if e != nil {
+		return nil, e
+	}
+	result, e := core.DiscoverWithClient(ctx, base, key, preset, client)
 	if e != nil {
 		return nil, e
 	}

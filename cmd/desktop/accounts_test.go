@@ -14,6 +14,22 @@ import (
 	"github.com/wssz527/kimiwork-plus/internal/core"
 )
 
+func TestTrayQuotaLabelsOnlyShowReportedValues(t *testing.T) {
+	key := strings.Repeat("a", 64)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/accounts/quotas" || r.Header.Get("Authorization") != "Bearer "+key {
+			t.Error("wrong quota request")
+		}
+		w.Write([]byte(`{"accounts":[{"accountId":"A","status":"ok","windows":[{"key":"limit_5h","remainingPercent":42},{"key":"limit_month_total","remainingPercent":0}]},{"accountId":"B","status":"error"},{"accountId":"C","status":"ok","windows":[{"key":"limit_5h"}]}]}`))
+	}))
+	defer server.Close()
+	client := accountTrayClient{dir: trayTestStateDir(t, server.URL, key), client: server.Client()}
+	labels := client.quotaLabels(t.Context())
+	if labels["A"] != " · 本月余 0% · 5 小时余 42%" || labels["B"] != " · 额度暂不可用" || labels["C"] != "" {
+		t.Fatal(labels)
+	}
+}
+
 func TestAccountTrayUsesFreshEndpointAndAuthenticatedActions(t *testing.T) {
 	key := strings.Repeat("a", 64)
 	var requestedAction, requestedAccount string

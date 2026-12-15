@@ -88,6 +88,13 @@ func (s *Service) HotpatchApplied(components []string) {
 		log.Print(err)
 		return
 	}
+	// An injection payload that reached the override must reach the running pages
+	// too: without this the managed child keeps serving the previous script until
+	// it restarts, which defeats the hotpatch channel entirely.
+	injectionChanged := slices.Contains(components, "injection")
+	if injectionChanged && s.OnInjectionHotpatch != nil {
+		s.OnInjectionHotpatch()
+	}
 	reload := slices.Contains(components, "frontend")
 	if s.Hotpatch != nil {
 		st := s.Hotpatch.Status()

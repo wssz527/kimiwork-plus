@@ -24,14 +24,15 @@ type CredentialResolver func(ref string) string
 // Options configures one manager. There is no timer and no background work: a
 // reading changes only inside Refresh.
 type Options struct {
-	StateDir    string
-	Credentials CredentialResolver
-	HTTPClient  *http.Client
-	Now         func() int64
-	FreshnessMS int64
-	ThrottleMS  int64
-	TimeoutMS   int64
-	Seed        []map[string]any
+	StateDir     string
+	Credentials  CredentialResolver
+	HTTPClient   *http.Client
+	TransportFor func(ref, target string) (http.RoundTripper, error)
+	Now          func() int64
+	FreshnessMS  int64
+	ThrottleMS   int64
+	TimeoutMS    int64
+	Seed         []map[string]any
 }
 
 // Reading is the last attempt and the last success for one source.
@@ -137,6 +138,7 @@ type Accounts struct {
 	mu               sync.Mutex
 	stateDir         string
 	credentials      CredentialResolver
+	transportFor     func(ref, target string) (http.RoundTripper, error)
 	client           *http.Client
 	now              func() int64
 	freshnessMS      int64
@@ -155,7 +157,7 @@ type Accounts struct {
 
 // New loads the stored sources and readings.
 func New(options Options) *Accounts {
-	manager := &Accounts{stateDir: options.StateDir, credentials: options.Credentials,
+	manager := &Accounts{stateDir: options.StateDir, credentials: options.Credentials, transportFor: options.TransportFor,
 		now: options.Now, freshnessMS: options.FreshnessMS, throttleMS: options.ThrottleMS,
 		timeoutMS: options.TimeoutMS, readings: map[string]*Reading{}}
 	if manager.now == nil {
@@ -650,7 +652,7 @@ func targetOf(source Source, secret string) (*httpTarget, string) {
 	return &httpTarget{url: endpoint, method: "GET", headers: headers}, ""
 }
 
-func (a *Accounts) fetch(ctx context.Context, target *httpTarget) (any, string, *int) {
+func (a *Accounts) fetch(ctx context.Context, ref string, target *httpTarget) (any, string, *int) {
 	request, err := http.NewRequestWithContext(ctx, target.method, target.url, bytes.NewReader(target.body))
 	if err != nil {
 		return nil, "network_error", nil
@@ -658,7 +660,15 @@ func (a *Accounts) fetch(ctx context.Context, target *httpTarget) (any, string, 
 	for name, value := range target.headers {
 		request.Header.Set(name, value)
 	}
-	return doJSONRequest(a.client, request, "network_error")
+	client := *a.client
+	if a.transportFor != nil {
+		transport, err := a.transportFor(ref, target.url)
+		if err != nil || transport == nil {
+			return nil, "network_error", nil
+		}
+		client.Transport = transport
+	}
+	return doJSONRequest(&client, request, "network_error")
 }
 
 func (a *Accounts) parse(source Source, document any) (Parsed, string) {
@@ -826,7 +836,7 @@ func (a *Accounts) refreshOne(ctx context.Context, source Source, force bool) Re
 	if target == nil {
 		return a.failSource(source, attemptedAt, previous, code, nil)
 	}
-	document, code, status := a.fetch(ctx, target)
+	document, code, status := a.fetch(ctx, source.CredentialRef, target)
 	if code != "" {
 		return a.failSource(source, attemptedAt, previous, code, status)
 	}

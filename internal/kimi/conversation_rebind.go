@@ -34,15 +34,23 @@ var (
 var conversationSQLiteScript string
 
 type WorkConversation struct {
-	ConversationKey      string `json:"conversationKey"`
-	Title                string `json:"title"`
-	WorkspacePath        string `json:"workspacePath"`
-	UpdatedAtMs          int64  `json:"updatedAtMs"`
-	ModelAlias           string `json:"modelAlias"`
-	MigrationTargetAlias string `json:"migrationTargetAlias,omitempty"`
-	ThinkingLevel        string `json:"thinkingLevel"`
-	IsBYOK               bool   `json:"isByok"`
-	FirstUserText        string `json:"firstUserText,omitempty"`
+	ConversationKey      string   `json:"conversationKey"`
+	ConversationID       string   `json:"conversationId,omitempty"`
+	KernelSessionID      string   `json:"kernelSessionId,omitempty"`
+	KernelSessionDir     string   `json:"kernelSessionDir,omitempty"`
+	KernelRecordsPath    string   `json:"kernelRecordsPath,omitempty"`
+	Title                string   `json:"title"`
+	WorkspacePath        string   `json:"workspacePath"`
+	UpdatedAtMs          int64    `json:"updatedAtMs"`
+	ModelAlias           string   `json:"modelAlias"`
+	MigrationTargetAlias string   `json:"migrationTargetAlias,omitempty"`
+	ThinkingLevel        string   `json:"thinkingLevel"`
+	IsBYOK               bool     `json:"isByok"`
+	FirstUserText        string   `json:"firstUserText,omitempty"`
+	TotalTokens          int64    `json:"totalTokens,omitempty"`
+	RequestCount         int      `json:"requestCount,omitempty"`
+	EstimatedCost        *float64 `json:"estimatedCost,omitempty"`
+	Currency             string   `json:"currency,omitempty"`
 }
 
 type ConversationModel struct {

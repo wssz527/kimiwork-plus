@@ -93,7 +93,7 @@ func (h *eventHub) wait(ctx context.Context) error {
 func appendTopics(dst []string, topics ...string) []string {
 	for _, topic := range topics {
 		switch topic {
-		case "config", "operation", "autosync", "autotakeover", "integration", "accounts", "usage", "updates", "hotpatch", "service", "policies", "resync":
+		case "config", "operation", "autosync", "autotakeover", "integration", "accounts", "usage", "updates", "hotpatch", "service", "policies", "resync", "alerts", "quota":
 			if !slices.Contains(dst, topic) {
 				dst = append(dst, topic)
 			}

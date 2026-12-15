@@ -62,8 +62,65 @@ func TestDescribeListsEveryAsset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(assets) != 1 || assets[0].Name != rendererFile {
+	if len(assets) != 2 || assets[0].Name != sidebarMenuFile || assets[1].Name != rendererFile {
 		t.Fatalf("unexpected assets: %+v", assets)
+	}
+}
+
+func TestSidebarMenuRendererIsEmbeddedAndUnmodified(t *testing.T) {
+	data, asset, err := SidebarMenuRenderer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) == 0 {
+		t.Fatal("empty sidebar payload")
+	}
+	digest := sha256.Sum256(data)
+	if asset.SHA256 != hex.EncodeToString(digest[:]) {
+		t.Fatalf("digest mismatch: %s", asset.SHA256)
+	}
+	if asset.Bytes != len(data) {
+		t.Fatalf("size mismatch: %d != %d", asset.Bytes, len(data))
+	}
+	if asset.Version != sidebarMenuVersion {
+		t.Fatalf("version %d", asset.Version)
+	}
+	text := string(data)
+	for _, marker := range sidebarRequiredMarkers {
+		if !contains(text, marker) {
+			t.Fatalf("sidebar payload does not declare %s", marker)
+		}
+	}
+	for _, forbidden := range []string{"apiKey", "safeStorage", "require(", "process.env"} {
+		if contains(text, forbidden) {
+			t.Fatalf("sidebar payload references %q", forbidden)
+		}
+	}
+}
+
+func TestSidebarMenuRendererOverrideAndFallback(t *testing.T) {
+	embedded, metadata, err := SidebarMenuRenderer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { SetSidebarMenuRendererOverride(nil) })
+	patched := []byte(strings.Join(sidebarRequiredMarkers, ";\n"))
+	SetSidebarMenuRendererOverride(func() ([]byte, bool) { return patched, true })
+	data, asset, err := SidebarMenuRenderer()
+	digest := sha256.Sum256(patched)
+	if err != nil || string(data) != string(patched) || asset.SHA256 != hex.EncodeToString(digest[:]) || asset.Bytes != len(patched) {
+		t.Fatalf("override = %q, %+v, %v", data, asset, err)
+	}
+	for _, missing := range sidebarRequiredMarkers {
+		broken := []byte(strings.ReplaceAll(string(patched), missing+";\n", ""))
+		if missing == sidebarRequiredMarkers[len(sidebarRequiredMarkers)-1] {
+			broken = []byte(strings.TrimSuffix(string(patched), missing))
+		}
+		SetSidebarMenuRendererOverride(func() ([]byte, bool) { return broken, true })
+		data, asset, err = SidebarMenuRenderer()
+		if err != nil || string(data) != string(embedded) || asset != metadata {
+			t.Fatalf("override missing %s did not fall back: %+v, %v", missing, asset, err)
+		}
 	}
 }
 

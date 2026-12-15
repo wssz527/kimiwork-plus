@@ -68,16 +68,9 @@ func TestSameInstallationRejectsAForeignExecutable(t *testing.T) {
 
 func TestDetectFindsNothingOnAnEmptyHost(t *testing.T) {
 	empty := map[string]string{"HOME": t.TempDir()}
-	found := Detect("darwin", empty)
-	for _, installation := range found {
-		if !strings.Contains(installation.Archive, "/Applications/") {
-			continue
-		}
-		// The real machine has Kimi installed; that is expected and fine. The
-		// synthetic home must not have contributed anything.
-		if strings.HasPrefix(installation.Archive, empty["HOME"]) {
-			t.Fatalf("synthetic home produced an install: %s", installation.Archive)
-		}
+	candidates := ArchiveCandidates("darwin", empty)
+	if found := detectCandidates("darwin", candidates[1:]); len(found) != 0 {
+		t.Fatalf("synthetic home produced an install: %v", found)
 	}
 }
 

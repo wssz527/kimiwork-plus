@@ -15,7 +15,10 @@ import (
 	"github.com/wssz527/kimiwork-plus/assets/injection"
 )
 
-const rendererPath = "injection/translation-renderer.v1.js"
+const (
+	rendererPath = "injection/translation-renderer.v1.js"
+	sidebarPath  = "injection/sidebar-menu.v1.js"
+)
 
 // ValidateArchive checks that a bundle can be read by the runtime before it is signed.
 func ValidateArchive(data []byte, components []string) error {
@@ -99,7 +102,7 @@ func componentForPath(name string) string {
 	switch name {
 	case "providers/providers.json", "providers/model-hints.json":
 		return "providers"
-	case rendererPath:
+	case rendererPath, sidebarPath:
 		return "injection"
 	case "compat/compat-rules.json":
 		return "compat"
@@ -147,6 +150,8 @@ func validateResource(name string, data []byte) error {
 		}
 	case rendererPath:
 		return injection.ValidateTranslationRenderer(data)
+	case sidebarPath:
+		return injection.ValidateSidebarMenuRenderer(data)
 	case "frontend/index.html":
 		document := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(string(data), "\ufeff")))
 		document = strings.TrimSpace(strings.TrimPrefix(document, "<!doctype html>"))

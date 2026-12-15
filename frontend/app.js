@@ -73,7 +73,6 @@ import {
   initTheme,
   initWindowChrome,
   mountUsageRequests,
-  observeMasthead,
   postWailsMessage,
   readKey,
   reasonText,
@@ -131,6 +130,7 @@ import {
   exportDiagnostics,
   hotpatchAction,
   isInFlight,
+  isQuickstartDismissed,
   previewServiceAction,
   reconcileGlobalBanners,
   refreshOverviewToday,
@@ -171,6 +171,8 @@ import {
   setMode,
 } from './app-work.js';
 import { mountConversationsPage } from './app-conversations.js';
+import { mountEnhancements } from './app-enhancements.js';
+import { mountWhatsNew } from './whats-new.js';
 import { createStateSync } from './state-sync.js';
 import {
   closeConfirm,
@@ -182,18 +184,23 @@ import {
 let renderGrowth = () => {};
 let usagePanel = { show() {}, reload: async () => {}, reset() {} };
 let plusPanel = { render() {}, refresh: async () => {}, maybeRefreshQuota: async () => {} };
-let conversationsPanel = { show() {}, refresh: async () => {}, onState() {} };
+let conversationsPanel = { show() {}, refresh: async () => {}, onState() {}, anyModalOpen: () => false, closeModals() {} };
+let enhancementsPanel = { render() {}, openModal() {}, closeModal() {}, anyModalOpen: () => false, reset() {} };
+let whatsNew = { open() {}, close() {}, isOpen: () => false, maybeAutoOpen() {} };
 
 /* ---------- 视图与二级页签调度（按激活视图惰性渲染，彻底消除双渲染） ---------- */
 
 function initSubtabs() {
   let stored = {};
   try {
-    const raw = sessionStorage.getItem(SUBTAB_STORE);
+    const raw = sessionStorage.getItem(SUBTAB_STORE) || localStorage.getItem(SUBTAB_STORE);
     const parsed = raw ? JSON.parse(raw) : null;
     if (parsed && typeof parsed === 'object') stored = parsed;
   } catch { stored = {}; }
   state.subtabs = { ...(state.subtabs || {}), ...stored };
+  if (['extensions', 'translation', 'tools'].includes(stored.maintenance)) {
+    state.migratedSettingsView = 'enhancements';
+  }
   if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
   const groups = new Map();
   document.querySelectorAll('[data-subtab-group][data-subtab]').forEach((btn) => {
@@ -203,8 +210,12 @@ function initSubtabs() {
     if (!groups.has(group)) groups.set(group, []);
     groups.get(group).push(tab);
   });
+  const LEGACY_MAINT_SUBTAB = { appearance: 'data', diagnostics: 'updates', extensions: 'connection' };
   for (const [group, tabs] of groups.entries()) {
-    const preferred = state.subtabs[group];
+    let preferred = state.subtabs[group];
+    if (group === 'maintenance' && preferred && LEGACY_MAINT_SUBTAB[preferred]) {
+      preferred = LEGACY_MAINT_SUBTAB[preferred];
+    }
     const active = tabs.includes(preferred) ? preferred : tabs[0];
     if (active) setSubtab(group, active, { persist: false });
   }
@@ -212,9 +223,14 @@ function initSubtabs() {
 
 function initView() {
   let stored = null;
-  try { stored = sessionStorage.getItem(VIEW_STORE); } catch { stored = null; }
+  try { stored = sessionStorage.getItem(VIEW_STORE) || localStorage.getItem(VIEW_STORE); } catch { stored = null; }
   const resolved = VIEW_ALIASES[stored] || stored;
-  setView(VIEWS.includes(resolved) ? resolved : 'overview', { persist: false });
+  const migrated = resolved === 'maintenance' && state.migratedSettingsView;
+  setView(migrated || (VIEWS.includes(resolved) ? resolved : 'overview'), { persist: Boolean(migrated) });
+  if (state.migratedSettingsView) {
+    setSubtab('maintenance', 'connection');
+    delete state.migratedSettingsView;
+  }
 }
 
 function renderActiveView(view, data, { switching = false } = {}) {
@@ -232,6 +248,11 @@ function renderActiveView(view, data, { switching = false } = {}) {
     renderPicker();
     renderSubagents();
     if (data) renderGrowth(data, { view: 'models' });
+  } else if (view === 'enhancements') {
+    if (data) {
+      renderOverview(data, { view: 'enhancements' });
+      renderGrowth(data, { view: 'enhancements' });
+    }
   } else if (view === 'conversations') {
     if (state.key) conversationsPanel.show();
   } else if (view === 'usage') {
@@ -248,7 +269,11 @@ function renderActiveView(view, data, { switching = false } = {}) {
     }
   }
   /* 顶栏账号选择与账号/额度区块统一只调用一次 plusPanel.render（修复 B14 双渲染）。 */
-  if (data) plusPanel.render(data, { view });
+  if (data) {
+    plusPanel.render(data, { view });
+    if (view === 'accounts' && switching && state.key) void plusPanel.loadAccountQuotas?.();
+    if (typeof enhancementsPanel !== 'undefined') enhancementsPanel?.render?.(data);
+  }
 }
 
 function setView(view, { persist = true } = {}) {
@@ -406,6 +431,10 @@ async function loadState({ silent = false, force = false } = {}) {
     if (!state.initialUpdateCheckDone) {
       state.initialUpdateCheckDone = true;
       maybeCheckUpdatesOnFocus();
+      const conns = (state.data?.connections?.saved || state.data?.connections?.active || []).filter((r) => r && !r.legacy);
+      const hasModels = Array.isArray(state.data?.models) && state.data.models.length > 0;
+      const isFreshInstall = !conns.length && !hasModels && !isQuickstartDismissed();
+      whatsNew.maybeAutoOpen(state.data, { isFreshInstall });
     }
     return true;
   } catch (error) {
@@ -473,9 +502,11 @@ function editingBusy() {
       || (dom.providerModal && !dom.providerModal.hidden && active && typeof dom.providerModal.contains === 'function' && dom.providerModal.contains(active))
       || (active && active.dataset && ('connPickerQuery' in active.dataset || 'connPickerItem' in active.dataset || 'connPickerCustomInput' in active.dataset))));
   const onboardQuickInput = Boolean(active && (active === dom.onboardCustomModelId || active === dom.onboardPresetQuery));
+  const modalInputActive = Boolean(active && active.closest?.('.kwp-modal:not([hidden])') && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName));
   return Boolean(state.composing || state.modelsSaving || state.connsSaving || state.connDeletingId || state.subagentSaving
     || connPickerActive
     || onboardQuickInput
+    || modalInputActive
     || (state.onboard && (state.onboard.saving || state.onboard.busy)) || onboardEditingText()
     || (state.conns && state.conns.editing && (state.conns.editing.discovering || connEditing)));
 }
@@ -917,6 +948,45 @@ function bindEvents() {
   conversationsPanel = mountConversationsPage();
   state.conversationsStateChanged = conversationsPanel.onState;
   if (state.view === 'conversations' && state.key) conversationsPanel.show();
+  enhancementsPanel = mountEnhancements({
+    onAdoptState: (next, opts) => {
+      adoptState(next, opts);
+      renderAll();
+    },
+    onRefresh: (opts) => loadState(opts),
+  });
+  whatsNew = mountWhatsNew({
+    onNavigate: (view) => setView(view),
+  });
+  $('topbar-whatsnew')?.addEventListener('click', () => whatsNew.open(0));
+  $('settings-open-whatsnew')?.addEventListener('click', () => whatsNew.open(0));
+
+  const diagModal = $('diagnostics-modal');
+  const openDiagnosticsModal = () => {
+    if (state.data) renderOverview(state.data, { view: 'maintenance' });
+    setHidden(diagModal, false);
+  };
+  const closeDiagnosticsModal = () => setHidden(diagModal, true);
+  $('diagnostics-open-modal')?.addEventListener('click', openDiagnosticsModal);
+  $('diagnostics-modal-close')?.addEventListener('click', closeDiagnosticsModal);
+  diagModal?.addEventListener('click', (event) => {
+    if (event.target === diagModal) closeDiagnosticsModal();
+  });
+
+  const autostartToggle = $('service-autostart-toggle');
+  autostartToggle?.addEventListener('change', async () => {
+    const nextEnabled = Boolean(autostartToggle.checked);
+    autostartToggle.disabled = true;
+    try {
+      await previewServiceAction(nextEnabled ? 'enable-login-service' : 'disable-login-service');
+    } catch (error) {
+      autostartToggle.checked = !nextEnabled;
+      showToast(error.message || '后台服务操作未完成，当前运行状态未改变。', 'error');
+    } finally {
+      if (state.data) renderPreviewLifecycle(state.data);
+      else autostartToggle.disabled = false;
+    }
+  });
 
   VIEWS.forEach((view) => {
     const button = $('nav-' + view);
@@ -963,7 +1033,11 @@ function bindEvents() {
   $('overview-details')?.addEventListener('click', () => { setView('maintenance'); revealWorkspaceSection('native-panel'); });
   dom.overviewSwitchMode?.addEventListener('click', () => { setView('maintenance'); revealWorkspaceSection('native-panel'); });
   $('diagnostics-export')?.addEventListener('click', () => { void exportDiagnostics(); });
-  $('compat-details-link')?.addEventListener('click', () => { setView('maintenance'); revealWorkspaceSection('compat-diagnostics-panel'); });
+  $('compat-details-link')?.addEventListener('click', () => {
+    setView('maintenance');
+    setSubtab('maintenance', 'updates');
+    openDiagnosticsModal();
+  });
   dom.compatCheckUpdates?.addEventListener('click', () => { void checkCompatUpdates(); });
   dom.compatCopyFingerprint?.addEventListener('click', () => { void copyCompatFingerprint(state.data); });
   $('diag-compat-check-updates')?.addEventListener('click', () => { void checkCompatUpdates(); });
@@ -1013,6 +1087,7 @@ function bindEvents() {
       const tasks = [loadState({ force: true }), refreshOverviewToday({ force: true })];
       if (state.view === 'usage') tasks.push(usagePanel.reload({ liveQuota: true }));
       if (state.view === 'conversations') tasks.push(conversationsPanel.refresh());
+      if (state.view === 'accounts') tasks.push(plusPanel.loadAccountQuotas?.({ force: true }));
       if (plusPanel && typeof plusPanel.refresh === 'function') tasks.push(plusPanel.refresh({ live: true }));
       await Promise.all(tasks);
     } finally {
@@ -1172,7 +1247,11 @@ function bindEvents() {
   dom.overviewOpenAccounts?.addEventListener('click', () => setView('accounts'));
   dom.contextPresets?.addEventListener('click', (event) => {
     const btn = event.target?.closest?.('[data-context-preset]');
-    if (btn && !btn.disabled) void saveContextPolicy(btn.dataset.contextPreset);
+    if (btn && !btn.disabled) {
+      void saveContextPolicy(btn.dataset.contextPreset).then(() => {
+        if (state.data) enhancementsPanel.render(state.data);
+      });
+    }
   });
   dom.modelProviderFilters?.addEventListener('click', (event) => {
     const chip = event.target?.closest?.('[data-provider-filter]');
@@ -1312,6 +1391,9 @@ function bindEvents() {
   });
 
   dom.inspectorClose?.addEventListener('click', () => closeEditor(false));
+  dom.inspector?.addEventListener('click', (event) => {
+    if (event.target === dom.inspector && state.editor) closeEditor(false);
+  });
   dom.modelCancel?.addEventListener('click', () => {
     if (state.editor && state.editor.confirmClose) {
       state.editor.confirmClose = false;
@@ -1486,6 +1568,11 @@ function bindEvents() {
   });
   dom.pmTabModels?.addEventListener('click', () => switchProviderModalTab('models'));
   dom.pmTabSettings?.addEventListener('click', () => switchProviderModalTab('settings'));
+  dom.pmManualCustomModel?.addEventListener('click', () => {
+    const cid = state.providerModal?.connectionId || state.connPicker?.connectionId || '';
+    closeProviderModal();
+    openEditor(null, { connectionId: cid });
+  });
   dom.ceGotoModels?.addEventListener('click', () => { void gotoModelsFromConnectionEditor(); });
 
   dom.connEditorClose?.addEventListener('click', closeConnectionEditor);
@@ -1505,7 +1592,7 @@ function bindEvents() {
       }
     });
   });
-  [dom.ceProtoAuto, dom.ceChat, dom.ceResponses, dom.ceAnthropic].forEach((field) => {
+  [dom.ceProtoAuto, dom.ceChat, dom.ceResponses, dom.ceAnthropic, dom.ceProxyPolicy].forEach((field) => {
     field?.addEventListener('change', () => {
       if (!state.conns.editing) return;
       readConnectionEditor();
@@ -1668,12 +1755,15 @@ function bindEvents() {
     { label: '前往总览', meta: '页面', run: () => setView('overview') },
     { label: '前往服务商与模型', meta: '页面', run: () => { setView('models'); setSubtab('models', 'providers'); } },
     { label: '前往子代理角色', meta: '页面', run: () => { setView('models'); setSubtab('models', 'subagents'); } },
-    { label: '前往会话管理', meta: '页面', run: () => setView('conversations') },
+    { label: '前往增强插件中心', meta: '页面', run: () => setView('enhancements') },
+    { label: '前往会话资产中心', meta: '页面', run: () => setView('conversations') },
     { label: '前往多账号管理', meta: '页面', run: () => setView('accounts') },
     { label: '前往用量与额度', meta: '页面', run: () => setView('usage') },
     { label: '前往设置', meta: '页面', run: () => setView('maintenance') },
     { label: '打开 / 启动 Kimi Work', meta: '操作', run: () => void runAction(state.data?.kimiProcess?.running ? 'open-work' : 'launch-kimi') },
     { label: '添加 AI 服务商', meta: '操作', run: () => openOnboardWizard() },
+    { label: '导出加密配置包（.kwp）', meta: '迁移', run: () => { setView('maintenance'); setSubtab('maintenance', 'data'); enhancementsPanel.openModal('backupExport'); } },
+    { label: '查看新版亮点导览', meta: '引导', run: () => whatsNew.open(0) },
     { label: '切换外观明暗模式', meta: '外观', run: () => applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark') },
     { label: '切换界面皮肤（Kimi 原生 / 经典款）', meta: '外观', run: () => applySkin(document.documentElement.dataset.skin === 'classic' ? 'kimi' : 'classic') },
     { label: '检查版本更新', meta: '维护', run: () => openUpdatesPanel() },
@@ -1702,7 +1792,7 @@ function bindEvents() {
     }));
   };
   const openCmdk = () => {
-    if (!dom.cmdkBackdrop) return;
+    if (!dom.cmdkBackdrop || document.querySelector?.('[role="dialog"]:not([hidden]):not([hidden] *), [role="alertdialog"]:not([hidden]), #onboard-disclosure[open]:not([hidden] *)')) return;
     cmdkActive = 0;
     if (dom.cmdkInput) dom.cmdkInput.value = '';
     setHidden(dom.cmdkBackdrop, false);
@@ -1734,6 +1824,22 @@ function bindEvents() {
       if (event.key === 'ArrowUp') { event.preventDefault(); cmdkActive = (cmdkActive - 1 + Math.max(1, cmdkFiltered.length)) % Math.max(1, cmdkFiltered.length); renderCmdk(); return; }
       if (event.key === 'Enter' && cmdkFiltered[cmdkActive]) { event.preventDefault(); const item = cmdkFiltered[cmdkActive]; closeCmdk(); item.run(); return; }
     }
+    if (event.key === 'Escape' && diagModal && !diagModal.hidden) {
+      closeDiagnosticsModal();
+      return;
+    }
+    if (event.key === 'Escape' && conversationsPanel.anyModalOpen?.()) {
+      conversationsPanel.closeModals?.();
+      return;
+    }
+    if (event.key === 'Escape' && enhancementsPanel.anyModalOpen?.()) {
+      enhancementsPanel.closeModal?.();
+      return;
+    }
+    if (event.key === 'Escape' && state.editor && !state.picker?.open) {
+      closeEditor(false);
+      return;
+    }
     if (event.key === 'Escape' && dom.providerModal && !dom.providerModal.hidden) {
       closeProviderModal();
       return;
@@ -1760,10 +1866,10 @@ function adoptLocationKey() {
   if (raw.length > 1) {
     try { key = new URLSearchParams(raw.slice(1)).get('key'); } catch { key = null; }
   }
-  if (!key || key === state.key) return false;
-
-  try { sessionStorage.setItem(KEY_STORE, key); } catch { /* ignore */ }
+  if (!key) return false;
   history.replaceState(null, '', window.location.pathname + window.location.search);
+  if (key === state.key) return false;
+  try { sessionStorage.setItem(KEY_STORE, key); } catch { /* ignore */ }
 
   state.key = key;
   state.etag = '';
@@ -1811,13 +1917,15 @@ function adoptLocationKey() {
   state.dirtyViews = new Set();
   state.lastFocusUpdateCheckAt = 0;
   state.initialUpdateCheckDone = false;
-  state.conversations = { list: null, loading: false, error: '', query: '', stale: false, pending: false, targets: {}, efforts: {}, selected: [], noConfirm: false, result: '', confirm: null, rowConfirm: null };
+  state.conversations = { list: null, loading: false, error: '', query: '', stale: false, pending: false, targets: {}, efforts: {}, selected: [], noConfirm: false, result: '', confirm: null, rowConfirm: null, bodySearch: false, bodySearching: false, bodyMatches: null, exportKey: '', rebindKey: '' };
   conversationsPanel?.reset?.();
+  if (typeof enhancementsPanel !== 'undefined') enhancementsPanel?.reset?.();
   clearDisconnectConfirm();
   state.providers = null;
   state.overviewToday = { key: null, requests: null, totalTokens: null, loading: false, fetchedAt: 0, requestCount: -1 };
   state.overviewIssueAction = null;
   usagePanel?.reset?.();
+  plusPanel?.resetAccountQuotas?.();
   resetModelSignature();
   resetRecentSignature();
   resetSubagentSignatures();
@@ -1865,13 +1973,23 @@ function boot() {
   initTheme();
   initSkin();
   initWindowChrome();
-  const openAccountsTab = () => setView('accounts');
+  const closeOverlays = () => {
+    enhancementsPanel.resetGatewayCreds?.();
+    if (whatsNew.isOpen?.()) whatsNew.close();
+    if (enhancementsPanel.anyModalOpen?.()) enhancementsPanel.closeModal();
+    if (conversationsPanel.anyModalOpen?.()) conversationsPanel.closeModals();
+    plusPanel.closeBudget?.();
+    setHidden(dom.cmdkBackdrop, true);
+    setHidden($('diagnostics-modal'), true);
+  };
+  const openAccountsTab = () => { closeOverlays(); setView('accounts'); };
   window.__kwpOpenAccounts = openAccountsTab;
   window.__kwpOpenConversations = () => {
+    closeOverlays();
     setView('conversations');
     void conversationsPanel.refresh();
   };
-  window.__kwpOpenUpdates = () => openUpdatesPanel();
+  window.__kwpOpenUpdates = () => { closeOverlays(); openUpdatesPanel(); };
 
   if (typeof globalThis.KimiWorkGrowth?.mountGrowth === 'function') {
     renderGrowth = globalThis.KimiWorkGrowth.mountGrowth({
@@ -1901,7 +2019,6 @@ function boot() {
   initSubtabs();
   initView();
   bindEvents();
-  observeMasthead();
   state.actionButtons = Array.from(document.querySelectorAll('[data-action]'));
 
   window.addEventListener('hashchange', adoptLocationKey);

@@ -189,12 +189,7 @@ func TestMCPBindingNeverRendersSecrets(t *testing.T) {
 	}
 }
 
-func TestMCPFileStoreReadsTheRealInstalledShapeWithoutWriting(t *testing.T) {
-	// The installed app is only read: no file is created and nothing is written.
-	archive := "/Applications/Kimi.app/Contents/Resources/resources/daimon-bundle/app/daimon/dist/kimi-code-v2/kernel-bundle.mjs"
-	if _, err := os.Stat(archive); err != nil {
-		t.Skip("the installed kernel bundle is not present")
-	}
+func TestMCPFileStoreReadsFreshHomeWithoutWriting(t *testing.T) {
 	// The kernel keeps mcp.json in its own home; a fresh temporary home proves
 	// the store creates nothing until a caller adds a server.
 	kimiHome := mcpHome(t)

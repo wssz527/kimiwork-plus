@@ -792,7 +792,7 @@
         } catch {}
       }
       row.append(meta); list.append(row);
-      if (amount(record.limit) > 0 && amount(record.remaining) !== null) { const bar = document.createElement('div'); bar.className = 'quota-progress'; const fill = document.createElement('span'); fill.style.width = Math.max(0, Math.min(100, record.remaining / record.limit * 100)) + '%'; bar.append(fill); main.append(bar); }
+      if (amount(record.limit) > 0 && amount(record.remaining) !== null) { const bar = document.createElement('div'); bar.className = 'quota-progress'; const fill = document.createElement('span'); fill.setAttribute('data-fill', (Math.max(0, Math.min(100, record.remaining / record.limit * 100))).toFixed(1).padStart(4, '0')); bar.append(fill); main.append(bar); }
     }
     const candidates = quickConnectCandidates();
     renderQuickConnect(candidates);

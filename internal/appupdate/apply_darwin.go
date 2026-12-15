@@ -84,16 +84,19 @@ func stopDarwinBinaryProcesses(binaryPath, role, targetApp string, logf func(str
 }
 
 func findProcessPIDsForBinary(binaryPath string) []int {
-	out, err := exec.Command("/bin/ps", "-axo", "pid=,command=").Output()
-	if err != nil {
-		return nil
-	}
 	candidates := []string{filepath.Clean(binaryPath)}
 	if resolved, err := filepath.EvalSymlinks(binaryPath); err == nil && resolved != "" {
 		cleanResolved := filepath.Clean(resolved)
 		if cleanResolved != candidates[0] {
 			candidates = append(candidates, cleanResolved)
 		}
+	}
+	if pids, ok := platform.BinaryPIDs(candidates); ok {
+		return pids
+	}
+	out, err := exec.Command("/bin/ps", "-ww", "-U", fmt.Sprint(os.Getuid()), "-o", "pid=,comm=").Output()
+	if err != nil {
+		return nil
 	}
 	seen := map[int]bool{}
 	var pids []int
@@ -128,7 +131,7 @@ func matchingBinaryPIDs(psOutput, binaryPath string, selfPID int) []int {
 			continue
 		}
 		cmdLine := strings.TrimLeft(trimmed[sp:], " \t")
-		if cmdLine == cleanTarget || strings.HasPrefix(cmdLine, cleanTarget+" ") || strings.HasPrefix(cmdLine, cleanTarget+"\t") {
+		if cmdLine == cleanTarget {
 			pids = append(pids, pid)
 		}
 	}

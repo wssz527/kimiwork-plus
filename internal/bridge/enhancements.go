@@ -242,6 +242,25 @@ func (n *Native) toolsAction(ctx context.Context, in core.Document) (any, error)
 	return core.Document{"tools": n.toolsStateLocked(ctx), "result": result}, nil
 }
 
+func (n *Native) exportWebProvider() map[string]string {
+	if n.web == nil || n.webKeys == nil || n.web.State(nil).Provider != webtools.ProviderTavily {
+		return nil
+	}
+	key, _ := n.webKeys.Get()
+	return map[string]string{backupCredTavilyKey: key}
+}
+
+func (n *Native) importWebProviderLocked(extras map[string]string) error {
+	if n.web == nil {
+		return errors.New("native_preview_unavailable")
+	}
+	if key := core.String(extras[backupCredTavilyKey]); key != "" {
+		_, err := n.saveWebProviderLocked(webtools.ProviderTavily, key)
+		return err
+	}
+	return nil
+}
+
 func (n *Native) webAction(in core.Document) (any, error) {
 	provider := core.String(in["provider"])
 	key := core.String(in["apiKey"])
@@ -253,6 +272,10 @@ func (n *Native) webAction(in core.Document) (any, error) {
 	}
 	n.service.mutation.Lock()
 	defer n.service.mutation.Unlock()
+	return n.saveWebProviderLocked(provider, key)
+}
+
+func (n *Native) saveWebProviderLocked(provider, key string) (any, error) {
 	n.policies.mu.Lock()
 	defer n.policies.mu.Unlock()
 	committed := false

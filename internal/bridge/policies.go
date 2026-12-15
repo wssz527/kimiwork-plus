@@ -17,6 +17,7 @@ type nativePolicies struct {
 	home         string
 	subagents    *kimi.SubagentConfig
 	context      *kimi.ContextPolicyConfig
+	kernelTuning *kimi.KernelTuningConfig
 	services     *kimi.ServicesConfig
 	configured   core.Document
 	capabilities kimi.SubagentCapabilities
@@ -24,9 +25,10 @@ type nativePolicies struct {
 	// only sees the file, so a policy that could not be written left no trace for
 	// it; keeping the update result is what lets State report the wait.
 	lastSubagentStatus kimi.SubagentStatus
-	observed           [5]fileStamp
+	observed           [6]fileStamp
 	cachedSubagents    core.Document
 	cachedContext      kimi.ContextStatus
+	cachedKernelTuning kimi.KernelTuningStatus
 	cachedSearch       core.Document
 }
 
@@ -38,6 +40,10 @@ func newNativePolicies(dir, home string) (*nativePolicies, error) {
 		return nil, err
 	}
 	p.context, err = kimi.NewContextPolicyConfig(dir, home)
+	if err != nil {
+		return nil, err
+	}
+	p.kernelTuning, err = kimi.NewKernelTuningConfig(dir, home)
 	if err != nil {
 		return nil, err
 	}
@@ -59,6 +65,10 @@ func (p *nativePolicies) setHome(home string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	kernelTuning, err := kimi.NewKernelTuningConfig(p.dir, home)
+	if err != nil {
+		return false, err
+	}
 	services, err := kimi.NewServicesConfig(p.dir, home)
 	if err != nil {
 		return false, err
@@ -66,6 +76,7 @@ func (p *nativePolicies) setHome(home string) (bool, error) {
 	p.home = home
 	p.subagents = subagents
 	p.context = contextPolicy
+	p.kernelTuning = kernelTuning
 	p.services = services
 	p.cachedSubagents = nil
 	// The previous home's status described a file this instance can no longer
@@ -148,6 +159,17 @@ func (p *nativePolicies) Configure(d core.Document) error {
 			return errors.New("invalid_context_policy")
 		}
 		p.context.Update(policy)
+	} else if p.context.State().State == kimi.NativeStateFileApplied {
+		p.context.Update(kimi.ContextPolicy{Mode: kimi.KernelTuningModeInherit})
+	}
+	if value := d["kernelTuning"]; value != nil && p.kernelTuning != nil {
+		var policy kimi.KernelTuningPolicy
+		if decodeStrict(value, &policy) != nil {
+			return errors.New("invalid_kernel_tuning")
+		}
+		p.kernelTuning.Update(policy)
+	} else if p.kernelTuning != nil && p.kernelTuning.State().State == kimi.NativeStateFileApplied {
+		p.kernelTuning.Update(kimi.KernelTuningPolicy{})
 	}
 	return nil
 }
@@ -157,9 +179,10 @@ func (p *nativePolicies) State(d core.Document) core.Document {
 	paths := [...]string{p.subagents.ConfigPath(),
 		filepath.Join(p.dir, "native-subagent-config-receipt.json"),
 		filepath.Join(p.dir, "native-context-policy-receipt.json"),
+		filepath.Join(p.dir, "native-kernel-tuning-receipt.json"),
 		filepath.Join(p.dir, "native-services-config-receipt.json"),
 		filepath.Join(p.dir, "native-search-services-intent.json")}
-	var observed [5]fileStamp
+	var observed [6]fileStamp
 	stale := p.cachedSubagents == nil
 	for i, path := range paths {
 		observed[i] = stampFile(path)
@@ -168,10 +191,18 @@ func (p *nativePolicies) State(d core.Document) core.Document {
 	if stale {
 		p.cachedSubagents = p.subagentsView()
 		p.cachedContext = p.context.State()
+		if p.kernelTuning != nil {
+			p.cachedKernelTuning = p.kernelTuning.State()
+		}
 		p.cachedSearch = p.servicesView()
 		p.observed = observed
 	}
-	return core.Document{"subagents": cloneDocument(p.cachedSubagents), "context": contextDocument(d, p.cachedContext), "search": cloneDocument(p.cachedSearch)}
+	return core.Document{
+		"subagents":    cloneDocument(p.cachedSubagents),
+		"context":      contextDocument(d, p.cachedContext),
+		"kernelTuning": kernelTuningDocument(d, p.cachedKernelTuning),
+		"search":       cloneDocument(p.cachedSearch),
+	}
 }
 
 func (p *nativePolicies) subagentsView() core.Document {
@@ -210,6 +241,144 @@ func contextDocument(d core.Document, status kimi.ContextStatus) core.Document {
 		policy = core.Document{"mode": "inherit"}
 	}
 	return core.Document{"policy": policy, "status": status.State, "reason": status.Reason, "observed": status.Observed}
+}
+
+func officialKernelDefaults() core.Document {
+	return core.Document{
+		"compactionRatio":     kimi.OfficialCompactionRatio,
+		"reservedContext":     kimi.OfficialReservedContext,
+		"imageMaxEdgePx":      kimi.OfficialImageMaxEdgePx,
+		"imageReadByteBudget": kimi.OfficialImageReadByteBudget,
+		"subagentTimeoutMs":   kimi.OfficialSubagentTimeoutMs,
+	}
+}
+
+func kernelTuningDocument(d core.Document, status kimi.KernelTuningStatus) core.Document {
+	policy := d["kernelTuning"]
+	if policy == nil {
+		policy = core.Document{"imageMode": kimi.KernelTuningModeInherit, "subagentMode": kimi.KernelTuningModeInherit}
+	}
+	st := status.State
+	if st == "" {
+		st = kimi.NativeStateInherit
+	}
+	return core.Document{
+		"policy":           policy,
+		"status":           st,
+		"reason":           status.Reason,
+		"observed":         status.Observed,
+		"officialDefaults": officialKernelDefaults(),
+	}
+}
+
+func (s *Service) saveNativeKernelTuning(p *nativePolicies, in core.Document) (any, error) {
+	if p == nil {
+		return nil, errors.New("native_preview_unavailable")
+	}
+	s.mutation.Lock()
+	defer s.mutation.Unlock()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.kernelTuning == nil {
+		return nil, errors.New("native_preview_unavailable")
+	}
+
+	previous, rev, err := s.Store.Read()
+	if err != nil {
+		return nil, err
+	}
+	if requested, ok := in["revision"]; ok && requested != rev {
+		return nil, core.ErrConflict
+	}
+	oldKernel := p.kernelTuning.State()
+	if resetAll, _ := in["resetAll"].(bool); resetAll {
+		p.cachedSubagents = nil
+		oldContext := p.context.State()
+		if oldContext.State == kimi.NativeStateConflict || oldKernel.State == kimi.NativeStateConflict {
+			return core.Document{"context": contextDocument(previous, oldContext), "kernelTuning": kernelTuningDocument(previous, oldKernel)}, nil
+		}
+		ctxPolicy := kimi.ContextPolicy{Mode: kimi.KernelTuningModeInherit}
+		ktPolicy := kimi.KernelTuningPolicy{
+			ImageMode:    kimi.KernelTuningModeInherit,
+			SubagentMode: kimi.KernelTuningModeInherit,
+		}
+		ctxRes := p.context.Update(ctxPolicy)
+		if ctxRes.State == kimi.NativeStateConflict {
+			return core.Document{"context": contextDocument(previous, ctxRes), "kernelTuning": kernelTuningDocument(previous, oldKernel)}, nil
+		}
+		restoreContext := func() {
+			if oldContext.Policy != nil {
+				p.context.Update(*oldContext.Policy)
+			}
+		}
+		ktRes := p.kernelTuning.Update(ktPolicy)
+		if ktRes.State == kimi.NativeStateConflict {
+			restoreContext()
+			return core.Document{"context": p.contextView(previous), "kernelTuning": kernelTuningDocument(previous, ktRes)}, nil
+		}
+		d, _, err := s.Store.Update(rev, func(d core.Document) error {
+			d["context"] = core.Document{"mode": kimi.KernelTuningModeInherit}
+			delete(d, "kernelTuning")
+			return nil
+		})
+		if err != nil {
+			restoreContext()
+			if oldKernel.Policy != nil {
+				p.kernelTuning.Update(*oldKernel.Policy)
+			}
+			return nil, err
+		}
+		return core.Document{
+			"context":      p.contextView(d),
+			"kernelTuning": kernelTuningDocument(d, p.kernelTuning.State()),
+		}, nil
+	}
+
+	var policy kimi.KernelTuningPolicy
+	if core.Object(in["policy"]) == nil || decodeStrict(in["policy"], &policy) != nil {
+		return nil, errors.New("invalid_kernel_tuning")
+	}
+	if policy.ImageMode == "" {
+		policy.ImageMode = kimi.KernelTuningModeInherit
+	}
+	if policy.SubagentMode == "" {
+		policy.SubagentMode = kimi.KernelTuningModeInherit
+	}
+	p.cachedSubagents = nil
+	result := p.kernelTuning.Update(policy)
+	if result.State == kimi.NativeStateConflict && result.Reason == "invalid_policy" {
+		return nil, errors.New("invalid_kernel_tuning")
+	}
+	if result.State == kimi.NativeStateConflict {
+		return core.Document{"kernelTuning": kernelTuningDocument(core.Document{"kernelTuning": policy}, result)}, nil
+	}
+	d, _, err := s.Store.Update(rev, func(d core.Document) error {
+		if policy.ImageMode == kimi.KernelTuningModeInherit && policy.SubagentMode == kimi.KernelTuningModeInherit {
+			delete(d, "kernelTuning")
+			return nil
+		}
+		value := core.Document{
+			"imageMode":    policy.ImageMode,
+			"subagentMode": policy.SubagentMode,
+		}
+		if policy.ImageMaxEdgePx != nil {
+			value["imageMaxEdgePx"] = *policy.ImageMaxEdgePx
+		}
+		if policy.SubagentTimeoutMs != nil {
+			value["subagentTimeoutMs"] = *policy.SubagentTimeoutMs
+		}
+		d["kernelTuning"] = value
+		return nil
+	})
+	if err != nil {
+		if oldKernel.Policy != nil {
+			p.kernelTuning.Update(*oldKernel.Policy)
+		} else if oldKernel.State == kimi.NativeStateInherit {
+			p.kernelTuning.Update(kimi.KernelTuningPolicy{})
+		}
+		return nil, err
+	}
+	return core.Document{"kernelTuning": kernelTuningDocument(d, p.kernelTuning.State())}, nil
 }
 func (p *nativePolicies) servicesView() core.Document {
 	status := p.services.State()
@@ -257,6 +426,14 @@ func (s *Service) saveNativeContext(p *nativePolicies, in core.Document) (any, e
 	if core.Object(in["policy"]) == nil || decodeStrict(in["policy"], &policy) != nil {
 		return nil, errors.New("invalid_context_policy")
 	}
+	_, rev, err := s.Store.Read()
+	if err != nil {
+		return nil, err
+	}
+	if requested, ok := in["revision"]; ok && requested != rev {
+		return nil, core.ErrConflict
+	}
+	oldContext := p.context.State()
 	p.cachedSubagents = nil
 	result := p.context.Update(policy)
 	if result.State == kimi.NativeStateConflict && result.Reason == "invalid_policy" {
@@ -264,10 +441,6 @@ func (s *Service) saveNativeContext(p *nativePolicies, in core.Document) (any, e
 	}
 	if result.State == kimi.NativeStateConflict {
 		return core.Document{"context": core.Document{"policy": policy, "status": result.State, "reason": result.Reason}}, nil
-	}
-	_, rev, err := s.Store.Read()
-	if err != nil {
-		return nil, err
 	}
 	d, _, err := s.Store.Update(rev, func(d core.Document) error {
 		value := core.Document{"mode": policy.Mode}
@@ -281,6 +454,11 @@ func (s *Service) saveNativeContext(p *nativePolicies, in core.Document) (any, e
 		return nil
 	})
 	if err != nil {
+		if oldContext.Policy != nil {
+			p.context.Update(*oldContext.Policy)
+		} else if oldContext.State == kimi.NativeStateInherit {
+			p.context.Update(kimi.ContextPolicy{Mode: kimi.KernelTuningModeInherit})
+		}
 		return nil, err
 	}
 	return core.Document{"context": p.contextView(d)}, nil

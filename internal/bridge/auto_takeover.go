@@ -231,7 +231,7 @@ func (c *autoTakeoverCoordinator) readyToScan(ctx context.Context, enabled, unma
 }
 
 func (c *autoTakeoverCoordinator) healthyUnmanaged(ctx context.Context, d core.Document) bool {
-	if c.integrationStatus == nil || translationEnabled(d) || c.native.autoSync.hasPending() {
+	if c.integrationStatus == nil || translationEnabled(d) || sidebarMenuEnabled(d) || c.native.autoSync.hasPending() {
 		return false
 	}
 	if c.native.accounts != nil && core.String(c.native.accounts.State()["pendingAccountId"]) != "" {
@@ -251,6 +251,10 @@ func (c *autoTakeoverCoordinator) healthyUnmanaged(ctx context.Context, d core.D
 func translationEnabled(d core.Document) bool {
 	cfg, err := core.TranslationSettings(d["translation"])
 	return err == nil && cfg.Enabled
+}
+
+func sidebarMenuEnabled(d core.Document) bool {
+	return core.ReadSidebarMenuSettings(d).Enabled
 }
 
 func (c *autoTakeoverCoordinator) busyReason(now time.Time) string {
@@ -275,11 +279,24 @@ func (c *autoTakeoverCoordinator) takeOver(ctx context.Context, cancel context.C
 	defer cancelTimeout()
 
 	n := c.native
-	n.logOperationStarted(id, autoTakeoverAction)
 	if deadline.Err() == nil {
 		_ = n.refreshControllerInstallationForce()
 	}
-	err := deadline.Err()
+	d, _, err := n.service.Store.Read()
+	if err != nil || !core.AutoTakeover(d) || n.autoSync.isDisconnected() || n.modelSyncWriteBlocked() || c.managedPID(deadline) > 0 || c.healthyUnmanaged(deadline, d) {
+		n.releaseOperation(id)
+		c.mu.Lock()
+		c.cancel = nil
+		c.attemptedSig = ""
+		c.lastAttemptAt = time.Time{}
+		if c.snapshot.Enabled {
+			c.setStateLocked("watching", "")
+		}
+		c.mu.Unlock()
+		return
+	}
+	n.logOperationStarted(id, autoTakeoverAction)
+	err = deadline.Err()
 	if err == nil {
 		err = c.restartFn(deadline)
 	}

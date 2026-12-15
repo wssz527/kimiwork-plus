@@ -19,6 +19,7 @@ type connectionProbeRequest struct {
 	APIKey       string `json:"apiKey"`
 	Model        string `json:"model"`
 	Protocol     string `json:"protocol"`
+	ProxyPolicy  string `json:"proxyPolicy"`
 	TimeoutMs    int64  `json:"timeoutMs"`
 }
 
@@ -31,12 +32,16 @@ func (s *Service) probeConnection(ctx context.Context, in core.Document) (protoc
 	request.BaseURL = strings.TrimSpace(request.BaseURL)
 	request.Model = strings.TrimSpace(request.Model)
 	var saved map[string]any
-	if request.ConnectionID != "" {
-		d, _, err := s.Store.Read()
+	var doc core.Document
+	if s.Store != nil {
+		var err error
+		doc, _, err = s.Store.Read()
 		if err != nil {
 			return protocol.ProbeResult{}, err
 		}
-		saved = findConnection(d, request.ConnectionID)
+	}
+	if request.ConnectionID != "" {
+		saved = findConnection(doc, request.ConnectionID)
 		if saved == nil {
 			return protocol.ProbeResult{}, errors.New("connection_unavailable")
 		}
@@ -83,11 +88,25 @@ func (s *Service) probeConnection(ctx context.Context, in core.Document) (protoc
 	preset := core.Preset(request.PresetID)
 	modelsURL, publicModels := core.PresetModelsURL(base, preset)
 	sessionHeader, userAgent := presetRequestHeaders(base, preset)
+	proxyPolicy := strings.TrimSpace(request.ProxyPolicy)
+	if proxyPolicy != "" {
+		if _, err := core.ValidateProxyPolicy(proxyPolicy); err != nil {
+			return protocol.ProbeResult{}, err
+		}
+	} else if saved != nil {
+		proxyPolicy = core.ConnectionProxyPolicy(saved)
+	}
+	effPolicy, effProxyURL, err := effectiveProxyForPolicy(doc, s.Keys, proxyPolicy, base)
+	if err != nil {
+		return protocol.ProbeResult{}, err
+	}
 	result := protocol.Probe(deadline, protocol.ProbeRequest{
 		BaseURL: base, APIKey: strings.TrimSpace(request.APIKey), Model: request.Model, PresetID: request.PresetID, Protocol: request.Protocol,
 		ModelsURL: modelsURL, SessionHeader: sessionHeader, UserAgent: userAgent, PublicModels: publicModels,
 		OptionalAPIKey: core.PresetOptionalAPIKey(base, preset), CatalogProtocols: core.PresetProtocols(preset),
 		TranslatesAllTextModels: preset["translatesAllTextModels"] == true,
+		ProxyPolicy:             effPolicy,
+		ProxyURL:                effProxyURL,
 	})
 	if result.OK {
 		label := map[string]string{"chat": "Chat Completions", "responses": "Responses", "anthropic": "Anthropic Messages"}

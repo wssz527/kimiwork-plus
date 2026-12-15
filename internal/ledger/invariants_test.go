@@ -139,6 +139,74 @@ func FuzzLedgerQueryBoundary(f *testing.F) {
 	})
 }
 
+func TestConversationTotalsKeepCurrenciesSeparate(t *testing.T) {
+	var total ConversationTotal
+	total.Add(ConversationTotal{TotalTokens: 1, EstimatedCost: 2, PriceSource: "budget_table:CNY"})
+	total.Add(ConversationTotal{TotalTokens: 2, EstimatedCost: 4, PriceSource: "budget_table:CNY"})
+	if total.PriceSource != "budget_table:CNY" || total.EstimatedCost != 6 {
+		t.Fatal(total)
+	}
+	total.Add(ConversationTotal{TotalTokens: 3, EstimatedCost: 1, PriceSource: "budget_table:USD"})
+	total.Add(ConversationTotal{EstimatedCost: 5, PriceSource: "budget_table:USD"})
+	if total.TotalTokens != 6 || total.EstimatedCost != 0 || !total.MixedPrices {
+		t.Fatal(total)
+	}
+}
+
+func TestConversationTotalsAggregateAndInvalidate(t *testing.T) {
+	str := func(value string) *string { return &value }
+	num := func(value int64) *int64 { return &value }
+	now := int64(1793514600000)
+	l, err := New(Options{File: filepath.Join(t.TempDir(), "ledger.jsonl"), Now: func() int64 { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cost := 2.5
+	record := func(entry Entry) {
+		t.Helper()
+		if result := l.Record(entry); !result.OK {
+			t.Fatalf("record refused: %+v", result)
+		}
+	}
+	record(Entry{OperationID: "conv-a-1", At: now, Status: "completed",
+		ConversationID: str("conv-a"), TotalTokens: num(100), EstimatedCost: &cost})
+	// Missing TotalTokens falls back to input + output.
+	record(Entry{OperationID: "conv-a-2", At: now + 1, Status: "completed",
+		ConversationID: str("conv-a"), InputTokens: num(30), OutputTokens: num(12)})
+	// Records without a ConversationID never enter conversation totals.
+	record(Entry{OperationID: "no-conv", At: now + 2, Status: "completed", TotalTokens: num(500)})
+
+	totals := l.ConversationTotals()
+	if len(totals) != 1 {
+		t.Fatalf("totals = %+v, want only conv-a", totals)
+	}
+	got := totals["conv-a"]
+	if got.TotalTokens != 142 || got.RequestCount != 2 || got.EstimatedCost != 2.5 {
+		t.Fatalf("conv-a totals = %+v", got)
+	}
+
+	// The cached answer stays stable within one generation.
+	again := l.ConversationTotals()
+	if !reflect.DeepEqual(got, again["conv-a"]) {
+		t.Fatalf("cached totals drifted: %+v vs %+v", got, again["conv-a"])
+	}
+
+	// A new record bumps the generation and the totals follow.
+	record(Entry{OperationID: "conv-b-1", At: now + 3, Status: "completed",
+		ConversationID: str("conv-b"), TotalTokens: num(7)})
+	totals = l.ConversationTotals()
+	if len(totals) != 2 || totals["conv-b"].TotalTokens != 7 || totals["conv-a"].TotalTokens != 142 {
+		t.Fatalf("totals after append = %+v", totals)
+	}
+
+	if !l.Clear(nil, "UTC").OK {
+		t.Fatal("clear refused")
+	}
+	if remaining := l.ConversationTotals(); len(remaining) != 0 {
+		t.Fatalf("totals after clear = %+v", remaining)
+	}
+}
+
 func TestRaceLedgerConcurrentOps(t *testing.T) {
 	now := int64(1793514600000)
 	l, err := New(Options{File: filepath.Join(t.TempDir(), "ledger.jsonl"), Now: func() int64 { return now }})
