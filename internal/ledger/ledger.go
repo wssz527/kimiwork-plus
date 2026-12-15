@@ -50,7 +50,7 @@ var statusSet = map[string]bool{"started": true, "completed": true, "incomplete"
 // Published is the shape of one record, in the order the panel renders it.
 var Published = []string{"providerId", "connectionId", "modelId", "modelAlias", "account", "apiKeyId",
 	"conversationId", "protocol", "upstreamProtocol", "inputTokens", "outputTokens", "totalTokens",
-	"cacheReadTokens", "cacheWriteTokens", "latencyMs", "httpStatus", "errorCode", "priceSource", "estimatedCost"}
+	"cacheReadTokens", "cacheWriteTokens", "latencyMs", "firstByteMs", "outputTokensPerSecond", "httpStatus", "errorCode", "priceSource", "estimatedCost"}
 
 const (
 	maxBuckets    = 5000
@@ -140,6 +140,7 @@ type Record struct {
 	CacheReadTokens  *int64   `json:"cacheReadTokens"`
 	CacheWriteTokens *int64   `json:"cacheWriteTokens"`
 	LatencyMS        *int64   `json:"latencyMs"`
+	FirstByteMS      *int64   `json:"firstByteMs"`
 	HTTPStatus       *int64   `json:"httpStatus"`
 	ErrorCode        *string  `json:"errorCode"`
 	PriceSource      *string  `json:"priceSource"`
@@ -165,6 +166,7 @@ func (r *Record) clone() *Record {
 	copied.CacheReadTokens = copyPointer(r.CacheReadTokens)
 	copied.CacheWriteTokens = copyPointer(r.CacheWriteTokens)
 	copied.LatencyMS = copyPointer(r.LatencyMS)
+	copied.FirstByteMS = copyPointer(r.FirstByteMS)
 	copied.HTTPStatus = copyPointer(r.HTTPStatus)
 	copied.ErrorCode = copyPointer(r.ErrorCode)
 	copied.PriceSource = copyPointer(r.PriceSource)
@@ -205,9 +207,11 @@ func (r *Record) Public() map[string]any {
 		"outputTokens":     publicValue(r.OutputTokens),
 		"totalTokens":      publicValue(r.TotalTokens),
 		"cacheReadTokens":  publicValue(r.CacheReadTokens),
-		"cacheWriteTokens": publicValue(r.CacheWriteTokens),
-		"latencyMs":        publicValue(r.LatencyMS),
-		"httpStatus":       publicValue(r.HTTPStatus),
+		"cacheWriteTokens":      publicValue(r.CacheWriteTokens),
+		"latencyMs":             publicValue(r.LatencyMS),
+		"firstByteMs":           publicValue(r.FirstByteMS),
+		"outputTokensPerSecond": publicValue(RecordOutputSpeed(r)),
+		"httpStatus":            publicValue(r.HTTPStatus),
 		"errorCode":        publicValue(r.ErrorCode),
 		"priceSource":      publicValue(r.PriceSource),
 		"estimatedCost":    publicValue(r.EstimatedCost),
@@ -236,6 +240,7 @@ type Entry struct {
 	CacheReadTokens  *int64   `json:"cacheReadTokens"`
 	CacheWriteTokens *int64   `json:"cacheWriteTokens"`
 	LatencyMS        *int64   `json:"latencyMs"`
+	FirstByteMS      *int64   `json:"firstByteMs"`
 	HTTPStatus       *int64   `json:"httpStatus"`
 	ErrorCode        *string  `json:"errorCode"`
 	PriceSource      *string  `json:"priceSource"`
@@ -288,6 +293,10 @@ type Ledger struct {
 	readFailed        bool
 	writeIssue        string
 	lastWriteAt       *string
+	speedMu           sync.Mutex
+	speedGen          uint64
+	speedCacheValid   bool
+	speedCache        map[string]ModelSpeed
 }
 
 // New loads the history from disk. A missing file is the normal first run, not
@@ -594,6 +603,10 @@ func (l *Ledger) normalizeEntry(entry Entry, owned bool) (*Record, error) {
 		value := *entry.LatencyMS
 		record.LatencyMS = &value
 	}
+	if entry.FirstByteMS != nil && *entry.FirstByteMS >= 0 {
+		value := *entry.FirstByteMS
+		record.FirstByteMS = &value
+	}
 	if entry.HTTPStatus != nil && *entry.HTTPStatus >= 100 && *entry.HTTPStatus <= 599 {
 		value := *entry.HTTPStatus
 		record.HTTPStatus = &value
@@ -705,6 +718,7 @@ func (l *Ledger) merge(into, from *Record) bool {
 	changed = fillMissing(&into.CacheReadTokens, from.CacheReadTokens) || changed
 	changed = fillMissing(&into.CacheWriteTokens, from.CacheWriteTokens) || changed
 	changed = fillMissing(&into.LatencyMS, from.LatencyMS) || changed
+	changed = fillMissing(&into.FirstByteMS, from.FirstByteMS) || changed
 	changed = fillMissing(&into.HTTPStatus, from.HTTPStatus) || changed
 	changed = fillMissing(&into.ErrorCode, from.ErrorCode) || changed
 	changed = fillMissing(&into.EstimatedCost, from.EstimatedCost) || changed

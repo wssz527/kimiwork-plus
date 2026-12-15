@@ -1059,7 +1059,7 @@ func (s *Service) stateWithDoc(d core.Document, rev string) (core.Document, erro
 		"integration": core.Document{"state": "unchecked", "imported": false, "reason": "native_preview_unavailable", "desktop": core.Document{"state": "unavailable", "reason": "native_preview_unavailable"}, "autoSync": core.Document{"state": autoSyncIdle, "reason": "", "updatedAt": int64(0), "pending": false}},
 		"kimiProcess": core.Document{"running": nil, "state": "unknown"}, "context": core.Document{"policy": core.Document{"mode": "inherit"}, "status": "unavailable"},
 		"tools": core.Document{"available": false, "reason": "native_preview_unavailable", "servers": []any{}}, "search": core.Document{"status": "unavailable"},
-		"metrics": core.Document{"requests": 0, "errors": 0}, "diagnostics": core.Document{"operationLog": core.Document{"available": false, "retained": 0, "limit": diagnosticsEventLimit, "lastAt": int64(0), "reason": "diagnostics_unconfigured"}}, "setup": core.Document{"revealed": false, "intranet": core.Document{"passed": false}}, "operation": nil,
+		"metrics": core.Document{"requests": 0, "errors": 0}, "modelSpeeds": core.Document{}, "diagnostics": core.Document{"operationLog": core.Document{"available": false, "retained": 0, "limit": diagnosticsEventLimit, "lastAt": int64(0), "reason": "diagnostics_unconfigured"}}, "setup": core.Document{"revealed": false, "intranet": core.Document{"passed": false}}, "operation": nil,
 		"integrationMode":     core.IntegrationMode(d),
 		"kimiK3Compatibility": core.KimiK3Compatibility(d),
 		"autoTakeover":        core.AutoTakeover(d),

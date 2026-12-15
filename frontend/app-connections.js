@@ -1,4 +1,4 @@
-import { $, API, ApiError, CONFIG_STATE, CONNECTION_ID_PATTERN, actionUUID, catalogModelLabel, clearKey, dom, fmtCount, fmtMs, fmtTokens, isInputActive, renderErrorList, request, scrollMainToElement, setConnErrors, setDot, setHidden, setSubtab, setText, shortRev, showGate, showToast, state } from './app-core.js';
+import { $, API, ApiError, CONFIG_STATE, CONNECTION_ID_PATTERN, actionUUID, catalogModelLabel, clearKey, dom, fmtCount, fmtMs, fmtTokens, iconUse, isInputActive, renderErrorList, request, scrollMainToElement, setConnErrors, setDot, setHidden, setSubtab, setText, shortRev, showGate, showToast, state, syncSelectOptions } from './app-core.js';
 import { closeEditor, connectionRowsOf, connectionsAvailable, connectionsChanged, editorDirty, routeIdFor } from './app-models.js';
 import { isInFlight, renderActions, renderOverviewStatus, syncState } from './app-overview.js';
 import { adoptState, clearOnboardSaveErrors, handleSaveFailure, loadState, renderAll, setView, stopPolling } from './app.js';
@@ -99,11 +99,31 @@ function draftConnectionProtocol(connectionId) {
 function connectionDefaultUpstreamProtocol(connectionId) {
   const id = String(connectionId || '').trim();
   if (!id) return '';
-  if (state.connUpstreamProtocols?.[id] === 'anthropic') return 'anthropic';
   const conn = draftConnection(id);
   if (conn && (conn.upstreamProtocol === 'anthropic' || isAnthropicPreset(providerPreset(conn.providerPresetId)))) return 'anthropic';
   const sameConn = (Array.isArray(state.data?.models) ? state.data.models : []).filter((m) => m && m.connectionId === id);
-  return sameConn.length && sameConn.every((m) => m.upstreamProtocol === 'anthropic') ? 'anthropic' : '';
+  if (sameConn.length) {
+    return sameConn.every((m) => m.upstreamProtocol === 'anthropic') ? 'anthropic' : '';
+  }
+  if (state.connUpstreamProtocols?.[id] === 'anthropic') return 'anthropic';
+  return '';
+}
+
+function cacheConnectionCatalog(connectionId, baseURL, { models = [], checkedAt = null, fallback = false, detectedProtocol = null, detectedUpstreamProtocol = '' } = {}) {
+  if (!connectionId || !Array.isArray(models) || !models.length) return;
+  if (!state.connCatalogCache) state.connCatalogCache = {};
+  state.connCatalogCache[connectionId] = {
+    baseURL: String(baseURL || '').trim(),
+    models: models.map((row) => ({ ...row })),
+    checkedAt: checkedAt || new Date().toISOString(),
+    fallback: Boolean(fallback),
+    detectedProtocol: detectedProtocol || null,
+    detectedUpstreamProtocol: detectedUpstreamProtocol || '',
+  };
+}
+
+function invalidateConnectionCatalogCache(connectionId) {
+  if (connectionId && state.connCatalogCache) delete state.connCatalogCache[connectionId];
 }
 
 function syncOnboardProtocolToDraft(protocol) {
@@ -161,21 +181,47 @@ function openConnectionEditor(row) {
       ? { ...connectionDraftRow(row), apiKey: '', secretSet: row.apiKeySet === true, upstreamProtocol: upstream }
       : { id: '', name: '', providerPresetId: '', baseURL: '', apiKeyEnv: '', protocols: null, upstreamProtocol: '', legacy: false, modelCount: null, apiKeySet: false, credentialError: '', apiKey: '', secretSet: false },
     protocolMode: row ? (upstream === 'anthropic' ? 'anthropic' : (singleProto || '')) : 'auto',
-    probeResult: null, keyEdited: false, errors: [],
+    probeResult: null, discoveredCount: 0, keyEdited: false, errors: [],
   };
+  if (dom.providerModal) {
+    state.providerModal = { open: true, connectionId: row && !row.legacy ? row.id : null, tab: 'settings' };
+  }
   if (dom.ceAdvanced) dom.ceAdvanced.open = !row || !row.providerPresetId;
   renderConnections();
   renderConnectionEditor({ force: true });
+  if (typeof renderProviderModal === 'function') renderProviderModal();
   dom.cePreset?.focus?.();
 }
 
 function closeConnectionEditor() {
   state.composing = false;
   state.conns.editing = null;
+  if (state.providerModal?.tab === 'settings') {
+    state.providerModal = { open: false, connectionId: null, tab: 'models' };
+  }
   if (state.data) { state.conns.draft = connectionDraftFrom(state.data); state.conns.dirty = false; }
   setConnErrors([]);
   renderProbeNote(dom.ceProbeResult, null);
+  setHidden(dom.ceGotoModelsRow, true);
   renderConnections();
+  if (typeof renderProviderModal === 'function') renderProviderModal();
+}
+
+function connEditorDirty() {
+  const editing = state.conns.editing;
+  if (!editing) return false;
+  readConnectionEditor();
+  if (!editing.baseRow) return Boolean(editing.draft.name || editing.draft.baseURL || editing.draft.apiKey);
+  if (String(editing.draft.apiKey || '').trim()) return true;
+  if ((editing.draft.name || '') !== (editing.baseRow.name || '')) return true;
+  if ((editing.draft.baseURL || '') !== (editing.baseRow.baseURL || '')) return true;
+  if ((editing.draft.providerPresetId || '') !== (editing.baseRow.providerPresetId || '')) return true;
+  const curProto = connectionProtocol(editing.draft) || '';
+  const baseProto = connectionProtocol(editing.baseRow) || '';
+  if (curProto !== baseProto) return true;
+  const baseUp = connectionDefaultUpstreamProtocol(editing.originalId);
+  if ((editing.draft.upstreamProtocol || '') !== (baseUp || '')) return true;
+  return false;
 }
 
 function readConnectionEditor() {
@@ -232,6 +278,9 @@ function applyConnectionEditor() {
   };
   if (idx >= 0) next[idx] = stored; else next.push(stored);
   state.conns.draft = next;
+  if (editing.baseRow && editing.baseRow.baseURL !== stored.baseURL && typeof invalidateConnectionCatalogCache === 'function') {
+    invalidateConnectionCatalogCache(stored.id);
+  }
   if (!state.connUpstreamProtocols) state.connUpstreamProtocols = {};
   if (stored.upstreamProtocol === 'anthropic') state.connUpstreamProtocols[stored.id] = 'anthropic';
   else delete state.connUpstreamProtocols[stored.id];
@@ -303,6 +352,7 @@ async function discoverConnectionEditorModels() {
   if (target.error) { showToast(target.error, 'error'); return null; }
   editing.discovering = true;
   editing.probeResult = null;
+  editing.discoveredCount = 0;
   renderConnectionEditor();
   try {
     const out = await probeAndMergeCatalog({
@@ -323,6 +373,16 @@ async function discoverConnectionEditorModels() {
       } else if (out.detectedProtocol) {
         editing.draft.upstreamProtocol = '';
         editing.protocolMode = out.detectedProtocol;
+        if (editing.draft.id && state.connUpstreamProtocols) delete state.connUpstreamProtocols[editing.draft.id];
+      }
+      if (editing.draft.id && out.models.length) {
+        if (typeof cacheConnectionCatalog === 'function') {
+          cacheConnectionCatalog(editing.draft.id, target.normalizedBaseURL || editing.draft.baseURL, {
+            models: out.models, checkedAt: out.checkedAt, fallback: out.usedFallback,
+            detectedProtocol: out.detectedProtocol, detectedUpstreamProtocol: out.effectiveUpstream,
+          });
+        }
+        editing.discoveredCount = out.models.length;
       }
       const count = Array.isArray(out.res?.catalog?.models) ? out.res.catalog.models.length : out.res?.catalog?.modelCount;
       showToast((out.message || '连接测试通过') + (Number.isInteger(count) && count > 0 ? '，获取到 ' + fmtCount(count) + ' 个模型。' : '。'), 'ok');
@@ -807,10 +867,24 @@ async function discoverOnboardModels() {
   setHidden(dom.onboardErrors, true);
   const values = onboardConnectionValues();
   const saved = savedOnboardRow(values.id);
-  const target = buildProbeBody(values, saved, state.providers, { protocolMode: values.protocolMode || 'auto' });
+  const existingRows = Array.isArray(state.onboard?.discovery?.models) ? state.onboard.discovery.models : [];
+  const selectedExisting = existingRows.filter((r) => r && r.selected === true);
+  const preferredProbeModel = (
+    selectedExisting[0]?.upstreamModelId
+    || selectedExisting[0]?.id
+    || String(dom.onboardCustomModelId?.value || '').trim()
+    || existingRows.find((r) => r?.manualAdded)?.upstreamModelId
+    || ''
+  );
+  const target = buildProbeBody(values, saved, state.providers, { protocolMode: values.protocolMode || 'auto', model: preferredProbeModel });
   if (target.error) { showToast(target.error, 'error'); return null; }
 
   const key = syncOnboardEndpoint();
+  const prevDiscoverySameEndpoint = state.onboard.discoveryFor === key ? state.onboard.discovery : null;
+  const prevSelectedIds = new Set(
+    (prevDiscoverySameEndpoint?.models || []).filter((r) => r?.selected === true).map((r) => r.upstreamModelId || r.id).filter(Boolean),
+  );
+  const prevManualRows = (prevDiscoverySameEndpoint?.models || []).filter((r) => r?.manualAdded === true);
   const token = (state.onboard.seq || 0) + 1;
   state.onboard.seq = token;
   state.onboard.busy = true;
@@ -843,18 +917,31 @@ async function discoverOnboardModels() {
       state.onboard.protocolTouched = true;
       syncOnboardProtocolToDraft(out.detectedProtocol);
     }
-    if (out.isAnthropic) {
+    if (out.ok && out.isAnthropic) {
       state.onboard.upstreamProtocol = 'anthropic';
       state.onboard.protocolMode = 'anthropic';
       if (values.id) { if (!state.connUpstreamProtocols) state.connUpstreamProtocols = {}; state.connUpstreamProtocols[values.id] = 'anthropic'; }
     } else if (out.detectedProtocol) {
       state.onboard.upstreamProtocol = '';
       state.onboard.protocolMode = out.detectedProtocol;
+      if (values.id && state.connUpstreamProtocols) delete state.connUpstreamProtocols[values.id];
     }
 
     if (out.models.length) {
+      const mergedRows = [];
+      const seenIds = new Set();
+      for (const m of prevManualRows) {
+        const uid = m.upstreamModelId || m.id;
+        if (uid && !seenIds.has(uid)) { seenIds.add(uid); mergedRows.push(m); }
+      }
+      for (const row of out.models) {
+        const uid = row.upstreamModelId || row.id;
+        if (!uid || seenIds.has(uid)) continue;
+        seenIds.add(uid);
+        mergedRows.push(prevSelectedIds.has(uid) ? { ...row, selected: true } : row);
+      }
       state.onboard.discoveryFor = key;
-      state.onboard.discovery = { checkedAt: out.checkedAt || null, fallback: out.usedFallback, modelCount: out.modelCount || out.models.length, models: out.models };
+      state.onboard.discovery = { checkedAt: out.checkedAt || null, fallback: out.usedFallback, modelCount: out.modelCount || mergedRows.length, models: mergedRows };
     }
     if (!out.ok) {
       if (out.usedFallback) {
@@ -863,7 +950,9 @@ async function discoverOnboardModels() {
         showToast(msg, 'warn');
         return out.res;
       }
-      const msg = localPreset ? out.message + ' 没有自动获取到模型？请直接在下方输入本地已加载的模型名称（如 qwen2.5:14b）添加即可。' : out.message;
+      const msg = localPreset
+        ? out.message + ' 没有自动获取到模型？请直接在下方输入本地已加载的模型名称（如 qwen2.5:14b）添加即可。'
+        : (dom.onboardProbeResult ? '连接测试未通过，请查看下方错误详情后调整重试。' : out.message);
       setText(dom.onboardDiscoverState, msg);
       showToast(out.message, 'error');
       if (localPreset) dom.onboardCustomModelId?.focus?.({ preventScroll: true });
@@ -950,12 +1039,36 @@ async function saveOnboard() {
     });
     if (!result?.state) throw new ApiError('保存未返回最新状态，请刷新确认。', 'STATE', 200);
     if (!current()) return false;
+    const prevProbe = state.onboard.probeResult;
+    const prevDiscovery = state.onboard.discovery;
     if (dom.onboardKey) dom.onboardKey.value = '';
     if (dom.onboardDisclosure) dom.onboardDisclosure.open = false;
     syncSavedConnectionsState(result.state);
-    if (values.upstreamProtocol === 'anthropic' && values.id) {
+    if (values.id) {
       if (!state.connUpstreamProtocols) state.connUpstreamProtocols = {};
-      state.connUpstreamProtocols[values.id] = 'anthropic';
+      if (values.upstreamProtocol === 'anthropic') state.connUpstreamProtocols[values.id] = 'anthropic';
+      else delete state.connUpstreamProtocols[values.id];
+      if (prevProbe?.ok) {
+        state.connChecks = {
+          ...(state.connChecks || {}),
+          [values.id]: {
+            ok: true, state: 'passed', connectionId: values.id,
+            message: prevProbe.message || '',
+            detectedProtocol: prevProbe.detectedProtocol || values.protocol || '',
+            modelCount: prevDiscovery?.modelCount || prevDiscovery?.models?.length || null,
+            ms: Number.isFinite(prevProbe.latencyMs) ? prevProbe.latencyMs : null,
+          },
+        };
+      }
+      if (prevDiscovery?.models?.length && typeof cacheConnectionCatalog === 'function') {
+        cacheConnectionCatalog(values.id, values.baseURL, {
+          models: prevDiscovery.models,
+          checkedAt: prevDiscovery.checkedAt,
+          fallback: prevDiscovery.fallback,
+          detectedProtocol: values.protocol,
+          detectedUpstreamProtocol: values.upstreamProtocol,
+        });
+      }
     }
     Object.assign(state.onboard, { touched: false, saving: false, probeResult: null, discovery: null, discoveryFor: null, seq: 0 });
     fillOnboardForm();
@@ -988,8 +1101,14 @@ function applyOnboardPreset(presetId) {
       if (dom.onboardPreset.value !== normalizedId) dom.onboardPreset.value = normalizedId;
       if (dom.onboardPreset.dataset) dom.onboardPreset.dataset.presetId = normalizedId;
     }
-    if (switched && dom.onboardKey && (preset || presetSupportsOptionalApiKey(prevPreset, state.providers))) {
+    const sameFamily = Boolean(preset && prevPreset && preset.family && prevPreset.family && preset.family === prevPreset.family);
+    if (switched && dom.onboardKey && !sameFamily && (preset || presetSupportsOptionalApiKey(prevPreset, state.providers))) {
       dom.onboardKey.value = '';
+    }
+    if (switched) {
+      state.onboard.discovery = null;
+      state.onboard.discoveryFor = null;
+      setText(dom.onboardDiscoverState, '选好服务商并填好 API Key 后点击「连接并加载模型」，也可以在下方手动输入模型名称。');
     }
 
     /* B7 修复：切换自定义服务商清空上一预设残留的地址/名称/编号，避免带着错误地址提交。 */
@@ -1240,6 +1359,17 @@ function buildConnectionRowBody(row, modelCount) {
   if (!row.legacy) {
     const busyRow = state.connsSaving || state.connDeletingId === row.id;
     const pickerOpen = Boolean(state.connPicker?.connectionId === row.id);
+    const manageBtn = el('button', 'btn btn--outline btn--sm conn-row__manage-btn');
+    manageBtn.type = 'button';
+    manageBtn.dataset.connectionModels = row.id;
+    manageBtn.disabled = busyRow;
+    manageBtn.setAttribute('aria-expanded', String(pickerOpen));
+    if (typeof iconUse === 'function' && typeof document !== 'undefined' && typeof document.createElementNS === 'function') {
+      manageBtn.append(iconUse('i-layers'));
+    }
+    manageBtn.append(el('span', 'btn__label', '管理模型'));
+    actions.append(manageBtn);
+
     const addBtn = (text, key, val, opts = {}) => {
       const btn = el('button', 'btn btn--quiet btn--sm', text);
       btn.type = 'button';
@@ -1249,7 +1379,6 @@ function buildConnectionRowBody(row, modelCount) {
       actions.append(btn);
     };
     addBtn(check?.busy ? '测试中…' : '测试连接', 'connectionCheck', row.id, { disabled: Boolean(check?.busy) || busyRow });
-    addBtn('勾选模型', 'connectionModels', row.id, { disabled: busyRow, expanded: pickerOpen });
     addBtn('编辑', 'connectionEdit', row.id, { disabled: busyRow });
     addBtn('移除', 'connectionRemove', row.id, { disabled: busyRow });
   } else {
@@ -1279,12 +1408,14 @@ function buildConnectionDeleteConfirm(row, modelCount) {
 
 function syncConnectionRow(existingLi, row, modelCount) {
   const cp = state.connPicker || {};
-  const pickerOpen = !row.legacy && cp.connectionId === row.id;
+  const inlinePickerEnabled = !dom.providerModal;
+  const pickerOpen = inlinePickerEnabled && !row.legacy && cp.connectionId === row.id;
   const deleteOpen = !row.legacy && state.connDeleteId === row.id;
-  const headerSig = JSON.stringify([row, modelCount, state.connsSaving, state.connDeletingId === row.id, state.connChecks[row.id] || null, pickerOpen, deleteOpen]);
+  const headerSig = JSON.stringify([row, modelCount, state.connsSaving, state.connDeletingId === row.id, state.connChecks[row.id] || null, pickerOpen, deleteOpen, Boolean(state.providerModal?.open && state.providerModal.connectionId === row.id)]);
 
   let li = existingLi;
   if (!li) { li = el('li', 'conn-row'); li.dataset.connectionId = row.id || ''; if (row.legacy) li.dataset.legacy = 'true'; }
+  li.dataset.clickable = row.legacy ? 'false' : 'true';
   const existingPicker = li.querySelector?.(`[data-conn-picker="${row.id}"]`) || null;
 
   if (li.dataset.rowHeaderSig !== headerSig) {
@@ -1342,6 +1473,107 @@ function renderConnections() {
     reconcileKeyedChildren(dom.connsList, desired);
   }
   renderConnectionEditor();
+  if (typeof renderProviderModal === 'function') renderProviderModal();
+}
+
+function renderProviderModal() {
+  if (!dom.providerModal) return;
+  const pm = state.providerModal || { open: false, connectionId: null, tab: 'models' };
+  const hasModels = Boolean(state.connPicker?.connectionId);
+  const hasEditor = Boolean(state.conns?.editing);
+  const open = Boolean(pm.open && (hasModels || hasEditor));
+  setHidden(dom.providerModal, !open);
+  if (!open) {
+    dom.pmModelsHost?.replaceChildren();
+    return;
+  }
+  const connId = pm.connectionId || state.connPicker?.connectionId || state.conns?.editing?.originalId || '';
+  const row = connId ? findConnectionRow(connId) : null;
+  const tab = (pm.tab === 'settings' || !row) ? 'settings' : 'models';
+  const named = (state.conns?.draft || connectionRowsOf(state.data) || []).filter((r) => r && !r.legacy);
+
+  setText(dom.providerModalTitle, row ? (row.name || row.id) : (state.conns?.editing?.originalId ? '编辑服务商' : '添加服务商'));
+  setText(dom.providerModalSub, row ? [row.baseURL, connectionProtocolText(row)].filter(Boolean).join(' · ') : '配置服务商接口地址、密钥与协议格式');
+  if (dom.pmProviderSelect) {
+    const showSelect = Boolean(row && named.length > 1);
+    setHidden(dom.pmProviderSelect, !showSelect);
+    if (showSelect) {
+      syncSelectOptions(dom.pmProviderSelect, named.map((r) => ({ value: r.id, label: r.name || r.id })), row.id);
+    }
+    dom.pmProviderSelect.disabled = Boolean(state.connPicker?.saving || state.connsSaving);
+  }
+  if (dom.pmTabs) setHidden(dom.pmTabs, !row);
+  if (dom.pmTabModels) dom.pmTabModels.setAttribute('aria-selected', String(tab === 'models'));
+  if (dom.pmTabSettings) dom.pmTabSettings.setAttribute('aria-selected', String(tab === 'settings'));
+  setHidden(dom.pmPaneModels, tab !== 'models');
+  setHidden(dom.pmPaneSettings, tab !== 'settings');
+
+  if (tab === 'models' && row && state.connPicker?.connectionId === row.id && dom.pmModelsHost) {
+    const savedSet = savedUpstreamsFor(row.id);
+    const existing = dom.pmModelsHost.querySelector?.(`[data-conn-picker="${row.id}"]`) || null;
+    if (existing) syncConnectionPickerPanel(existing, state.connPicker, savedSet);
+    else dom.pmModelsHost.replaceChildren(buildConnectionPickerPanel(row, state.connPicker, savedSet, { modal: true }));
+  }
+}
+
+function closeProviderModal() {
+  if (state.connPicker?.saving || state.connsSaving) return;
+  state.composing = false;
+  state.providerModal = { open: false, connectionId: null, tab: 'models' };
+  state.connPicker = resetConnPickerState((state.connPicker?.seq || 0) + 1);
+  state.conns.editing = null;
+  if (state.data) { state.conns.draft = connectionDraftFrom(state.data); state.conns.dirty = false; }
+  setConnErrors([]);
+  renderProbeNote(dom.ceProbeResult, null);
+  setHidden(dom.ceGotoModelsRow, true);
+  renderConnections();
+  renderProviderModal();
+}
+
+function switchProviderModalTab(tab) {
+  const pm = state.providerModal || {};
+  const cid = pm.connectionId || state.connPicker?.connectionId || state.conns?.editing?.originalId || '';
+  const row = cid ? findConnectionRow(cid) : null;
+  if (!row) return;
+  if (tab === 'settings') {
+    openConnectionEditor(row);
+    return;
+  }
+  if (state.conns.editing) {
+    state.conns.editing = null;
+    if (state.data) { state.conns.draft = connectionDraftFrom(state.data); state.conns.dirty = false; }
+    setConnErrors([]);
+    renderProbeNote(dom.ceProbeResult, null);
+    setHidden(dom.ceGotoModelsRow, true);
+  }
+  openConnectionModelPicker(row.id);
+}
+
+function switchProviderModalConnection(nextId) {
+  const row = findConnectionRow(nextId);
+  if (!row) return;
+  const tab = state.providerModal?.tab === 'settings' ? 'settings' : 'models';
+  if (tab === 'settings') {
+    openConnectionEditor(row);
+  } else {
+    openConnectionModelPicker(row.id);
+  }
+}
+
+async function gotoModelsFromConnectionEditor() {
+  const editing = state.conns.editing;
+  if (!editing || !editing.originalId) return;
+  const cid = editing.originalId;
+  if (connEditorDirty()) {
+    await saveConnections();
+    if (state.conns.editing || state.conns.errors?.length) return;
+  } else {
+    state.conns.editing = null;
+    setConnErrors([]);
+    renderProbeNote(dom.ceProbeResult, null);
+    setHidden(dom.ceGotoModelsRow, true);
+  }
+  openConnectionModelPicker(cid);
 }
 
 function renderConnectionEditor({ force = false } = {}) {
@@ -1390,6 +1622,11 @@ function renderConnectionEditor({ force = false } = {}) {
     dom.ceKey.placeholder = editing.originalId ? '留空保持现有 API Key' : (optKey ? '可留空（本机免密运行）' : 'sk-…');
   }
   renderProbeNote(dom.ceProbeResult, editing.probeResult || null);
+  if (dom.ceGotoModelsRow && dom.ceGotoModels) {
+    const showGoto = Boolean(editing.originalId && editing.discoveredCount > 0 && !editing.discovering);
+    setHidden(dom.ceGotoModelsRow, !showGoto);
+    if (showGoto) setText(dom.ceGotoModels, '去选择已获取的 ' + fmtCount(editing.discoveredCount) + ' 个模型 →');
+  }
   if (dom.connEditorErrors) renderErrorList(dom.connEditorErrors, editing.errors || []);
   else if (dom.connsErrors && editing.errors?.length) renderErrorList(dom.connsErrors, editing.errors);
   if (dom.connEditorTest) {
@@ -1430,7 +1667,12 @@ async function saveConnections() {
     const res = await request(API.workspace, { method: 'POST', body: { revision: state.conns.baseRevision ?? data.revision, connections: payload, models: data.models } });
     if (!current()) return;
     state.connsSaving = false;
-    if (res?.state) { syncSavedConnectionsState(res.state); renderAll(); showToast('已保存，正在自动同步到 Kimi Work。', 'ok'); }
+    if (res?.state) {
+      syncSavedConnectionsState(res.state);
+      if (state.providerModal?.tab === 'settings') state.providerModal = { open: false, connectionId: null, tab: 'models' };
+      renderAll();
+      showToast('已保存，正在自动同步到 Kimi Work。', 'ok');
+    }
     else { await loadState({ silent: true }); if (current()) showToast('配置已提交，状态已刷新。', 'ok'); }
   } catch (error) {
     if (!current()) return;
@@ -1485,8 +1727,11 @@ async function confirmConnectionDelete(id) {
     if (!current()) return false;
     state.connDeleteId = null;
     state.connDeletingId = null;
+    if (typeof invalidateConnectionCatalogCache === 'function') invalidateConnectionCatalogCache(id);
+    if (state.connUpstreamProtocols) delete state.connUpstreamProtocols[id];
     if (state.conns.editing?.originalId === id) state.conns.editing = null;
     if (state.connPicker?.connectionId === id) closeConnectionModelPicker({ render: false });
+    if (state.providerModal?.connectionId === id) state.providerModal = { open: false, connectionId: null, tab: 'models' };
     if (res?.state) { syncSavedConnectionsState(res.state); renderAll(); }
     else { await loadState({ silent: true }); if (!current()) return false; }
     const raw = Array.isArray(res?.removed?.models) ? res.removed.models.length : Number(res?.removed?.modelCount ?? res?.removed?.models ?? 0);
@@ -1513,7 +1758,13 @@ function resetConnPickerState(seq = (state.connPicker?.seq || 0) + 1) {
 
 function closeConnectionModelPicker({ render = true } = {}) {
   state.connPicker = resetConnPickerState((state.connPicker?.seq || 0) + 1);
-  if (render) renderConnections();
+  if (state.providerModal?.tab === 'models') {
+    state.providerModal = { open: false, connectionId: null, tab: 'models' };
+  }
+  if (render) {
+    renderConnections();
+    if (typeof renderProviderModal === 'function') renderProviderModal();
+  }
 }
 
 const findConnectionRow = (id) => (state.conns.draft || []).find((r) => r && !r.legacy && r.id === id)
@@ -1521,7 +1772,9 @@ const findConnectionRow = (id) => (state.conns.draft || []).find((r) => r && !r.
 
 function syncConnectionPickerDom({ selectionOnly = false } = {}) {
   const cp = state.connPicker;
-  const host = cp?.connectionId && dom.connsList?.querySelector?.(`[data-conn-picker="${cp.connectionId}"]`);
+  if (!cp?.connectionId) return;
+  const host = dom.pmModelsHost?.querySelector?.(`[data-conn-picker="${cp.connectionId}"]`)
+    || dom.connsList?.querySelector?.(`[data-conn-picker="${cp.connectionId}"]`);
   if (host) syncConnectionPickerPanel(host, cp, savedUpstreamsFor(cp.connectionId), { selectionOnly });
 }
 
@@ -1571,6 +1824,13 @@ async function fetchConnectionPickerModels(id, seq, connRow) {
   const presetFallbackNote = out.errorMessage
     ? '在线列表暂不可用（' + out.errorMessage.replace(/[。.]$/, '') + '），已加载 ' + fmtCount(out.models.length) + ' 个内置推荐模型；可点「刷新列表」重试，或直接勾选 / 手动输入添加。'
     : '未获取到在线列表，已加载 ' + fmtCount(out.models.length) + ' 个内置推荐模型；可点「刷新列表」重试，或直接勾选 / 手动输入添加。';
+  if ((hasRemote || usedPreset) && typeof cacheConnectionCatalog === 'function') {
+    cacheConnectionCatalog(id, connRow.baseURL, {
+      models: out.models, checkedAt: out.checkedAt, fallback: usedPreset,
+      detectedProtocol: out.detectedProtocol || connectionProtocol(connRow),
+      detectedUpstreamProtocol: out.effectiveUpstream || connectionDefaultUpstreamProtocol(id),
+    });
+  }
   Object.assign(state.connPicker, {
     loading: false,
     models: merged,
@@ -1586,19 +1846,67 @@ async function fetchConnectionPickerModels(id, seq, connRow) {
   syncConnectionPickerDom();
 }
 
-function openConnectionModelPicker(id) {
+function openConnectionModelPicker(id, { forceRefresh = false } = {}) {
   const connRow = state.data && id ? findConnectionRow(id) : null;
   if (!connRow) return;
   state.connDeleteId = null;
+  if (dom.providerModal) {
+    state.conns.editing = null;
+    state.providerModal = { open: true, connectionId: id, tab: 'models' };
+  }
+  const savedForConn = (state.data?.models || []).filter((m) => m && m.connectionId === id);
   const savedIds = Array.from(savedUpstreamsFor(id)).filter(Boolean);
   const seq = (state.connPicker?.seq || 0) + 1;
+  const cached = !forceRefresh && state.connCatalogCache?.[id] && state.connCatalogCache[id].baseURL === String(connRow.baseURL || '').trim()
+    ? state.connCatalogCache[id]
+    : null;
+
+  if (cached && Array.isArray(cached.models) && cached.models.length) {
+    const merged = [];
+    const seen = new Set();
+    for (const saved of savedForConn) {
+      const uid = saved.upstreamModelId || saved.id;
+      if (uid && !seen.has(uid) && !cached.models.some((r) => (r.upstreamModelId || r.id) === uid)) {
+        seen.add(uid);
+        merged.push({ ...savedOnboardModelRow(saved), savedOnly: true });
+      }
+    }
+    for (const item of cached.models) {
+      const uid = item.upstreamModelId || item.id;
+      if (uid && !seen.has(uid)) { seen.add(uid); merged.push(item); }
+    }
+    state.connPicker = {
+      connectionId: id, loading: false, saving: false, query: '', models: merged,
+      selectedIds: savedIds.slice(), baseSavedIds: savedIds.slice(), error: '',
+      sourceNote: cached.fallback
+        ? '已加载 ' + fmtCount(cached.models.length) + ' 个内置推荐模型（可点「刷新列表」重新拉取）。'
+        : '已加载上次获取的 ' + fmtCount(cached.models.length) + ' 个模型（可点「刷新列表」重新拉取）。',
+      seq,
+      detectedProtocol: cached.detectedProtocol || connectionProtocol(connRow),
+      detectedUpstreamProtocol: cached.detectedUpstreamProtocol || connectionDefaultUpstreamProtocol(id),
+    };
+    renderConnections();
+    if (typeof renderProviderModal === 'function') renderProviderModal();
+    return;
+  }
+
   state.connPicker = {
     connectionId: id, loading: true, saving: false, query: '', models: [],
     selectedIds: savedIds.slice(), baseSavedIds: savedIds.slice(), error: '', sourceNote: '正在获取模型列表…',
     seq, detectedProtocol: connectionProtocol(connRow), detectedUpstreamProtocol: connectionDefaultUpstreamProtocol(id),
   };
   renderConnections();
+  if (typeof renderProviderModal === 'function') renderProviderModal();
   void fetchConnectionPickerModels(id, seq, connRow);
+}
+
+function selectFeaturedConnectionPickerModels() {
+  const cp = state.connPicker;
+  if (!cp?.connectionId || cp.loading || cp.saving) return;
+  const featured = (cp.models || []).filter((r) => r?.featured === true).map((r) => r.upstreamModelId || r.id).filter(Boolean);
+  if (!featured.length) return;
+  cp.selectedIds = Array.from(new Set(featured));
+  syncConnectionPickerDom({ selectionOnly: true });
 }
 
 function toggleConnectionModelPicker(id) {
@@ -1670,7 +1978,8 @@ function addConnectionPickerCustomModel(connectionId, rawId) {
   }
   cp.error = '';
   syncConnectionPickerDom();
-  const input = dom.connsList?.querySelector?.(`[data-conn-picker="${connectionId}"] [data-conn-picker-custom-input]`);
+  const input = dom.pmModelsHost?.querySelector?.(`[data-conn-picker="${connectionId}"] [data-conn-picker-custom-input]`)
+    || dom.connsList?.querySelector?.(`[data-conn-picker="${connectionId}"] [data-conn-picker-custom-input]`);
   if (input) { input.value = ''; input.focus?.({ preventScroll: true }); }
   showToast(existing ? '模型「' + uid + '」已在列表中，已为你勾选。' : '已添加并勾选模型「' + uid + '」，点击「保存所选模型」生效。', 'ok');
   return targetRow;
@@ -1740,19 +2049,21 @@ async function saveConnectionModelPicker() {
 
 export {
   addConnectionPickerCustomModel, addOnboardCustomModel, applyConnectionEditor, applyConnections,
-  applyOnboardBatchContext, applyOnboardPreset, applyProviderPreset, applyState, cancelConnectionDelete,
-  closeConnectionEditor, closeConnectionModelPicker, configInfo, configReady, confirmConnectionDelete,
-  connectionDefaultUpstreamProtocol, connectionDraftFrom, connectionPayload, connectionProtocol,
-  connectionsDirty, credentialAuthPending, discoverConnectionEditorModels, discoverOnboardModels,
-  discoveryReasonText, draftConnection, draftConnectionProtocol, fillOnboardForm, fillOnboardPresets,
-  formatApiErrorWithModels, inferModelDefaults, onboardBusy, onboardEditingText, openConnectionEditor,
-  openConnectionModelPicker, openOnboardWizard, protocolLabel, providerPreset, providerPresetGroup,
-  providerPresetGroups, readConnectionEditor, reloadConnectionModelPicker, renderConnection,
-  renderConnectionEditor, renderConnections, renderOnboard, renderOnboardOverview,
-  renderOnboardPresetChips, requestConnectionDelete, resetConnPickerState, saveConnectionModelPicker,
-  saveConnections, saveOnboard, savedConnectionsSignature, savedOnboardTarget,
-  selectFeaturedOnboardModels, setConnectionPickerQuery, setOnboardPresetQuery, setOnboardProtocol,
-  syncGroupedPresetOptions, toggleConnectionModelPicker, toggleConnectionPickerItem,
-  toggleConnectionPickerSelectAll, toggleFilteredOnboardModels, upstreamReasonText,
-  useRecommendedOnboardModels,
+  applyOnboardBatchContext, applyOnboardPreset, applyProviderPreset, applyState, cacheConnectionCatalog,
+  cancelConnectionDelete, closeConnectionEditor, closeConnectionModelPicker, closeProviderModal,
+  configInfo, configReady, confirmConnectionDelete, connectionDefaultUpstreamProtocol,
+  connectionDraftFrom, connectionPayload, connectionProtocol, connectionsDirty, credentialAuthPending,
+  discoverConnectionEditorModels, discoverOnboardModels, discoveryReasonText, draftConnection, draftConnectionProtocol,
+  fillOnboardForm, fillOnboardPresets, formatApiErrorWithModels, gotoModelsFromConnectionEditor,
+  inferModelDefaults, invalidateConnectionCatalogCache, onboardBusy, onboardEditingText,
+  openConnectionEditor, openConnectionModelPicker, openOnboardWizard, protocolLabel, providerPreset,
+  providerPresetGroup, providerPresetGroups, readConnectionEditor, reloadConnectionModelPicker,
+  renderConnection, renderConnectionEditor, renderConnections, renderOnboard, renderOnboardOverview,
+  renderOnboardPresetChips, renderProviderModal, requestConnectionDelete, resetConnPickerState,
+  saveConnectionModelPicker, saveConnections, saveOnboard, savedConnectionsSignature,
+  savedOnboardTarget, selectFeaturedConnectionPickerModels, selectFeaturedOnboardModels,
+  setConnectionPickerQuery, setOnboardPresetQuery, setOnboardProtocol, switchProviderModalConnection,
+  switchProviderModalTab, syncGroupedPresetOptions, toggleConnectionModelPicker,
+  toggleConnectionPickerItem, toggleConnectionPickerSelectAll, toggleFilteredOnboardModels,
+  upstreamReasonText, useRecommendedOnboardModels,
 };

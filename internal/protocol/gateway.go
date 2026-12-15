@@ -133,6 +133,7 @@ type UsageEntry struct {
 	ConnectionID     *string  `json:"connectionId,omitempty"`
 	UpstreamProtocol string   `json:"upstreamProtocol,omitempty"`
 	LatencyMS        *int64   `json:"latencyMs,omitempty"`
+	FirstByteMS      *int64   `json:"firstByteMs,omitempty"`
 	HTTPStatus       *int     `json:"httpStatus,omitempty"`
 	ErrorCode        string   `json:"errorCode,omitempty"`
 	Usage            *Usage   `json:"usage,omitempty"`
@@ -569,6 +570,10 @@ func (g *Gateway) observe(record *Record, r *http.Request, operationID, status s
 	if status != "started" {
 		latency := record.MS
 		entry.LatencyMS = &latency
+		if record.FirstByteMS != nil {
+			firstByte := *record.FirstByteMS
+			entry.FirstByteMS = &firstByte
+		}
 		status := record.Status
 		entry.HTTPStatus = &status
 		entry.ErrorCode = record.Error

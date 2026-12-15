@@ -932,3 +932,88 @@ func TestPersistedUsagePrioritiesAndQueryFilters(t *testing.T) {
 		})
 	}
 }
+
+func TestRealUsageOutputSpeedAndTTFT(t *testing.T) {
+	l := open(t, workspace(t))
+	at := "2026-11-06T02:00:00.000Z"
+	// Streaming turn: 400 output tokens, total 5000ms, first byte 1000ms => decode 4000ms => 100.0 tok/s
+	r1 := mustRecord(t, l, ledger.Entry{
+		OperationID:  "spd-1",
+		Source:       "gateway",
+		At:           at,
+		Status:       "completed",
+		ModelID:      str("MiniMax-M3.1-Flash"),
+		ModelAlias:   str("m31-fast"),
+		OutputTokens: num(400),
+		LatencyMS:    num(5000),
+		FirstByteMS:  num(1000),
+	})
+	if r1.Record["firstByteMs"] != int64(1000) || r1.Record["outputTokensPerSecond"] != float64(100) {
+		t.Fatalf("r1 speed record = %v", r1.Record)
+	}
+	// Historical/non-TTFT turn: 200 output tokens, total 4000ms, no firstByteMs => 50.0 tok/s
+	r2 := mustRecord(t, l, ledger.Entry{
+		OperationID:  "spd-2",
+		Source:       "gateway",
+		At:           at,
+		Status:       "completed",
+		ModelID:      str("MiniMax-M3.1-Flash"),
+		ModelAlias:   str("m31-fast"),
+		OutputTokens: num(200),
+		LatencyMS:    num(4000),
+	})
+	if r2.Record["firstByteMs"] != nil || r2.Record["outputTokensPerSecond"] != float64(50) {
+		t.Fatalf("r2 speed record = %v", r2.Record)
+	}
+	// Non-streaming guard: latency 2000ms, firstByte 1980ms (decode 20ms < 100ms) => uses full 2000ms => 50.0 tok/s
+	r3 := mustRecord(t, l, ledger.Entry{
+		OperationID:  "spd-3",
+		Source:       "gateway",
+		At:           at,
+		Status:       "completed",
+		ModelID:      str("deepseek-chat"),
+		OutputTokens: num(100),
+		LatencyMS:    num(2000),
+		FirstByteMS:  num(1980),
+	})
+	if r3.Record["outputTokensPerSecond"] != float64(50) {
+		t.Fatalf("non-streaming guard failed: %v", r3.Record)
+	}
+	// Failed request must not contribute speed
+	mustRecord(t, l, ledger.Entry{
+		OperationID:  "spd-fail",
+		Source:       "gateway",
+		At:           at,
+		Status:       "failed",
+		ModelID:      str("deepseek-chat"),
+		OutputTokens: num(999),
+		LatencyMS:    num(500),
+		FirstByteMS:  num(100),
+	})
+
+	now := int64(1794196800000)
+	res, err := l.Query(ledger.Query{Preset: "30d", Now: &now, TimeZone: "UTC"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Weighted avg: (400 + 200 + 100) / (4.0 + 4.0 + 2.0) = 700 / 10.0 = 70.0 tok/s
+	if res.Summary.SpeedSamples != 3 || res.Summary.AverageOutputTokensPerSecond == nil || *res.Summary.AverageOutputTokensPerSecond != 70.0 {
+		t.Fatalf("summary speed = %+v", res.Summary)
+	}
+	// Avg firstByteMs across all records with firstByteMs (1000 + 1980 + 100) / 3 = 1026
+	if res.Summary.AverageFirstByteMS == nil || *res.Summary.AverageFirstByteMS != 1026 {
+		t.Fatalf("summary firstByteMs = %+v", res.Summary.AverageFirstByteMS)
+	}
+	speeds := l.ModelSpeeds()
+	// MiniMax-M3.1-Flash & alias m31-fast: (400 + 200) / (4.0 + 4.0) = 75.0 tok/s, avg TTFT = 1000ms (1 sample)
+	for _, key := range []string{"MiniMax-M3.1-Flash", "m31-fast"} {
+		item, ok := speeds[key]
+		if !ok || item.Samples != 2 || item.AverageOutputTokensPerSecond == nil || *item.AverageOutputTokensPerSecond != 75.0 || item.AverageFirstByteMS == nil || *item.AverageFirstByteMS != 1000 {
+			t.Fatalf("model speed[%s] = %+v", key, item)
+		}
+	}
+	ds, ok := speeds["deepseek-chat"]
+	if !ok || ds.Samples != 1 || ds.AverageOutputTokensPerSecond == nil || *ds.AverageOutputTokensPerSecond != 50.0 {
+		t.Fatalf("model speed[deepseek-chat] = %+v", ds)
+	}
+}

@@ -99,10 +99,22 @@ function fmtCount(n) {
 
 function fmtK(tokens) {
   if (!Number.isFinite(tokens) || tokens <= 0) return '—';
-  if (tokens >= 1_000_000) return (tokens / 1_000_000).toFixed(tokens % 1_000_000 === 0 ? 0 : 1) + 'M';
+  if (tokens >= 1048576 && tokens % 1048576 === 0) return (tokens / 1048576) + 'M';
+  if (tokens >= 1_000_000) {
+    if (tokens % 1_000_000 === 0) return (tokens / 1_000_000) + 'M';
+    return (tokens / 1_000_000).toFixed(1).replace(/\.0$/, '') + 'M';
+  }
   if (tokens >= 1024 && tokens % 1024 === 0) return (tokens / 1024) + 'K';
-  if (tokens >= 1000) return Math.round(tokens / 1000) + 'K';
+  if (tokens >= 1000) {
+    if (tokens % 1000 === 0) return (tokens / 1000) + 'K';
+    return (tokens / 1000).toFixed(1).replace(/\.0$/, '') + 'K';
+  }
   return String(tokens);
+}
+
+function fmtSpeed(tokPerSec) {
+  if (typeof tokPerSec !== 'number' || !Number.isFinite(tokPerSec) || tokPerSec <= 0) return '—';
+  return (tokPerSec >= 100 ? Math.round(tokPerSec).toString() : tokPerSec.toFixed(1).replace(/\.0$/, '')) + ' tok/s';
 }
 
 function fmtTokens(n) {
@@ -400,6 +412,7 @@ if (typeof globalThis !== 'undefined') {
     renderErrorList,
     fmtCount,
     fmtK,
+    fmtSpeed,
     fmtTokens,
     fmtMs,
     fmtDuration,
@@ -425,6 +438,7 @@ export {
   fmtDuration,
   fmtK,
   fmtMs,
+  fmtSpeed,
   fmtTime,
   fmtTokens,
   getActiveConfirm,

@@ -1768,21 +1768,25 @@
     section.id = 'plus-usage-panel';
     const head = node('div', 'band__head');
     head.append(node('div'));
-    head.firstChild.append(node('h2', null, 'Kimi 套餐与 Code 额度'));
-    head.firstChild.append(node('p', null, '实时读取官方返回的套餐窗口；包含月总额度时以 Agent（黑色）与 Kimi Code（蓝色）区分展示，否则按账号实际返回的周期窗口展示。其他网关额度按需手动添加，不跨来源求和。'));
-    const actions = node('div', 'action-line');
+    head.firstChild.append(node('h2', null, 'Kimi 套餐额度'));
+    head.firstChild.append(node('p', null, '自动读取当前账号的月度总额度与周期窗口（Agent 黑色 / Kimi Code 蓝色），点击顶栏「刷新」即可更新。'));
     const add = button('添加其他网关额度', { onClick: () => {
       magpie.form.open = true;
       renderMagpie();
       if (!magpie.state) void loadMagpie();
     } });
     add.id = 'plus-magpie-add';
-    actions.append(add);
-    head.append(actions);
+    const magpieSlot = $('quota-magpie-slot');
+    if (magpieSlot) {
+      magpieSlot.append(add);
+    } else {
+      const actions = node('div', 'action-line');
+      actions.append(add);
+      head.append(actions);
+    }
     section.append(head);
 
-    const codeBox = node('div', 'plus-block');
-    codeBox.append(node('h3', null, 'Kimi Code'));
+    const codeBox = node('div', 'plus-block plus-block--primary');
     const codeBody = node('div');
     codeBody.id = 'plus-code-body';
     codeBox.append(codeBody);
@@ -1791,7 +1795,7 @@
     const magpieBox = node('div', 'plus-block');
     magpieBox.id = 'plus-magpie-card';
     magpieBox.hidden = true;
-    magpieBox.append(node('h3', null, 'Magpie'));
+    magpieBox.append(node('h3', null, 'Magpie 网关额度'));
     const magpieBody = node('div');
     magpieBody.id = 'plus-magpie-body';
     magpieBox.append(magpieBody);

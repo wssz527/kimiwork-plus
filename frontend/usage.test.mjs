@@ -510,7 +510,7 @@ test('usage panel renders 3 subtabs and folds external quota sources inside usag
   const budgetStart = html.indexOf('id="usage-pane-budget"');
   const quotasSection = html.slice(quotasStart, budgetStart);
   assert.match(quotasSection, /<details class="growth-disclosure" id="quota-sources-disclosure">/);
-  assert.match(quotasSection, /<summary>管理外部额度来源<\/summary>/);
+  assert.match(quotasSection, /<summary>高级：自定义余额来源与外部网关<\/summary>/);
   assert.match(quotasSection, /id="quota-add"/);
   assert.match(quotasSection, /id="quota-source-editor"/);
   assert.match(quotasSection, /id="quota-source-list"/);
@@ -1435,6 +1435,87 @@ test('growth.js providerDocument preserves official API key link DOM across unch
     assert.ok(findBy(nodes.get('mcp-list'), n => n.dataset?.mcpAction === 'remove-confirm'));
     docListeners.keydown[0]({ key: 'Escape', preventDefault() {} });
     assert.equal(findBy(nodes.get('mcp-list'), n => n.dataset?.mcpAction === 'remove-confirm'), null);
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
+
+test('usage panel renders real-usage tok/s speed KPI, TTFT, record speed column, and DeepSeek quick-enable balance card', async () => {
+  const prevDoc = globalThis.document;
+  const nodes = new Map();
+  const mkNode = (tag = 'div', id = '') => {
+    const el = {
+      tagName: String(tag).toUpperCase(), id, className: '', textContent: '', value: '', hidden: false, disabled: false,
+      children: [], dataset: {}, attrs: {}, listeners: {},
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      getAttribute(k) { return this.attrs[k]; },
+      append(...items) { for (const i of items) if (i) this.children.push(i); },
+      replaceChildren(...items) { this.children = items.filter(Boolean); },
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    };
+    if (id) nodes.set(id, el);
+    return el;
+  };
+  const ids = [
+    'usage-root', 'usage-tablist', 'usage-error', 'usage-pane-requests', 'usage-pane-quotas', 'usage-pane-budget',
+    'usage-stat-input', 'usage-stat-output', 'usage-stat-total', 'usage-stat-cache-read', 'usage-stat-cache-write',
+    'usage-stat-requests', 'usage-stat-observed', 'usage-stat-errors', 'usage-stat-speed', 'usage-stat-speed-samples',
+    'usage-stat-ttft', 'usage-stat-cost', 'usage-coverage', 'usage-chart-body', 'usage-records-body',
+    'usage-records-empty', 'usage-records-limit', 'usage-bucket-detail', 'usage-bucket-title', 'usage-bucket-records',
+    'quota-list', 'quota-quick-connect', 'quota-empty', 'quota-refresh', 'quota-source-list', 'quota-source-editor',
+  ];
+  for (const id of ids) mkNode('div', id);
+  globalThis.document = {
+    getElementById: (id) => nodes.get(id) || null,
+    createElement: (tag) => mkNode(tag),
+    createElementNS: (_ns, tag) => mkNode(tag),
+    querySelectorAll: () => [],
+    addEventListener() {},
+  };
+  try {
+    const src = readFileSync(new URL('./usage.js', import.meta.url), 'utf8');
+    const mod = {};
+    new Function('globalThis', src)(mod);
+    const panel = mod.KimiWorkUsage.mount({
+      request: async (path) => {
+        if (path === '/api/usage/query') {
+          return {
+            summary: {
+              inputTokens: 1200, outputTokens: 480, totalTokens: 1680, requests: 2, requestsWithUsage: 2, errors: 0,
+              averageOutputTokensPerSecond: 64.5, speedSamples: 2, averageFirstByteMs: 850,
+            },
+            buckets: [],
+            records: [{
+              at: '2026-12-15T00:10:00.000Z', source: 'gateway', providerId: 'minimax-coding-cn', connectionId: 'mm',
+              modelId: 'MiniMax-M3.1-Flash', inputTokens: 600, outputTokens: 240, latencyMs: 4200,
+              firstByteMs: 800, outputTokensPerSecond: 70.6, status: 'completed',
+            }],
+            filters: {},
+            coverage: { sources: ['gateway'], state: 'ok' },
+          };
+        }
+        return {
+          records: [],
+          sources: [],
+          connections: [{ id: 'ds-main', name: 'DeepSeek 官方', providerPresetId: 'deepseek', hasCredential: true }],
+        };
+      },
+      notify() {},
+    });
+    panel.show();
+    await new Promise(r => setTimeout(r, 15));
+    assert.equal(nodes.get('usage-stat-speed').textContent, '64.5 tok/s');
+    assert.equal(nodes.get('usage-stat-ttft').textContent, '850 ms');
+    assert.match(nodes.get('usage-stat-speed-samples').textContent, /2 次已完成请求/);
+    const collectText = (n) => !n ? '' : [n.textContent || '', ...(n.children || []).map(collectText)].join(' ');
+    const tableText = collectText(nodes.get('usage-records-body'));
+    assert.match(tableText, /速度/);
+    assert.match(tableText, /70\.6 tok\/s/);
+    assert.equal(nodes.get('quota-quick-connect').hidden, false);
+    assert.equal(nodes.get('quota-empty').hidden, true, 'empty hint hides when quick-enable provider candidate is shown');
+    assert.match(collectText(nodes.get('quota-quick-connect')), /DeepSeek 官方.*启用余额查询/);
   } finally {
     globalThis.document = prevDoc;
   }

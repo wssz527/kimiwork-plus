@@ -101,8 +101,8 @@ function reconcilePickerList(listEl, visible, { selectedSet, savedSet, saving })
   if (typeof listEl.scrollTop === 'number') listEl.scrollTop = scrollTop;
 }
 
-function buildConnectionPickerPanel(row, cp, savedSet) {
-  const panel = el('div', 'conn-picker');
+function buildConnectionPickerPanel(row, cp, savedSet, { modal = false } = {}) {
+  const panel = el('div', modal ? 'conn-picker conn-picker--modal' : 'conn-picker');
   panel.dataset.connPicker = row.id;
   panel.setAttribute('role', 'region');
   panel.setAttribute('aria-label', '管理 ' + (row.name || row.id) + ' 的模型');
@@ -114,13 +114,16 @@ function buildConnectionPickerPanel(row, cp, savedSet) {
   titleWrap.append(el('strong', '', '选择要启用的模型'), count);
 
   const headActions = el('div', 'conn-picker__head-actions');
-  const reloadBtn = el('button', 'btn btn--quiet btn--sm', cp.loading ? '正在刷新…' : '刷新列表');
+  const reloadBtn = el('button', 'btn btn--outline btn--sm', cp.loading ? '正在刷新…' : '刷新列表');
   reloadBtn.type = 'button';
   reloadBtn.dataset.connPickerReload = row.id;
-  const closeBtn = el('button', 'btn btn--quiet btn--sm', '收起');
-  closeBtn.type = 'button';
-  closeBtn.dataset.connPickerClose = row.id;
-  headActions.append(reloadBtn, closeBtn);
+  headActions.append(reloadBtn);
+  if (!modal) {
+    const closeBtn = el('button', 'btn btn--quiet btn--sm', '收起');
+    closeBtn.type = 'button';
+    closeBtn.dataset.connPickerClose = row.id;
+    headActions.append(closeBtn);
+  }
   head.append(titleWrap, headActions);
   panel.append(head);
 
@@ -134,7 +137,7 @@ function buildConnectionPickerPanel(row, cp, savedSet) {
   const customInput = document.createElement('input');
   customInput.type = 'text';
   customInput.className = 'mono conn-picker__custom-input';
-  customInput.placeholder = '输入任意模型名称（如 qwen2.5:14b 或模型 ID），按回车添加';
+  customInput.placeholder = '输入任意模型 ID（如 MiniMax-M3.1-Flash 或自定义名称），回车添加';
   customInput.autocomplete = 'off';
   customInput.spellcheck = false;
   customInput.dataset.connPickerCustomInput = row.id;
@@ -159,10 +162,14 @@ function buildConnectionPickerPanel(row, cp, savedSet) {
   search.value = cp.query || '';
   search.dataset.connPickerQuery = row.id;
   search.setAttribute('aria-label', '筛选模型列表');
+  const featuredBtn = el('button', 'btn btn--outline btn--sm', '仅选推荐');
+  featuredBtn.type = 'button';
+  featuredBtn.dataset.connPickerFeatured = row.id;
+  featuredBtn.hidden = true;
   const selectAll = el('button', 'btn btn--outline btn--sm');
   selectAll.type = 'button';
   selectAll.dataset.connPickerSelectAll = row.id;
-  tools.append(search, selectAll);
+  tools.append(search, featuredBtn, selectAll);
   panel.append(tools);
 
   const list = el('ul', 'conn-picker__list');
@@ -172,13 +179,16 @@ function buildConnectionPickerPanel(row, cp, savedSet) {
   panel.append(list, empty);
 
   const foot = el('div', 'action-line conn-picker__foot');
+  const manualBtn = el('button', 'btn btn--quiet btn--sm conn-picker__manual-btn', '手动填写完整参数');
+  manualBtn.type = 'button';
+  manualBtn.dataset.connPickerManual = row.id;
   const cancelBtn = el('button', 'btn btn--quiet btn--sm', '取消');
   cancelBtn.type = 'button';
   cancelBtn.dataset.connPickerClose = row.id;
   const saveBtn = el('button', 'btn btn--primary btn--sm');
   saveBtn.type = 'button';
   saveBtn.dataset.connPickerSave = row.id;
-  foot.append(el('span', 'hint', '已启用的模型会保留原有设置；新勾选的模型会自动补全常用参数。'), cancelBtn, saveBtn);
+  foot.append(manualBtn, cancelBtn, saveBtn);
   panel.append(foot);
 
   syncConnectionPickerPanel(panel, cp, savedSet);
@@ -226,6 +236,12 @@ function syncConnectionPickerPanel(host, cp, savedSet, { selectionOnly = false }
       : '已选 ' + fmtCount(selectedSet.size) + ' / 共 ' + fmtCount((cp.models || []).length)
         + (cp.query ? '（匹配 ' + fmtCount(visible.length) + '）' : ''));
   }
+  const featuredBtn = q('[data-conn-picker-featured]');
+  if (featuredBtn) {
+    const hasFeatured = (cp.models || []).some((r) => r?.featured === true);
+    featuredBtn.hidden = !hasFeatured;
+    featuredBtn.disabled = cp.loading || saving || !hasFeatured;
+  }
   const selectAllBtn = q('[data-conn-picker-select-all]');
   if (selectAllBtn) {
     const allVisible = visible.length > 0 && visible.every((r) => selectedSet.has(r.upstreamModelId || r.id));
@@ -233,6 +249,8 @@ function syncConnectionPickerPanel(host, cp, savedSet, { selectionOnly = false }
     selectAllBtn.setAttribute('aria-pressed', String(allVisible));
     setText(selectAllBtn, allVisible ? '取消全选当前结果' : '全选当前结果');
   }
+  const manualBtn = q('[data-conn-picker-manual]');
+  if (manualBtn) manualBtn.disabled = saving;
   const saveBtn = q('[data-conn-picker-save]');
   if (saveBtn) { saveBtn.disabled = cp.loading || saving; setText(saveBtn, saving ? '正在保存…' : '保存所选模型'); }
 }

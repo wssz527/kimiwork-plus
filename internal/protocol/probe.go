@@ -78,14 +78,30 @@ func probeProtocols(in ProbeRequest) []string {
 	if slash := strings.LastIndexByte(model, '/'); slash >= 0 {
 		model = model[slash+1:]
 	}
-	if strings.Contains(strings.ToLower(in.BaseURL), "anthropic") || in.PresetID == ProtocolAnthropic {
-		return []string{ProtocolAnthropic, ProtocolChat, ProtocolResponses}
+	isAnthropic := strings.Contains(strings.ToLower(in.BaseURL), "anthropic") || in.PresetID == ProtocolAnthropic
+	var order []string
+	if isAnthropic {
+		order = []string{ProtocolAnthropic, ProtocolChat, ProtocolResponses}
+	} else {
+		preferResponses := in.PresetID == "openai" || strings.HasSuffix(in.PresetID, "-responses")
+		if (model == "" && preferResponses) || (strings.HasPrefix(model, "gpt-5") || strings.HasPrefix(model, "gpt-6")) || strings.HasPrefix(model, "o3") || strings.HasPrefix(model, "o4") || strings.Contains(model, "-codex") {
+			order = []string{ProtocolResponses, ProtocolChat, ProtocolAnthropic}
+		} else {
+			order = []string{ProtocolChat, ProtocolResponses, ProtocolAnthropic}
+		}
 	}
-	preferResponses := in.PresetID == "openai" || strings.HasSuffix(in.PresetID, "-responses")
-	if (model == "" && preferResponses) || (strings.HasPrefix(model, "gpt-5") || strings.HasPrefix(model, "gpt-6")) || strings.HasPrefix(model, "o3") || strings.HasPrefix(model, "o4") || strings.Contains(model, "-codex") {
-		return []string{ProtocolResponses, ProtocolChat, ProtocolAnthropic}
+	if len(in.CatalogProtocols) > 0 {
+		filtered := make([]string, 0, len(order))
+		for _, wire := range order {
+			if slices.Contains(in.CatalogProtocols, wire) || (wire == ProtocolAnthropic && isAnthropic) {
+				filtered = append(filtered, wire)
+			}
+		}
+		if len(filtered) > 0 {
+			return filtered
+		}
 	}
-	return []string{ProtocolChat, ProtocolResponses, ProtocolAnthropic}
+	return order
 }
 
 func Probe(ctx context.Context, in ProbeRequest) (result ProbeResult) {
@@ -168,21 +184,37 @@ func Probe(ctx context.Context, in ProbeRequest) (result ProbeResult) {
 	}
 	result.TestedModel = probeRedact(model, in.APIKey)
 	in.Model = model
+	bestPriority := -1
+	bestStatus := 0
+	bestDetail := ""
 	for _, wire := range probeProtocols(in) {
 		if ctx.Err() != nil {
 			break
 		}
 		result.TriedProtocols = append(result.TriedProtocols, wire)
 		status, detail, ok := probeInference(ctx, client, in, wire)
-		result.HTTPStatus, result.Detail = status, detail
 		if ok {
+			result.HTTPStatus, result.Detail = status, detail
 			result.pass(wire)
 			return result
 		}
 		if probeUnauthorized(status) {
+			result.HTTPStatus, result.Detail = status, detail
 			result.Reason = "probe_unauthorized"
 			return result
 		}
+		if status == http.StatusPaymentRequired {
+			result.HTTPStatus, result.Detail = status, detail
+			result.Reason = "probe_inference_failed"
+			return result
+		}
+		priority := probeErrorPriority(status)
+		if priority > bestPriority || (priority == bestPriority && bestDetail == "" && detail != "") {
+			bestPriority, bestStatus, bestDetail = priority, status, detail
+		}
+	}
+	if bestPriority >= 0 {
+		result.HTTPStatus, result.Detail = bestStatus, bestDetail
 	}
 	switch {
 	case ctx.Err() != nil:
@@ -193,6 +225,21 @@ func Probe(ctx context.Context, in ProbeRequest) (result ProbeResult) {
 		result.Reason = "probe_inference_failed"
 	}
 	return result
+}
+
+func probeErrorPriority(status int) int {
+	switch {
+	case status == http.StatusPaymentRequired || status == http.StatusTooManyRequests:
+		return 4
+	case status == http.StatusBadRequest || status == http.StatusUnprocessableEntity:
+		return 3
+	case status == http.StatusNotFound || status == http.StatusMethodNotAllowed:
+		return 1
+	case status > 0:
+		return 2
+	default:
+		return 0
+	}
 }
 
 func (r *ProbeResult) pass(wire string) {

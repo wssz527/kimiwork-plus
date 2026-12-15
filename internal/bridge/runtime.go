@@ -193,7 +193,7 @@ func optional(s string) *string {
 	return &s
 }
 func (r *Runtime) record(e protocol.UsageEntry) error {
-	entry := ledger.Entry{OperationID: e.OperationID, Source: e.Source, At: e.At, Status: e.Status, ModelID: optional(e.ModelID), ModelAlias: optional(e.ModelAlias), ConnectionID: e.ConnectionID, ProviderID: e.ProviderID, Account: e.Account, APIKeyID: e.APIKeyID, ConversationID: e.ConversationID, Protocol: optional(e.Protocol), UpstreamProtocol: optional(e.UpstreamProtocol), LatencyMS: e.LatencyMS, ErrorCode: optional(e.ErrorCode), PriceSource: e.PriceSource, EstimatedCost: e.EstimatedCost}
+	entry := ledger.Entry{OperationID: e.OperationID, Source: e.Source, At: e.At, Status: e.Status, ModelID: optional(e.ModelID), ModelAlias: optional(e.ModelAlias), ConnectionID: e.ConnectionID, ProviderID: e.ProviderID, Account: e.Account, APIKeyID: e.APIKeyID, ConversationID: e.ConversationID, Protocol: optional(e.Protocol), UpstreamProtocol: optional(e.UpstreamProtocol), LatencyMS: e.LatencyMS, FirstByteMS: e.FirstByteMS, ErrorCode: optional(e.ErrorCode), PriceSource: e.PriceSource, EstimatedCost: e.EstimatedCost}
 	if e.HTTPStatus != nil {
 		n := int64(*e.HTTPStatus)
 		entry.HTTPStatus = &n
@@ -270,7 +270,7 @@ func (r *Runtime) StateWithDoc(d core.Document, rev string) core.Document {
 			apply["reason"] = "credentials_unavailable"
 		}
 	}
-	return core.Document{"metrics": g.Metrics(), "usage": r.usage.Status(), "budget": r.budget.budgetStatus(core.Rows(active["models"])), "connections": core.Document{"active": activeRows, "saved": savedRows, "restartRequired": !applied, "apply": apply}, "gateway": core.Document{"state": "running", "modelCount": len(core.Rows(active["models"])), "activeRequests": g.Inflight()}}
+	return core.Document{"metrics": g.Metrics(), "usage": r.usage.Status(), "modelSpeeds": r.usage.ModelSpeeds(), "budget": r.budget.budgetStatus(core.Rows(active["models"])), "connections": core.Document{"active": activeRows, "saved": savedRows, "restartRequired": !applied, "apply": apply}, "gateway": core.Document{"state": "running", "modelCount": len(core.Rows(active["models"])), "activeRequests": g.Inflight()}}
 }
 func (r *Runtime) Action(ctx context.Context, path string, in core.Document) (any, error) {
 	switch path {

@@ -8,6 +8,7 @@ import {
   cancelConnectionDelete,
   closeConnectionEditor,
   closeConnectionModelPicker,
+  closeProviderModal,
   configReady,
   confirmConnectionDelete,
   connectionDefaultUpstreamProtocol,
@@ -19,8 +20,10 @@ import {
   fillOnboardForm,
   fillOnboardPresets,
   formatApiErrorWithModels,
+  gotoModelsFromConnectionEditor,
   onboardEditingText,
   openConnectionEditor,
+  openConnectionModelPicker,
   openOnboardWizard,
   readConnectionEditor,
   reloadConnectionModelPicker,
@@ -34,10 +37,13 @@ import {
   saveOnboard,
   savedConnectionsSignature,
   savedOnboardTarget,
+  selectFeaturedConnectionPickerModels,
   selectFeaturedOnboardModels,
   setConnectionPickerQuery,
   setOnboardPresetQuery,
   setOnboardProtocol,
+  switchProviderModalConnection,
+  switchProviderModalTab,
   toggleConnectionModelPicker,
   toggleConnectionPickerItem,
   toggleConnectionPickerSelectAll,
@@ -464,6 +470,7 @@ function editingBusy() {
       || ['ce-name', 'ce-id', 'ce-base', 'ce-key'].includes(active.id)));
   const connPickerActive = Boolean(state.connPicker && state.connPicker.connectionId
     && (state.connPicker.loading || state.connPicker.saving
+      || (dom.providerModal && !dom.providerModal.hidden && active && typeof dom.providerModal.contains === 'function' && dom.providerModal.contains(active))
       || (active && active.dataset && ('connPickerQuery' in active.dataset || 'connPickerItem' in active.dataset || 'connPickerCustomInput' in active.dataset))));
   const onboardQuickInput = Boolean(active && (active === dom.onboardCustomModelId || active === dom.onboardPresetQuery));
   return Boolean(state.composing || state.modelsSaving || state.connsSaving || state.connDeletingId || state.subagentSaving
@@ -1259,8 +1266,14 @@ function bindEvents() {
   });
   dom.modelNew?.addEventListener('click', () => {
     const named = (state.conns?.draft || []).filter((row) => row && !row.legacy);
-    if (named.length) openEditor(null);
-    else openOnboardWizard();
+    if (named.length) {
+      const targetId = (state.providerFilter && named.some((row) => row.id === state.providerFilter))
+        ? state.providerFilter
+        : named[0].id;
+      openConnectionModelPicker(targetId);
+    } else {
+      openOnboardWizard();
+    }
   });
 
   dom.modelBody?.addEventListener('click', (event) => {
@@ -1394,53 +1407,86 @@ function bindEvents() {
     saveCatalogue(catalogueWith(state.editor, state.data.models));
   });
 
-  /* 服务商列表与行内勾选器 */
+  /* 服务商列表与统一管理弹窗 */
   dom.connsAdd?.addEventListener('click', openOnboardWizard);
-  if (dom.connsList) {
-    dom.connsList.addEventListener('click', (event) => {
+  const bindPickerEvents = (container) => {
+    if (!container) return;
+    container.addEventListener('click', (event) => {
       const node = event.target?.closest?.('button');
       if (!node) return;
-      if (node.dataset.connectionCheck) { void runConnectionCheck(node.dataset.connectionCheck); return; }
-      if (node.dataset.connectionModels) { toggleConnectionModelPicker(node.dataset.connectionModels); return; }
-      if (node.dataset.connectionEdit) {
-        const row = (state.conns.draft || []).find((entry) => entry.id === node.dataset.connectionEdit);
-        if (row) openConnectionEditor(row);
-        return;
-      }
-      if (node.dataset.connectionRemove) { requestConnectionDelete(node.dataset.connectionRemove); return; }
-      if (node.dataset.connectionRemoveConfirm) { void confirmConnectionDelete(node.dataset.connectionRemoveConfirm); return; }
-      if (node.dataset.connectionRemoveCancel) { cancelConnectionDelete(); return; }
       if (node.dataset.connPickerReload) { reloadConnectionModelPicker(node.dataset.connPickerReload); return; }
       if (node.dataset.connPickerClose) { closeConnectionModelPicker(); return; }
+      if (node.dataset.connPickerFeatured) { selectFeaturedConnectionPickerModels(); return; }
       if (node.dataset.connPickerSelectAll) { toggleConnectionPickerSelectAll(); return; }
+      if (node.dataset.connPickerManual) {
+        const cid = node.dataset.connPickerManual;
+        closeProviderModal();
+        openEditor(null, { connectionId: cid });
+        scrollMainToElement(dom.inspector);
+        return;
+      }
       if (node.dataset.connPickerCustomAdd) {
         const cid = node.dataset.connPickerCustomAdd;
-        const host = dom.connsList.querySelector(`[data-conn-picker="${cid}"]`);
+        const host = container.querySelector(`[data-conn-picker="${cid}"]`);
         const input = host?.querySelector?.('[data-conn-picker-custom-input]');
         addConnectionPickerCustomModel(cid, input?.value || '');
         return;
       }
       if (node.dataset.connPickerSave) { void saveConnectionModelPicker(); }
     });
-    dom.connsList.addEventListener('input', (event) => {
+    container.addEventListener('input', (event) => {
       if (event.target?.dataset && 'connPickerQuery' in event.target.dataset) {
         setConnectionPickerQuery(event.target.value);
       }
     });
     /* B6 修复：拦截中文输入法组合态回车，避免拼音选词误提交半成品模型 ID。 */
-    dom.connsList.addEventListener('keydown', (event) => {
+    container.addEventListener('keydown', (event) => {
       const target = event.target;
       if (event.key === 'Enter' && !isComposingEnter(event) && target?.dataset?.connPickerCustomInput) {
         event.preventDefault();
         addConnectionPickerCustomModel(target.dataset.connPickerCustomInput, target.value);
       }
     });
-    dom.connsList.addEventListener('change', (event) => {
+    container.addEventListener('change', (event) => {
       if (event.target?.dataset?.connPickerItem) {
         toggleConnectionPickerItem(event.target.dataset.connPickerItem, event.target.checked === true);
       }
     });
+  };
+  bindPickerEvents(dom.pmModelsHost);
+  if (dom.connsList) {
+    dom.connsList.addEventListener('click', (event) => {
+      const node = event.target?.closest?.('button');
+      if (node) {
+        if (node.dataset.connectionCheck) { void runConnectionCheck(node.dataset.connectionCheck); return; }
+        if (node.dataset.connectionModels) { toggleConnectionModelPicker(node.dataset.connectionModels); return; }
+        if (node.dataset.connectionEdit) {
+          const row = (state.conns.draft || []).find((entry) => entry.id === node.dataset.connectionEdit);
+          if (row) openConnectionEditor(row);
+          return;
+        }
+        if (node.dataset.connectionRemove) { requestConnectionDelete(node.dataset.connectionRemove); return; }
+        if (node.dataset.connectionRemoveConfirm) { void confirmConnectionDelete(node.dataset.connectionRemoveConfirm); return; }
+        if (node.dataset.connectionRemoveCancel) { cancelConnectionDelete(); return; }
+        return;
+      }
+      if (event.target?.closest?.('.inline-confirm, .conn-picker, input, select, label, a')) return;
+      const card = event.target?.closest?.('.conn-row[data-clickable="true"]');
+      if (card?.dataset?.connectionId) openConnectionModelPicker(card.dataset.connectionId);
+    });
+    bindPickerEvents(dom.connsList);
   }
+
+  dom.providerModalClose?.addEventListener('click', closeProviderModal);
+  dom.providerModal?.addEventListener('click', (event) => {
+    if (event.target === dom.providerModal) closeProviderModal();
+  });
+  dom.pmProviderSelect?.addEventListener('change', () => {
+    if (dom.pmProviderSelect?.value) switchProviderModalConnection(dom.pmProviderSelect.value);
+  });
+  dom.pmTabModels?.addEventListener('click', () => switchProviderModalTab('models'));
+  dom.pmTabSettings?.addEventListener('click', () => switchProviderModalTab('settings'));
+  dom.ceGotoModels?.addEventListener('click', () => { void gotoModelsFromConnectionEditor(); });
 
   dom.connEditorClose?.addEventListener('click', closeConnectionEditor);
   dom.connEditorCancel?.addEventListener('click', closeConnectionEditor);
@@ -1688,6 +1734,10 @@ function bindEvents() {
       if (event.key === 'ArrowUp') { event.preventDefault(); cmdkActive = (cmdkActive - 1 + Math.max(1, cmdkFiltered.length)) % Math.max(1, cmdkFiltered.length); renderCmdk(); return; }
       if (event.key === 'Enter' && cmdkFiltered[cmdkActive]) { event.preventDefault(); const item = cmdkFiltered[cmdkActive]; closeCmdk(); item.run(); return; }
     }
+    if (event.key === 'Escape' && dom.providerModal && !dom.providerModal.hidden) {
+      closeProviderModal();
+      return;
+    }
     if (event.key === 'Escape' && dom.onboardDisclosure?.open) {
       dom.onboardDisclosure.open = false;
     }
@@ -1731,6 +1781,8 @@ function adoptLocationKey() {
   state.connDeleteId = null;
   state.connDeletingId = null;
   state.connPicker = { connectionId: null, loading: false, saving: false, query: '', models: [], selectedIds: [], baseSavedIds: [], error: '', sourceNote: '', seq: 0, detectedProtocol: null, detectedUpstreamProtocol: '' };
+  state.providerModal = { open: false, connectionId: null, tab: 'models' };
+  state.connCatalogCache = {};
   state.connUpstreamProtocols = {};
   state.draft = null;
   state.draftDirty = false;

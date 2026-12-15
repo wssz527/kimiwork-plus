@@ -4853,6 +4853,7 @@
             "xhigh",
             "max"
           ],
+          "featured": true,
           "source": {
             "url": "https://platform.minimax.io/docs/faq/models",
             "checkedAt": "2026-12-08"
@@ -4926,8 +4927,159 @@
       },
       "keyUrl": "https://platform.minimaxi.com/user-center/basic-information/interface-key",
       "notes": [
-        "新连接可选 M3 或 M3.1 Flash。M2.7 与 M2.5 已退出按量服务，保留规格供历史配置查阅。",
+        "适用于 MiniMax 按量付费 API Key（sk-api- 开头），推荐使用 MiniMax-M4、MiniMax-M3.1-Flash 或 MiniMax-M3。若持有 Coding Plan Key（sk-cp- 开头），请选择「MiniMax Coding Plan（国内）」。",
         "官方文档已核实 Chat Completions，Responses 可用性请通过当前连接测活确认。"
+      ],
+      "keySource": {
+        "url": "https://platform.minimax.io/docs/faq/models",
+        "checkedAt": "2026-11-29"
+      }
+    },
+    {
+      "id": "minimax-coding-cn",
+      "name": "MiniMax Coding Plan（国内）",
+      "kind": "coding",
+      "family": "minimax",
+      "familyName": "MiniMax",
+      "region": "cn",
+      "baseURL": "https://api.minimaxi.com/v1",
+      "protocols": [
+        "chat",
+        "responses"
+      ],
+      "modelsURL": "",
+      "sessionHeader": "",
+      "userAgent": "",
+      "requiresGateway": false,
+      "optionalApiKey": false,
+      "translatesAllTextModels": false,
+      "models": [
+        {
+          "id": "MiniMax-M3.1-Flash",
+          "name": "MiniMax M3.1 Flash",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "contextWindow": 1000000,
+          "maxOutputTokens": 524288,
+          "tools": true,
+          "reasoning": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "featured": true,
+          "source": {
+            "url": "https://platform.minimax.io/docs/faq/models",
+            "checkedAt": "2026-12-08"
+          }
+        },
+        {
+          "id": "MiniMax-M4",
+          "name": "MiniMax M4",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "contextWindow": 1000000,
+          "maxOutputTokens": 262144,
+          "tools": true,
+          "reasoning": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "featured": true,
+          "source": {
+            "url": "https://platform.minimax.io/docs/faq/models",
+            "checkedAt": "2026-12-08"
+          }
+        },
+        {
+          "id": "MiniMax-M3",
+          "name": "MiniMax M3",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "contextWindow": 1000000,
+          "maxOutputTokens": 524288,
+          "tools": true,
+          "reasoning": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [],
+          "source": {
+            "url": "https://platform.minimax.io/docs/faq/models",
+            "checkedAt": "2026-12-08"
+          }
+        },
+        {
+          "id": "MiniMax-M2.7",
+          "name": "MiniMax M2.7",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "contextWindow": 204800,
+          "maxOutputTokens": 131072,
+          "tools": true,
+          "reasoning": true,
+          "inputModalities": [
+            "text"
+          ],
+          "reasoningEfforts": [],
+          "source": {
+            "url": "https://platform.minimax.io/docs/faq/models",
+            "checkedAt": "2026-12-08"
+          }
+        },
+        {
+          "id": "MiniMax-M2.5",
+          "name": "MiniMax M2.5",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "contextWindow": 204800,
+          "maxOutputTokens": 131072,
+          "tools": true,
+          "reasoning": true,
+          "inputModalities": [
+            "text"
+          ],
+          "reasoningEfforts": [],
+          "source": {
+            "url": "https://platform.minimax.io/docs/faq/models",
+            "checkedAt": "2026-12-08"
+          }
+        }
+      ],
+      "source": {
+        "url": "https://platform.minimax.io/docs/faq/models",
+        "checkedAt": "2026-12-08"
+      },
+      "keyUrl": "https://platform.minimaxi.com/user-center/basic-information/interface-key",
+      "notes": [
+        "适用于 MiniMax Coding Plan 专属 Key（sk-cp- 开头），推荐优先选择 MiniMax-M3.1-Flash 或 MiniMax-M4。",
+        "按量付费 API Key（sk-api- 开头）请选择「MiniMax（国内）」；两类 Key 额度独立。"
       ],
       "keySource": {
         "url": "https://platform.minimax.io/docs/faq/models",
@@ -5003,6 +5155,7 @@
             "xhigh",
             "max"
           ],
+          "featured": true,
           "source": {
             "url": "https://platform.minimax.io/docs/faq/models",
             "checkedAt": "2026-12-08"
@@ -5076,7 +5229,7 @@
       },
       "keyUrl": "https://platform.minimax.io",
       "notes": [
-        "新连接可选 M3 或 M3.1 Flash。M2.7 与 M2.5 已退出按量服务，保留规格供历史配置查阅。",
+        "适用于 MiniMax 海外按量 API Key，推荐使用 MiniMax-M4、MiniMax-M3.1-Flash 或 MiniMax-M3。",
         "官方文档已核实 Chat Completions，Responses 可用性请通过当前连接测活确认。"
       ],
       "keySource": {
@@ -7340,6 +7493,33 @@
                     "presetId": "minimax-cn",
                     "name": "MiniMax（国内）",
                     "keyScope": "minimax-cn",
+                    "baseURL": "https://api.minimaxi.com/v1",
+                    "host": "api.minimaxi.com",
+                    "protocols": [
+                      "chat",
+                      "responses"
+                    ],
+                    "modelCount": 5,
+                    "keyUrl": "https://platform.minimaxi.com/user-center/basic-information/interface-key",
+                    "source": {
+                      "url": "https://platform.minimax.io/docs/faq/models",
+                      "checkedAt": "2026-12-08"
+                    },
+                    "keySource": {
+                      "url": "https://platform.minimax.io/docs/faq/models",
+                      "checkedAt": "2026-11-29"
+                    }
+                  }
+                ]
+              },
+              {
+                "plan": "coding",
+                "name": "Coding Plan",
+                "variants": [
+                  {
+                    "presetId": "minimax-coding-cn",
+                    "name": "MiniMax Coding Plan（国内）",
+                    "keyScope": "minimax-coding-cn",
                     "baseURL": "https://api.minimaxi.com/v1",
                     "host": "api.minimaxi.com",
                     "protocols": [
@@ -11451,7 +11631,7 @@
       "plan": "api",
       "planName": "按量 API",
       "notes": [
-        "新连接可选 M3 或 M3.1 Flash。M2.7 与 M2.5 已退出按量服务，保留规格供历史配置查阅。",
+        "适用于 MiniMax 按量付费 API Key（sk-api- 开头），推荐使用 MiniMax-M4、MiniMax-M3.1-Flash 或 MiniMax-M3。若持有 Coding Plan Key（sk-cp- 开头），请选择「MiniMax Coding Plan（国内）」。",
         "官方文档已核实 Chat Completions，Responses 可用性请通过当前连接测活确认。"
       ],
       "models": [
@@ -11507,6 +11687,161 @@
           ],
           "contextWindow": 1000000,
           "maxOutputTokens": 524288,
+          "featured": true,
+          "source": {
+            "url": "https://platform.minimax.io/docs/faq/models",
+            "checkedAt": "2026-12-08"
+          }
+        },
+        {
+          "upstreamModelId": "MiniMax-M3",
+          "label": "MiniMax M3",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "tools": true,
+          "reasoning": true,
+          "imageInput": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [],
+          "contextWindow": 1000000,
+          "maxOutputTokens": 524288,
+          "source": {
+            "url": "https://platform.minimax.io/docs/faq/models",
+            "checkedAt": "2026-12-08"
+          }
+        },
+        {
+          "upstreamModelId": "MiniMax-M2.7",
+          "label": "MiniMax M2.7",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "tools": true,
+          "reasoning": true,
+          "imageInput": false,
+          "inputModalities": [
+            "text"
+          ],
+          "reasoningEfforts": [],
+          "contextWindow": 204800,
+          "maxOutputTokens": 131072,
+          "source": {
+            "url": "https://platform.minimax.io/docs/faq/models",
+            "checkedAt": "2026-12-08"
+          }
+        },
+        {
+          "upstreamModelId": "MiniMax-M2.5",
+          "label": "MiniMax M2.5",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "tools": true,
+          "reasoning": true,
+          "imageInput": false,
+          "inputModalities": [
+            "text"
+          ],
+          "reasoningEfforts": [],
+          "contextWindow": 204800,
+          "maxOutputTokens": 131072,
+          "source": {
+            "url": "https://platform.minimax.io/docs/faq/models",
+            "checkedAt": "2026-12-08"
+          }
+        }
+      ]
+    },
+    "minimax-coding-cn": {
+      "presetId": "minimax-coding-cn",
+      "name": "MiniMax Coding Plan（国内）",
+      "keyScope": "minimax-coding-cn",
+      "baseURL": "https://api.minimaxi.com/v1",
+      "host": "api.minimaxi.com",
+      "protocols": [
+        "chat",
+        "responses"
+      ],
+      "keyUrl": "https://platform.minimaxi.com/user-center/basic-information/interface-key",
+      "source": {
+        "url": "https://platform.minimax.io/docs/faq/models",
+        "checkedAt": "2026-12-08"
+      },
+      "keySource": {
+        "url": "https://platform.minimax.io/docs/faq/models",
+        "checkedAt": "2026-11-29"
+      },
+      "family": "minimax",
+      "familyName": "MiniMax",
+      "region": "cn",
+      "regionName": "国内",
+      "plan": "coding",
+      "planName": "Coding Plan",
+      "notes": [
+        "适用于 MiniMax Coding Plan 专属 Key（sk-cp- 开头），推荐优先选择 MiniMax-M3.1-Flash 或 MiniMax-M4。",
+        "按量付费 API Key（sk-api- 开头）请选择「MiniMax（国内）」；两类 Key 额度独立。"
+      ],
+      "models": [
+        {
+          "upstreamModelId": "MiniMax-M3.1-Flash",
+          "label": "MiniMax M3.1 Flash",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "tools": true,
+          "reasoning": true,
+          "imageInput": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "contextWindow": 1000000,
+          "maxOutputTokens": 524288,
+          "featured": true,
+          "source": {
+            "url": "https://platform.minimax.io/docs/faq/models",
+            "checkedAt": "2026-12-08"
+          }
+        },
+        {
+          "upstreamModelId": "MiniMax-M4",
+          "label": "MiniMax M4",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "tools": true,
+          "reasoning": true,
+          "imageInput": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "contextWindow": 1000000,
+          "maxOutputTokens": 262144,
+          "featured": true,
           "source": {
             "url": "https://platform.minimax.io/docs/faq/models",
             "checkedAt": "2026-12-08"
@@ -11604,7 +11939,7 @@
       "plan": "api",
       "planName": "按量 API",
       "notes": [
-        "新连接可选 M3 或 M3.1 Flash。M2.7 与 M2.5 已退出按量服务，保留规格供历史配置查阅。",
+        "适用于 MiniMax 海外按量 API Key，推荐使用 MiniMax-M4、MiniMax-M3.1-Flash 或 MiniMax-M3。",
         "官方文档已核实 Chat Completions，Responses 可用性请通过当前连接测活确认。"
       ],
       "models": [
@@ -11660,6 +11995,7 @@
           ],
           "contextWindow": 1000000,
           "maxOutputTokens": 524288,
+          "featured": true,
           "source": {
             "url": "https://platform.minimax.io/docs/faq/models",
             "checkedAt": "2026-12-08"

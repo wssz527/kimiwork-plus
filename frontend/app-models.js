@@ -1,5 +1,5 @@
-import { applyConnectionEditor, configReady, connectionDefaultUpstreamProtocol, connectionDraftFrom, connectionPayload, discoveryReasonText, draftConnection, draftConnectionProtocol, inferModelDefaults, protocolLabel, renderConnections, savedConnectionsSignature, upstreamReasonText } from './app-connections.js';
-import { API, BUDGET_PRESETS, CONNECTION_ID_PATTERN, EFFORT_PATTERN, MODEL_ALIAS_PREFIXES, displayModelId, dom, fmtK, fmtTime, fmtTokens, iconUse, request, setHidden, setText, showToast, state, stripModelAliasPrefix, syncDefaultOptions, syncSelectOptions, truncate } from './app-core.js';
+import { applyConnectionEditor, cacheConnectionCatalog, configReady, connectionDefaultUpstreamProtocol, connectionDraftFrom, connectionPayload, discoveryReasonText, draftConnection, draftConnectionProtocol, inferModelDefaults, protocolLabel, renderConnections, savedConnectionsSignature, upstreamReasonText } from './app-connections.js';
+import { API, BUDGET_PRESETS, CONNECTION_ID_PATTERN, EFFORT_PATTERN, MODEL_ALIAS_PREFIXES, displayModelId, dom, fmtK, fmtMs, fmtSpeed, fmtTime, fmtTokens, iconUse, request, setHidden, setText, showToast, state, stripModelAliasPrefix, syncDefaultOptions, syncSelectOptions, truncate } from './app-core.js';
 import { renderActions } from './app-overview.js';
 import { adoptState, handleSaveFailure, loadState, renderAll } from './app.js';
 import { extractContextWindow, extractMaxOutputTokens, extractModalities, hasImageModality, hasVideoModality, sanitizeReasonFallback } from './connection-form.js';
@@ -395,6 +395,19 @@ function buildModelRow(model) {
   idSpan.setAttribute('title', shownName);
   const idCell = document.createElement('td');
   idCell.append(idSpan);
+  const speedsMap = state.data?.modelSpeeds || {};
+  const observedSpeed = speedsMap[model.id] || (model.upstreamModelId ? speedsMap[model.upstreamModelId] : null);
+  if (observedSpeed && (Number(observedSpeed.averageOutputTokensPerSecond) > 0 || Number(observedSpeed.averageFirstByteMs) >= 0)) {
+    const parts = [];
+    if (Number(observedSpeed.averageOutputTokensPerSecond) > 0) parts.push('实测 ' + fmtSpeed(observedSpeed.averageOutputTokensPerSecond));
+    if (Number.isFinite(Number(observedSpeed.averageFirstByteMs)) && observedSpeed.averageFirstByteMs !== null) parts.push('首字 ' + fmtMs(observedSpeed.averageFirstByteMs));
+    if (parts.length) {
+      const sub = el('span', 'cell-speed mono', parts.join(' · '));
+      const samples = Number(observedSpeed.samples) || Number(observedSpeed.firstByteSamples) || 0;
+      sub.setAttribute('title', parts.join(' · ') + (samples > 0 ? '（基于实机已完成的 ' + samples + ' 次对话）' : ''));
+      idCell.append(sub);
+    }
+  }
 
   const routing = routingOf(model);
   const route = el('td', 'col-route');
@@ -404,7 +417,7 @@ function buildModelRow(model) {
   route.append(upstream, el('span', 'cell-name', routing.connectionId ? connectionLabel(findConnection(state.data, routing.connectionId)) : '旧版单服务商'));
 
   const context = el('td', 'num mono', fmtK(model.contextWindow));
-  context.append(el('span', 'cell-name', model.contextLimit ? '上限 ' + fmtK(model.contextLimit) : '上限待定'));
+  if (model.contextLimit) context.append(el('span', 'cell-name', '上限 ' + fmtK(model.contextLimit)));
   const output = el('td', 'num mono col-out', model.maxOutputTokens ? fmtK(model.maxOutputTokens) : '—');
 
   const caps = el('td', 'col-cap');
@@ -486,7 +499,7 @@ function renderModels() {
     }
   }
   renderProviderFilterBar(all);
-  const sig = JSON.stringify([filtered.map(canonicalModel), state.editor?.originalId || null, state.deleteId, state.modelsSaving, configReady(data), state.providerFilter || '', state.modelSpeed || {}]);
+  const sig = JSON.stringify([filtered.map(canonicalModel), state.editor?.originalId || null, state.deleteId, state.modelsSaving, configReady(data), state.providerFilter || '', state.modelSpeed || {}, data?.modelSpeeds || {}]);
   if (sig === modelSignature && !sectionChanged('models-table', sig)) return;
   modelSignature = sig;
   if (!data) { dom.modelBody?.replaceChildren(); return; }
@@ -651,7 +664,21 @@ async function runConnectionCheck(connectionId) {
     const ok = Boolean(res?.ok);
     const detectedProtocol = res?.connectionProtocol || res?.detectedProtocol || '';
     const modelCount = res?.catalog ? (Number.isInteger(res.catalog.modelCount) ? res.catalog.modelCount : (Array.isArray(res.catalog.models) ? res.catalog.models.length : undefined)) : undefined;
-    if (res?.upstreamProtocol === 'anthropic') state.connUpstreamProtocols = { ...(state.connUpstreamProtocols || {}), [connectionId]: 'anthropic' };
+    if (ok && res?.upstreamProtocol === 'anthropic') {
+      state.connUpstreamProtocols = { ...(state.connUpstreamProtocols || {}), [connectionId]: 'anthropic' };
+    } else if (ok && state.connUpstreamProtocols) {
+      delete state.connUpstreamProtocols[connectionId];
+    }
+    if (ok && Array.isArray(res?.catalog?.models) && res.catalog.models.length) {
+      const conn = findConnection(state.data, connectionId);
+      if (conn?.baseURL) {
+        cacheConnectionCatalog(connectionId, conn.baseURL, {
+          models: res.catalog.models.map((m) => ({ ...m, upstreamModelId: m.id })),
+          detectedProtocol,
+          detectedUpstreamProtocol: res?.upstreamProtocol === 'anthropic' ? 'anthropic' : '',
+        });
+      }
+    }
     const cleanMsg = res?.message ? sanitizeReasonFallback(res.message) : '';
     const recorded = {
       ok, state: ok ? 'passed' : 'failed', connectionId,
@@ -783,16 +810,23 @@ function applyInferredModelDefaults(editor) {
   if (dom.mName && active !== dom.mName && !draft.touched?.has('name')) dom.mName.value = draft.name;
 }
 
-function openEditor(model) {
+function openEditor(model, { connectionId = '' } = {}) {
   state.deleteId = null;
   if (dom.mAdvanced) dom.mAdvanced.open = false;
+  if (dom.modelTableWrap) dom.modelTableWrap.scrollLeft = 0;
   const draft = modelDraftFrom(model);
+  if (!model && connectionId) {
+    draft.connectionId = connectionId;
+    draft.protocol = draftConnectionProtocol(connectionId);
+    draft.upstreamProtocol = connectionDefaultUpstreamProtocol(connectionId);
+  }
   state.editor = {
     originalId: model ? model.id : null, baseRevision: state.data?.revision ?? null,
     baseline: editorDraftSnapshot(draft), confirmClose: false, conflict: null, serverErrors: [], draft,
   };
   fillEditorFields(); renderEditor(); renderModels();
-  (state.editor.originalId ? dom.mName : dom.mUpstream)?.focus?.();
+  if (dom.modelTableWrap) dom.modelTableWrap.scrollLeft = 0;
+  (state.editor.originalId ? dom.mName : dom.mUpstream)?.focus?.({ preventScroll: true });
 }
 
 function closeEditor(force) {
@@ -1037,6 +1071,7 @@ function renderBudgetControls(editor) {
       const active = preset.id === 'full' ? Boolean(budget.full && budget.current === budget.full) : Boolean(budget.current === preset.tokens);
       const limited = preset.id !== 'full' && budget.contextLimit && preset.tokens > budget.contextLimit;
       const unknownFull = preset.id === 'full' && !budget.full;
+      btn.hidden = unknownFull;
       btn.setAttribute('aria-pressed', String(active));
       btn.disabled = Boolean(limited || unknownFull) || state.modelsSaving;
       btn.setAttribute('title', limited ? preset.label + ' 超过已知上限 ' + fmtTokens(budget.contextLimit)
@@ -1046,7 +1081,7 @@ function renderBudgetControls(editor) {
   if (dom.mContext) dom.mContext.disabled = state.modelsSaving;
   setText(dom.mContextHint, budget.contextLimit
     ? '该模型已知上限为 ' + fmtTokens(budget.contextLimit) + '，超出上限的选项已自动禁用。'
-    : '暂未获取到该模型上限，可根据你购买的套餐额度自行填写。');
+    : '支持直接点上方快捷档位，或手动填写任意 Token 长度。');
 }
 
 function renderEditor() {

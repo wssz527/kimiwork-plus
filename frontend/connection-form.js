@@ -28,7 +28,7 @@ const ONBOARD_QUICK_CHIPS = [
   { label: 'Kimi Code', ids: ['kimi-code-cn', 'kimi-code-global', 'moonshot-cn'] },
   { label: '智谱 GLM', ids: ['zhipu-coding-cn-chat', 'zhipu-coding-cn-responses', 'zhipu-api-cn'] },
   { label: '千问', ids: ['qwen-coding', 'qwen-api'] },
-  { label: 'MiniMax', ids: ['minimax-cn', 'minimax-global'] },
+  { label: 'MiniMax', ids: ['minimax-cn', 'minimax-coding-cn', 'minimax-global'] },
   { label: 'OpenAI', ids: ['openai'] },
   { label: 'Anthropic', ids: ['anthropic'] },
   { label: 'OpenRouter', ids: ['openrouter'] },

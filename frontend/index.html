@@ -258,49 +258,75 @@
             <div class="band__head">
               <div>
                 <h2 id="connection-heading">已添加的服务商</h2>
-                <p>内置 39 家常用服务商与自定义兼容接口；API Key 仅加密保存在本机。</p>
+                <p>内置 40 家常用服务商与自定义兼容接口；点击任意服务商即可管理模型，API Key 仅加密保存在本机。</p>
               </div>
               <button class="btn btn--primary" id="conns-add" type="button"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加服务商</button>
             </div>
             <p class="note note--warn" id="conns-unavailable" hidden>后台服务暂不支持多服务商管理。</p>
             <ul class="conns" id="conns-list"></ul>
             <p class="empty" id="conns-empty" hidden><span class="empty__title">还没有添加服务商</span><span class="empty__note">点击右上角「添加服务商」，填入 API Key 并一键获取可用模型。</span></p>
-            <div class="conn-editor" id="conn-editor" hidden aria-labelledby="conn-editor-title">
-              <div class="conn-editor__head">
-                <h3 id="conn-editor-title">编辑服务商</h3>
-                <button class="iconbtn" id="conn-editor-close" type="button" aria-label="关闭服务商编辑"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
-              </div>
-              <div class="field-row">
-                <label class="field" for="ce-preset"><span class="field__label">服务商</span><select id="ce-preset"></select><span class="field__hint" id="ce-preset-hint">选择服务商会自动填入接口地址和默认名称。</span></label>
-                <label class="field" for="ce-key"><span class="field__label">API Key</span><input id="ce-key" class="mono" type="password" autocomplete="off" spellcheck="false" aria-describedby="ce-key-hint"><span class="field__hint" id="ce-key-hint">已保存的 API Key 不会再次显示；未改地址时留空即保持不变。</span></label>
-              </div>
-              <fieldset class="field field--group">
-                <legend class="field__label">接口格式</legend>
-                <div class="cap-grid">
-                  <label class="cap-pill" for="ce-proto-auto"><input type="radio" id="ce-proto-auto" name="ce-protocol" value="auto"><span>自动识别</span></label>
-                  <label class="cap-pill" for="ce-chat"><input type="radio" id="ce-chat" name="ce-protocol" value="chat"><span>Chat Completions</span></label>
-                  <label class="cap-pill" for="ce-responses"><input type="radio" id="ce-responses" name="ce-protocol" value="responses"><span>Responses</span></label>
-                  <label class="cap-pill" for="ce-anthropic"><input type="radio" id="ce-anthropic" name="ce-protocol" value="anthropic"><span>Anthropic Messages</span></label>
-                </div>
-                <p class="field__hint" id="ce-protocol-hint">每家服务商使用一种接口格式；不确定时选「自动识别」再测试连接。</p>
-              </fieldset>
-              <details class="growth-disclosure" id="ce-advanced">
-                <summary>自定义接口地址与高级项</summary>
-                <div class="growth-disclosure__body">
-                  <div class="field-row">
-                    <label class="field" for="ce-name"><span class="field__label">显示名称</span><input id="ce-name" autocomplete="off" spellcheck="false" placeholder="DeepSeek 官方"><span class="field__hint" id="ce-name-hint">仅用于本面板内区分不同服务商。</span></label>
-                    <label class="field" for="ce-id"><span class="field__label">内部编号（自动生成）</span><input id="ce-id" class="mono" autocomplete="off" spellcheck="false" placeholder="自动生成"><span class="field__hint">支持字母、数字、点、下划线和连字符。</span></label>
+            <div class="provider-modal" id="provider-modal" hidden role="dialog" aria-modal="true" aria-labelledby="provider-modal-title">
+              <div class="provider-modal__dialog">
+                <div class="provider-modal__head">
+                  <div class="provider-modal__title-wrap">
+                    <div class="provider-modal__title-row">
+                      <h3 id="provider-modal-title">管理服务商</h3>
+                      <select id="pm-provider-select" class="provider-modal__select" aria-label="切换服务商" hidden></select>
+                    </div>
+                    <p class="hint mono" id="provider-modal-sub"></p>
                   </div>
-                  <label class="field" for="ce-base"><span class="field__label">服务商接口地址</span><input id="ce-base" class="mono" type="url" autocomplete="off" spellcheck="false" placeholder="https://api.deepseek.com/v1"><span class="field__hint">以 https:// 开头的纯净地址；本机服务（如 Ollama）可用 http://127.0.0.1。</span></label>
-                  <p class="field__hint" id="ce-keyenv-note">API Key 按服务商自动归类并仅加密保存在本机。</p>
+                  <button class="iconbtn" id="provider-modal-close" type="button" aria-label="关闭服务商管理"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
                 </div>
-              </details>
-              <p class="note probe-note" id="ce-probe-result" role="status" hidden></p>
-              <p class="errors" id="conn-editor-errors" hidden></p>
-              <div class="action-line action-line--start">
-                <button class="btn btn--quiet" id="conn-editor-cancel" type="button">取消</button>
-                <button class="btn btn--outline" id="conn-editor-test" type="button"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span class="btn__label">测试连接并获取模型</span></button>
-                <button class="btn btn--primary" id="conn-editor-apply" type="button">保存</button>
+                <div class="subtabs provider-modal__tabs" id="pm-tabs" role="tablist" aria-label="服务商管理分区">
+                  <button class="subtab" id="pm-tab-models" type="button" role="tab" data-pm-tab="models" aria-selected="true" aria-controls="pm-pane-models">选择模型</button>
+                  <button class="subtab" id="pm-tab-settings" type="button" role="tab" data-pm-tab="settings" aria-selected="false" aria-controls="pm-pane-settings">连接设置</button>
+                </div>
+                <div class="provider-modal__pane" id="pm-pane-models" role="tabpanel" aria-labelledby="pm-tab-models">
+                  <div id="pm-models-host"></div>
+                </div>
+                <div class="provider-modal__pane" id="pm-pane-settings" role="tabpanel" aria-labelledby="pm-tab-settings" hidden>
+                  <div class="conn-editor" id="conn-editor" hidden aria-labelledby="conn-editor-title">
+                    <div class="conn-editor__head" hidden>
+                      <h3 id="conn-editor-title">编辑服务商</h3>
+                      <button class="iconbtn" id="conn-editor-close" type="button" aria-label="关闭服务商编辑"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+                    </div>
+                    <div class="field-row">
+                      <label class="field" for="ce-preset"><span class="field__label">服务商</span><select id="ce-preset"></select><span class="field__hint" id="ce-preset-hint">选择服务商会自动填入接口地址和默认名称。</span></label>
+                      <label class="field" for="ce-key"><span class="field__label">API Key</span><input id="ce-key" class="mono" type="password" autocomplete="off" spellcheck="false" aria-describedby="ce-key-hint"><span class="field__hint" id="ce-key-hint">已保存的 API Key 不会再次显示；未改地址时留空即保持不变。</span></label>
+                    </div>
+                    <fieldset class="field field--group">
+                      <legend class="field__label">接口格式</legend>
+                      <div class="cap-grid">
+                        <label class="cap-pill" for="ce-proto-auto"><input type="radio" id="ce-proto-auto" name="ce-protocol" value="auto"><span>自动识别</span></label>
+                        <label class="cap-pill" for="ce-chat"><input type="radio" id="ce-chat" name="ce-protocol" value="chat"><span>Chat Completions</span></label>
+                        <label class="cap-pill" for="ce-responses"><input type="radio" id="ce-responses" name="ce-protocol" value="responses"><span>Responses</span></label>
+                        <label class="cap-pill" for="ce-anthropic"><input type="radio" id="ce-anthropic" name="ce-protocol" value="anthropic"><span>Anthropic Messages</span></label>
+                      </div>
+                      <p class="field__hint" id="ce-protocol-hint">每家服务商使用一种接口格式；不确定时选「自动识别」再测试连接。</p>
+                    </fieldset>
+                    <details class="growth-disclosure" id="ce-advanced">
+                      <summary>自定义接口地址与高级项</summary>
+                      <div class="growth-disclosure__body">
+                        <div class="field-row">
+                          <label class="field" for="ce-name"><span class="field__label">显示名称</span><input id="ce-name" autocomplete="off" spellcheck="false" placeholder="DeepSeek 官方"><span class="field__hint" id="ce-name-hint">仅用于本面板内区分不同服务商。</span></label>
+                          <label class="field" for="ce-id"><span class="field__label">内部编号（自动生成）</span><input id="ce-id" class="mono" autocomplete="off" spellcheck="false" placeholder="自动生成"><span class="field__hint">支持字母、数字、点、下划线和连字符。</span></label>
+                        </div>
+                        <label class="field" for="ce-base"><span class="field__label">服务商接口地址</span><input id="ce-base" class="mono" type="url" autocomplete="off" spellcheck="false" placeholder="https://api.deepseek.com/v1"><span class="field__hint">以 https:// 开头的纯净地址；本机服务（如 Ollama）可用 http://127.0.0.1。</span></label>
+                        <p class="field__hint" id="ce-keyenv-note">API Key 按服务商自动归类并仅加密保存在本机。</p>
+                      </div>
+                    </details>
+                    <p class="note probe-note" id="ce-probe-result" role="status" hidden></p>
+                    <div class="action-line action-line--start" id="ce-goto-models-row" hidden>
+                      <button class="btn btn--outline btn--sm" id="ce-goto-models" type="button">去选择已获取的模型 →</button>
+                    </div>
+                    <p class="errors" id="conn-editor-errors" hidden></p>
+                    <div class="action-line action-line--start">
+                      <button class="btn btn--quiet" id="conn-editor-cancel" type="button">取消</button>
+                      <button class="btn btn--outline" id="conn-editor-test" type="button"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span class="btn__label">测试连接并获取模型</span></button>
+                      <button class="btn btn--primary" id="conn-editor-apply" type="button">保存</button>
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
             <p class="errors" id="conns-errors" hidden></p>
@@ -312,7 +338,7 @@
               <div class="wizard-modal__head">
                 <div>
                   <h3>添加服务商与导入模型</h3>
-                  <p class="hint">从 39 家内置服务商中选择，或填写任意兼容接口地址。</p>
+                  <p class="hint">从 40 家内置服务商中选择，或填写任意兼容接口地址。</p>
                 </div>
                 <button class="iconbtn" id="ob-modal-close" type="button" aria-label="关闭添加服务商向导"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
               </div>
@@ -377,7 +403,7 @@
             <div class="band__head">
               <div>
                 <h2 id="catalog-heading">已启用模型列表</h2>
-                <p>点任意行的编辑图标即可在行下方展开全部参数（含 2M 上下文、手动长度、工具 / 思考 / 图片 / 视频能力）；点闪电图标可一键测试延迟。</p>
+                <p>点行内编辑图标可在下方微调全部参数；实机使用后自动统计平均输出速度（tok/s），点闪电图标可快速测延迟。</p>
               </div>
               <button class="btn btn--primary btn--sm" id="model-new" type="button"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加模型</button>
             </div>
@@ -388,7 +414,7 @@
               <p class="toolbar__count mono" id="model-count">…</p>
             </div>
             <div class="workbench" id="workbench" data-open="false">
-              <div class="table-wrap table-wrap--models" id="model-table-wrap"><table class="table table--models" id="model-table"><thead><tr><th scope="col">模型</th><th scope="col" class="col-route">服务商 · 模型 ID</th><th scope="col" class="num">最大对话长度</th><th scope="col" class="num col-out">输出</th><th scope="col" class="col-cap">能力</th><th scope="col" class="col-efforts">思考档位</th><th scope="col" class="col-actions">操作</th></tr></thead><tbody id="model-body"></tbody></table></div>
+              <div class="table-wrap table-wrap--models" id="model-table-wrap"><table class="table table--models" id="model-table"><colgroup><col class="col-w-model"><col class="col-w-route"><col class="col-w-ctx"><col class="col-w-out"><col class="col-w-cap"><col class="col-w-efforts"><col class="col-w-actions"></colgroup><thead><tr><th scope="col">模型</th><th scope="col" class="col-route">服务商 · 模型 ID</th><th scope="col" class="num">上下文</th><th scope="col" class="num col-out">输出</th><th scope="col" class="col-cap">能力</th><th scope="col" class="col-efforts">思考档位</th><th scope="col" class="col-actions">操作</th></tr></thead><tbody id="model-body"></tbody></table></div>
               <div class="empty" id="model-empty" hidden><p class="empty__title" id="model-empty-title">没有匹配的模型</p><p class="empty__note" id="model-empty-note">换一个关键词，或清除筛选。</p><button class="btn btn--outline btn--sm" id="model-empty-reset" type="button">清除筛选</button></div>
 
               <div class="inspector" id="inspector" aria-labelledby="inspector-title" hidden>

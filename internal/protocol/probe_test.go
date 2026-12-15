@@ -307,3 +307,59 @@ func TestProbeDefaultModelSkipsOpenRouterZeroPricingAndFallsBackWhenAllFree(t *t
 		t.Fatalf("all-free fallback probe = %+v, tested=%q", res, tested)
 	}
 }
+
+func TestProbePreservesPaymentRequiredAndRespectsCatalogProtocols(t *testing.T) {
+	var paths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		switch r.URL.Path {
+		case "/v1/models":
+			_, _ = fmt.Fprint(w, `{"data":[{"id":"MiniMax-M3.1-Flash"}]}`)
+		case "/v1/chat/completions":
+			w.WriteHeader(http.StatusPaymentRequired)
+			_, _ = fmt.Fprint(w, `{"error":{"message":"insufficient balance (1008)"}}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = fmt.Fprint(w, `404 page not found`)
+		}
+	}))
+	defer server.Close()
+
+	res := Probe(t.Context(), ProbeRequest{
+		BaseURL:          server.URL + "/v1",
+		APIKey:           "fixture",
+		Model:            "MiniMax-M3.1-Flash",
+		Protocol:         "auto",
+		CatalogProtocols: []string{ProtocolChat, ProtocolResponses},
+	})
+	if res.OK || res.HTTPStatus != http.StatusPaymentRequired || !strings.Contains(res.Detail, "insufficient balance") {
+		t.Fatalf("402 probe was masked: %+v (paths=%v)", res, paths)
+	}
+	if slices.Contains(paths, "/v1/messages") || slices.Contains(res.TriedProtocols, ProtocolAnthropic) {
+		t.Fatalf("probe ignored CatalogProtocols and hit anthropic: paths=%v tried=%v", paths, res.TriedProtocols)
+	}
+	if !slices.Equal(res.TriedProtocols, []string{ProtocolChat}) {
+		t.Fatalf("402 did not short-circuit fallback: tried=%v", res.TriedProtocols)
+	}
+}
+
+func TestProbePrefersBadRequestOverTrailingNotFound(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			http.NotFound(w, r)
+		case "/v1/chat/completions":
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = fmt.Fprint(w, `{"error":{"message":"model not supported for this key"}}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = fmt.Fprint(w, `404 page not found`)
+		}
+	}))
+	defer server.Close()
+
+	res := Probe(t.Context(), ProbeRequest{BaseURL: server.URL + "/v1", APIKey: "fixture", Model: "custom-model", Protocol: "auto"})
+	if res.OK || res.HTTPStatus != http.StatusBadRequest || !strings.Contains(res.Detail, "model not supported") {
+		t.Fatalf("400 error was overwritten by trailing 404: %+v", res)
+	}
+}

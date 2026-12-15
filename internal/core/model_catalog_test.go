@@ -13,7 +13,7 @@ import (
 func TestProviderPresetsAndCatalogHints(t *testing.T) {
 	ids := []string{
 		"kimi-code-cn", "kimi-code-global", "deepseek", "zhipu-coding-cn-chat", "zhipu-coding-cn-responses", "zhipu-api-cn", "zai-coding-global-chat", "zai-coding-global-responses", "zai-api-global", "qwen-coding", "qwen-api", "openai", "openrouter", "siliconflow", "volcengine", "moonshot-cn", "gemini-openai", "xai", "anthropic",
-		"opencode-go", "opencode-zen", "opendesign", "minimax-cn", "minimax-global", "stepfun-cn", "stepfun-plan-cn", "xiaomi-mimo", "xiaomi-mimo-plan-cn", "tencent-tokenhub", "tencent-hunyuan", "baidu-qianfan", "modelscope", "groq", "mistral", "together", "fireworks", "deepinfra", "ollama", "lmstudio",
+		"opencode-go", "opencode-zen", "opendesign", "minimax-cn", "minimax-coding-cn", "minimax-global", "stepfun-cn", "stepfun-plan-cn", "xiaomi-mimo", "xiaomi-mimo-plan-cn", "tencent-tokenhub", "tencent-hunyuan", "baidu-qianfan", "modelscope", "groq", "mistral", "together", "fireworks", "deepinfra", "ollama", "lmstudio",
 	}
 	providers := Providers()
 	got := []string{}

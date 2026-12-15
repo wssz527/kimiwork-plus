@@ -1,6 +1,8 @@
 import {
   $,
   fmtCount,
+  fmtK as sharedFmtK,
+  fmtSpeed,
   fmtTime,
   iconUse,
   setDot,
@@ -761,6 +763,19 @@ const dom = {
   connEditorCancel: $('conn-editor-cancel'),
   connEditorApply: $('conn-editor-apply'),
   connEditorTest: $('conn-editor-test'),
+  ceGotoModelsRow: $('ce-goto-models-row'),
+  ceGotoModels: $('ce-goto-models'),
+  providerModal: $('provider-modal'),
+  providerModalTitle: $('provider-modal-title'),
+  providerModalSub: $('provider-modal-sub'),
+  providerModalClose: $('provider-modal-close'),
+  pmProviderSelect: $('pm-provider-select'),
+  pmTabs: $('pm-tabs'),
+  pmTabModels: $('pm-tab-models'),
+  pmTabSettings: $('pm-tab-settings'),
+  pmPaneModels: $('pm-pane-models'),
+  pmPaneSettings: $('pm-pane-settings'),
+  pmModelsHost: $('pm-models-host'),
   ceName: $('ce-name'),
   ceId: $('ce-id'),
   cePreset: $('ce-preset'),
@@ -935,6 +950,8 @@ const state = {
   connDeleteId: null,
   connDeletingId: null,
   connPicker: { connectionId: null, loading: false, saving: false, query: '', models: [], selectedIds: [], baseSavedIds: [], error: '', sourceNote: '', seq: 0 },
+  providerModal: { open: false, connectionId: null, tab: 'models' },
+  connCatalogCache: {},
   connChecks: {},
   connUpstreamProtocols: {},
   picker: { open: false, models: null, query: '', state: null, checkedAt: null, source: null, reason: null, busy: false, seq: 0, hint: null, scope: null },
@@ -1291,9 +1308,7 @@ function setConnErrors(messages) {
 }
 
 function fmtK(n) {
-  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return '—';
-  if (n >= 1000) return (n / 1000).toLocaleString('zh-CN', { maximumFractionDigits: 1 }) + 'K';
-  return String(n);
+  return sharedFmtK(n);
 }
 
 function fmtTokens(n) {
@@ -1474,6 +1489,7 @@ export {
   fmtDuration,
   fmtK,
   fmtMs,
+  fmtSpeed,
   fmtTime,
   fmtTokens,
   iconUse,

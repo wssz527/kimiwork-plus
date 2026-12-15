@@ -15,6 +15,20 @@
     if (node && node.hidden !== next) node.hidden = next;
   };
   const fmt = value => number(value) === null ? '未提供' : new Intl.NumberFormat('zh-CN').format(value);
+  const fmtSpeed = value => (typeof value === 'number' && Number.isFinite(value) && value > 0)
+    ? (value >= 100 ? Math.round(value) : value.toFixed(1).replace(/\.0$/, '')) + ' tok/s'
+    : '未提供';
+  const fmtLatency = value => {
+    const ms = number(value);
+    if (ms === null) return '未提供';
+    if (ms < 1000) return ms + ' ms';
+    return (ms / 1000).toFixed(ms < 10000 ? 2 : 1).replace(/\.0+$/, '') + ' s';
+  };
+  const BALANCE_PRESETS = {
+    deepseek: { name: 'DeepSeek 余额', url: 'https://api.deepseek.com/user/balance', path: 'balance_infos.0.total_balance', unit: 'CNY' },
+    'moonshot-cn': { name: 'Moonshot 国内余额', url: 'https://api.moonshot.cn/v1/users/me/balance', path: 'data.available_balance', unit: 'CNY' },
+    'moonshot-global': { name: 'Moonshot 国际余额', url: 'https://api.moonshot.ai/v1/users/me/balance', path: 'data.available_balance', unit: 'USD' },
+  };
   const time = value => {
     const date = new Date(value);
     return Number.isFinite(date.getTime()) ? new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(date) : '未知';
@@ -76,6 +90,8 @@
           <div class="usage-stat"><dt>缓存写入</dt><dd id="usage-stat-cache-write">—</dd></div>
           <div class="usage-stat"><dt>请求次数</dt><dd id="usage-stat-requests">—</dd><small id="usage-stat-observed">含未返回实际用量的请求</small></div>
           <div class="usage-stat"><dt>错误次数</dt><dd id="usage-stat-errors">—</dd></div>
+          <div class="usage-stat"><dt>平均输出速度</dt><dd id="usage-stat-speed">—</dd><small id="usage-stat-speed-samples">完成网关对话后自动统计</small></div>
+          <div class="usage-stat"><dt>平均首字延迟</dt><dd id="usage-stat-ttft">—</dd><small>网关流式首个响应片段耗时</small></div>
           <div class="usage-stat"><dt>估算费用</dt><dd id="usage-stat-cost">未提供</dd><small>仅供参考，以服务商账单为准</small></div>
         </dl>
         <figure class="usage-chart" id="usage-chart">
@@ -102,18 +118,35 @@
         </section>
       </section>
       <section class="usage-pane" id="usage-pane-quotas" role="tabpanel" aria-labelledby="usage-tab-quotas" hidden>
-        <div class="band__head"><div><h2>额度总览</h2><p>订阅配额、Coding Plan、API 余额和外部网关额度分别独立展示，不跨来源合并求和。</p></div><button class="btn btn--outline" id="quota-refresh" type="button">刷新已接入来源</button></div>
-        <p class="note">仅在你点击刷新时查询官方余额接口。失败时保留上次结果并标明已过期，不会将失败显示为 0 或无限额。</p>
-        <p class="note">联网搜索、调用 Kimi 资料库，以及 PPT、3D、图片生成、视频生成等能力仍走 Kimi Work 官方自身额度；KimiWork + 仅转发对话与子代理模型请求。</p>
-        <div class="usage-quota-list" id="quota-list"></div><p class="empty" id="quota-empty">尚未接入可查询的额度来源。这不表示余额为 0。</p>
-        <details class="growth-disclosure" id="quota-sources-disclosure">
-          <summary>管理外部额度来源</summary>
-          <div class="growth-disclosure__body">
-            <div class="band__head"><div><h3>账号与数据来源</h3><p>每个来源单独标明类型、API Key 是否就绪、上次成功时间和失败原因。不会读取浏览器 Cookie。</p></div><button class="btn btn--outline" id="quota-add" type="button">添加余额来源</button></div>
-            <div id="quota-source-editor"></div>
-            <div class="usage-source-list" id="quota-source-list"></div>
+        <section class="band quota-thirdparty" id="quota-thirdparty-panel">
+          <div class="band__head">
+            <div>
+              <h2>第三方服务商余额</h2>
+              <p>各服务商官方只读余额独立展示，不跨来源合并；随顶栏「刷新」同步更新，失败时保留上次读数且不显示为 0。</p>
+            </div>
+            <button class="btn btn--outline btn--sm" id="quota-refresh" type="button" hidden>刷新余额</button>
           </div>
-        </details>
+          <div class="usage-quota-list" id="quota-list"></div>
+          <div class="quota-quick-list" id="quota-quick-connect" hidden></div>
+          <p class="hint quota-empty-hint" id="quota-empty">暂未接入第三方余额来源；支持官方只读余额接口的服务商（如 DeepSeek、Moonshot）添加后可一键启用。</p>
+          <details class="growth-disclosure" id="quota-sources-disclosure">
+            <summary>高级：自定义余额来源与外部网关</summary>
+            <div class="growth-disclosure__body">
+              <div class="quota-advanced-bar">
+                <div>
+                  <h3>官方余额与外部网关配置</h3>
+                  <p class="hint">直接沿用已有服务商 API Key，仅做只读余额查询，不会读取浏览器 Cookie。</p>
+                </div>
+                <div class="action-line">
+                  <button class="btn btn--outline btn--sm" id="quota-add" type="button">添加余额来源</button>
+                  <span id="quota-magpie-slot"></span>
+                </div>
+              </div>
+              <div id="quota-source-editor"></div>
+              <div class="usage-source-list" id="quota-source-list"></div>
+            </div>
+          </details>
+        </section>
       </section>
       <section class="usage-pane" id="usage-pane-budget" role="tabpanel" aria-labelledby="usage-tab-budget" hidden></section>`;
   }
@@ -391,6 +424,10 @@
     text('usage-stat-requests', fmt(number(requests) ?? 0));
     text('usage-stat-observed', number(observed) === null ? '暂未获取到实际用量统计' : '其中 ' + fmt(observed) + ' 次包含服务商返回的实际用量');
     text('usage-stat-errors', fmt(number(summary.errors ?? summary.errorCount) ?? 0));
+    text('usage-stat-speed', fmtSpeed(summary.averageOutputTokensPerSecond));
+    const speedSamples = number(summary.speedSamples);
+    text('usage-stat-speed-samples', speedSamples > 0 ? '基于 ' + fmt(speedSamples) + ' 次已完成请求' : '完成网关对话后自动统计');
+    text('usage-stat-ttft', fmtLatency(summary.averageFirstByteMs));
     text('usage-stat-cost', costText(summary.estimatedCost, summary.currency));
     const coverage = result.coverage || {};
     const sources = Array.isArray(coverage.sources) ? coverage.sources : [];
@@ -510,7 +547,6 @@
         hit.setAttribute('fill', 'transparent');
         hit.setAttribute('stroke', 'transparent');
         hit.setAttribute('pointer-events', 'all');
-        hit.setAttribute('style', 'cursor:pointer');
         hit.setAttribute('tabindex', '0');
         hit.setAttribute('role', 'button');
         hit.setAttribute('aria-label', bucketLabel(row) + '，' + (name === 'input' ? '输入 ' : '输出 ') + fmt(value)
@@ -533,14 +569,25 @@
       });
     }
     for (const hit of hitTargets) svg.append(hit);
-    const labelEvery = Math.max(1, Math.ceil(list.length / Math.max(2, Math.floor((width - 80) / 70))));
+    const labelEvery = Math.max(1, Math.ceil(list.length / Math.max(2, Math.floor((width - 80) / 72))));
+    let lastDrawn = -labelEvery;
+    const axisUnit = (typeof state !== 'undefined' && state?.result?.range?.unit) || (list.length <= 25 ? 'hour' : 'day');
+    const pad2 = n => String(n).padStart(2, '0');
     list.forEach((row, index) => {
-      if (index % labelEvery === 0 || index === list.length - 1) {
+      const isLast = index === list.length - 1;
+      const shouldDraw = index % labelEvery === 0 || (isLast && (index - lastDrawn) >= Math.max(1, Math.ceil(labelEvery * 0.6)));
+      if (shouldDraw) {
+        lastDrawn = index;
         const label = document.createElementNS(ns, 'text');
         label.setAttribute('x', x(index).toFixed(1)); label.setAttribute('y', String(plot.bottom + 23));
         label.setAttribute('text-anchor', 'middle'); label.setAttribute('class', 'usage-chart__label');
         label.setAttribute('pointer-events', 'none');
-        label.textContent = bucketLabel(row); svg.append(label);
+        const raw = row.start || row.startAt || row.at;
+        const d = raw ? new Date(raw) : null;
+        label.textContent = (!row.label && d && Number.isFinite(d.getTime()))
+          ? (axisUnit === 'hour' ? pad2(d.getHours()) + ':' + pad2(d.getMinutes()) : pad2(d.getMonth() + 1) + '/' + pad2(d.getDate()))
+          : bucketLabel(row);
+        svg.append(label);
       }
     });
     root.append(svg);
@@ -573,15 +620,17 @@
     const table = document.createElement('table'); table.className = 'table usage-table';
     const head = document.createElement('thead');
     const tr = document.createElement('tr');
-    const labels = compact ? ['时间', '模型', '输入', '输出', '状态']
-      : ['时间', '来源 / 配置', '模型', '输入', '输出', '缓存读取', '缓存写入', '耗时', '状态', '估算费用'];
+    const labels = compact ? ['时间', '模型', '输入', '输出', '速度', '状态']
+      : ['时间', '来源 / 配置', '模型', '输入', '输出', '缓存读取', '缓存写入', '耗时', '速度', '状态', '估算费用'];
     for (const label of labels) { const th = document.createElement('th'); th.textContent = label; tr.append(th); }
     head.append(tr); table.append(head);
     const tbody = document.createElement('tbody');
     for (const record of list) {
       const row = document.createElement('tr');
+      const speedVal = amount(record.outputTokensPerSecond);
+      const speedText = speedVal > 0 ? fmtSpeed(speedVal) : '—';
       if (compact) {
-        cell(row, time(record.at || record.timestamp || record.completedAt)); cell(row, record.modelId || record.model || '未知'); cell(row, fmt(token(record, 'input')), 'num'); cell(row, fmt(token(record, 'output')), 'num'); cell(row, statusText(record));
+        cell(row, time(record.at || record.timestamp || record.completedAt)); cell(row, record.modelId || record.model || '未知'); cell(row, fmt(token(record, 'input')), 'num'); cell(row, fmt(token(record, 'output')), 'num'); cell(row, speedText, 'num'); cell(row, statusText(record));
       } else {
         cell(row, time(record.at || record.timestamp || record.completedAt));
         const providerLabel = record.providerId === 'kimi-official' ? 'Kimi 官方' : record.providerId;
@@ -594,6 +643,11 @@
         cell(row, fmt(token(record, 'input')), 'num'); cell(row, fmt(token(record, 'output')), 'num');
         cell(row, fmt(token(record, 'cacheRead') ?? number(record.cachedInputTokens)), 'num'); cell(row, fmt(token(record, 'cacheWrite')), 'num');
         cell(row, Number.isFinite(record.latencyMs ?? record.ms) ? fmt(record.latencyMs ?? record.ms) + ' ms' : '未提供', 'num');
+        const speedCell = document.createElement('td');
+        speedCell.className = 'num mono';
+        speedCell.textContent = speedText;
+        if (number(record.firstByteMs) !== null) speedCell.setAttribute('title', '首字延迟：' + fmtLatency(record.firstByteMs));
+        row.append(speedCell);
         cell(row, record.error || record.failure ? '失败' : statusText(record));
         cell(row, costText(record.estimatedCost, record.currency));
       }
@@ -608,12 +662,93 @@
     return [];
   }
 
+  function quickConnectCandidates() {
+    const connections = Array.isArray(state.quota?.connections) ? state.quota.connections : [];
+    const sources = Array.isArray(state.quota?.sources) ? state.quota.sources : [];
+    const linked = new Set();
+    for (const s of sources) {
+      if (typeof s?.credentialRef === 'string' && s.credentialRef.startsWith('connection:')) {
+        linked.add(s.credentialRef.slice('connection:'.length));
+      }
+      if (s?.auth?.connectionId) linked.add(s.auth.connectionId);
+    }
+    const candidates = [];
+    for (const conn of connections) {
+      if (!conn?.id || linked.has(conn.id) || conn.hasCredential === false) continue;
+      const adapter = BALANCE_PRESETS[conn.providerPresetId] ? conn.providerPresetId : '';
+      if (!adapter) continue;
+      candidates.push({ connection: conn, adapter, preset: BALANCE_PRESETS[adapter] });
+    }
+    return candidates;
+  }
+
+  async function quickEnableBalanceSource(candidate, button) {
+    const origin = session;
+    button.disabled = true;
+    showError(null);
+    try {
+      const connId = candidate.connection.id;
+      const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(connId));
+      if (origin !== session) return;
+      const sourceId = candidate.adapter + '-' + Array.from(new Uint8Array(bytes), v => v.toString(16).padStart(2, '0')).join('').slice(0, 12);
+      const source = {
+        adapter: candidate.adapter,
+        sourceId,
+        sourceName: candidate.connection.name ? candidate.connection.name + ' 余额' : candidate.preset.name,
+        kind: 'api_balance',
+        endpoint: candidate.preset.url,
+        method: 'GET',
+        valuePath: candidate.preset.path,
+        unit: candidate.preset.unit,
+        auth: { type: 'bearer', connectionId: connId },
+      };
+      await request('/api/quota/sources', { method: 'POST', body: { action: 'upsert', source } });
+      if (origin !== session) return;
+      const quota = await request('/api/quota/refresh', { method: 'POST', body: { sourceIds: [sourceId] } });
+      if (origin !== session) return;
+      cancelQuotaRead();
+      state.quota = quota;
+      renderQuota();
+      notify('已启用并查询「' + source.sourceName + '」。', 'ok');
+    } catch (error) {
+      if (origin === session) showError(error);
+    } finally {
+      if (origin === session) button.disabled = false;
+    }
+  }
+
+  function renderQuickConnect(candidates) {
+    const host = $('quota-quick-connect');
+    if (!host) return;
+    host.hidden = !candidates.length;
+    host.replaceChildren();
+    for (const item of candidates) {
+      const row = document.createElement('div');
+      row.className = 'quota-quick-row';
+      const info = document.createElement('div');
+      info.className = 'quota-quick-row__info';
+      const title = document.createElement('strong');
+      title.textContent = item.connection.name || item.connection.id;
+      const note = document.createElement('small');
+      note.textContent = '已检测到支持官方余额查询（' + item.preset.unit + '），可直接沿用已保存 API Key。';
+      info.append(title, note);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn--outline btn--sm';
+      btn.textContent = '启用余额查询';
+      btn.addEventListener('click', () => { void quickEnableBalanceSource(item, btn); });
+      row.append(info, btn);
+      host.append(row);
+    }
+  }
+
   function renderQuota() {
     const records = quotaRows();
     const list = $('quota-list');
     if (!list) return;
     const sources = Array.isArray(state.quota?.sources) ? state.quota.sources : [];
-    const quotaSig = JSON.stringify([records, sources]);
+    const connections = Array.isArray(state.quota?.connections) ? state.quota.connections : [];
+    const quotaSig = JSON.stringify([records, sources, connections]);
     if (list.dataset && list.dataset.quotaSig === quotaSig) return;
     if (list.dataset) list.dataset.quotaSig = quotaSig;
     list.replaceChildren();
@@ -659,18 +794,16 @@
       row.append(meta); list.append(row);
       if (amount(record.limit) > 0 && amount(record.remaining) !== null) { const bar = document.createElement('div'); bar.className = 'quota-progress'; const fill = document.createElement('span'); fill.style.width = Math.max(0, Math.min(100, record.remaining / record.limit * 100)) + '%'; bar.append(fill); main.append(bar); }
     }
-    hide('quota-empty', records.length > 0);
+    const candidates = quickConnectCandidates();
+    renderQuickConnect(candidates);
+    hide('quota-empty', records.length > 0 || candidates.length > 0);
     hide('quota-refresh', !hasRefreshableSources());
     renderSources();
   }
 
   function renderSourceEditor() {
     const root = $('quota-source-editor');
-    const presets = {
-      deepseek: { name: 'DeepSeek 余额', url: 'https://api.deepseek.com/user/balance', path: 'balance_infos.0.total_balance', unit: 'CNY' },
-      'moonshot-cn': { name: 'Moonshot 国内余额', url: 'https://api.moonshot.cn/v1/users/me/balance', path: 'data.available_balance', unit: 'CNY' },
-      'moonshot-global': { name: 'Moonshot 国际余额', url: 'https://api.moonshot.ai/v1/users/me/balance', path: 'data.available_balance', unit: 'USD' },
-    };
+    const presets = BALANCE_PRESETS;
     root.innerHTML = `<form class="usage-source-form" id="quota-source-form">
       <div class="band__head"><div><h3>添加官方余额数据来源</h3><p>这里只保存查询设置，直接沿用已有服务商的 API Key，页面不会显示或另存密钥；保存后不会自动查询。</p></div></div>
       <label class="field" for="quota-source-adapter"><span class="field__label">厂商适配</span><select id="quota-source-adapter"><option value="deepseek">DeepSeek 官方余额</option><option value="moonshot-cn">Moonshot 国内余额</option><option value="moonshot-global">Moonshot 国际余额</option></select><span class="field__hint">内置官方余额接口仅查询余额，不发起模型对话。</span></label>
@@ -918,8 +1051,9 @@
         }
         if ($('usage-model-options')?.dataset) delete $('usage-model-options').dataset.optionsSig;
         renderFilters();
-        for (const id of ['usage-stat-input', 'usage-stat-output', 'usage-stat-total', 'usage-stat-cache-read', 'usage-stat-cache-write', 'usage-stat-requests', 'usage-stat-errors']) text(id, '—');
+        for (const id of ['usage-stat-input', 'usage-stat-output', 'usage-stat-total', 'usage-stat-cache-read', 'usage-stat-cache-write', 'usage-stat-requests', 'usage-stat-errors', 'usage-stat-speed', 'usage-stat-ttft']) text(id, '—');
         text('usage-stat-observed', '暂未获取到实际用量统计');
+        text('usage-stat-speed-samples', '完成网关对话后自动统计');
         text('usage-stat-cost', '未提供');
         text('usage-coverage', '统计经本机网关与 Kimi Work 本地记录的用量；接入前历史不会补算。');
         clearBucket();

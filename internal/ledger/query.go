@@ -377,9 +377,20 @@ type Summary struct {
 	CacheReadTokens   *int64         `json:"cacheReadTokens"`
 	CacheWriteTokens  *int64         `json:"cacheWriteTokens"`
 	EstimatedCost     *float64       `json:"estimatedCost"`
-	PriceSources      []string       `json:"priceSources"`
-	AverageLatencyMS  *int64         `json:"averageLatencyMs"`
-	DataSources       map[string]int `json:"dataSources"`
+	PriceSources                 []string       `json:"priceSources"`
+	AverageLatencyMS             *int64         `json:"averageLatencyMs"`
+	AverageFirstByteMS           *int64         `json:"averageFirstByteMs"`
+	AverageOutputTokensPerSecond *float64       `json:"averageOutputTokensPerSecond"`
+	SpeedSamples                 int            `json:"speedSamples"`
+	DataSources                  map[string]int `json:"dataSources"`
+}
+
+// ModelSpeed summarises real-world observed generation speed and TTFT for one model.
+type ModelSpeed struct {
+	AverageOutputTokensPerSecond *float64 `json:"averageOutputTokensPerSecond"`
+	AverageFirstByteMS           *int64   `json:"averageFirstByteMs"`
+	Samples                      int      `json:"samples"`
+	FirstByteSamples             int      `json:"firstByteSamples"`
 }
 
 // Option is one filter candidate.
@@ -645,9 +656,12 @@ func (t totals) apply(bucket *Bucket) {
 
 type summaryTotals struct {
 	totals
-	summary                 Summary
-	latency, latencySamples int64
-	priceSources            map[string]bool
+	summary                       Summary
+	latency, latencySamples       int64
+	firstByte, firstByteSamples   int64
+	speedTokens, speedDurationMS  int64
+	speedSamples                  int
+	priceSources                  map[string]bool
 }
 
 func newSummary() summaryTotals {
@@ -666,6 +680,15 @@ func (s *summaryTotals) add(record *Record) {
 		s.latency += *record.LatencyMS
 		s.latencySamples++
 	}
+	if record.FirstByteMS != nil {
+		s.firstByte += *record.FirstByteMS
+		s.firstByteSamples++
+	}
+	if tokens, durationMS, ok := outputSpeedParts(record); ok {
+		s.speedTokens += tokens
+		s.speedDurationMS += durationMS
+		s.speedSamples++
+	}
 	if record.EstimatedCost != nil && record.PriceSource != nil {
 		s.priceSources[*record.PriceSource] = true
 	}
@@ -679,6 +702,14 @@ func (s *summaryTotals) result() Summary {
 	if s.latencySamples > 0 {
 		result.AverageLatencyMS = int64Ptr(s.latency / s.latencySamples)
 	}
+	if s.firstByteSamples > 0 {
+		result.AverageFirstByteMS = int64Ptr(s.firstByte / s.firstByteSamples)
+	}
+	if s.speedSamples > 0 && s.speedDurationMS > 0 {
+		speed := roundTenths(float64(s.speedTokens) * 1000.0 / float64(s.speedDurationMS))
+		result.AverageOutputTokensPerSecond = &speed
+		result.SpeedSamples = s.speedSamples
+	}
 	result.PriceSources = sortedKeys(s.priceSources)
 	if s.cost.known && len(s.priceSources) <= 1 && !math.IsInf(s.cost.value, 0) {
 		rounded := s.cost.value
@@ -688,6 +719,141 @@ func (s *summaryTotals) result() Summary {
 		result.EstimatedCost = &rounded
 	}
 	return result
+}
+
+func outputSpeedParts(record *Record) (int64, int64, bool) {
+	if record == nil || record.Status != "completed" {
+		return 0, 0, false
+	}
+	if record.OutputTokens == nil || *record.OutputTokens <= 0 || record.LatencyMS == nil || *record.LatencyMS <= 0 {
+		return 0, 0, false
+	}
+	durationMS := *record.LatencyMS
+	if record.FirstByteMS != nil && *record.FirstByteMS >= 0 && *record.FirstByteMS < durationMS {
+		// Subtract TTFT only when decode spans a real streaming window; non-streaming
+		// JSON responses finish transferring in milliseconds right after headers.
+		if decodeMS := durationMS - *record.FirstByteMS; decodeMS >= 100 {
+			durationMS = decodeMS
+		}
+	}
+	return *record.OutputTokens, durationMS, true
+}
+
+// RecordOutputSpeed returns one completed request's observed output rate in tokens/sec.
+func RecordOutputSpeed(record *Record) *float64 {
+	tokens, durationMS, ok := outputSpeedParts(record)
+	if !ok || durationMS <= 0 {
+		return nil
+	}
+	value := roundTenths(float64(tokens) * 1000.0 / float64(durationMS))
+	return &value
+}
+
+func roundTenths(value float64) float64 {
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0
+	}
+	return math.Round(value*10) / 10
+}
+
+type speedBucket struct {
+	tokens           int64
+	durationMS       int64
+	samples          int
+	firstByteMS      int64
+	firstByteSamples int
+}
+
+// ModelSpeeds returns generation-cached per-model real-world speed statistics,
+// keyed by both upstream model ID and local model alias when distinct.
+func (l *Ledger) ModelSpeeds() map[string]ModelSpeed {
+	gen := l.Generation()
+	l.speedMu.Lock()
+	if l.speedCacheValid && l.speedGen == gen {
+		out := cloneModelSpeeds(l.speedCache)
+		l.speedMu.Unlock()
+		return out
+	}
+	l.speedMu.Unlock()
+
+	buckets := map[string]*speedBucket{}
+	addTo := func(key string, tokens, durationMS int64, hasSpeed bool, firstByte *int64) {
+		if key == "" {
+			return
+		}
+		b := buckets[key]
+		if b == nil {
+			b = &speedBucket{}
+			buckets[key] = b
+		}
+		if hasSpeed {
+			b.tokens += tokens
+			b.durationMS += durationMS
+			b.samples++
+		}
+		if firstByte != nil {
+			b.firstByteMS += *firstByte
+			b.firstByteSamples++
+		}
+	}
+
+	l.mu.RLock()
+	computedGen := l.generation
+	for _, record := range l.records {
+		if record.Status != "completed" {
+			continue
+		}
+		tokens, durationMS, hasSpeed := outputSpeedParts(record)
+		if !hasSpeed && record.FirstByteMS == nil {
+			continue
+		}
+		modelID := deref(record.ModelID)
+		modelAlias := deref(record.ModelAlias)
+		if modelID != "" {
+			addTo(modelID, tokens, durationMS, hasSpeed, record.FirstByteMS)
+		}
+		if modelAlias != "" && modelAlias != modelID {
+			addTo(modelAlias, tokens, durationMS, hasSpeed, record.FirstByteMS)
+		}
+	}
+	l.mu.RUnlock()
+
+	computed := make(map[string]ModelSpeed, len(buckets))
+	for key, b := range buckets {
+		item := ModelSpeed{Samples: b.samples, FirstByteSamples: b.firstByteSamples}
+		if b.samples > 0 && b.durationMS > 0 {
+			speed := roundTenths(float64(b.tokens) * 1000.0 / float64(b.durationMS))
+			item.AverageOutputTokensPerSecond = &speed
+		}
+		if b.firstByteSamples > 0 {
+			avg := b.firstByteMS / int64(b.firstByteSamples)
+			item.AverageFirstByteMS = &avg
+		}
+		computed[key] = item
+	}
+
+	l.speedMu.Lock()
+	if !l.speedCacheValid || computedGen >= l.speedGen {
+		l.speedGen = computedGen
+		l.speedCache = computed
+		l.speedCacheValid = true
+	}
+	out := cloneModelSpeeds(computed)
+	l.speedMu.Unlock()
+	return out
+}
+
+func cloneModelSpeeds(src map[string]ModelSpeed) map[string]ModelSpeed {
+	out := make(map[string]ModelSpeed, len(src))
+	for key, item := range src {
+		out[key] = ModelSpeed{
+			AverageOutputTokensPerSecond: copyPointer(item.AverageOutputTokensPerSecond),
+			AverageFirstByteMS:           copyPointer(item.AverageFirstByteMS),
+			Samples:                      item.Samples,
+			FirstByteSamples:             item.FirstByteSamples,
+		}
+	}
+	return out
 }
 
 type modelTally struct {
