@@ -1165,7 +1165,7 @@ func (c *Controller) Tick(ctx context.Context) TranslationStatus {
 		summary := SurfaceSummary{State: session.State(), Structure: session.Structure(),
 			Blocks: blocks, Seen: seen}
 		status.Surfaces[session.Surface] = summary
-		if session.State() == "active" && session.Structure() == "matched" {
+		if session.State() == "active" && session.Structure() != "partial" {
 			active++
 		}
 		if session.Failed() {

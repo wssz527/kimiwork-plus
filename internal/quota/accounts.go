@@ -645,6 +645,12 @@ func targetOf(source Source, secret string) (*httpTarget, string) {
 		endpoint = MoonshotCNEndpoint
 	case "moonshot-global":
 		endpoint = MoonshotGlobalEndpoint
+	case "zhipu-coding-cn":
+		endpoint = ZhipuCodingCNEndpoint
+	case "zai-coding-global":
+		endpoint = ZaiCodingGlobalEndpoint
+	case "siliconflow":
+		endpoint = SiliconFlowEndpoint
 	default:
 		return nil, "unsupported_source"
 	}
@@ -682,6 +688,10 @@ func (a *Accounts) parse(source Source, document any) (Parsed, string) {
 		parsed, code = ParseDeepSeekBalance(document)
 	case "moonshot-cn", "moonshot-global":
 		parsed, code = ParseMoonshotBalance(document)
+	case "zhipu-coding-cn", "zai-coding-global":
+		parsed, code = ParseZhipuCodingQuota(document)
+	case "siliconflow":
+		parsed, code = ParseSiliconFlowBalance(document)
 	default:
 		return Parsed{}, "unsupported_source"
 	}
@@ -825,24 +835,35 @@ func (a *Accounts) refreshOne(ctx context.Context, source Source, force bool) Re
 		return RefreshResult{SourceID: source.SourceID, Status: "not_configured",
 			ErrorReason: optString("credential_missing")}
 	}
-	// Re-check the stored endpoint before every request: a config file is a file
-	// on disk and can be edited after it was validated.
-	if source.Adapter == "custom" {
-		if check := CheckEndpoint(source.Endpoint); !check.OK {
-			return a.failSource(source, attemptedAt, previous, check.Code, nil)
+	var parsed Parsed
+	switch source.Adapter {
+	case "minimax-coding-cn", "minimax-coding-global", "openrouter", "relay-auto":
+		var code string
+		var status *int
+		parsed, code, status = a.fetchAndParseMulti(ctx, source, secret)
+		if code != "" {
+			return a.failSource(source, attemptedAt, previous, code, status)
 		}
-	}
-	target, code := targetOf(source, secret)
-	if target == nil {
-		return a.failSource(source, attemptedAt, previous, code, nil)
-	}
-	document, code, status := a.fetch(ctx, source.CredentialRef, target)
-	if code != "" {
-		return a.failSource(source, attemptedAt, previous, code, status)
-	}
-	parsed, code := a.parse(source, document)
-	if code != "" {
-		return a.failSource(source, attemptedAt, previous, code, nil)
+	default:
+		// Re-check the stored endpoint before every request: a config file is a file
+		// on disk and can be edited after it was validated.
+		if source.Adapter == "custom" {
+			if check := CheckEndpoint(source.Endpoint); !check.OK {
+				return a.failSource(source, attemptedAt, previous, check.Code, nil)
+			}
+		}
+		target, code := targetOf(source, secret)
+		if target == nil {
+			return a.failSource(source, attemptedAt, previous, code, nil)
+		}
+		document, code, status := a.fetch(ctx, source.CredentialRef, target)
+		if code != "" {
+			return a.failSource(source, attemptedAt, previous, code, status)
+		}
+		parsed, code = a.parse(source, document)
+		if code != "" {
+			return a.failSource(source, attemptedAt, previous, code, nil)
+		}
 	}
 	records := make([]Record, 0, len(parsed.Records))
 	for _, record := range parsed.Records {
@@ -850,7 +871,15 @@ func (a *Accounts) refreshOne(ctx context.Context, source Source, force bool) Re
 		if window == nil {
 			window = source.WindowLabel
 		}
-		records = append(records, Record{Kind: source.Kind, Unit: record.Unit, WindowLabel: window,
+		kind := record.Kind
+		if kind == "" {
+			kind = source.Kind
+		}
+		unit := record.Unit
+		if unit == nil {
+			unit = source.Unit
+		}
+		records = append(records, Record{Kind: kind, Unit: unit, WindowLabel: window,
 			Limit: record.Limit, Used: record.Used, Remaining: record.Remaining,
 			PeriodStart: record.PeriodStart, ResetAt: record.ResetAt})
 	}
@@ -1106,6 +1135,7 @@ type ConnectionView struct {
 	ID             string  `json:"id"`
 	Name           string  `json:"name"`
 	ProviderPreset *string `json:"providerPresetId,omitempty"`
+	BaseURL        string  `json:"baseUrl,omitempty"`
 	HasCredential  bool    `json:"hasCredential"`
 }
 

@@ -43,7 +43,7 @@ const translationStateWords = { inactive: '未启用', active: '已生效', atta
 const translationStateReasons = {
   translation_disabled: '思考翻译已关闭，不会改动 Kimi 页面内容。',
   no_managed_child: '重启一次 Kimi 即可启用页面翻译。',
-  translation_waiting_view: '已准备好，打开 Kimi Work 对话页后会自动生效。',
+  translation_waiting_view: '已连接 Kimi，打开 Kimi Work 或 Chat 对话页后会自动生效。',
 };
 
 function errorText(error) {
@@ -297,7 +297,9 @@ function mountGrowth({ request, getState, getProviders = () => null, refresh, no
         hidden(id, !enabled);
       }
     }
-    copyLabel.hidden = !enabled || !copySelect.options.length;
+    const showCopy = enabled && draft.provider === 'custom';
+    copyLabel.hidden = !showCopy || !copySelect.options.length;
+    hidden('tr-copy-row', !showCopy);
     const customDetails = $('tr-custom-details');
     if (customDetails) {
       const showCustom = enabled && draft.provider === 'custom';

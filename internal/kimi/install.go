@@ -172,7 +172,7 @@ var ErrIdentityUnknown = errors.New("process_identity_unknown")
 // allowlist is the only thing standing between the reasoning text and an
 // arbitrary page, so it is written as a positive match rather than a denylist.
 func ClassifySurface(targetType, targetURL string) string {
-	if targetType != "page" {
+	if targetType != "page" && targetType != "webview" {
 		return "other"
 	}
 	parsed, ok := surfaceURL(targetURL)
@@ -189,22 +189,49 @@ func ClassifySurface(targetType, targetURL string) string {
 			return "work"
 		}
 	case "https":
-		if parsed.Host == "www.kimi.com" && parsed.RawQuery == "" && chatPath(parsed.Path) {
+		if (parsed.Host == "www.kimi.com" || parsed.Host == "kimi.com") &&
+			safeChatQuery(parsed.RawQuery) && chatPath(parsed.Path) {
 			return "chat"
 		}
 	}
 	return "other"
 }
 
+var blockedChatQueryKeys = map[string]bool{
+	"token": true, "access_token": true, "refresh_token": true, "id_token": true,
+	"code": true, "ticket": true, "auth": true, "redirect": true, "redirect_uri": true,
+	"callback": true, "session": true, "key": true, "secret": true, "password": true, "passwd": true,
+}
+
+func safeChatQuery(raw string) bool {
+	if raw == "" {
+		return true
+	}
+	values, err := url.ParseQuery(raw)
+	if err != nil {
+		return false
+	}
+	for k := range values {
+		if blockedChatQueryKeys[strings.ToLower(strings.TrimSpace(k))] {
+			return false
+		}
+	}
+	return true
+}
+
 func chatPath(path string) bool {
-	if path == "/" || path == "/chat/history" {
+	if path == "/" {
+		return true
+	}
+	trimmed := strings.TrimSuffix(path, "/")
+	if trimmed == "/chat" || trimmed == "/chat/history" {
 		return true
 	}
 	const prefix = "/chat/"
-	if !strings.HasPrefix(path, prefix) {
+	if !strings.HasPrefix(trimmed, prefix) {
 		return false
 	}
-	id := path[len(prefix):]
+	id := trimmed[len(prefix):]
 	if id == "" || len(id) > 128 {
 		return false
 	}

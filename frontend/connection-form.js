@@ -16,7 +16,7 @@ const PRESET_SEARCH_ALIASES = [
   ['豆包', ['volcengine', 'doubao', 'ark']], ['火山', ['volcengine', 'doubao', 'ark']],
   ['百度', ['baidu', 'qianfan', 'ernie']], ['文心', ['baidu', 'qianfan', 'ernie']],
   ['小米', ['xiaomi', 'mimo']], ['魔搭', ['modelscope']], ['硅基', ['siliconflow']],
-  ['月之暗面', ['moonshot', 'kimi']], ['本机', ['ollama', 'lmstudio', 'local']], ['本地', ['ollama', 'lmstudio', 'local']],
+  ['月之暗面', ['moonshot', 'kimi']], ['command', ['commandcode']], ['本机', ['ollama', 'lmstudio', 'local']], ['本地', ['ollama', 'lmstudio', 'local']],
 ];
 
 /* 12 枚常用服务商快捷芯片，所有预设 ID 100% 命中 internal/core/providers.json。 */
@@ -25,10 +25,10 @@ const ONBOARD_QUICK_CHIPS = [
   { label: 'OpenCode Zen', ids: ['opencode-zen'] },
   { label: 'OpenDesign Cloud', ids: ['opendesign'] },
   { label: 'DeepSeek', ids: ['deepseek'] },
-  { label: 'Kimi Code', ids: ['kimi-code-cn', 'kimi-code-global', 'moonshot-cn'] },
+  { label: 'Kimi Code', ids: ['kimi-code-cn', 'kimi-code-global', 'moonshot-cn', 'moonshot-global'] },
   { label: '智谱 GLM', ids: ['zhipu-coding-cn-chat', 'zhipu-coding-cn-responses', 'zhipu-api-cn'] },
   { label: '千问', ids: ['qwen-coding', 'qwen-api'] },
-  { label: 'MiniMax', ids: ['minimax-cn', 'minimax-coding-cn', 'minimax-global'] },
+  { label: 'MiniMax', ids: ['minimax-cn', 'minimax-coding-cn', 'minimax-global', 'minimax-coding-global'] },
   { label: 'OpenAI', ids: ['openai'] },
   { label: 'Anthropic', ids: ['anthropic'] },
   { label: 'OpenRouter', ids: ['openrouter'] },
@@ -213,7 +213,7 @@ function providerPresetGroup(preset) {
   if (['global', 'international', '海外主流'].includes(raw)) return '海外主流';
   if (['aggregator', 'local', '聚合与本地'].includes(raw) || preset.region === 'local' || preset.kind === 'local') return '聚合与本地';
   const id = String(preset.id || '');
-  if (/openrouter|opencode-|opendesign|ollama|lmstudio|vllm|local|oneapi|newapi|gateway|proxy|litellm|magpie/i.test(id)) return '聚合与本地';
+  if (/openrouter|opencode-|opendesign|commandcode|ollama|lmstudio|vllm|local|oneapi|newapi|gateway|proxy|litellm|magpie/i.test(id)) return '聚合与本地';
   if (preset.region === 'cn') return '国内常用';
   if (preset.region === 'global') return '海外主流';
   if (/minimax-global|groq|mistral|together|fireworks|deepinfra|openai|anthropic|claude|gemini|google|xai|grok|cohere|perplexity/i.test(id)) return '海外主流';

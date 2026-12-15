@@ -22,8 +22,8 @@ func TestEnhancementSettingsDefaultsAndRollbackCompatibility(t *testing.T) {
 	if got := ReadProxySettings(legacy); got != (ProxySettings{}) {
 		t.Fatalf("default proxy settings = %+v, want zero value", got)
 	}
-	if got := ReadResilienceSettings(legacy); got != (ResilienceSettings{}) {
-		t.Fatalf("default resilience settings = %+v, want zero value", got)
+	if got := ReadResilienceSettings(legacy); got != DefaultResilienceSettings() {
+		t.Fatalf("default resilience settings = %+v, want %+v", got, DefaultResilienceSettings())
 	}
 	if got := ReadSidebarMenuSettings(legacy); got != (SidebarMenuSettings{}) {
 		t.Fatalf("default sidebarMenu settings = %+v, want zero value", got)
@@ -33,25 +33,28 @@ func TestEnhancementSettingsDefaultsAndRollbackCompatibility(t *testing.T) {
 		t.Fatalf("default connection proxyPolicy = %q, want %q", got, ProxyPolicySystem)
 	}
 
-	// Enabling then resetting back to defaults removes the optional top-level keys
-	// so the document returns to the v1.1.24-compatible minimal shape.
+	// Enabling non-default values then resetting back to defaults removes the optional
+	// top-level keys so the document returns to the v1.1.24-compatible minimal shape.
 	if err := MergeProxySettings(legacy, ProxySettings{Enabled: true, URL: "http://127.0.0.1:7890"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := MergeResilienceSettings(legacy, ResilienceSettings{Enabled: true, RetryTransient: true, NotifyErrors: true}); err != nil {
+	if err := MergeResilienceSettings(legacy, ResilienceSettings{Enabled: false, RetryTransient: false, NotifyErrors: false}); err != nil {
 		t.Fatal(err)
 	}
 	if err := MergeSidebarMenuSettings(legacy, SidebarMenuSettings{Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
 	if err := Validate(legacy); err != nil {
-		t.Fatalf("enabled enhancements failed Validate: %v", err)
+		t.Fatalf("modified enhancements failed Validate: %v", err)
+	}
+	if got := ReadResilienceSettings(legacy); got != (ResilienceSettings{}) {
+		t.Fatalf("explicitly disabled resilience = %+v, want zero value", got)
 	}
 
 	if err := MergeProxySettings(legacy, ProxySettings{}); err != nil {
 		t.Fatal(err)
 	}
-	if err := MergeResilienceSettings(legacy, ResilienceSettings{}); err != nil {
+	if err := MergeResilienceSettings(legacy, DefaultResilienceSettings()); err != nil {
 		t.Fatal(err)
 	}
 	if err := MergeSidebarMenuSettings(legacy, SidebarMenuSettings{}); err != nil {

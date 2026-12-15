@@ -2593,6 +2593,153 @@
       "translatesAllTextModels": false
     },
     {
+      "id": "moonshot-global",
+      "name": "Moonshot 开放平台（国际）",
+      "kind": "api",
+      "family": "moonshot-global",
+      "familyName": "Moonshot 开放平台（国际）",
+      "region": "global",
+      "baseURL": "https://api.moonshot.ai/v1",
+      "protocols": [
+        "chat"
+      ],
+      "models": [
+        {
+          "id": "kimi-k3.1-pro",
+          "name": "Kimi K3.1 Pro",
+          "protocols": [
+            "chat"
+          ],
+          "contextWindow": 1048576,
+          "maxOutputTokens": 1048576,
+          "tools": true,
+          "reasoning": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [
+            "low",
+            "high",
+            "max"
+          ],
+          "description": "月之暗面最新 3T 级旗舰模型，1M 上下文，支持视觉理解与思考推理。",
+          "featured": true,
+          "source": {
+            "url": "https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart",
+            "checkedAt": "2026-12-08"
+          }
+        },
+        {
+          "id": "kimi-k3.1-pro-highspeed",
+          "name": "Kimi K3.1 Pro Highspeed",
+          "protocols": [
+            "chat"
+          ],
+          "contextWindow": 1048576,
+          "maxOutputTokens": 1048576,
+          "tools": true,
+          "reasoning": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [
+            "low",
+            "high",
+            "max"
+          ],
+          "description": "Kimi K3.1 Pro 高速版，约 2–3 倍输出速度。",
+          "featured": true,
+          "source": {
+            "url": "https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart",
+            "checkedAt": "2026-12-08"
+          }
+        },
+        {
+          "id": "kimi-k3",
+          "name": "Kimi K3",
+          "protocols": [
+            "chat"
+          ],
+          "contextWindow": 1048576,
+          "maxOutputTokens": 1048576,
+          "tools": true,
+          "reasoning": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [
+            "low",
+            "high",
+            "max"
+          ],
+          "description": "Kimi K3 旗舰长上下文模型。",
+          "featured": true,
+          "source": {
+            "url": "https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart",
+            "checkedAt": "2026-12-08"
+          }
+        },
+        {
+          "id": "kimi-k2.7-code",
+          "name": "Kimi K2.7 Code",
+          "protocols": [
+            "chat"
+          ],
+          "contextWindow": 262144,
+          "maxOutputTokens": 262144,
+          "tools": true,
+          "reasoning": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "source": {
+            "url": "https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart",
+            "checkedAt": "2026-12-08"
+          }
+        },
+        {
+          "id": "kimi-k2.5",
+          "name": "Kimi K2.5",
+          "protocols": [
+            "chat"
+          ],
+          "contextWindow": 262144,
+          "maxOutputTokens": 65536,
+          "tools": true,
+          "reasoning": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "source": {
+            "url": "https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart",
+            "checkedAt": "2026-12-08"
+          }
+        }
+      ],
+      "source": {
+        "url": "https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart",
+        "checkedAt": "2026-12-08"
+      },
+      "keyUrl": "https://platform.kimi.ai/console/api-keys",
+      "keySource": {
+        "url": "https://platform.kimi.ai/console/api-keys"
+      },
+      "modelsURL": "https://api.moonshot.ai/v1/models",
+      "sessionHeader": "",
+      "userAgent": "",
+      "requiresGateway": false,
+      "optionalApiKey": false,
+      "translatesAllTextModels": false,
+      "notes": [
+        "国际站开放平台按量余额（USD），与国内站及 Kimi Code 订阅额度独立。"
+      ]
+    },
+    {
       "id": "gemini-openai",
       "name": "Google Gemini OpenAI 兼容",
       "kind": "api",
@@ -4785,6 +4932,171 @@
       }
     },
     {
+      "id": "commandcode",
+      "name": "Command Code",
+      "kind": "api",
+      "family": "commandcode",
+      "familyName": "Command Code",
+      "region": "global",
+      "baseURL": "https://api.commandcode.ai/provider/v1",
+      "protocols": [
+        "chat",
+        "responses"
+      ],
+      "modelsURL": "https://api.commandcode.ai/provider/v1/models",
+      "sessionHeader": "",
+      "userAgent": "",
+      "requiresGateway": false,
+      "optionalApiKey": false,
+      "translatesAllTextModels": true,
+      "models": [
+        {
+          "id": "claude-opus-5.5",
+          "name": "Claude Opus 5.5",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "tools": true,
+          "reasoning": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [
+            "low",
+            "medium",
+            "high",
+            "max"
+          ],
+          "featured": true,
+          "source": {
+            "url": "https://commandcode.ai/docs/provider-api",
+            "checkedAt": "2026-12-16"
+          }
+        },
+        {
+          "id": "claude-sonnet-5.5",
+          "name": "Claude Sonnet 5.5",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "tools": true,
+          "reasoning": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [
+            "low",
+            "medium",
+            "high",
+            "max"
+          ],
+          "featured": true,
+          "source": {
+            "url": "https://commandcode.ai/docs/provider-api",
+            "checkedAt": "2026-12-16"
+          }
+        },
+        {
+          "id": "gpt-6.2-sol",
+          "name": "GPT-6.2 Sol",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "contextWindow": 400000,
+          "maxOutputTokens": 128000,
+          "tools": true,
+          "reasoning": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
+          "featured": true,
+          "source": {
+            "url": "https://commandcode.ai/docs/provider-api",
+            "checkedAt": "2026-12-16"
+          }
+        },
+        {
+          "id": "deepseek-v4.1-flash",
+          "name": "DeepSeek V4.1 Flash",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "contextWindow": 1000000,
+          "maxOutputTokens": 131072,
+          "tools": true,
+          "reasoning": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [
+            "low",
+            "high",
+            "max"
+          ],
+          "source": {
+            "url": "https://commandcode.ai/docs/provider-api",
+            "checkedAt": "2026-12-16"
+          }
+        },
+        {
+          "id": "kimi-k3.1-pro",
+          "name": "Kimi K3.1 Pro",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "contextWindow": 1048576,
+          "maxOutputTokens": 1048576,
+          "tools": true,
+          "reasoning": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [
+            "low",
+            "high",
+            "max"
+          ],
+          "source": {
+            "url": "https://commandcode.ai/docs/provider-api",
+            "checkedAt": "2026-12-16"
+          }
+        }
+      ],
+      "source": {
+        "url": "https://commandcode.ai/docs/provider-api",
+        "checkedAt": "2026-12-16"
+      },
+      "keyUrl": "https://commandcode.ai/studio",
+      "notes": [
+        "支持 OpenAI Chat / Responses 与实时读取可用模型目录（/provider/v1/models），需 Pro / GOAT / Max / Team 套餐权限。",
+        "实时用量与账单可在 Command Code Studio（Usage 页）查看。"
+      ],
+      "keySource": {
+        "url": "https://commandcode.ai/studio",
+        "checkedAt": "2026-12-16"
+      }
+    },
+    {
       "id": "minimax-cn",
       "name": "MiniMax（国内）",
       "kind": "api",
@@ -5231,6 +5543,157 @@
       "notes": [
         "适用于 MiniMax 海外按量 API Key，推荐使用 MiniMax-M4、MiniMax-M3.1-Flash 或 MiniMax-M3。",
         "官方文档已核实 Chat Completions，Responses 可用性请通过当前连接测活确认。"
+      ],
+      "keySource": {
+        "url": "https://platform.minimax.io/docs/faq/models",
+        "checkedAt": "2026-11-29"
+      }
+    },
+    {
+      "id": "minimax-coding-global",
+      "name": "MiniMax Coding Plan（海外）",
+      "kind": "coding",
+      "family": "minimax",
+      "familyName": "MiniMax",
+      "region": "global",
+      "baseURL": "https://api.minimax.io/v1",
+      "protocols": [
+        "chat",
+        "responses"
+      ],
+      "modelsURL": "",
+      "sessionHeader": "",
+      "userAgent": "",
+      "requiresGateway": false,
+      "optionalApiKey": false,
+      "translatesAllTextModels": false,
+      "models": [
+        {
+          "id": "MiniMax-M3.1-Flash",
+          "name": "MiniMax M3.1 Flash",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "contextWindow": 1000000,
+          "maxOutputTokens": 524288,
+          "tools": true,
+          "reasoning": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "featured": true,
+          "source": {
+            "url": "https://platform.minimax.io/docs/faq/models",
+            "checkedAt": "2026-12-08"
+          }
+        },
+        {
+          "id": "MiniMax-M4",
+          "name": "MiniMax M4",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "contextWindow": 1000000,
+          "maxOutputTokens": 262144,
+          "tools": true,
+          "reasoning": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "featured": true,
+          "source": {
+            "url": "https://platform.minimax.io/docs/faq/models",
+            "checkedAt": "2026-12-08"
+          }
+        },
+        {
+          "id": "MiniMax-M3",
+          "name": "MiniMax M3",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "contextWindow": 1000000,
+          "maxOutputTokens": 524288,
+          "tools": true,
+          "reasoning": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [],
+          "source": {
+            "url": "https://platform.minimax.io/docs/faq/models",
+            "checkedAt": "2026-12-08"
+          }
+        },
+        {
+          "id": "MiniMax-M2.7",
+          "name": "MiniMax M2.7",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "contextWindow": 204800,
+          "maxOutputTokens": 131072,
+          "tools": true,
+          "reasoning": true,
+          "inputModalities": [
+            "text"
+          ],
+          "reasoningEfforts": [],
+          "source": {
+            "url": "https://platform.minimax.io/docs/faq/models",
+            "checkedAt": "2026-12-08"
+          }
+        },
+        {
+          "id": "MiniMax-M2.5",
+          "name": "MiniMax M2.5",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "contextWindow": 204800,
+          "maxOutputTokens": 131072,
+          "tools": true,
+          "reasoning": true,
+          "inputModalities": [
+            "text"
+          ],
+          "reasoningEfforts": [],
+          "source": {
+            "url": "https://platform.minimax.io/docs/faq/models",
+            "checkedAt": "2026-12-08"
+          }
+        }
+      ],
+      "source": {
+        "url": "https://platform.minimax.io/docs/faq/models",
+        "checkedAt": "2026-12-08"
+      },
+      "keyUrl": "https://platform.minimax.io/user-center/basic-information/interface-key",
+      "notes": [
+        "适用于海外版 MiniMax Token Plan / Coding Plan 专属 Key（sk-cp- 开头），推荐优先选择 MiniMax-M3.1-Flash 或 MiniMax-M4。",
+        "支持自动查询 5 小时与每周套餐余量；按量付费 Key 请选「MiniMax（海外）」。"
       ],
       "keySource": {
         "url": "https://platform.minimax.io/docs/faq/models",
@@ -7478,6 +7941,45 @@
         ]
       },
       {
+        "family": "commandcode",
+        "name": "Command Code",
+        "regions": [
+          {
+            "region": "global",
+            "name": "海外",
+            "plans": [
+              {
+                "plan": "api",
+                "name": "Provider API",
+                "variants": [
+                  {
+                    "presetId": "commandcode",
+                    "name": "Command Code",
+                    "keyScope": "commandcode",
+                    "baseURL": "https://api.commandcode.ai/provider/v1",
+                    "host": "api.commandcode.ai",
+                    "protocols": [
+                      "chat",
+                      "responses"
+                    ],
+                    "modelCount": 5,
+                    "keyUrl": "https://commandcode.ai/studio",
+                    "source": {
+                      "url": "https://commandcode.ai/docs/provider-api",
+                      "checkedAt": "2026-12-16"
+                    },
+                    "keySource": {
+                      "url": "https://commandcode.ai/studio",
+                      "checkedAt": "2026-12-16"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      {
         "family": "minimax",
         "name": "MiniMax",
         "regions": [
@@ -7561,6 +8063,33 @@
                     ],
                     "modelCount": 5,
                     "keyUrl": "https://platform.minimax.io",
+                    "source": {
+                      "url": "https://platform.minimax.io/docs/faq/models",
+                      "checkedAt": "2026-12-08"
+                    },
+                    "keySource": {
+                      "url": "https://platform.minimax.io/docs/faq/models",
+                      "checkedAt": "2026-11-29"
+                    }
+                  }
+                ]
+              },
+              {
+                "plan": "coding",
+                "name": "Coding Plan",
+                "variants": [
+                  {
+                    "presetId": "minimax-coding-global",
+                    "name": "MiniMax Coding Plan（海外）",
+                    "keyScope": "minimax-coding-global",
+                    "baseURL": "https://api.minimax.io/v1",
+                    "host": "api.minimax.io",
+                    "protocols": [
+                      "chat",
+                      "responses"
+                    ],
+                    "modelCount": 5,
+                    "keyUrl": "https://platform.minimax.io/user-center/basic-information/interface-key",
                     "source": {
                       "url": "https://platform.minimax.io/docs/faq/models",
                       "checkedAt": "2026-12-08"
@@ -13848,6 +14377,469 @@
         "先在 LM Studio 启动本机 API 服务，再读取已加载或可用的模型。关闭服务认证时，回环地址可留空 API Key。"
       ],
       "models": []
+    },
+    "commandcode": {
+      "presetId": "commandcode",
+      "name": "Command Code",
+      "keyScope": "commandcode",
+      "baseURL": "https://api.commandcode.ai/provider/v1",
+      "host": "api.commandcode.ai",
+      "protocols": [
+        "chat",
+        "responses"
+      ],
+      "keyUrl": "https://commandcode.ai/studio",
+      "source": {
+        "url": "https://commandcode.ai/docs/provider-api",
+        "checkedAt": "2026-12-16"
+      },
+      "keySource": {
+        "url": "https://commandcode.ai/studio",
+        "checkedAt": "2026-12-16"
+      },
+      "family": "commandcode",
+      "familyName": "Command Code",
+      "region": "global",
+      "regionName": "海外",
+      "plan": "api",
+      "planName": "Provider API",
+      "notes": [
+        "支持 OpenAI Chat / Responses 与实时读取可用模型目录（/provider/v1/models），需 Pro / GOAT / Max / Team 套餐权限。",
+        "实时用量与账单可在 Command Code Studio（Usage 页）查看。"
+      ],
+      "models": [
+        {
+          "upstreamModelId": "claude-opus-5.5",
+          "label": "Claude Opus 5.5",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "tools": true,
+          "reasoning": true,
+          "imageInput": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [
+            "low",
+            "medium",
+            "high",
+            "max"
+          ],
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "source": {
+            "url": "https://commandcode.ai/docs/provider-api",
+            "checkedAt": "2026-12-16"
+          }
+        },
+        {
+          "upstreamModelId": "claude-sonnet-5.5",
+          "label": "Claude Sonnet 5.5",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "tools": true,
+          "reasoning": true,
+          "imageInput": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [
+            "low",
+            "medium",
+            "high",
+            "max"
+          ],
+          "contextWindow": 1000000,
+          "maxOutputTokens": 128000,
+          "source": {
+            "url": "https://commandcode.ai/docs/provider-api",
+            "checkedAt": "2026-12-16"
+          }
+        },
+        {
+          "upstreamModelId": "gpt-6.2-sol",
+          "label": "GPT-6.2 Sol",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "tools": true,
+          "reasoning": true,
+          "imageInput": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh"
+          ],
+          "contextWindow": 400000,
+          "maxOutputTokens": 128000,
+          "source": {
+            "url": "https://commandcode.ai/docs/provider-api",
+            "checkedAt": "2026-12-16"
+          }
+        },
+        {
+          "upstreamModelId": "deepseek-v4.1-flash",
+          "label": "DeepSeek V4.1 Flash",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "tools": true,
+          "reasoning": true,
+          "imageInput": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [
+            "low",
+            "high",
+            "max"
+          ],
+          "contextWindow": 1000000,
+          "maxOutputTokens": 131072,
+          "source": {
+            "url": "https://commandcode.ai/docs/provider-api",
+            "checkedAt": "2026-12-16"
+          }
+        },
+        {
+          "upstreamModelId": "kimi-k3.1-pro",
+          "label": "Kimi K3.1 Pro",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "tools": true,
+          "reasoning": true,
+          "imageInput": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [
+            "low",
+            "high",
+            "max"
+          ],
+          "contextWindow": 1048576,
+          "maxOutputTokens": 1048576,
+          "source": {
+            "url": "https://commandcode.ai/docs/provider-api",
+            "checkedAt": "2026-12-16"
+          }
+        }
+      ]
+    },
+    "minimax-coding-global": {
+      "presetId": "minimax-coding-global",
+      "name": "MiniMax Coding Plan（海外）",
+      "keyScope": "minimax-coding-global",
+      "baseURL": "https://api.minimax.io/v1",
+      "host": "api.minimax.io",
+      "protocols": [
+        "chat",
+        "responses"
+      ],
+      "keyUrl": "https://platform.minimax.io/user-center/basic-information/interface-key",
+      "source": {
+        "url": "https://platform.minimax.io/docs/faq/models",
+        "checkedAt": "2026-12-08"
+      },
+      "keySource": {
+        "url": "https://platform.minimax.io/docs/faq/models",
+        "checkedAt": "2026-11-29"
+      },
+      "family": "minimax",
+      "familyName": "MiniMax",
+      "region": "global",
+      "regionName": "海外",
+      "plan": "coding",
+      "planName": "Coding Plan",
+      "notes": [
+        "适用于海外版 MiniMax Token Plan / Coding Plan 专属 Key（sk-cp- 开头），推荐优先选择 MiniMax-M3.1-Flash 或 MiniMax-M4。",
+        "支持自动查询 5 小时与每周套餐余量；按量付费 Key 请选「MiniMax（海外）」。"
+      ],
+      "models": [
+        {
+          "upstreamModelId": "MiniMax-M3.1-Flash",
+          "label": "MiniMax M3.1 Flash",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "tools": true,
+          "reasoning": true,
+          "imageInput": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "contextWindow": 1000000,
+          "maxOutputTokens": 524288,
+          "source": {
+            "url": "https://platform.minimax.io/docs/faq/models",
+            "checkedAt": "2026-12-08"
+          }
+        },
+        {
+          "upstreamModelId": "MiniMax-M4",
+          "label": "MiniMax M4",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "tools": true,
+          "reasoning": true,
+          "imageInput": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "contextWindow": 1000000,
+          "maxOutputTokens": 262144,
+          "source": {
+            "url": "https://platform.minimax.io/docs/faq/models",
+            "checkedAt": "2026-12-08"
+          }
+        },
+        {
+          "upstreamModelId": "MiniMax-M3",
+          "label": "MiniMax M3",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "tools": true,
+          "reasoning": true,
+          "imageInput": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [],
+          "contextWindow": 1000000,
+          "maxOutputTokens": 524288,
+          "source": {
+            "url": "https://platform.minimax.io/docs/faq/models",
+            "checkedAt": "2026-12-08"
+          }
+        },
+        {
+          "upstreamModelId": "MiniMax-M2.7",
+          "label": "MiniMax M2.7",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "tools": true,
+          "reasoning": true,
+          "imageInput": false,
+          "inputModalities": [
+            "text"
+          ],
+          "reasoningEfforts": [],
+          "contextWindow": 204800,
+          "maxOutputTokens": 131072,
+          "source": {
+            "url": "https://platform.minimax.io/docs/faq/models",
+            "checkedAt": "2026-12-08"
+          }
+        },
+        {
+          "upstreamModelId": "MiniMax-M2.5",
+          "label": "MiniMax M2.5",
+          "protocols": [
+            "chat",
+            "responses"
+          ],
+          "tools": true,
+          "reasoning": true,
+          "imageInput": false,
+          "inputModalities": [
+            "text"
+          ],
+          "reasoningEfforts": [],
+          "contextWindow": 204800,
+          "maxOutputTokens": 131072,
+          "source": {
+            "url": "https://platform.minimax.io/docs/faq/models",
+            "checkedAt": "2026-12-08"
+          }
+        }
+      ]
+    },
+    "moonshot-global": {
+      "presetId": "moonshot-global",
+      "name": "Moonshot 开放平台（国际）",
+      "keyScope": "moonshot-global",
+      "baseURL": "https://api.moonshot.ai/v1",
+      "host": "api.moonshot.ai",
+      "protocols": [
+        "chat"
+      ],
+      "keyUrl": "https://platform.kimi.ai/console/api-keys",
+      "source": {
+        "url": "https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart",
+        "checkedAt": "2026-12-08"
+      },
+      "keySource": {
+        "url": "https://platform.kimi.ai/console/api-keys"
+      },
+      "family": "moonshot-global",
+      "familyName": "Moonshot 开放平台（国际）",
+      "region": "global",
+      "regionName": "海外",
+      "plan": "api",
+      "planName": "按量 API",
+      "notes": [
+        "国际站开放平台按量余额（USD），与国内站及 Kimi Code 订阅额度独立。"
+      ],
+      "models": [
+        {
+          "upstreamModelId": "kimi-k3.1-pro",
+          "label": "Kimi K3.1 Pro",
+          "protocols": [
+            "chat"
+          ],
+          "tools": true,
+          "reasoning": true,
+          "imageInput": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [
+            "low",
+            "high",
+            "max"
+          ],
+          "contextWindow": 1048576,
+          "maxOutputTokens": 1048576,
+          "source": {
+            "url": "https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart",
+            "checkedAt": "2026-12-08"
+          }
+        },
+        {
+          "upstreamModelId": "kimi-k3.1-pro-highspeed",
+          "label": "Kimi K3.1 Pro Highspeed",
+          "protocols": [
+            "chat"
+          ],
+          "tools": true,
+          "reasoning": true,
+          "imageInput": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [
+            "low",
+            "high",
+            "max"
+          ],
+          "contextWindow": 1048576,
+          "maxOutputTokens": 1048576,
+          "source": {
+            "url": "https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart",
+            "checkedAt": "2026-12-08"
+          }
+        },
+        {
+          "upstreamModelId": "kimi-k3",
+          "label": "Kimi K3",
+          "protocols": [
+            "chat"
+          ],
+          "tools": true,
+          "reasoning": true,
+          "imageInput": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [
+            "low",
+            "high",
+            "max"
+          ],
+          "contextWindow": 1048576,
+          "maxOutputTokens": 1048576,
+          "source": {
+            "url": "https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart",
+            "checkedAt": "2026-12-08"
+          }
+        },
+        {
+          "upstreamModelId": "kimi-k2.7-code",
+          "label": "Kimi K2.7 Code",
+          "protocols": [
+            "chat"
+          ],
+          "tools": true,
+          "reasoning": true,
+          "imageInput": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [],
+          "contextWindow": 262144,
+          "maxOutputTokens": 262144,
+          "source": {
+            "url": "https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart",
+            "checkedAt": "2026-12-08"
+          }
+        },
+        {
+          "upstreamModelId": "kimi-k2.5",
+          "label": "Kimi K2.5",
+          "protocols": [
+            "chat"
+          ],
+          "tools": true,
+          "reasoning": true,
+          "imageInput": true,
+          "inputModalities": [
+            "text",
+            "image"
+          ],
+          "reasoningEfforts": [],
+          "contextWindow": 262144,
+          "maxOutputTokens": 65536,
+          "source": {
+            "url": "https://platform.kimi.ai/docs/guide/kimi-k3-1-pro-quickstart",
+            "checkedAt": "2026-12-08"
+          }
+        }
+      ]
     }
   }
 }

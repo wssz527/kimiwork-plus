@@ -319,9 +319,25 @@ function createHarness({ href = 'file:///Applications/Kimi.app/Contents/Resource
   const { doc, FakeMutationObserver, notifyMutations } = createFakeDom();
   const clock = createClock();
   const requests = [];
+  const globalListeners = new Map();
   const contextObj = {
     document: doc,
     location: { href },
+    history: {
+      pushState(_state, _title, url) {
+        if (typeof url === 'string') contextObj.location.href = new URL(url, contextObj.location.href).href;
+      },
+      replaceState(_state, _title, url) {
+        if (typeof url === 'string') contextObj.location.href = new URL(url, contextObj.location.href).href;
+      },
+    },
+    addEventListener(type, fn) {
+      if (!globalListeners.has(type)) globalListeners.set(type, new Set());
+      globalListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      globalListeners.get(type)?.delete(fn);
+    },
     URL,
     Date: clock.FakeDate,
     setTimeout: clock.setTimeout,
@@ -593,8 +609,8 @@ test('localized Chinese labels render for translation_busy, translation_disabled
   const styleEl = h.doc.getElementById('kwg-style');
   assert.ok(styleEl);
   assert.match(styleEl.textContent, /height:24px/);
-  assert.match(styleEl.textContent, /\.think-block:not\(:has\(> \.think-summary\[aria-expanded="true"\]\)\) > \.kwg-bar\{display:none !important\}/);
-  assert.match(styleEl.textContent, /\.toolcall-container\.thinking-container:not\(\.is-expanded\) > \.kwg-bar\{display:none !important\}/);
+  assert.match(styleEl.textContent, /\.think-block:has\(> \.think-summary\[aria-expanded="false"\]\) > \.kwg-bar\{display:none !important\}/);
+  assert.match(styleEl.textContent, /\.toolcall-container\.thinking-container:not\(\.is-expanded\):not\(\[data-kwg-expanded="true"\]\) > \.kwg-bar\{display:none !important\}/);
 
   for (let i = 0; i < expected.length; i += 1) {
     const [code, label] = expected[i];
@@ -951,4 +967,49 @@ test('sidebar-menu stays inactive off Work surface or in subframe', () => {
   const status = vm.runInContext(sidebarSource, ctx);
   assert.equal(status.state, 'inactive');
   assert.equal(doc.getElementById('kwg-sidebar-style'), null);
+});
+
+test('Chat translation supports kimi.com + desktop query params and recovers after SPA route hop', async () => {
+  const h = createHarness({ href: 'https://kimi.com/chat/abc123?from=desktop', surface: 'chat' });
+  const makeChatBlock = (text) => {
+    const block = h.doc.createElement('div');
+    block.className = 'toolcall-container thinking-container is-expanded';
+    const toggle = h.doc.createElement('div');
+    toggle.className = 'toolcall-title-container';
+    const resize = h.doc.createElement('div');
+    resize.className = 'resize-container';
+    const content = h.doc.createElement('div');
+    content.className = 'toolcall-content';
+    const md = h.doc.createElement('div');
+    md.className = 'markdown';
+    md.textContent = text;
+    content.appendChild(md);
+    resize.appendChild(content);
+    block.append(toggle, resize);
+    return block;
+  };
+  const first = makeChatBlock('First chat thinking.');
+  h.doc.body.appendChild(first);
+  const booted = h.boot();
+  assert.equal(booted.state, 'active');
+  assert.equal(booted.surface, 'chat');
+  assert.equal(first.getAttribute('data-kwg-expanded'), 'true');
+  assert.equal(h.requests.length, 1);
+
+  // Navigate to a non-chat SPA route (/settings) -> pauses and removes injected DOM
+  h.contextObj.history.pushState({}, '', '/settings');
+  await h.clock.advance(80);
+  assert.equal(h.contextObj.__kwgTranslation.status().state, 'inactive');
+  assert.equal(first.querySelector('.kwg-bar'), null);
+
+  // Navigate back to /chat/xyz -> automatically resumes without re-injection
+  const second = makeChatBlock('Second chat thinking after returning.');
+  first.remove();
+  h.doc.body.appendChild(second);
+  h.contextObj.history.pushState({}, '', '/chat/xyz');
+  await h.clock.advance(80);
+  assert.equal(h.contextObj.__kwgTranslation.status().state, 'active');
+  assert.ok(second.querySelector('.kwg-bar'));
+  assert.equal(h.requests.length, 2);
+  assert.equal(h.requests[1].text, 'Second chat thinking after returning.');
 });

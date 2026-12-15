@@ -46,6 +46,48 @@ var presetList = []Preset{
 		OfficialPage:   str("https://platform.kimi.ai/docs/api/balance"),
 		ConsoleURL:     str("https://platform.kimi.ai/"),
 		Notes:          []string{"国内站与国际站的 Key 互不通用，混用会返回 401。"}},
+	{Adapter: "minimax-coding-cn", ProviderID: "minimax-coding-cn", SourceName: "MiniMax Coding Plan 额度（国内）",
+		Kind: "coding_plan", Unit: str("%"), Supported: true, CredentialRef: "minimax-coding-cn:default",
+		CredentialHint: str("MiniMax Coding Plan 专属 Key（sk-cp- 开头）"),
+		OfficialPage:   str("https://platform.minimaxi.com/docs/guides/text-ai-coding-tools"),
+		ConsoleURL:     str("https://platform.minimaxi.com/user-center/payment/coding-plan"),
+		Notes:          []string{"自动读取 5 小时窗口与每周窗口已用/剩余百分比及重置时间，仅适用于 sk-cp- 套餐 Key。"}},
+	{Adapter: "minimax-coding-global", ProviderID: "minimax-coding-global", SourceName: "MiniMax Coding Plan 额度（海外）",
+		Kind: "coding_plan", Unit: str("%"), Supported: true, CredentialRef: "minimax-coding-global:default",
+		CredentialHint: str("MiniMax 海外 Coding Plan Key（sk-cp- 开头）"),
+		OfficialPage:   str("https://platform.minimax.io/docs/guides/text-ai-coding-tools"),
+		ConsoleURL:     str("https://platform.minimax.io/user-center/payment/coding-plan"),
+		Notes:          []string{"自动读取海外站 5 小时与每周窗口套餐余量，与国内站 Key 独立。"}},
+	{Adapter: "zhipu-coding-cn", ProviderID: "zhipu-coding-cn-chat", SourceName: "智谱 GLM Coding Plan 额度（国内）",
+		Kind: "coding_plan", Unit: str("%"), Supported: true, CredentialRef: "zhipu-coding-cn:default",
+		CredentialHint: str("智谱 GLM Coding Plan API Key"),
+		OfficialPage:   str("https://docs.bigmodel.cn/cn/coding-plan/overview"),
+		ConsoleURL:     str("https://bigmodel.cn/usercenter/proj-mgmt/apikeys"),
+		Notes:          []string{"自动读取 5 小时窗口、每周窗口及月度 MCP/时长额度百分比与重置时间。"}},
+	{Adapter: "zai-coding-global", ProviderID: "zai-coding-global-chat", SourceName: "Z.AI GLM Coding Plan 额度（海外）",
+		Kind: "coding_plan", Unit: str("%"), Supported: true, CredentialRef: "zai-coding-global:default",
+		CredentialHint: str("Z.AI GLM Coding Plan API Key"),
+		OfficialPage:   str("https://docs.z.ai/devpack/overview"),
+		ConsoleURL:     str("https://z.ai/manage-apikey/apikey-list"),
+		Notes:          []string{"自动读取 Z.AI 海外站 5 小时与每周套餐窗口使用比例。"}},
+	{Adapter: "siliconflow", ProviderID: "siliconflow", SourceName: "硅基流动余额",
+		Kind: "api_balance", Unit: str("CNY"), Supported: true, CredentialRef: "siliconflow:default",
+		CredentialHint: str("硅基流动 API Key"),
+		OfficialPage:   str("https://docs.siliconflow.cn/cn/api-reference/user/get-user-info"),
+		ConsoleURL:     str("https://cloud.siliconflow.cn/expensebill"),
+		Notes:          []string{"实时读取总余额、充值余额与赠金明细（CNY）。"}},
+	{Adapter: "openrouter", ProviderID: "openrouter", SourceName: "OpenRouter 余额",
+		Kind: "api_balance", Unit: str("USD"), Supported: true, CredentialRef: "openrouter:default",
+		CredentialHint: str("OpenRouter API Key"),
+		OfficialPage:   str("https://openrouter.ai/docs/api-reference/limits"),
+		ConsoleURL:     str("https://openrouter.ai/settings/credits"),
+		Notes:          []string{"普通 Key 读取单 Key 限额与今日/本周/本月消费，管理 Key 同步读取账户总剩余 Credits。"}},
+	{Adapter: "relay-auto", ProviderID: "relay", SourceName: "第三方中转站余额",
+		Kind: "api_balance", Unit: str("USD"), Supported: true, CredentialRef: "relay:default",
+		CredentialHint: str("中转站 API Key"),
+		OfficialPage:   str("https://docs.newapi.pro/en/docs/api"),
+		ConsoleURL:     nil,
+		Notes:          []string{"自动按序探测同源 /api/usage/token（New-API / One-API）、OpenAI 计费接口与 /v1/credits，仅发只读请求。"}},
 	{Adapter: "kimi-code", ProviderID: "kimi-code", SourceName: "Kimi Code 订阅额度", Kind: "coding_plan",
 		Unit: nil, Supported: false, CredentialRef: "kimi-code:default", CredentialHint: nil,
 		OfficialPage: str("https://www.kimi.com/code/docs/kimi-code/membership.html"),
@@ -158,6 +200,23 @@ func NormalizeSource(input map[string]any) (Source, error) {
 		return Source{SourceID: sourceID, Adapter: adapter, ProviderID: preset.ProviderID,
 			SourceName: sourceName, Kind: preset.Kind, Unit: unit, Supported: false,
 			CredentialRef: credentialRef, AccountLabel: optString(label)}, nil
+	}
+	if preset.Adapter == "relay-auto" {
+		origin := NormalizeRelayOrigin(stringOf(input["endpoint"]))
+		if !origin.OK {
+			message := "A relay balance source needs a plain HTTPS origin without credentials, query or fragment."
+			switch origin.Code {
+			case "blocked_target":
+				message = "That address is a local or private destination; use a public HTTPS address."
+			case "insecure_endpoint":
+				message = "A remote relay source must use HTTPS."
+			}
+			return Source{}, sourceError(origin.Code, message)
+		}
+		return Source{SourceID: sourceID, Adapter: adapter, ProviderID: preset.ProviderID,
+			SourceName: sourceName, Kind: preset.Kind, Unit: unit, Supported: true,
+			CredentialRef: credentialRef, AccountLabel: optString(label),
+			Method: "GET", Endpoint: origin.Href, Host: origin.Host}, nil
 	}
 	if preset.Adapter != "custom" {
 		return Source{SourceID: sourceID, Adapter: adapter, ProviderID: preset.ProviderID,
@@ -380,16 +439,18 @@ func Describe(source Source) SourceView {
 	view := SourceView{SourceID: source.SourceID, Adapter: source.Adapter, ProviderID: source.ProviderID,
 		SourceName: source.SourceName, Kind: source.Kind, Unit: copyString(source.Unit), Supported: source.Supported,
 		CredentialRef: source.CredentialRef, AccountLabel: copyString(source.AccountLabel), Notes: []string{}}
-	if source.Adapter == "custom" {
+	if source.Adapter == "custom" || source.Adapter == "relay-auto" {
 		view.Method = source.Method
 		view.Endpoint = source.Endpoint
 		view.Host = source.Host
-		view.Fields = maps.Clone(source.Fields)
-		view.Auth = maps.Clone(source.Auth)
-		if len(source.Body) > 0 {
-			view.Body = source.Body
+		if source.Adapter == "custom" {
+			view.Fields = maps.Clone(source.Fields)
+			view.Auth = maps.Clone(source.Auth)
+			if len(source.Body) > 0 {
+				view.Body = source.Body
+			}
+			view.WindowLabel = copyString(source.WindowLabel)
 		}
-		view.WindowLabel = copyString(source.WindowLabel)
 	}
 	if preset != nil {
 		view.OfficialPage = copyString(preset.OfficialPage)

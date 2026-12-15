@@ -154,8 +154,14 @@ func TestSurfaceClassificationIsAnAllowlist(t *testing.T) {
 		"file:///Applications/Kimi.app/kimi-agent.html?theme=dark":                "work",
 		"kimi://local/work/kimi-agent.html?theme=dark":                            "work",
 		"https://www.kimi.com/chat/abc-123":                                       "chat",
+		"https://www.kimi.com/chat/abc-123?from=desktop":                          "chat",
 		"https://www.kimi.com/chat/history":                                       "chat",
+		"https://www.kimi.com/chat":                                               "chat",
+		"https://www.kimi.com/chat/":                                              "chat",
 		"https://www.kimi.com/":                                                   "chat",
+		"https://www.kimi.com/?source=desktop":                                    "chat",
+		"https://kimi.com/":                                                       "chat",
+		"https://kimi.com/chat/abc-123":                                           "chat",
 		// Everything below must never receive a script or reasoning text.
 		"app://localhost/work-settings.html?theme=dark":      "other",
 		"app://localhost/desktopclaw.html":                   "other",
@@ -179,6 +185,9 @@ func TestSurfaceClassificationIsAnAllowlist(t *testing.T) {
 		if got := ClassifySurface("page", raw); got != want {
 			t.Fatalf("%s -> %s, want %s", raw, got, want)
 		}
+	}
+	if ClassifySurface("webview", "https://www.kimi.com/chat/abc") != "chat" {
+		t.Fatal("embedded webview chat surface should be accepted")
 	}
 	if ClassifySurface("worker", "https://www.kimi.com/chat/abc") != "other" {
 		t.Fatal("a worker must never be a surface")

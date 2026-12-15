@@ -25,10 +25,126 @@
     return (ms / 1000).toFixed(ms < 10000 ? 2 : 1).replace(/\.0+$/, '') + ' s';
   };
   const BALANCE_PRESETS = {
-    deepseek: { name: 'DeepSeek 余额', url: 'https://api.deepseek.com/user/balance', path: 'balance_infos.0.total_balance', unit: 'CNY' },
-    'moonshot-cn': { name: 'Moonshot 国内余额', url: 'https://api.moonshot.cn/v1/users/me/balance', path: 'data.available_balance', unit: 'CNY' },
-    'moonshot-global': { name: 'Moonshot 国际余额', url: 'https://api.moonshot.ai/v1/users/me/balance', path: 'data.available_balance', unit: 'USD' },
+    deepseek: { name: 'DeepSeek 余额', url: 'https://api.deepseek.com/user/balance', path: 'balance_infos.0.total_balance', unit: 'CNY', kind: 'api_balance' },
+    'moonshot-cn': { name: 'Moonshot 国内余额', url: 'https://api.moonshot.cn/v1/users/me/balance', path: 'data.available_balance', unit: 'CNY', kind: 'api_balance' },
+    'moonshot-global': { name: 'Moonshot 国际余额', url: 'https://api.moonshot.ai/v1/users/me/balance', path: 'data.available_balance', unit: 'USD', kind: 'api_balance' },
+    'minimax-coding-cn': { name: 'MiniMax Coding Plan 额度（国内）', url: 'https://api.minimax.cn/backend/account/token_plan/remains_percent', path: 'model_remains.0', unit: '%', kind: 'coding_plan' },
+    'minimax-coding-global': { name: 'MiniMax Coding Plan 额度（海外）', url: 'https://api.minimax.io/backend/account/token_plan/remains_percent', path: 'model_remains.0', unit: '%', kind: 'coding_plan' },
+    'zhipu-coding-cn': { name: '智谱 GLM Coding Plan 额度（国内）', url: 'https://open.bigmodel.cn/api/monitor/usage/quota/limit', path: 'data.limits.0', unit: '%', kind: 'coding_plan' },
+    'zai-coding-global': { name: 'Z.AI GLM Coding Plan 额度（海外）', url: 'https://api.z.ai/api/monitor/usage/quota/limit', path: 'data.limits.0', unit: '%', kind: 'coding_plan' },
+    siliconflow: { name: '硅基流动余额', url: 'https://api.siliconflow.cn/v1/user/info', path: 'data.totalBalance', unit: 'CNY', kind: 'api_balance' },
+    openrouter: { name: 'OpenRouter 余额', url: 'https://openrouter.ai/api/v1/key', path: 'data.limit_remaining', unit: 'USD', kind: 'api_balance' },
+    'relay-auto': { name: '第三方中转站余额', url: '自动探测同源余额接口', path: 'data.total_available', unit: 'USD', kind: 'api_balance' },
   };
+  const PRESET_TO_QUOTA_ADAPTER = {
+    deepseek: 'deepseek',
+    'moonshot-cn': 'moonshot-cn',
+    'moonshot-global': 'moonshot-global',
+    'minimax-coding-cn': 'minimax-coding-cn',
+    'minimax-coding-global': 'minimax-coding-global',
+    'zhipu-coding-cn-chat': 'zhipu-coding-cn',
+    'zhipu-coding-cn-responses': 'zhipu-coding-cn',
+    'zai-coding-global-chat': 'zai-coding-global',
+    'zai-coding-global-responses': 'zai-coding-global',
+    siliconflow: 'siliconflow',
+    openrouter: 'openrouter',
+  };
+  const CONSOLE_ONLY_BY_PRESET = {
+    'qwen-coding': { label: '千问 Coding Plan', url: 'https://bailian.console.aliyun.com/' },
+    'qwen-api': { label: '千问百炼控制台', url: 'https://bailian.console.aliyun.com/' },
+    volcengine: { label: '火山方舟控制台', url: 'https://console.volcengine.com/ark' },
+    'minimax-cn': { label: 'MiniMax 国内控制台', url: 'https://platform.minimaxi.com/user-center/payment/balance' },
+    'minimax-global': { label: 'MiniMax 海外控制台', url: 'https://platform.minimax.io/user-center/payment/balance' },
+    'zhipu-api-cn': { label: '智谱开放平台控制台', url: 'https://bigmodel.cn/finance/overview' },
+    'zai-api-global': { label: 'Z.AI 开放平台控制台', url: 'https://z.ai/manage-apikey/billing' },
+    'stepfun-cn': { label: '阶跃星辰控制台', url: 'https://platform.stepfun.com/' },
+    'stepfun-plan-cn': { label: '阶跃 Step Plan 控制台', url: 'https://platform.stepfun.com/' },
+    'xiaomi-mimo': { label: '小米 MiMo 控制台', url: 'https://platform.xiaomimimo.com/console/plan-manage' },
+    'xiaomi-mimo-plan-cn': { label: '小米 MiMo Token Plan 控制台', url: 'https://platform.xiaomimimo.com/console/plan-manage' },
+    'tencent-tokenhub': { label: '腾讯 TokenHub 控制台', url: 'https://console.cloud.tencent.com/hunyuan' },
+    'tencent-hunyuan': { label: '腾讯混元控制台', url: 'https://console.cloud.tencent.com/hunyuan' },
+    'baidu-qianfan': { label: '百度千帆控制台', url: 'https://console.bce.baidu.com/qianfan' },
+    modelscope: { label: '魔搭 ModelScope 控制台', url: 'https://modelscope.cn/my/myaccesstoken' },
+    'opencode-go': { label: 'OpenCode Go 控制台', url: 'https://opencode.ai/zen' },
+    'opencode-zen': { label: 'OpenCode Zen 控制台', url: 'https://opencode.ai/zen' },
+    opendesign: { label: 'OpenDesign Cloud 控制台', url: 'https://open-design.ai' },
+    commandcode: { label: 'Command Code Studio', url: 'https://commandcode.ai/studio' },
+    openai: { label: 'OpenAI 账单页', url: 'https://platform.openai.com/settings/organization/billing/overview' },
+    anthropic: { label: 'Anthropic 账单页', url: 'https://console.anthropic.com/settings/billing' },
+    'gemini-openai': { label: 'Google AI Studio', url: 'https://aistudio.google.com/' },
+    xai: { label: 'xAI 账单页', url: 'https://console.x.ai/' },
+    groq: { label: 'Groq 控制台', url: 'https://console.groq.com/settings/billing' },
+    mistral: { label: 'Mistral 控制台', url: 'https://console.mistral.ai/billing' },
+    together: { label: 'Together 账单页', url: 'https://api.together.xyz/settings/billing' },
+    fireworks: { label: 'Fireworks 账单页', url: 'https://fireworks.ai/account/billing' },
+    deepinfra: { label: 'DeepInfra 账单页', url: 'https://deepinfra.com/dash/usage' },
+  };
+  const CONSOLE_ONLY_BY_HOST = {
+    'coding.dashscope.aliyuncs.com': CONSOLE_ONLY_BY_PRESET['qwen-coding'],
+    'dashscope.aliyuncs.com': CONSOLE_ONLY_BY_PRESET['qwen-api'],
+    'ark.cn-beijing.volces.com': CONSOLE_ONLY_BY_PRESET.volcengine,
+    'api.stepfun.com': CONSOLE_ONLY_BY_PRESET['stepfun-cn'],
+    'api.xiaomimimo.com': CONSOLE_ONLY_BY_PRESET['xiaomi-mimo'],
+    'token-plan-cn.xiaomimimo.com': CONSOLE_ONLY_BY_PRESET['xiaomi-mimo-plan-cn'],
+    'tokenhub.tencentmaas.com': CONSOLE_ONLY_BY_PRESET['tencent-tokenhub'],
+    'api.hunyuan.cloud.tencent.com': CONSOLE_ONLY_BY_PRESET['tencent-hunyuan'],
+    'qianfan.baidubce.com': CONSOLE_ONLY_BY_PRESET['baidu-qianfan'],
+    'api-inference.modelscope.cn': CONSOLE_ONLY_BY_PRESET.modelscope,
+    'opencode.ai': CONSOLE_ONLY_BY_PRESET['opencode-go'],
+    'amr-link.open-design.ai': CONSOLE_ONLY_BY_PRESET.opendesign,
+    'api.commandcode.ai': CONSOLE_ONLY_BY_PRESET.commandcode,
+    'api.openai.com': CONSOLE_ONLY_BY_PRESET.openai,
+    'api.anthropic.com': CONSOLE_ONLY_BY_PRESET.anthropic,
+    'generativelanguage.googleapis.com': CONSOLE_ONLY_BY_PRESET['gemini-openai'],
+    'api.x.ai': CONSOLE_ONLY_BY_PRESET.xai,
+    'api.groq.com': CONSOLE_ONLY_BY_PRESET.groq,
+    'api.mistral.ai': CONSOLE_ONLY_BY_PRESET.mistral,
+    'api.together.xyz': CONSOLE_ONLY_BY_PRESET.together,
+    'api.fireworks.ai': CONSOLE_ONLY_BY_PRESET.fireworks,
+    'api.deepinfra.com': CONSOLE_ONLY_BY_PRESET.deepinfra,
+  };
+  const SKIP_QUOTA_PRESETS = new Set(['kimi-code-cn', 'kimi-code-global', 'ollama', 'lmstudio']);
+  const SKIP_QUOTA_HOSTS = new Set(['api.kimi.com', 'api.kimi.ai', '127.0.0.1', 'localhost']);
+  function parseConnectionURL(raw) {
+    if (!raw || typeof raw !== 'string') return null;
+    try { return new URL(raw.trim()); } catch { return null; }
+  }
+  function detectAdapterForConnection(conn) {
+    if (!conn) return '';
+    const presetId = String(conn.providerPresetId || '').trim();
+    if (SKIP_QUOTA_PRESETS.has(presetId)) return '';
+    if (PRESET_TO_QUOTA_ADAPTER[presetId]) return PRESET_TO_QUOTA_ADAPTER[presetId];
+    if (CONSOLE_ONLY_BY_PRESET[presetId]) return '';
+    const parsed = parseConnectionURL(conn.baseUrl);
+    if (!parsed) return '';
+    const host = parsed.hostname.toLowerCase();
+    const pathname = parsed.pathname.toLowerCase();
+    if (host === 'api.deepseek.com') return 'deepseek';
+    if (host === 'api.moonshot.cn') return 'moonshot-cn';
+    if (host === 'api.moonshot.ai') return 'moonshot-global';
+    if (host === 'api.siliconflow.cn') return 'siliconflow';
+    if (host === 'openrouter.ai') return 'openrouter';
+    if (host === 'open.bigmodel.cn' && pathname.includes('/coding')) return 'zhipu-coding-cn';
+    if (host === 'api.z.ai' && pathname.includes('/coding')) return 'zai-coding-global';
+    if (host === 'open.bigmodel.cn' || host === 'api.z.ai' || host === 'api.minimaxi.com' || host === 'api.minimax.io') return '';
+    if (CONSOLE_ONLY_BY_HOST[host] || SKIP_QUOTA_HOSTS.has(host)) return '';
+    if (parsed.protocol === 'https:') return 'relay-auto';
+    return '';
+  }
+  function consoleLinkForConnection(conn) {
+    if (!conn) return null;
+    const presetId = String(conn.providerPresetId || '').trim();
+    if (CONSOLE_ONLY_BY_PRESET[presetId]) return CONSOLE_ONLY_BY_PRESET[presetId];
+    const parsed = parseConnectionURL(conn.baseUrl);
+    if (!parsed) return null;
+    const host = parsed.hostname.toLowerCase();
+    if (CONSOLE_ONLY_BY_HOST[host]) return CONSOLE_ONLY_BY_HOST[host];
+    if (host === 'api.minimaxi.com') return CONSOLE_ONLY_BY_PRESET['minimax-cn'];
+    if (host === 'api.minimax.io') return CONSOLE_ONLY_BY_PRESET['minimax-global'];
+    if (host === 'open.bigmodel.cn') return CONSOLE_ONLY_BY_PRESET['zhipu-api-cn'];
+    if (host === 'api.z.ai') return CONSOLE_ONLY_BY_PRESET['zai-api-global'];
+    return null;
+  }
   const time = value => {
     const date = new Date(value);
     return Number.isFinite(date.getTime()) ? new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(date) : '未知';
@@ -42,6 +158,7 @@
     insecure_endpoint: '远程地址必须使用 HTTPS', duplicate_source: '这个来源已存在，请先删除旧来源或更换名称',
     invalid_path: '请填写有效的 JSON 数值路径', invalid_window: '额度周期说明不能超过 40 个字符',
     inference_endpoint: '这是模型推理地址，请填写余额查询地址', unsupported_source: '当前来源暂不支持自动查询',
+    relay_balance_unsupported: '该中转站暂未开放标准 API Key 余额接口（已探测 New-API / One-API / OpenAI 计费与 Credits）',
   })[code] || code;
 
   const quotaStatus = record => record.stale ? '上次成功值 · 已过期'
@@ -128,7 +245,8 @@
           </div>
           <div class="usage-quota-list" id="quota-list"></div>
           <div class="quota-quick-list" id="quota-quick-connect" hidden></div>
-          <p class="hint quota-empty-hint" id="quota-empty">暂未接入第三方余额来源；支持官方只读余额接口的服务商（如 DeepSeek、Moonshot）添加后可一键启用。</p>
+          <div class="quota-console-links" id="quota-console-links" hidden></div>
+          <p class="hint quota-empty-hint" id="quota-empty">暂未接入第三方余额来源；支持官方只读接口的服务商（如 DeepSeek、MiniMax Coding Plan、智谱 GLM Coding Plan、硅基流动、Moonshot、OpenRouter）或兼容余额接口的中转站添加后可一键启用。</p>
           <details class="growth-disclosure" id="quota-sources-disclosure">
             <summary>高级：自定义余额来源与外部网关</summary>
             <div class="growth-disclosure__body">
@@ -675,36 +793,62 @@
     const candidates = [];
     for (const conn of connections) {
       if (!conn?.id || linked.has(conn.id) || conn.hasCredential === false) continue;
-      const adapter = BALANCE_PRESETS[conn.providerPresetId] ? conn.providerPresetId : '';
-      if (!adapter) continue;
+      const adapter = detectAdapterForConnection(conn);
+      if (!adapter || !BALANCE_PRESETS[adapter]) continue;
       candidates.push({ connection: conn, adapter, preset: BALANCE_PRESETS[adapter] });
     }
     return candidates;
   }
 
+  function consoleOnlyCandidates() {
+    const connections = Array.isArray(state.quota?.connections) ? state.quota.connections : [];
+    const out = [];
+    const seen = new Set();
+    for (const conn of connections) {
+      if (!conn?.id || detectAdapterForConnection(conn)) continue;
+      const info = consoleLinkForConnection(conn);
+      if (!info) continue;
+      const key = conn.id;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ connection: conn, ...info });
+    }
+    return out;
+  }
+
+  async function buildQuickSource(candidate) {
+    const connId = candidate.connection.id;
+    const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(connId));
+    const sourceId = candidate.adapter + '-' + Array.from(new Uint8Array(bytes), v => v.toString(16).padStart(2, '0')).join('').slice(0, 12);
+    const suffix = candidate.preset.kind === 'coding_plan' ? ' 额度' : ' 余额';
+    const base = {
+      adapter: candidate.adapter,
+      sourceId,
+      sourceName: candidate.connection.name ? candidate.connection.name + suffix : candidate.preset.name,
+      kind: candidate.preset.kind || 'api_balance',
+      method: 'GET',
+      valuePath: candidate.preset.path,
+      unit: candidate.preset.unit,
+      auth: { type: 'bearer', connectionId: connId },
+    };
+    if (candidate.adapter === 'relay-auto') {
+      base.endpoint = candidate.connection.baseUrl || '';
+    } else {
+      base.endpoint = candidate.preset.url;
+    }
+    return base;
+  }
+
   async function quickEnableBalanceSource(candidate, button) {
     const origin = session;
-    button.disabled = true;
+    if (button) button.disabled = true;
     showError(null);
     try {
-      const connId = candidate.connection.id;
-      const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(connId));
+      const source = await buildQuickSource(candidate);
       if (origin !== session) return;
-      const sourceId = candidate.adapter + '-' + Array.from(new Uint8Array(bytes), v => v.toString(16).padStart(2, '0')).join('').slice(0, 12);
-      const source = {
-        adapter: candidate.adapter,
-        sourceId,
-        sourceName: candidate.connection.name ? candidate.connection.name + ' 余额' : candidate.preset.name,
-        kind: 'api_balance',
-        endpoint: candidate.preset.url,
-        method: 'GET',
-        valuePath: candidate.preset.path,
-        unit: candidate.preset.unit,
-        auth: { type: 'bearer', connectionId: connId },
-      };
       await request('/api/quota/sources', { method: 'POST', body: { action: 'upsert', source } });
       if (origin !== session) return;
-      const quota = await request('/api/quota/refresh', { method: 'POST', body: { sourceIds: [sourceId] } });
+      const quota = await request('/api/quota/refresh', { method: 'POST', body: { sourceIds: [source.sourceId] } });
       if (origin !== session) return;
       cancelQuotaRead();
       state.quota = quota;
@@ -713,7 +857,33 @@
     } catch (error) {
       if (origin === session) showError(error);
     } finally {
-      if (origin === session) button.disabled = false;
+      if (origin === session && button) button.disabled = false;
+    }
+  }
+
+  async function quickEnableAllSources(candidates, button) {
+    const origin = session;
+    if (button) button.disabled = true;
+    showError(null);
+    const ids = [];
+    try {
+      for (const item of candidates) {
+        const source = await buildQuickSource(item);
+        if (origin !== session) return;
+        await request('/api/quota/sources', { method: 'POST', body: { action: 'upsert', source } });
+        ids.push(source.sourceId);
+      }
+      if (origin !== session || !ids.length) return;
+      const quota = await request('/api/quota/refresh', { method: 'POST', body: { sourceIds: ids } });
+      if (origin !== session) return;
+      cancelQuotaRead();
+      state.quota = quota;
+      renderQuota();
+      notify(`已批量启用并查询 ${ids.length} 个服务商额度。`, 'ok');
+    } catch (error) {
+      if (origin === session) showError(error);
+    } finally {
+      if (origin === session && button) button.disabled = false;
     }
   }
 
@@ -722,6 +892,19 @@
     if (!host) return;
     host.hidden = !candidates.length;
     host.replaceChildren();
+    if (candidates.length >= 2) {
+      const bulk = document.createElement('div');
+      bulk.className = 'quota-quick-bulk';
+      const hint = document.createElement('small');
+      hint.textContent = `已自动发现 ${candidates.length} 个支持查询余额或额度的已添加服务商`;
+      const allBtn = document.createElement('button');
+      allBtn.type = 'button';
+      allBtn.className = 'btn btn--primary btn--sm';
+      allBtn.textContent = '一键全部启用';
+      allBtn.addEventListener('click', () => { void quickEnableAllSources(candidates, allBtn); });
+      bulk.append(hint, allBtn);
+      host.append(bulk);
+    }
     for (const item of candidates) {
       const row = document.createElement('div');
       row.className = 'quota-quick-row';
@@ -730,16 +913,55 @@
       const title = document.createElement('strong');
       title.textContent = item.connection.name || item.connection.id;
       const note = document.createElement('small');
-      note.textContent = '已检测到支持官方余额查询（' + item.preset.unit + '），可直接沿用已保存 API Key。';
+      if (item.adapter === 'relay-auto') {
+        const parsed = parseConnectionURL(item.connection.baseUrl);
+        note.textContent = `第三方中转站（${parsed ? parsed.host : '自定义地址'}）：自动识别 New-API / One-API / OpenAI 计费与 Credits 余额接口。`;
+      } else if (item.preset.kind === 'coding_plan') {
+        note.textContent = '已检测到支持套餐窗口余量查询（5 小时 / 每周 %），可直接沿用已保存 API Key。';
+      } else {
+        note.textContent = '已检测到支持官方余额查询（' + item.preset.unit + '），可直接沿用已保存 API Key。';
+      }
       info.append(title, note);
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'btn btn--outline btn--sm';
-      btn.textContent = '启用余额查询';
+      btn.textContent = item.adapter === 'relay-auto' ? '自动探测余额' : '启用余额查询';
       btn.addEventListener('click', () => { void quickEnableBalanceSource(item, btn); });
       row.append(info, btn);
       host.append(row);
     }
+  }
+
+  function renderConsoleLinks(items) {
+    const host = $('quota-console-links');
+    if (!host) return;
+    host.hidden = !items.length;
+    host.replaceChildren();
+    if (!items.length) return;
+    const head = document.createElement('p');
+    head.className = 'hint';
+    head.textContent = '以下已添加服务商暂未开放基于 API Key 的只读余额接口，点击直达官方控制台查看余量：';
+    const wrap = document.createElement('div');
+    wrap.className = 'quota-console-pills';
+    for (const item of items) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn--quiet btn--sm';
+      btn.textContent = `${item.connection.name || item.label} · 前往控制台`;
+      btn.addEventListener('click', async () => {
+        if (btn.dataset.busy === 'true') return;
+        btn.dataset.busy = 'true';
+        try {
+          await request('/api/open-url', { method: 'POST', body: { url: item.url } });
+        } catch (error) {
+          notify(error?.message || '无法在浏览器中打开控制台链接。', 'error');
+        } finally {
+          delete btn.dataset.busy;
+        }
+      });
+      wrap.append(btn);
+    }
+    host.append(head, wrap);
   }
 
   function renderQuota() {
@@ -759,7 +981,12 @@
       const status = document.createElement('small'); status.textContent = quotaStatus(record); main.append(status); row.append(main);
       const identity = document.createElement('p'); identity.textContent = '账号：' + (record.accountRefMasked || '未确认'); main.append(identity);
       const value = document.createElement('div'); value.className = 'quota-row__value';
-      value.textContent = amount(record.remaining) !== null ? fmtAmount(record.remaining) + ' ' + (record.unit || '') : amount(record.used) !== null ? '已用 ' + fmtAmount(record.used) + ' ' + (record.unit || '') : amount(record.limit) !== null ? '限额 ' + fmtAmount(record.limit) + ' ' + (record.unit || '') : record.status === 'unsupported' ? '不可查询' : '未提供';
+      if (record.unit === '%' && amount(record.remaining) !== null) {
+        const usedPart = amount(record.used) !== null ? ` · 已用 ${fmtAmount(record.used)}%` : '';
+        value.textContent = `剩余 ${fmtAmount(record.remaining)}%${usedPart}`;
+      } else {
+        value.textContent = amount(record.remaining) !== null ? fmtAmount(record.remaining) + ' ' + (record.unit || '') : amount(record.used) !== null ? '已用 ' + fmtAmount(record.used) + ' ' + (record.unit || '') : amount(record.limit) !== null ? '限额 ' + fmtAmount(record.limit) + ' ' + (record.unit || '') : record.status === 'unsupported' ? '不可查询' : '未提供';
+      }
       row.append(value);
       const meta = document.createElement('div'); meta.className = 'quota-row__meta';
       const updated = document.createElement('p'); updated.textContent = '最后成功：' + (record.lastSuccessfulAt ? time(record.lastSuccessfulAt) : '尚无'); meta.append(updated);
@@ -796,7 +1023,9 @@
     }
     const candidates = quickConnectCandidates();
     renderQuickConnect(candidates);
-    hide('quota-empty', records.length > 0 || candidates.length > 0);
+    const consoleItems = consoleOnlyCandidates();
+    renderConsoleLinks(consoleItems);
+    hide('quota-empty', records.length > 0 || candidates.length > 0 || consoleItems.length > 0);
     hide('quota-refresh', !hasRefreshableSources());
     renderSources();
   }
@@ -805,11 +1034,22 @@
     const root = $('quota-source-editor');
     const presets = BALANCE_PRESETS;
     root.innerHTML = `<form class="usage-source-form" id="quota-source-form">
-      <div class="band__head"><div><h3>添加官方余额数据来源</h3><p>这里只保存查询设置，直接沿用已有服务商的 API Key，页面不会显示或另存密钥；保存后不会自动查询。</p></div></div>
-      <label class="field" for="quota-source-adapter"><span class="field__label">厂商适配</span><select id="quota-source-adapter"><option value="deepseek">DeepSeek 官方余额</option><option value="moonshot-cn">Moonshot 国内余额</option><option value="moonshot-global">Moonshot 国际余额</option></select><span class="field__hint">内置官方余额接口仅查询余额，不发起模型对话。</span></label>
+      <div class="band__head"><div><h3>添加余额 / 额度数据来源</h3><p>直接沿用已有服务商的 API Key，仅发起只读余额或套餐余量查询，不会发送对话请求，也不会另存密钥。</p></div></div>
+      <label class="field" for="quota-source-adapter"><span class="field__label">厂商适配</span><select id="quota-source-adapter">
+        <option value="deepseek">DeepSeek 官方余额</option>
+        <option value="minimax-coding-cn">MiniMax Coding Plan 额度（国内）</option>
+        <option value="minimax-coding-global">MiniMax Coding Plan 额度（海外）</option>
+        <option value="zhipu-coding-cn">智谱 GLM Coding Plan 额度（国内）</option>
+        <option value="zai-coding-global">Z.AI GLM Coding Plan 额度（海外）</option>
+        <option value="siliconflow">硅基流动官方余额</option>
+        <option value="moonshot-cn">Moonshot 国内余额</option>
+        <option value="moonshot-global">Moonshot 国际余额</option>
+        <option value="openrouter">OpenRouter 余额与 Key 限额</option>
+        <option value="relay-auto">第三方中转站自动探测（New-API / One-API / OpenAI 计费）</option>
+      </select><span class="field__hint">选择对应服务商或中转站；中转站会自动按服务商网址探测只读余额接口。</span></label>
       <label class="field" for="quota-source-name"><span class="field__label">显示名称</span><input id="quota-source-name" maxlength="80" required placeholder="例如：DeepSeek 余额"></label>
       <label class="field" for="quota-source-connection"><span class="field__label">直接使用已有服务商的 API Key</span><select id="quota-source-connection"></select><span class="field__hint">如果没有可选服务商，请先在「模型」页添加并保存服务商。</span></label>
-      <details class="growth-disclosure" id="quota-adapter-details"><summary id="quota-adapter-summary">查看官方接口说明</summary><div class="growth-disclosure__body">
+      <details class="growth-disclosure" id="quota-adapter-details"><summary id="quota-adapter-summary">查看接口说明</summary><div class="growth-disclosure__body">
       <p class="note" id="quota-adapter-info"></p>
       </div></details>
       <p class="errors" id="quota-source-error" hidden></p><div class="action-line"><button class="btn btn--quiet" id="quota-source-cancel" type="button">取消</button><button class="btn btn--primary" type="submit">保存数据来源</button></div>
@@ -825,9 +1065,19 @@
       const adapter = $('quota-source-adapter').value;
       const preset = presets[adapter] || presets.deepseek;
       $('quota-source-name').value = preset.name;
-      text('quota-adapter-info', `只读接口：GET ${preset.url} · 类型：API 余额 · 认证：沿用所选服务商的 API Key · 单位：${preset.unit}`);
+      if (adapter === 'relay-auto') {
+        const selectedConn = connections.find(c => c.id === select.value);
+        const targetText = selectedConn?.baseUrl || '所选服务商网址的同源余额接口';
+        text('quota-adapter-info', `只读探测：${targetText}（按序尝试 /api/usage/token、/v1/dashboard/billing/*、/v1/credits） · 单位：USD`);
+      } else {
+        const kindLabel = preset.kind === 'coding_plan' ? '套餐窗口额度' : 'API 余额';
+        text('quota-adapter-info', `只读接口：GET ${preset.url} · 类型：${kindLabel} · 认证：沿用所选服务商的 API Key · 单位：${preset.unit}`);
+      }
     };
     $('quota-source-adapter').addEventListener('change', applyAdapter);
+    select.addEventListener('change', () => {
+      if ($('quota-source-adapter').value === 'relay-auto') applyAdapter();
+    });
     applyAdapter();
     $('quota-source-cancel').addEventListener('click', () => root.replaceChildren());
     $('quota-source-form').addEventListener('submit', async event => {
@@ -836,6 +1086,7 @@
       const adapter = $('quota-source-adapter').value;
       const preset = presets[adapter] || presets.deepseek;
       const connectionId = select.disabled ? '' : select.value;
+      const selectedConn = connections.find(c => c.id === connectionId);
       const sourceName = $('quota-source-name').value.trim() || preset.name;
       const origin = session;
       const submit = event.target.querySelector('[type="submit"]'); submit.disabled = true;
@@ -847,8 +1098,8 @@
           adapter,
           sourceId: adapter + '-' + Array.from(new Uint8Array(bytes), value => value.toString(16).padStart(2, '0')).join('').slice(0, 12),
           sourceName,
-          kind: 'api_balance',
-          endpoint: preset.url,
+          kind: preset.kind || 'api_balance',
+          endpoint: adapter === 'relay-auto' ? (selectedConn?.baseUrl || '') : preset.url,
           method: 'GET',
           valuePath: preset.path,
           unit: preset.unit,

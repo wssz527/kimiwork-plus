@@ -56,8 +56,12 @@
   const ENGINE = '__kwgTranslation';
   const NS = 'kwg';
   const WORK_PROTOCOLS = ['file:', 'app:', 'kimi:'];
-  const CHAT_ORIGIN = 'https://www.kimi.com';
-  const CHAT_PATHS = [/^\/chat\/[A-Za-z0-9_-]{1,128}$/, /^\/chat\/history$/, /^\/$/];
+  const CHAT_ORIGINS = new Set(['https://www.kimi.com', 'https://kimi.com']);
+  const CHAT_PATHS = [/^\/chat\/[A-Za-z0-9_-]{1,128}\/?$/, /^\/chat\/history\/?$/, /^\/chat\/?$/, /^\/$/];
+  const CHAT_BLOCKED_QUERY = new Set([
+    'token', 'access_token', 'refresh_token', 'id_token', 'code', 'ticket',
+    'auth', 'redirect', 'redirect_uri', 'callback', 'session', 'key', 'secret', 'password', 'passwd',
+  ]);
 
   const CLASS = {
     bar: `${NS}-bar`, pill: `${NS}-pill`, sep: `${NS}-sep`, btn: `${NS}-btn`, view: `${NS}-view-btn`,
@@ -156,22 +160,40 @@
 
   const CHAT = {
     name: 'chat',
-    root: '.toolcall-container.thinking-container',
+    root: '.toolcall-container.thinking-container, .thinking-container, [data-testid="thinking-container"], [data-testid="thinking-block"]',
     structured(block) {
-      return !!(block.querySelector('.resize-container') && block.querySelector('.toolcall-content'));
+      if (block.querySelector('.resize-container') && block.querySelector('.toolcall-content')) return true;
+      return !!(block.querySelector('.toolcall-content') || block.querySelector('.think-body') || block.querySelector('.markdown') || block.querySelector('.chat-markdown'));
     },
     source(block) {
-      const content = block.querySelector('.toolcall-content-text') || block.querySelector('.toolcall-content');
-      return content ? content.querySelector('.markdown') || content : null;
+      const content = block.querySelector('.toolcall-content-text')
+        || block.querySelector('.toolcall-content')
+        || block.querySelector('.think-body');
+      return content ? (content.querySelector('.chat-markdown') || content.querySelector('.markdown') || content) : (block.querySelector('.chat-markdown') || block.querySelector('.markdown') || null);
     },
-    // The Thinking component puts the expanded state on its own root; its title
-    // container carries no aria-expanded, so the Work rule cannot read it.
+    // The classic Thinking component puts .is-expanded on its own root; newer
+    // variants may use aria-expanded on the block or header toggle instead.
     expanded(block) {
-      return !!(block.classList && block.classList.contains('is-expanded'));
+      if (block.classList && block.classList.contains('is-expanded')) return true;
+      const rootAria = block.getAttribute ? block.getAttribute('aria-expanded') : null;
+      if (rootAria === 'true') return true;
+      if (rootAria === 'false') return false;
+      const toggle = block.querySelector('.toolcall-title-container')
+        || block.querySelector('.think-summary')
+        || block.querySelector('[aria-expanded]');
+      if (toggle && toggle.getAttribute) {
+        const toggleAria = toggle.getAttribute('aria-expanded');
+        if (toggleAria === 'true') return true;
+        if (toggleAria === 'false') return false;
+      }
+      if (block.classList && block.classList.contains('toolcall-container')) return false;
+      return !!this.source(block);
     },
     expand(block) {
       if (this.expanded(block)) return true;
-      const toggle = block.querySelector('.toolcall-title-container');
+      const toggle = block.querySelector('.toolcall-title-container')
+        || block.querySelector('.think-summary')
+        || block.querySelector('[aria-expanded]');
       if (toggle && typeof toggle.click === 'function') {
         toggle.click();
         return true;
@@ -183,15 +205,24 @@
     // than thinking, so an is-streaming ancestor is absent in that layout while
     // the grow class is present in both.
     settled(block) {
-      return !block.querySelector('.resize-container.enable-grow-animation');
+      if (block.querySelector('.resize-container.enable-grow-animation')) return false;
+      const label = block.querySelector('.toolcall-title-container') || block.querySelector('.think-label');
+      if (label?.classList?.contains('shimmer-text')) return false;
+      return true;
     },
     anchor(block) {
-      const resize = block.querySelector('.resize-container');
-      return resize && resize.parentNode === block ? resize : null;
+      const target = block.querySelector('.resize-container')
+        || block.querySelector('.think-body-wrap')
+        || block.querySelector('.toolcall-content');
+      return target && target.parentNode === block ? target : null;
     },
     barAnchor(block) {
-      const resize = block.querySelector('.resize-container');
-      return resize && resize.parentNode === block ? resize : null;
+      const target = block.querySelector('.resize-container')
+        || block.querySelector('.think-body-wrap')
+        || block.querySelector('.toolcall-content');
+      if (target && target.parentNode === block) return target;
+      const title = block.querySelector('.toolcall-title-container') || block.querySelector('.think-summary');
+      return title && title.parentNode === block ? title.nextSibling : null;
     },
   };
 
@@ -200,11 +231,20 @@
   // The host decides what to attach to; this decides what may mount. Both are
   // evaluated, so a script that survives into another document of the same
   // target can never mount on a page the host did not classify as this surface.
+  function hasBlockedChatQuery(url) {
+    if (!url || !url.searchParams) return false;
+    for (const key of url.searchParams.keys()) {
+      if (CHAT_BLOCKED_QUERY.has(String(key).trim().toLowerCase())) return true;
+    }
+    return false;
+  }
+
   function surfaceOf(href) {
     let url;
     try { url = new URL(href); } catch { return 'other'; }
     if (WORK_PROTOCOLS.includes(url.protocol)) return /\/kimi-agent\.html$/.test(url.pathname) ? 'work' : 'other';
-    if (url.protocol === 'https:' && url.origin === CHAT_ORIGIN
+    if (url.protocol === 'https:' && CHAT_ORIGINS.has(url.origin)
+      && !hasBlockedChatQuery(url)
       && CHAT_PATHS.some(pattern => pattern.test(url.pathname))) return 'chat';
     return 'other';
   }
@@ -323,6 +363,9 @@
     for (const block of doc.querySelectorAll?.(`.${CLASS.hiding}`) || []) {
       if (block.classList?.contains(CLASS.hiding)) block.classList.remove(CLASS.hiding);
     }
+    for (const block of doc.querySelectorAll?.('[data-kwg-expanded]') || []) {
+      if (typeof block.removeAttribute === 'function') block.removeAttribute('data-kwg-expanded');
+    }
     return carried;
   }
 
@@ -380,6 +423,7 @@
     bootHandler: null,
     style: null,
     route: null,
+    routePaused: false,
     leftSurface: false,
   };
 
@@ -608,6 +652,9 @@
   function syncVisibility(ctx) {
     const expanded = ctx.surface.expanded(ctx.block);
     const show = state.settings.view === 'translated' && !!ctx.translation && expanded;
+    if (typeof ctx.block.setAttribute === 'function') {
+      ctx.block.setAttribute('data-kwg-expanded', expanded ? 'true' : 'false');
+    }
     ctx.bar.hidden = !expanded;
     if (ctx.mirror) {
       ctx.mirror.hidden = !show;
@@ -675,10 +722,10 @@
 .${CLASS.status}[data-state="busy"]{opacity:.65}
 .${CLASS.hiding} > .think-body-wrap{display:none !important}
 .${CLASS.hiding} > .resize-container{display:none !important}
-.think-block:not(:has(> .think-summary[aria-expanded="true"])) > .${CLASS.bar}{display:none !important}
-.toolcall-container.thinking-container:not(.is-expanded) > .${CLASS.bar}{display:none !important}
-.think-block:not(:has(> .think-summary[aria-expanded="true"])) > .${CLASS.translated}{display:none !important}
-.toolcall-container.thinking-container:not(.is-expanded) > .${CLASS.translated}{display:none !important}
+.think-block:has(> .think-summary[aria-expanded="false"]) > .${CLASS.bar}{display:none !important}
+.toolcall-container.thinking-container:not(.is-expanded):not([data-kwg-expanded="true"]) > .${CLASS.bar}{display:none !important}
+.think-block:has(> .think-summary[aria-expanded="false"]) > .${CLASS.translated}{display:none !important}
+.toolcall-container.thinking-container:not(.is-expanded):not([data-kwg-expanded="true"]) > .${CLASS.translated}{display:none !important}
 .${CLASS.translated}{max-height:340px;overflow-y:auto;overscroll-behavior-y:auto;white-space:pre-wrap;overflow-wrap:anywhere;font-size:var(--markdown-B1_Content-font-size,14px);line-height:var(--markdown-B1_Content-line-height,1.65);color:var(--Labels-Primary,inherit)}
 .${CLASS.translated}[hidden]{display:none !important}
 `;
@@ -841,6 +888,7 @@
     ctx.mirror = null;
     detach(ctx.bar);
     ctx.block.classList.remove(CLASS.hiding);
+    if (typeof ctx.block.removeAttribute === 'function') ctx.block.removeAttribute('data-kwg-expanded');
     state.ctxs.delete(ctx.block);
     state.live.delete(ctx);
   }
@@ -1038,16 +1086,32 @@
     return !href || surfaceOf(href) === SURFACE;
   }
 
-  function leaveSurface() {
-    teardown();
-    state.settings = { ...state.settings, enabled: false };
-    state.leftSurface = true;
+  // Pausing on an off-surface SPA route (e.g. Chat -> /settings -> /chat/id)
+  // tears down DOM observers and bars so nothing touches the non-chat page,
+  // while keeping route watching alive so navigating back to /chat resumes
+  // automatically without needing a full re-injection.
+  function pauseForRoute() {
+    teardown(false, { keepRoute: SURFACE === 'chat' });
+    state.routePaused = true;
+    if (SURFACE !== 'chat') {
+      state.settings = { ...state.settings, enabled: false };
+      state.leftSurface = true;
+    }
   }
 
   function watchRoute() {
     const target = globalThis;
     if (state.route || typeof target.addEventListener !== 'function') return;
-    const handler = () => scheduleScan(40);
+    const handler = () => {
+      try {
+        if (state.routePaused && state.settings.enabled && onSurface()) {
+          state.routePaused = false;
+          start();
+          return;
+        }
+        if (state.active) scheduleScan(40);
+      } catch {}
+    };
     const route = { handler, owner: null, pushState: null, replaceState: null };
     target.addEventListener('popstate', handler);
     target.addEventListener('hashchange', handler);
@@ -1078,13 +1142,24 @@
   }
 
   // ---------------------------------------------------------------- observer
+  function isNestedSurfaceBlock(block) {
+    let parent = block && block.parentElement;
+    while (parent) {
+      if (typeof parent.matches === 'function' && parent.matches(SURFACE_DEF.root)) return true;
+      parent = parent.parentElement;
+    }
+    return false;
+  }
+
   function scan() {
     try {
       if (!state.active) return;
-      if (!onSurface()) { leaveSurface(); return; }
+      if (!onSurface()) { pauseForRoute(); return; }
       state.needsStructureScan = false;
       const blocks = doc.querySelectorAll(SURFACE_DEF.root) || [];
-      for (const block of blocks) mount(block);
+      for (const block of blocks) {
+        if (!isNestedSurfaceBlock(block)) mount(block);
+      }
       for (const ctx of [...state.live]) {
         if (!ctx.block.isConnected) { drop(ctx); continue; }
         const dirty = state.dirtyBlocks.delete(ctx.block);
@@ -1109,7 +1184,7 @@
   function flushDirty() {
     try {
       if (!state.active) return;
-      if (!onSurface()) { leaveSurface(); return; }
+      if (!onSurface()) { pauseForRoute(); return; }
       if (state.needsStructureScan) {
         scan();
         return;
@@ -1253,7 +1328,16 @@
 
   function start() {
     if (state.active || !doc.body) return;
-    if (!onSurface()) { state.leftSurface = true; return; }
+    if (!onSurface()) {
+      if (SURFACE === 'chat') {
+        state.routePaused = true;
+        watchRoute();
+      } else {
+        state.leftSurface = true;
+      }
+      return;
+    }
+    state.routePaused = false;
     state.active = true;
     state.epoch += 1;
     ensureStyles();
@@ -1283,12 +1367,15 @@
     }, 1200);
   }
 
-  function teardown(resetFailures = false) {
+  function teardown(resetFailures = false, opts = {}) {
     state.active = false;
     // Retiring the epoch makes every timer, queued task and pending reply of
     // this run dead, even if the next run starts before they settle.
     state.epoch += 1;
-    unwatchRoute();
+    if (!opts.keepRoute) {
+      unwatchRoute();
+      state.routePaused = false;
+    }
     if (state.observer) { state.observer.disconnect(); state.observer = null; }
     if (state.io) { try { state.io.disconnect(); } catch {} state.io = null; }
     cancelDirtyFlush();
@@ -1330,7 +1417,7 @@
   function configure(settings) {
     const next = readSettings(settings && typeof settings === 'object' ? settings : {});
     const rescope = next.provider !== state.settings.provider || next.targetLanguage !== state.settings.targetLanguage;
-    if (state.active) teardown(rescope);
+    if (state.active || state.routePaused) teardown(rescope);
     if (rescope) { state.cache.clear(); state.cacheChars = 0; }
     state.settings = next;
     if (next.enabled && !state.leftSurface) start();

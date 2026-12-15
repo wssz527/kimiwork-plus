@@ -42,7 +42,7 @@ function makeEl(tag = 'div', id = '') {
 const ENH_IDS = [
   'enh-modal-translation', 'enh-modal-resilience', 'enh-modal-proxy', 'enh-modal-kernel',
   'enh-modal-web', 'backup-export-modal', 'backup-import-modal',
-  'enh-tr-toggle', 'enh-tr-badge', 'enh-sidebar-toggle', 'enh-sidebar-badge',
+  'enh-tr-toggle', 'enh-tr-badge', 'enh-tr-restart', 'enh-sidebar-toggle', 'enh-sidebar-badge', 'enh-sidebar-restart',
   'enh-resilience-toggle', 'enh-resilience-badge', 'resilience-retry-toggle', 'resilience-notify-toggle',
   'resilience-alerts-list', 'enh-proxy-toggle', 'enh-proxy-badge', 'enh-kernel-badge', 'enh-kernel-defaults',
   'enh-web-badge', 'nav-enhancements-count', 'kernel-official-banner', 'kernel-image-group',
@@ -467,4 +467,30 @@ test('proxy save respects a closed master switch even when the URL field is fill
   assert.ok(call, 'save posts to /api/proxy');
   assert.equal(call.body.enabled, false, 'master switch stays off');
   assert.equal(call.body.url, 'http://127.0.0.1:7890', 'URL is still saved');
+});
+
+test('enhancements page surfaces inline restart button when translation needs managed Kimi restart', async () => {
+  const h = await mountEnhancementsHarness();
+  const { els } = h;
+  const actions = [];
+  h.respondWith(async (path, options) => {
+    actions.push({ path, body: jsonBody(options) });
+    return h.okJson({ ok: true });
+  });
+  h.panel.render({
+    ...baseStateData(),
+    translation: { configured: { enabled: true }, runtime: { state: 'inactive', reason: 'no_managed_child' } },
+  });
+  assert.equal(els['enh-tr-badge'].textContent, '需重启 Kimi 生效');
+  assert.equal(els['enh-tr-restart'].hidden, false);
+  await els['enh-tr-restart'].fire('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(actions.some((a) => a.path === '/api/actions' && a.body.action === 'restart-kimi'));
+
+  h.panel.render({
+    ...baseStateData(),
+    translation: { configured: { enabled: true }, runtime: { state: 'active' } },
+  });
+  assert.equal(els['enh-tr-badge'].textContent, '运行中');
+  assert.equal(els['enh-tr-restart'].hidden, true);
 });

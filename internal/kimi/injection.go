@@ -582,11 +582,12 @@ func (h *Host) Sync(ctx context.Context) ([]*SurfaceSession, error) {
 	current := map[string]string{}
 	for _, target := range targets {
 		targetID, _ := target["targetId"].(string)
+		targetType, _ := target["type"].(string)
 		targetURL, _ := target["url"].(string)
 		if targetID == "" {
 			continue
 		}
-		surface := ClassifySurface("page", targetURL)
+		surface := ClassifySurface(targetType, targetURL)
 		if !snap.translationDesired && !(snap.sidebarEnabled && surface == "work") {
 			continue
 		}

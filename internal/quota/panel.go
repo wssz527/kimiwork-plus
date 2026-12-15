@@ -34,8 +34,19 @@ const (
 
 var (
 	panelSourceID = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
-	panelAdapters = map[string]bool{"custom": true, "deepseek": true, "moonshot-cn": true,
-		"moonshot-global": true}
+	panelAdapters = map[string]bool{
+		"custom":                true,
+		"deepseek":              true,
+		"moonshot-cn":           true,
+		"moonshot-global":       true,
+		"minimax-coding-cn":     true,
+		"minimax-coding-global": true,
+		"zhipu-coding-cn":       true,
+		"zai-coding-global":     true,
+		"siliconflow":           true,
+		"openrouter":            true,
+		"relay-auto":            true,
+	}
 	panelCustomKinds = map[string]bool{"api_balance": true, "coding_plan": true, "gateway_limit": true}
 	panelAuthTypes   = map[string]bool{"bearer": true, "x-api-key": true}
 )
@@ -167,6 +178,26 @@ func (a *Accounts) upsertFromPanel(value map[string]any, connections []Connectio
 		return false, panelError(409, "quota_credential_connection_unavailable")
 	}
 	credentialRef := "connection:" + connection.ID
+	if adapter == "relay-auto" {
+		endpoint := strings.TrimSpace(stringOf(value["endpoint"]))
+		if endpoint == "" {
+			endpoint = strings.TrimSpace(connection.BaseURL)
+		}
+		origin := NormalizeRelayOrigin(endpoint)
+		if !origin.OK {
+			return false, translateSourceError(sourceError(origin.Code, ""))
+		}
+		if existing := a.findSource(sourceID); existing != nil &&
+			existing.Adapter == adapter && existing.CredentialRef == credentialRef && existing.Endpoint == origin.Href {
+			return false, nil
+		}
+		_, err := a.AddSource(map[string]any{"adapter": adapter, "sourceId": sourceID,
+			"sourceName": sourceName, "credentialRef": credentialRef, "endpoint": origin.Href})
+		if err != nil {
+			return false, translateSourceError(err)
+		}
+		return true, nil
+	}
 	if adapter != "custom" {
 		if existing := a.findSource(sourceID); existing != nil &&
 			existing.Adapter == adapter && existing.CredentialRef == credentialRef {

@@ -108,8 +108,8 @@ func TestV12DefaultOffStateAndGatewayCredentials(t *testing.T) {
 		t.Fatalf("proxy default should be OFF, got %#v", proxy)
 	}
 	res := core.Object(state["resilience"])
-	if res["enabled"] != false || res["retryTransient"] != false || res["notifyErrors"] != false {
-		t.Fatalf("resilience default should be OFF, got %#v", res)
+	if res["enabled"] != true || res["retryTransient"] != true || res["notifyErrors"] != true {
+		t.Fatalf("resilience default should be ON, got %#v", res)
 	}
 	sb := core.Object(state["sidebarMenu"])
 	if sb["enabled"] != false {
@@ -200,14 +200,27 @@ func TestV12ProxyResilienceSidebarMenuAndRollbackSafety(t *testing.T) {
 		t.Fatalf("clearing disabled proxy should omit top-level key, got %#v", doc[core.ProxySettingsKey])
 	}
 
-	// Resilience & SidebarMenu toggle on and back off cleanly.
+	// Resilience defaults ON (omitted from doc), persists explicit OFF, and omits key again when restored to default.
+	code, _ = v12Request(t, svc, http.MethodPost, "/api/resilience", core.Document{
+		"revision": rev, "enabled": false, "retryTransient": false, "notifyErrors": false,
+	})
+	if code != 200 {
+		t.Fatalf("POST /api/resilience off = %d", code)
+	}
+	doc, rev, _ = svc.Store.Read()
+	if core.ReadResilienceSettings(doc).Enabled {
+		t.Fatalf("expected resilience disabled after explicit toggle off")
+	}
 	code, _ = v12Request(t, svc, http.MethodPost, "/api/resilience", core.Document{
 		"revision": rev, "enabled": true, "retryTransient": true, "notifyErrors": true,
 	})
 	if code != 200 {
-		t.Fatalf("POST /api/resilience = %d", code)
+		t.Fatalf("POST /api/resilience on = %d", code)
 	}
-	_, rev, _ = svc.Store.Read()
+	doc, rev, _ = svc.Store.Read()
+	if _, exists := doc[core.ResilienceSettingsKey]; exists {
+		t.Fatalf("restoring resilience to default should omit top-level key, got %#v", doc[core.ResilienceSettingsKey])
+	}
 	code, _ = v12Request(t, svc, http.MethodPost, "/api/sidebar-menu", core.Document{
 		"revision": rev, "enabled": true,
 	})

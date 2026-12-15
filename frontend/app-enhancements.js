@@ -48,7 +48,7 @@ function kernelTuningStatusLabel(data) {
   return parts.length ? `已自定义：${parts.join(' · ')}` : '跟随官方默认';
 }
 
-function mountEnhancements({ onAdoptState, onRefresh } = {}) {
+function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
   const modals = {
     translation: $('enh-modal-translation'),
     resilience: $('enh-modal-resilience'),
@@ -64,6 +64,7 @@ function mountEnhancements({ onAdoptState, onRefresh } = {}) {
   let busyProxy = false;
   let busyKernel = false;
   let busyBackup = false;
+  let busyRestart = false;
   let importFileSeq = 0;
   let importBase64 = '';
   let importFilename = '';
@@ -138,7 +139,7 @@ function mountEnhancements({ onAdoptState, onRefresh } = {}) {
   async function saveResilience(patch) {
     if (busyResilience || !state.data) return;
     busyResilience = true;
-    const cur = state.data.resilience || { enabled: false, retryTransient: false, notifyErrors: false };
+    const cur = state.data.resilience || { enabled: true, retryTransient: true, notifyErrors: true };
     const next = { ...cur, ...patch };
     if (patch.enabled === true && !cur.retryTransient && !cur.notifyErrors && patch.retryTransient === undefined && patch.notifyErrors === undefined) {
       next.retryTransient = true;
@@ -614,22 +615,54 @@ function mountEnhancements({ onAdoptState, onRefresh } = {}) {
     const trEnabled = data?.translation?.configured?.enabled === true;
     const trToggle = $('enh-tr-toggle');
     if (trToggle) trToggle.checked = trEnabled;
-    const trState = data?.translation?.runtime?.state || (trEnabled ? 'inactive' : 'disabled');
+    const trRuntime = data?.translation?.runtime || {};
+    const trState = trRuntime.state || (trEnabled ? 'inactive' : 'disabled');
+    const trNeedsRestart = trEnabled && trRuntime.reason === 'no_managed_child';
     const trBadge = $('enh-tr-badge');
     if (trBadge) {
-      setText(trBadge, !trEnabled ? '已关闭' : trState === 'active' ? '运行中' : trState === 'failed' ? '待检查' : '待连接 Kimi');
-      trBadge.dataset.tone = !trEnabled ? 'neutral' : trState === 'active' ? 'ok' : trState === 'failed' ? 'bad' : 'warn';
+      setText(trBadge, !trEnabled ? '已关闭'
+        : trState === 'active' ? '运行中'
+          : trState === 'failed' ? '待检查'
+            : trNeedsRestart ? '需重启 Kimi 生效'
+              : '打开 Kimi 后生效');
+      trBadge.dataset.tone = !trEnabled ? 'neutral'
+        : trState === 'active' ? 'ok'
+          : trState === 'failed' ? 'bad'
+            : trNeedsRestart ? 'warn'
+              : 'neutral';
+    }
+    const trRestartBtn = $('enh-tr-restart');
+    if (trRestartBtn) {
+      setHidden(trRestartBtn, !trNeedsRestart);
+      trRestartBtn.disabled = busyRestart;
+      setText(trRestartBtn, busyRestart ? '正在重启…' : '重启 Kimi 生效');
     }
 
     // 2. Sidebar menu row summary
     const sbEnabled = data?.sidebarMenu?.enabled === true;
     const sbToggle = $('enh-sidebar-toggle');
     if (sbToggle) sbToggle.checked = sbEnabled;
-    const sbState = data?.sidebarMenu?.runtime?.state || (sbEnabled ? 'inactive' : 'disabled');
+    const sbRuntime = data?.sidebarMenu?.runtime || {};
+    const sbState = sbRuntime.state || (sbEnabled ? 'inactive' : 'disabled');
+    const sbNeedsRestart = sbEnabled && sbRuntime.reason === 'no_managed_child';
     const sbBadge = $('enh-sidebar-badge');
     if (sbBadge) {
-      setText(sbBadge, !sbEnabled ? '已关闭' : sbState === 'active' ? '已生效' : sbState === 'failed' ? '待检查' : '待连接 Kimi');
-      sbBadge.dataset.tone = !sbEnabled ? 'neutral' : sbState === 'active' ? 'ok' : sbState === 'failed' ? 'bad' : 'warn';
+      setText(sbBadge, !sbEnabled ? '已关闭'
+        : sbState === 'active' ? '已生效'
+          : sbState === 'failed' ? '待检查'
+            : sbNeedsRestart ? '需重启 Kimi 生效'
+              : '打开 Kimi 后生效');
+      sbBadge.dataset.tone = !sbEnabled ? 'neutral'
+        : sbState === 'active' ? 'ok'
+          : sbState === 'failed' ? 'bad'
+            : sbNeedsRestart ? 'warn'
+              : 'neutral';
+    }
+    const sbRestartBtn = $('enh-sidebar-restart');
+    if (sbRestartBtn) {
+      setHidden(sbRestartBtn, !sbNeedsRestart);
+      sbRestartBtn.disabled = busyRestart;
+      setText(sbRestartBtn, busyRestart ? '正在重启…' : '重启 Kimi 生效');
     }
 
     // 3. Resilience row summary
@@ -708,6 +741,28 @@ function mountEnhancements({ onAdoptState, onRefresh } = {}) {
         if (event.target === node) closeModal(name);
       });
     }
+
+    async function triggerRestartKimi() {
+      if (busyRestart) return;
+      busyRestart = true;
+      render(state.data);
+      try {
+        if (typeof onRunAction === 'function') {
+          await onRunAction('restart-kimi');
+        } else {
+          await request('/api/actions', { method: 'POST', body: { action: 'restart-kimi' } });
+          if (typeof onRefresh === 'function') await onRefresh({ silent: true, force: true });
+        }
+      } catch (error) {
+        showToast(error?.message || '重启 Kimi 失败，请手动重新打开 Kimi。', 'error');
+      } finally {
+        busyRestart = false;
+        render(state.data);
+      }
+    }
+
+    $('enh-tr-restart')?.addEventListener('click', () => { void triggerRestartKimi(); });
+    $('enh-sidebar-restart')?.addEventListener('click', () => { void triggerRestartKimi(); });
 
     // Translation instant switch mirrors #tr-enabled in growth.js
     $('enh-tr-toggle')?.addEventListener('change', (event) => {

@@ -954,6 +954,7 @@ function bindEvents() {
       renderAll();
     },
     onRefresh: (opts) => loadState(opts),
+    onRunAction: (action) => runAction(action),
   });
   whatsNew = mountWhatsNew({
     onNavigate: (view) => setView(view),

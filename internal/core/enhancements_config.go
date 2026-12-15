@@ -344,8 +344,19 @@ func MergeProxySettings(d Document, in ProxySettings) error {
 	return nil
 }
 
+// DefaultResilienceSettings returns the default-ON pre-stream transient retry
+// and upstream error alert policy. Retries only run before any response byte is
+// sent, so default-ON is safe against duplicate billing and never touches Kimi.
+func DefaultResilienceSettings() ResilienceSettings {
+	return ResilienceSettings{
+		Enabled:        true,
+		RetryTransient: true,
+		NotifyErrors:   true,
+	}
+}
+
 func ReadResilienceSettings(d Document) ResilienceSettings {
-	var out ResilienceSettings
+	out := DefaultResilienceSettings()
 	if d == nil {
 		return out
 	}
@@ -353,9 +364,15 @@ func ReadResilienceSettings(d Document) ResilienceSettings {
 	if obj == nil {
 		return out
 	}
-	out.Enabled, _ = obj["enabled"].(bool)
-	out.RetryTransient, _ = obj["retryTransient"].(bool)
-	out.NotifyErrors, _ = obj["notifyErrors"].(bool)
+	if v, ok := obj["enabled"].(bool); ok {
+		out.Enabled = v
+	}
+	if v, ok := obj["retryTransient"].(bool); ok {
+		out.RetryTransient = v
+	}
+	if v, ok := obj["notifyErrors"].(bool); ok {
+		out.NotifyErrors = v
+	}
 	return out
 }
 
@@ -363,7 +380,7 @@ func MergeResilienceSettings(d Document, in ResilienceSettings) error {
 	if d == nil {
 		return errors.New("invalid_resilience_settings")
 	}
-	if !in.Enabled && !in.RetryTransient && !in.NotifyErrors {
+	if in == DefaultResilienceSettings() {
 		delete(d, ResilienceSettingsKey)
 		return nil
 	}

@@ -111,6 +111,7 @@ type Native struct {
 	toolsPath         string
 	lastUpdates       core.Document
 	lastAccounts      core.Document
+	watchWake         chan struct{}
 }
 
 func AttachNative(ctx context.Context, s *Service, gateway *Runtime) (*Native, error) {
@@ -137,7 +138,7 @@ func AttachNative(ctx context.Context, s *Service, gateway *Runtime) (*Native, e
 	}
 	capabilities := kimi.ProbeWorkCapabilities(install)
 	policies.capabilities = capabilities.Subagents
-	n := &Native{service: s, gateway: gateway, controller: controller, policies: policies, process: core.Document{"running": nil, "state": "unknown"}, compatibility: initialCompatibilityReport(), jobs: make(chan struct{}, 2), workCapabilities: capabilities, accountQuotas: newAccountQuotaCache()}
+	n := &Native{service: s, gateway: gateway, controller: controller, policies: policies, process: core.Document{"running": nil, "state": "unknown"}, compatibility: initialCompatibilityReport(), jobs: make(chan struct{}, 2), workCapabilities: capabilities, accountQuotas: newAccountQuotaCache(), watchWake: make(chan struct{}, 1)}
 	n.autoLaunch = n.startManagedOfficial
 	n.autoOpenWork = controller.OpenWork
 	n.diagnostics = newDiagnosticsLog(s.StateDir)
@@ -272,10 +273,23 @@ func (n *Native) Configure(d core.Document) error {
 		settings.DirectSpec = nil
 		settings.ConversationDirectSpec = buildDirectSpecForPlan(buildDirectPlan(d))
 	}
+	nextSidebar := core.ReadSidebarMenuSettings(d).Enabled
+	enablingInjection := (!settings.Translation.Enabled && translation.Enabled) || (!settings.SidebarMenu && nextSidebar)
 	settings.Translation = kimi.TranslationSettings{Enabled: translation.Enabled, Provider: translation.Provider, TargetLanguage: translation.TargetLanguage, View: translation.View}
-	settings.SidebarMenu = core.ReadSidebarMenuSettings(d).Enabled
+	settings.SidebarMenu = nextSidebar
 	if e := n.controller.Configure(settings); e != nil {
 		return e
+	}
+	if enablingInjection {
+		if n.autoTakeover != nil {
+			n.autoTakeover.forgetAttempt()
+		}
+		if n.watchWake != nil {
+			select {
+			case n.watchWake <- struct{}{}:
+			default:
+			}
+		}
 	}
 	if runtime.GOOS == "darwin" && mode == core.IntegrationModeDirect && n.dns != nil && n.directDNSCanStop() {
 		_ = n.dns.Close()
@@ -307,6 +321,8 @@ func (n *Native) watch(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-n.watchWake:
+			configObserved = n.watchStep(ctx, configObserved)
 		case <-ticker.C:
 			configObserved = n.watchStep(ctx, configObserved)
 		}

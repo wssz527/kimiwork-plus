@@ -362,7 +362,13 @@ func (r *Runtime) Action(ctx context.Context, path string, in core.Document) (an
 		for _, v := range core.Rows(d["connections"]) {
 			c := core.Object(v)
 			key, _ := credentialFor(c, r.keys)
-			connections = append(connections, quota.ConnectionView{ID: core.String(c["id"]), Name: core.String(c["name"]), ProviderPreset: optional(core.String(c["providerPresetId"])), HasCredential: key != ""})
+			connections = append(connections, quota.ConnectionView{
+				ID:             core.String(c["id"]),
+				Name:           core.String(c["name"]),
+				ProviderPreset: optional(core.String(c["providerPresetId"])),
+				BaseURL:        core.String(c["baseURL"]),
+				HasCredential:  key != "",
+			})
 		}
 		return r.quota.PanelAction(ctx, path, map[string]any(in), connections)
 	}

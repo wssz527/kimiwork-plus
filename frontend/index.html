@@ -594,7 +594,7 @@
         <div class="setting-section">
           <div class="setting-section__head">
             <h3>页面与会话体验</h3>
-            <p class="hint">全部增强项默认关闭或遵循官方默认，打开才生效，关闭后立即清理，绝不修改官方安装包。</p>
+            <p class="hint">页面交互与代理默认关闭，网关瞬断自动救回默认开启；所有增强项均可随时开关，关闭后立即清理，绝不修改官方安装包。</p>
           </div>
           <div class="setting-group">
             <div class="setting-row">
@@ -607,6 +607,7 @@
                 <p class="setting-row__desc">仅在展开思考过程时于标题下方浮现极简切换胶囊，折叠态完全隐身，代码与链接保持原样。</p>
               </div>
               <div class="setting-row__controls">
+                <button class="btn btn--primary btn--sm" type="button" id="enh-tr-restart" hidden>重启 Kimi 生效</button>
                 <button class="btn btn--outline btn--sm" type="button" data-open-enh-modal="translation">配置</button>
                 <label class="kwp-switch" aria-label="启用思考过程实时翻译"><input type="checkbox" id="enh-tr-toggle"><span class="kwp-switch__track"></span></label>
               </div>
@@ -622,6 +623,7 @@
                 <p class="setting-row__desc">在 Kimi Work 左侧会话列表右键菜单追加「复制会话 ID」与「复制记录路径（wire.jsonl）」，方便跨会话交接。</p>
               </div>
               <div class="setting-row__controls">
+                <button class="btn btn--primary btn--sm" type="button" id="enh-sidebar-restart" hidden>重启 Kimi 生效</button>
                 <label class="kwp-switch" aria-label="启用侧边栏右键复制增强"><input type="checkbox" id="enh-sidebar-toggle"><span class="kwp-switch__track"></span></label>
               </div>
             </div>
@@ -1089,10 +1091,10 @@
         </label>
         <div id="tr-body" hidden>
           <div class="tr-fields-row">
-            <label class="field" for="tr-provider"><span class="field__label">翻译服务</span><select id="tr-provider"><option value="bing">Bing</option><option value="google">Google</option><option value="custom">自定义兼容模型接口</option></select></label>
+            <label class="field" for="tr-provider"><span class="field__label">翻译服务</span><select id="tr-provider"><option value="bing">Bing（免费内置）</option><option value="google">Google（免费内置）</option><option value="custom">自定义模型（按模型接口计费）</option></select></label>
             <label class="field" for="tr-language"><span class="field__label">目标语言</span><input id="tr-language" type="text" autocomplete="off" placeholder="zh"></label>
           </div>
-          <div class="action-line action-line--start"><button class="btn btn--outline btn--sm" id="tr-copy" type="button" disabled>从已启用的模型服务商复制</button><span class="hint" id="tr-copy-note">一键复用已有服务商的地址和 API Key（仅复制一次）。</span></div>
+          <div class="action-line action-line--start" id="tr-copy-row" hidden><button class="btn btn--outline btn--sm" id="tr-copy" type="button" disabled>从已启用的模型服务商复制</button><span class="hint" id="tr-copy-note">仅在使用「自定义模型」时生效：一键填入已有服务商地址并复用其 API Key。</span></div>
           <details class="growth-disclosure" id="tr-custom-details"><summary>自定义接口参数与密钥</summary><div class="growth-disclosure__body form-grid"><label class="field field--wide" for="tr-endpoint"><span class="field__label">翻译接口完整地址</span><input id="tr-endpoint" type="url" class="mono" spellcheck="false" placeholder="https://api.example.com/v1/chat/completions"></label><label class="field" for="tr-model"><span class="field__label">翻译模型</span><input id="tr-model" type="text" class="mono" autocomplete="off" spellcheck="false"></label><label class="field" for="tr-key"><span class="field__label">重新输入 API Key</span><input id="tr-key" class="mono" type="password" autocomplete="off" spellcheck="false" placeholder="留空沿用已保存的 Key"><span class="field__hint" id="tr-key-state">API Key 仅在本机安全加密保存。</span></label></div></details>
           <fieldset class="field field--group"><legend class="field__label">默认显示方式</legend><div class="cap-grid"><label class="cap-pill" for="tr-view-translated"><input type="radio" name="tr-view" id="tr-view-translated" value="translated"><span>优先显示译文</span></label><label class="cap-pill" for="tr-view-original"><input type="radio" name="tr-view" id="tr-view-original" value="original"><span>显示原文</span></label></div></fieldset>
           <div class="tr-runtime-row"><p class="note" id="tr-runtime" role="status">正在检查翻译运行状态…</p><button class="btn btn--outline btn--sm" id="tr-restart-enable" type="button" hidden>重启并启用</button></div>

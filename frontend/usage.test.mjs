@@ -1511,3 +1511,87 @@ test('usage panel renders real-usage tok/s speed KPI, TTFT, record speed column,
     globalThis.document = prevDoc;
   }
 });
+
+test('usage panel auto-detects domestic coding plans, third-party relays, and console-only providers', async () => {
+  const prevDoc = globalThis.document;
+  const nodes = new Map();
+  const mkNode = (tag, id = '') => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      id,
+      className: '',
+      textContent: '',
+      innerHTML: '',
+      hidden: false,
+      disabled: false,
+      value: '',
+      dataset: {},
+      children: [],
+      listeners: {},
+      setAttribute() {},
+      getAttribute() { return null; },
+      append(...items) { this.children.push(...items.filter(Boolean)); },
+      replaceChildren(...items) { this.children = items.filter(Boolean); },
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+    };
+    if (id) nodes.set(id, el);
+    return el;
+  };
+  const ids = [
+    'usage-root', 'usage-tablist', 'usage-error', 'usage-pane-requests', 'usage-pane-quotas', 'usage-pane-budget',
+    'usage-stat-input', 'usage-stat-output', 'usage-stat-total', 'usage-stat-cache-read', 'usage-stat-cache-write',
+    'usage-stat-requests', 'usage-stat-observed', 'usage-stat-errors', 'usage-stat-speed', 'usage-stat-speed-samples',
+    'usage-stat-ttft', 'usage-stat-cost', 'usage-coverage', 'usage-chart-body', 'usage-records-body',
+    'usage-records-empty', 'usage-records-limit', 'usage-bucket-detail', 'usage-bucket-title', 'usage-bucket-records',
+    'quota-list', 'quota-quick-connect', 'quota-console-links', 'quota-empty', 'quota-refresh', 'quota-source-list', 'quota-source-editor',
+  ];
+  for (const id of ids) mkNode('div', id);
+  globalThis.document = {
+    getElementById: (id) => nodes.get(id) || null,
+    createElement: (tag) => mkNode(tag),
+    createElementNS: (_ns, tag) => mkNode(tag),
+    querySelectorAll: () => [],
+    addEventListener() {},
+  };
+  try {
+    const src = readFileSync(new URL('./usage.js', import.meta.url), 'utf8');
+    const mod = {};
+    new Function('globalThis', src)(mod);
+    const panel = mod.KimiWorkUsage.mount({
+      request: async (path) => {
+        if (path === '/api/usage/query') {
+          return { summary: { requests: 0 }, buckets: [], records: [], filters: {}, coverage: { sources: [], state: 'ok' } };
+        }
+        return {
+          records: [
+            { sourceId: 'mm', sourceName: 'MiniMax Coding Plan 额度', kind: 'coding_plan', windowLabel: '5 小时窗口', unit: '%', limit: 100, used: 18, remaining: 82, status: 'ok', accountRefMasked: 'acct-mm' },
+          ],
+          sources: [],
+          connections: [
+            { id: 'zp', name: '智谱 Coding', providerPresetId: 'zhipu-coding-cn-chat', baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4', hasCredential: true },
+            { id: 'relay1', name: '我的中转站', baseUrl: 'https://relay.example.com/v1', hasCredential: true },
+            { id: 'cmd', name: 'Command Code', providerPresetId: 'commandcode', baseUrl: 'https://api.commandcode.ai/provider/v1', hasCredential: true },
+            { id: 'oc', name: 'OpenCode Go', providerPresetId: 'opencode-go', baseUrl: 'https://opencode.ai/inference/go/openai/v1', hasCredential: true },
+          ],
+        };
+      },
+      notify() {},
+    });
+    panel.show();
+    await new Promise(r => setTimeout(r, 15));
+    const collectText = (n) => !n ? '' : [n.textContent || '', ...(n.children || []).map(collectText)].join(' ');
+    assert.match(collectText(nodes.get('quota-list')), /剩余 82%.*已用 18%/);
+    const quickText = collectText(nodes.get('quota-quick-connect'));
+    assert.match(quickText, /一键全部启用/);
+    assert.match(quickText, /智谱 Coding.*启用余额查询/);
+    assert.match(quickText, /我的中转站.*自动探测余额/);
+    const consoleText = collectText(nodes.get('quota-console-links'));
+    assert.equal(nodes.get('quota-console-links').hidden, false);
+    assert.match(consoleText, /Command Code.*前往控制台/);
+    assert.match(consoleText, /OpenCode Go.*前往控制台/);
+  } finally {
+    globalThis.document = prevDoc;
+  }
+});
