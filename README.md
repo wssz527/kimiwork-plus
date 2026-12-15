@@ -6,7 +6,7 @@
 
 **官方 Kimi 桌面版 Work 的开源本机模型网关与增强套件**
 
-39 家服务商三步接入 · 原会话直切第三方模型 · 双接入模式（网关 / 零网关直连） · 多账号热切换 · 用量账本与预算保护
+40 家服务商三步接入 · 原会话直切第三方模型 · 双接入模式（网关 / 零网关直连） · 多账号热切换 · 用量账本与预算保护
 
 [![Latest Release](https://img.shields.io/github/v/release/wssz527/kimiwork-plus?label=Release&color=e06b42)](https://github.com/wssz527/kimiwork-plus/releases/latest)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-2f3640)](#30-秒下载与安装)
@@ -34,7 +34,7 @@ Go + Wails 原生桌面应用 · 不修改官方程序包体 · 国内 CNB 镜�
     <td width="50%" align="center" valign="top">
       <img src="docs/images/provider-wizard.png" alt="KimiWork + 三步服务商导入向导" width="100%" />
       <br />
-      <sub><strong>39 家服务商三步导入</strong>：快捷芯片 + 中文别名快搜，自动识别协议并拉取模型，支持本机 Ollama / LM Studio 免密接入</sub>
+      <sub><strong>40 家服务商三步导入</strong>：快捷芯片 + 中文别名快搜，自动识别协议并拉取模型，支持本机 Ollama / LM Studio 免密接入</sub>
     </td>
     <td width="50%" align="center" valign="top">
       <img src="docs/images/usage-ledger.png" alt="KimiWork + 用量账本与预算保护" width="100%" />
@@ -95,14 +95,14 @@ Go + Wails 原生桌面应用 · 不修改官方程序包体 · 国内 CNB 镜�
 
 ### 第 3 步：三步接入你的第三方模型
 1. 打开 `KimiWork +`，确认顶栏显示「网关运行中」，总览页的「官方 Kimi 兼容」自检通过。
-2. 进入 **模型** 页点击 **+ 添加服务商**，点选常用服务商芯片（或搜索 39 家预设 / 自定义兼容接口），填好 API Key（本机 Ollama / LM Studio 可留空）点击 **连接并加载模型**，勾选模型保存（也可随时手动输入任意自定义模型 ID）。
+2. 进入 **模型** 页点击 **+ 添加服务商**，点选常用服务商芯片（或搜索 40 家预设 / 自定义兼容接口），填好 API Key（本机 Ollama / LM Studio 可留空）点击 **连接并加载模型**，勾选模型保存（也可随时手动输入任意自定义模型 ID）。
 3. 在 **总览** 页点击 **打开 Kimi Work** 登录官方账号，模型会在 800ms 防抖后自动同步到官方模型选择器；如顶部提示「立即重启 Kimi 生效」，点一下即可在原会话里直接切换任意第三方模型。
 
 ---
 
 ## 核心能力
 
-- **39 家服务商三步接入与跨协议路由**：内置国内外主流、聚合与本机服务商预设（涵盖 DeepSeek、OpenAI、Anthropic、OpenRouter、OpenCode Go / Zen、OpenDesign Cloud、智谱 GLM、千问、MiniMax、阶跃星辰、小米 MiMo、腾讯混元 / TokenHub、百度千帆、魔搭、Groq、Mistral、Together、Fireworks、DeepInfra、Ollama、LM Studio 等），自动适配 OpenAI Chat / Responses 与 Anthropic Messages 协议。网关模式下可在官方 Kimi 聊天窗口原会话内自由切换 `K3`、`K3.1 Pro` 与第三方模型，无需重开对话。
+- **40 家服务商三步接入与跨协议路由**：内置国内外主流、聚合与本机服务商预设（涵盖 DeepSeek、OpenAI、Anthropic、OpenRouter、OpenCode Go / Zen、OpenDesign Cloud、智谱 GLM、千问、MiniMax、阶跃星辰、小米 MiMo、腾讯混元 / TokenHub、百度千帆、魔搭、Groq、Mistral、Together、Fireworks、DeepInfra、Ollama、LM Studio 等），自动适配 OpenAI Chat / Responses 与 Anthropic Messages 协议。网关模式下可在官方 Kimi 聊天窗口原会话内自由切换 `K3`、`K3.1 Pro` 与第三方模型，无需重开对话。
 - **双接入模式随时切换**：默认「本机网关模式」提供完整网关能力；可选「零网关直连模式」（官方 Kimi `3.2.28+`）直接把服务商写入官方自定义模型源，同步后关闭 KimiWork + 与后台服务也能继续使用第三方模型。
 - **多账号热切换与离线切号**：在受管窗口捕获多个官方账号快照，通过顶栏下拉框、账号页或系统托盘一键切换（带任务忙碌保护、令牌过期提示与失败自动回滚）；Kimi Work 未运行时也可直接离线切换默认账号，下次打开自动同步登录态。
 - **子代理模型池与角色分配**：在「模型 → 子代理角色」可视化配置默认子代理与各角色模型池，写入标准 `[secondary_model]` 配置并实时回读确认，兼容直连模式下的 `byok-<uuid>/模型` 别名。
@@ -151,7 +151,8 @@ Go + Wails 原生桌面应用 · 不修改官方程序包体 · 国内 CNB 镜�
 正式版首次启动会自动检测旧预览版数据与钥匙串凭据并安全迁移至新加密存储，迁移读回确认一致前不删除旧数据。
 
 ### 近期里程碑摘要
-- **v1.1.23（最新）**：修复本机网关模式下第三方思考模型（Kimi Code、百炼 Coding Plan、DeepSeek 等）在任务执行中插入/排队追加消息时被剥离 `reasoning_content` 导致持续返回 HTTP 400 的问题；合并主页面冗余刷新按钮，统一顶栏刷新联动最新额度，并支持启动、切页与回焦时自动静默更新额度。
+- **v1.1.24（最新）**：推出服务商统一管理弹窗（`选择模型` / `连接设置` 双标签），点击服务商卡片或 `+ 添加模型` 即可直接选模并保留探测状态与模型目录缓存；新增 `MiniMax Coding Plan（国内）` 预设（内置预设增至 40 家），修复自动探测遇到 `402` 余额不足被 `404` 掩盖、编辑页协议误选及 1080px 下模型表横向溢出问题；新增实机使用后的 Token 输出速度（`tok/s`）与首字延迟（TTFT）持久化统计，重构「用量 → 额度总览」为三段清晰布局并支持 DeepSeek / Moonshot 一键开启余额查询。
+- **v1.1.23**：修复本机网关模式下第三方思考模型（Kimi Code、百炼 Coding Plan、DeepSeek 等）在任务执行中插入/排队追加消息时被剥离 `reasoning_content` 导致持续返回 HTTP 400 的问题；合并主页面冗余刷新按钮，统一顶栏刷新联动最新额度，并支持启动、切页与回焦时自动静默更新额度。
 - **v1.1.22**：全项目深度审查与稳定性加固——重构跨配置共享的网关在途请求计数，杜绝重载配置或并发时误触发接管/切号/更新；修复 CDP 管道阻塞写不响应取消与超时、用量记录末尾缺换行致重启丢数据及清除失败回滚；统一账号快照 256 KiB 加密存储上限并修复 Cookie 续期刷新；补齐锁文件与日志的符号链接/硬链接校验；修复夏令时午夜边界错位、SSE 多行事件与 `content_filter` 判定；治理自动更新/热补丁频道切换竞态、前端会话/用量/预算异步竞态及 Windows 替换回滚；加固签名密钥生成与 CNB 同步脚本安全。
 - **v1.1.21**：Kimi 原生极简视觉重构与「原生 / 经典」双皮肤切换；Windows 端升级无白条一体化自绘顶栏（内置 `— □ ×` 按钮与 `Ctrl+K` 快捷键）；模型编辑改为行内展开并支持 2M/自定义上下文、视频能力与一键测速；补齐 Kimi Work 官方 `getQuotaStatus()` 月度总额度双通道读取与主号优先顺序，精简折叠「额度来源」并重排「多账号管理」卡片；系统性修复 15 项接管/同步/断开/自更新/热补丁/多账号切换卡死与死循环，并强化 Windows 安装与更新重试。
 - **v1.1.20**：全量更新 39 家内置服务商模型目录与协议（补齐 Kimi Code 国内/海外 `k3.1-pro` 与 `k3.1-pro-highspeed`、OpenCode Go 全部 30 个实时模型、OpenCode Zen 27 个付费旗舰模型，以及智谱 GLM-5.4、通义 Qwen4 Max、GPT-6.2、Claude 5.x、Gemini 4、MiniMax M4、Step 5、MiMo、TokenHub、OpenRouter 等；xAI 与火山方舟升级支持 `Responses`）；解除实时测活 50 个模型截断上限（统一升至 500 并按推荐与发布时间倒序排序），默认探活自动跳过受限免费模型；服务商行内「勾选模型」补齐非鉴权失败安全回退与 B4 鉴权闭环。
@@ -178,10 +179,10 @@ go test -count=1 ./...
 go test -race -count=1 ./...
 
 # 构建 macOS 分架构应用与 DMG（ARCH 可选 arm64 / amd64 / universal）
-VERSION=1.1.23 BUILD_ID=1.1.23-local ARCH=arm64 bash build/macos-dmg.sh
+VERSION=1.1.24 BUILD_ID=1.1.24-local ARCH=arm64 bash build/macos-dmg.sh
 
 # 交叉构建 Windows amd64 便携包与用户级安装程序
-VERSION=1.1.23 BUILD_ID=1.1.23-local bash build/windows.sh
+VERSION=1.1.24 BUILD_ID=1.1.24-local bash build/windows.sh
 ```
 
 更多关于证书管理、签名工具（`cmd/signrelease`）、开发态参数与内部架构契约，请查阅 [BUILDING.md](BUILDING.md) 与 [internal/kimi/INTERFACE.md](internal/kimi/INTERFACE.md)。
