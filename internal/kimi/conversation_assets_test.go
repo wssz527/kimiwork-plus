@@ -435,3 +435,57 @@ func TestConversationExportLimitsAndMarkdownEscaping(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatConversationAgentReferenceIncludesPathsAndHint(t *testing.T) {
+	ref := FormatConversationAgentReference(WorkConversation{
+		Title:             "工程量清单核对",
+		ConversationKey:   "agent:main:main:conversation:032a29b6-936b-4d7d-bb33-43559d7e926c",
+		ConversationID:    "032a29b6-936b-4d7d-bb33-43559d7e926c",
+		KernelSessionID:   "conv-725e04c146d14808e02a70d4",
+		WorkspacePath:     `C:\Users\alice\Documents\kimi\tasks\2026-12-16\10-12-34`,
+		KernelRecordsPath: `C:\Users\alice\AppData\Roaming\kimi-desktop\daimon-share\daimon\runtime\kimi-code\home\sessions\wd_x\conv-725e04c146d14808e02a70d4\agents\main\wire.jsonl`,
+	})
+	for _, want := range []string{
+		"Kimi Work 会话：工程量清单核对",
+		"conv-725e04c146d14808e02a70d4（逻辑 ID：032a29b6-936b-4d7d-bb33-43559d7e926c）",
+		`工作目录：C:\Users\alice\Documents\kimi\tasks\2026-12-16\10-12-34`,
+		`wire.jsonl`,
+		"turn.prompt",
+		"agent.message.appended",
+	} {
+		if !strings.Contains(ref, want) {
+			t.Fatalf("missing %q in agent reference:\n%s", want, ref)
+		}
+	}
+
+	if got := FormatConversationAgentReference(WorkConversation{}); got != "" {
+		t.Fatalf("expected empty reference for empty conversation, got %q", got)
+	}
+}
+
+func TestParseConversationTurnsStripsSystemRemindersAndReadsAgentMessageAppended(t *testing.T) {
+	dir := t.TempDir()
+	wire := writeSampleWireFile(t, dir, "real-kimi-shape", []string{
+		`{"type":"turn.prompt","promptId":"p1","input":[{"type":"text","text":"<system>\nUpdate Blueprint Widget\n</system>\n仅回复 OK"}]}`,
+		`{"type":"context.append_message","message":{"role":"user","content":[{"type":"text","text":"<system>\nUpdate Blueprint Widget\n</system>\n仅回复 OK"}]}}`,
+		`{"type":"context.append_message","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>\nToday's date is 2026-12-16\n</system-reminder>"}]}}`,
+		`{"type":"context.append_message","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>\n<tools_added>\nCanvas\n</tools_added>\n</system-reminder>"}]}}`,
+		`{"type":"agent.message.appended","message":{"message":{"role":"assistant","content":[{"type":"think","think":"User asked to reply OK."},{"type":"text","text":"OK"}],"toolCalls":[]}}}`,
+	})
+	turns, err := readConversationTurns(context.Background(), wire)
+	if err != nil {
+		t.Fatalf("readConversationTurns failed: %v", err)
+	}
+	if len(turns) != 1 {
+		t.Fatalf("got %d turns, want 1: %+v", len(turns), turns)
+	}
+	if turns[0].UserText != "仅回复 OK" {
+		t.Fatalf("UserText = %q, want %q", turns[0].UserText, "仅回复 OK")
+	}
+	if len(turns[0].AssistantTexts) != 1 || turns[0].AssistantTexts[0] != "OK" {
+		t.Fatalf("AssistantTexts = %+v, want [OK]", turns[0].AssistantTexts)
+	}
+	if len(turns[0].Thinking) != 1 || turns[0].Thinking[0] != "User asked to reply OK." {
+		t.Fatalf("Thinking = %+v, want [User asked to reply OK.]", turns[0].Thinking)
+	}
+}

@@ -915,22 +915,22 @@ test('sidebar-menu injects actions on Work contextmenu, calls host binding, copi
   notifyMutations([{ type: 'childList', target: doc.body, addedNodes: [menu], removedNodes: [] }]);
   assert.equal(menu.querySelectorAll('[data-kwg-sidebar="1"]').length, 3);
 
-  const copyIdBtn = menu.querySelector('[data-kwg-action="copy_id"]');
+  const copyRefBtn = menu.querySelector('[data-kwg-action="copy_agent_ref"]');
   const copyPathBtn = menu.querySelector('[data-kwg-action="copy_path"]');
-  assert.equal(copyIdBtn?.textContent, '复制会话 ID');
-  assert.equal(copyPathBtn?.textContent, '复制记录路径（wire.jsonl）');
+  assert.equal(copyRefBtn?.textContent, '复制会话给其他 Agent');
+  assert.equal(copyPathBtn?.textContent, '复制原始路径（wire.jsonl）');
 
-  copyIdBtn.click();
+  copyRefBtn.click();
   assert.equal(actions.length, 1);
-  assert.equal(actions[0].type, 'copy_id');
+  assert.equal(actions[0].type, 'copy_agent_ref');
   assert.equal(actions[0].conversationKey, 'conv-abc-123');
   assert.equal(actions[0].generation, 9);
 
-  contextObj.__kwgSidebarReceive(actions[0].id, { ok: true, text: 'conv-abc-123', label: '已复制会话 ID' });
+  contextObj.__kwgSidebarReceive(actions[0].id, { ok: true, text: 'Kimi Work 会话：示例会话\n- 记录文件：/tmp/wire.jsonl', label: '已复制会话给其他 Agent' });
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(clipboardWrites, ['conv-abc-123']);
+  assert.deepEqual(clipboardWrites, ['Kimi Work 会话：示例会话\n- 记录文件：/tmp/wire.jsonl']);
   const toast = doc.getElementById('kwg-sidebar-toast');
-  assert.equal(toast?.textContent, '已复制会话 ID');
+  assert.equal(toast?.textContent, '已复制会话给其他 Agent');
 
   // Toast self-dismisses after 1.8s.
   await clock.advance(1850);
@@ -940,16 +940,138 @@ test('sidebar-menu injects actions on Work contextmenu, calls host binding, copi
   copyPathBtn.click();
   assert.equal(actions.length, 2);
   assert.equal(actions[1].type, 'copy_path');
-  contextObj.__kwgSidebarReceive(actions[1].id, { ok: true, copied: true, text: '/tmp/wire.jsonl', label: '已复制记录路径' });
+  contextObj.__kwgSidebarReceive(actions[1].id, { ok: true, copied: true, text: '/tmp/wire.jsonl', label: '已复制原始路径（wire.jsonl）' });
   await clock.advance(10);
-  assert.deepEqual(clipboardWrites, ['conv-abc-123'], 'must not overwrite clipboard when host already copied');
-  assert.equal(doc.getElementById('kwg-sidebar-toast')?.textContent, '已复制记录路径');
+  assert.deepEqual(clipboardWrites, ['Kimi Work 会话：示例会话\n- 记录文件：/tmp/wire.jsonl'], 'must not overwrite clipboard when host already copied');
+  assert.equal(doc.getElementById('kwg-sidebar-toast')?.textContent, '已复制原始路径（wire.jsonl）');
 
   // stop() removes all injected nodes and style.
   const stopped = contextObj.__kwgSidebarMenu.stop();
   assert.equal(stopped.state, 'inactive');
   assert.equal(doc.querySelectorAll('[data-kwg-sidebar]').length, 0);
   assert.equal(doc.getElementById('kwg-sidebar-style'), null);
+});
+
+test('sidebar-menu injects once inside nested Kimi Reka ScrollArea menu and ignores submenus', () => {
+  const { doc, FakeMutationObserver, notifyMutations } = createFakeDom();
+  const clock = createClock();
+  const actions = [];
+  const contextObj = {
+    document: doc,
+    location: { href: 'app://localhost/kimi-agent.html' },
+    URL,
+    Date: clock.FakeDate,
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    MutationObserver: FakeMutationObserver,
+    __kwgSidebarGeneration: 12,
+    __kwgSidebarAction(raw) {
+      actions.push(JSON.parse(raw));
+    },
+  };
+  contextObj.globalThis = contextObj;
+  contextObj.window = contextObj;
+  contextObj.top = contextObj;
+  const ctx = vm.createContext(contextObj);
+
+  assert.equal(vm.runInContext(sidebarSource, ctx).state, 'active');
+
+  const row = doc.createElement('div');
+  row.setAttribute('data-conversation-key', 'conv-nested-1');
+  doc.body.appendChild(row);
+  doc.dispatchEvent({ type: 'contextmenu', target: row });
+
+  // Mirror real Kimi 3.2.33 DOM: popper wrapper -> role="menu"[data-testid="conversation-menu"]
+  // -> MenuScrollRegion -> scroll viewport -> inner div.p-2 -> scrollfade-top + menuitems + scrollfade-bottom.
+  const popper = doc.createElement('div');
+  popper.setAttribute('data-reka-popper-content-wrapper', '');
+  const menuRoot = doc.createElement('div');
+  menuRoot.setAttribute('role', 'menu');
+  menuRoot.setAttribute('data-reka-menu-content', '');
+  menuRoot.setAttribute('data-testid', 'conversation-menu');
+  const scrollArea = doc.createElement('div');
+  const viewport = doc.createElement('div');
+  viewport.setAttribute('data-reka-scroll-area-viewport', '');
+  const innerList = doc.createElement('div');
+  innerList.className = 'p-2';
+  const fadeTop = doc.createElement('div');
+  fadeTop.className = 'kui-menu-scrollfade-top';
+  const pinItem = doc.createElement('div');
+  pinItem.setAttribute('role', 'menuitem');
+  pinItem.setAttribute('data-testid', 'conversation-pin');
+  const pinLabel = doc.createElement('div');
+  pinLabel.textContent = '置顶';
+  pinItem.appendChild(pinLabel);
+  const delItem = doc.createElement('div');
+  delItem.setAttribute('role', 'menuitem');
+  delItem.setAttribute('data-testid', 'conversation-delete');
+  const delLabel = doc.createElement('div');
+  delLabel.textContent = '删除';
+  delItem.appendChild(delLabel);
+  const fadeBottom = doc.createElement('div');
+  fadeBottom.className = 'kui-menu-scrollfade-bottom';
+
+  innerList.append(fadeTop, pinItem, delItem, fadeBottom);
+  viewport.appendChild(innerList);
+  scrollArea.appendChild(viewport);
+  menuRoot.appendChild(scrollArea);
+  popper.appendChild(menuRoot);
+  doc.body.appendChild(popper);
+
+  // Fire BOTH outer wrapper and inner list mutations (exact double-injection repro).
+  notifyMutations([
+    { type: 'childList', target: doc.body, addedNodes: [popper], removedNodes: [] },
+    { type: 'childList', target: viewport, addedNodes: [innerList], removedNodes: [] },
+  ]);
+
+  // Must inject exactly once (3 nodes: sep + copy_agent_ref + copy_path), inside innerList before fadeBottom.
+  assert.equal(menuRoot.querySelectorAll('[data-kwg-sidebar="1"]').length, 3);
+  assert.equal(innerList.querySelectorAll('[data-kwg-sidebar="1"]').length, 3);
+  const lastChild = innerList.childNodes[innerList.childNodes.length - 1];
+  assert.equal(lastChild, fadeBottom, 'injected items must sit before kui-menu-scrollfade-bottom');
+
+  // Even a follow-up right-click + mutation on the same already-augmented innerList must never duplicate.
+  doc.dispatchEvent({ type: 'contextmenu', target: row });
+  notifyMutations([{ type: 'childList', target: viewport, addedNodes: [innerList], removedNodes: [] }]);
+  assert.equal(menuRoot.querySelectorAll('[data-kwg-sidebar="1"]').length, 3);
+
+  // Submenu ("移至项目") opening right after contextmenu must NOT be injected.
+  const submenu = doc.createElement('div');
+  submenu.setAttribute('role', 'menu');
+  submenu.setAttribute('data-reka-menu-content', '');
+  submenu.setAttribute('data-testid', 'conversation-move-targets');
+  const projItem = doc.createElement('div');
+  projItem.setAttribute('role', 'menuitem');
+  projItem.textContent = '项目 A';
+  submenu.appendChild(projItem);
+  doc.body.appendChild(submenu);
+  notifyMutations([{ type: 'childList', target: doc.body, addedNodes: [submenu], removedNodes: [] }]);
+  assert.equal(submenu.querySelectorAll('[data-kwg-sidebar="1"]').length, 0);
+
+  // Two-stage mount (empty shell first, then items inserted in next tick) works cleanly once.
+  const row2 = doc.createElement('div');
+  row2.setAttribute('data-conversation-key', 'conv-two-stage');
+  doc.body.appendChild(row2);
+  doc.dispatchEvent({ type: 'contextmenu', target: row2 });
+  const menu2 = doc.createElement('div');
+  menu2.setAttribute('role', 'menu');
+  menu2.setAttribute('data-testid', 'conversation-menu');
+  doc.body.appendChild(menu2);
+  notifyMutations([{ type: 'childList', target: doc.body, addedNodes: [menu2], removedNodes: [] }]);
+  assert.equal(menu2.querySelectorAll('[data-kwg-sidebar="1"]').length, 0, 'wait until official actions mount');
+  const list2 = doc.createElement('div');
+  const del2 = doc.createElement('div');
+  del2.setAttribute('role', 'menuitem');
+  del2.setAttribute('data-testid', 'conversation-delete');
+  del2.textContent = '删除';
+  list2.appendChild(del2);
+  menu2.appendChild(list2);
+  notifyMutations([{ type: 'childList', target: menu2, addedNodes: [list2], removedNodes: [] }]);
+  assert.equal(menu2.querySelectorAll('[data-kwg-sidebar="1"]').length, 3);
+  menu2.querySelector('[data-kwg-action="copy_agent_ref"]').click();
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].type, 'copy_agent_ref');
+  assert.equal(actions[0].conversationKey, 'conv-two-stage');
 });
 
 test('sidebar-menu stays inactive off Work surface or in subframe', () => {

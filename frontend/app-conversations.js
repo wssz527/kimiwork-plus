@@ -84,6 +84,28 @@ function workspaceTail(path) {
   return parts.length ? parts[parts.length - 1] : path;
 }
 
+function formatConversationAgentRef(conv) {
+  if (!conv) return '';
+  const title = String(conv.title || '').trim() || '未命名会话';
+  const kernelId = String(conv.kernelSessionId || '').trim();
+  const logicalId = String(conv.conversationId || conv.conversationKey || '').trim();
+  const primaryId = kernelId || logicalId;
+  const workspace = String(conv.workspacePath || '').trim();
+  const recordsPath = String(conv.kernelRecordsPath || '').trim();
+  if (!primaryId && !workspace && !recordsPath) return '';
+  const lines = ['Kimi Work 会话：' + title];
+  if (primaryId) {
+    const suffix = (kernelId && logicalId && logicalId !== kernelId) ? '（逻辑 ID：' + logicalId + '）' : '';
+    lines.push('- 会话 ID：' + primaryId + suffix);
+  }
+  if (workspace) lines.push('- 工作目录：' + workspace);
+  if (recordsPath) {
+    lines.push('- 记录文件：' + recordsPath);
+    lines.push('读取提示：这是 Kimi Work 的 JSONL 事件日志（开头包含大量工具定义，请勿整文件直读）；请按行过滤 type 为 turn.prompt、prompt.steered、agent.message.appended 或 context.append_loop_event（event.type=="content.part"）的记录读取对话内容。');
+  }
+  return lines.join('\n');
+}
+
 function conversationListStatus(list) {
   if (!list) return '正在读取 Kimi Work 会话…';
   if (list.reason) return conversationReasonText(list.reason) || '无法读取 Kimi Work 会话记录，请刷新后重试。';
@@ -556,20 +578,20 @@ function mountConversationsPage() {
 
     if (ui.rebindModal) {
       const actions = el('div', 'conv-actions conv-actions--assets');
-      const copyIdBtn = el('button', 'btn btn--quiet btn--sm', '复制 ID');
-      copyIdBtn.type = 'button';
-      copyIdBtn.dataset.convCopyId = key;
-      const copyIdVal = conversation.conversationId || key;
-      copyIdBtn.disabled = !copyIdVal;
-      copyIdBtn.title = copyIdVal ? '复制会话 ID：' + copyIdVal : '暂未获取到会话 ID';
-      copyIdBtn.addEventListener('click', () => { void copyTextValue(copyIdVal, '已复制会话 ID'); });
+      const copyRefBtn = el('button', 'btn btn--quiet btn--sm', '复制给 Agent');
+      copyRefBtn.type = 'button';
+      copyRefBtn.dataset.convCopyId = key;
+      const copyRefVal = formatConversationAgentRef(conversation);
+      copyRefBtn.disabled = !copyRefVal;
+      copyRefBtn.title = copyRefVal ? '复制含工作目录、记录路径与读取提示的定位文本，粘贴给其他 Agent 直接读取' : '暂未获取到会话定位信息';
+      copyRefBtn.addEventListener('click', () => { void copyTextValue(copyRefVal, '已复制会话给其他 Agent'); });
 
       const copyPathBtn = el('button', 'btn btn--quiet btn--sm', '复制路径');
       copyPathBtn.type = 'button';
       copyPathBtn.dataset.convCopyPath = key;
       copyPathBtn.disabled = !conversation.kernelRecordsPath;
       copyPathBtn.title = conversation.kernelRecordsPath || '未找到会话记录文件路径';
-      copyPathBtn.addEventListener('click', () => { void copyTextValue(conversation.kernelRecordsPath, '已复制会话记录路径'); });
+      copyPathBtn.addEventListener('click', () => { void copyTextValue(conversation.kernelRecordsPath, '已复制原始路径（wire.jsonl）'); });
 
       const exportBtn = el('button', 'btn btn--quiet btn--sm', '导出');
       exportBtn.type = 'button';
@@ -596,7 +618,7 @@ function mountConversationsPage() {
       rebindBtn.disabled = !switchable || !models.length;
       rebindBtn.addEventListener('click', () => openRebindModal(conversation));
 
-      actions.append(copyIdBtn, copyPathBtn, exportBtn, openWsBtn, rebindBtn);
+      actions.append(copyRefBtn, copyPathBtn, exportBtn, openWsBtn, rebindBtn);
       row.append(checkLabel, main, actions);
       return row;
     }
@@ -661,7 +683,7 @@ function mountConversationsPage() {
       canSwitchConversations(list), savedIntegrationMode(state.data), state.data?.integration?.mode || '',
       state.conversations.query, state.conversations.bodySearch === true, matchKeys,
       models.map((m) => [m.alias, m.displayName || m.name || '', m.sourceKind, m.defaultEffort || '', m.supportEfforts || []]),
-      rows.map((r) => [r.conversationKey, r.title || '', r.modelAlias || '', r.updatedAtMs || 0, r.migrationTargetAlias || '', r.totalTokens || 0, r.requestCount || 0, r.estimatedCost, r.currency, r.workspacePath, r.conversationId, r.kernelRecordsPath || '']),
+      rows.map((r) => [r.conversationKey, r.title || '', r.modelAlias || '', r.updatedAtMs || 0, r.migrationTargetAlias || '', r.totalTokens || 0, r.requestCount || 0, r.estimatedCost, r.currency, r.workspacePath, r.conversationId, r.kernelSessionId || '', r.kernelRecordsPath || '']),
     ]);
     if (!sectionChanged('conversations-list', sig)) return;
     const scrollTop = ui.list.scrollTop || 0;

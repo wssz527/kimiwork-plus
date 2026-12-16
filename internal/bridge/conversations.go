@@ -190,21 +190,18 @@ func (n *Native) handleSidebarMenuAction(ctx context.Context, req kimi.SidebarMe
 		return map[string]any{"ok": false, "error": "conversation_not_found"}, nil
 	}
 	switch req.Type {
-	case "copy_id":
-		id := strings.TrimSpace(conv.ConversationID)
-		if id == "" {
-			id = strings.TrimSpace(conv.ConversationKey)
-		}
-		if id == "" {
+	case "copy_agent_ref", "copy_id":
+		ref := kimi.FormatConversationAgentReference(conv)
+		if ref == "" {
 			return map[string]any{"ok": false, "error": "conversation_not_found"}, nil
 		}
-		return map[string]any{"ok": true, "text": id, "label": "已复制会话 ID"}, nil
+		return map[string]any{"ok": true, "text": ref, "label": "已复制会话给其他 Agent"}, nil
 	case "copy_path":
 		path := strings.TrimSpace(conv.KernelRecordsPath)
 		if path == "" {
-			return map[string]any{"ok": false, "error": "records_path_missing"}, nil
+			return map[string]any{"ok": false, "error": "conversation_records_missing"}, nil
 		}
-		return map[string]any{"ok": true, "text": path, "label": "已复制记录路径（wire.jsonl）"}, nil
+		return map[string]any{"ok": true, "text": path, "label": "已复制原始路径（wire.jsonl）"}, nil
 	default:
 		return map[string]any{"ok": false, "error": "invalid_sidebar_action"}, nil
 	}

@@ -97,7 +97,74 @@ var (
 	redactWinHomePattern    = regexp.MustCompile(`(?i)[A-Z]:[\\/]Users[\\/][^\\/:*?"<>|\r\n]+`)
 	filenameUnsafeChars     = regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f\x7f]+`)
 	fencedCodeLangSanitizer = regexp.MustCompile(`[^A-Za-z0-9_+#.-]+`)
+	injectedReminderPattern = regexp.MustCompile(`(?s)<system-reminder>.*?</system-reminder>`)
+	leadingSystemPattern    = regexp.MustCompile(`(?s)^\s*<system>.*?</system>\s*`)
 )
+
+// FormatConversationAgentReference returns a self-contained plain-text locator
+// (without creating extra files on disk) that another Agent (Kimi Code, Codex,
+// Claude Code, Antigravity, or another Kimi Work session) can immediately use
+// to find and parse this Kimi Work conversation.
+func FormatConversationAgentReference(conv WorkConversation) string {
+	title := strings.TrimSpace(conv.Title)
+	if title == "" {
+		title = "未命名会话"
+	}
+	kernelID := strings.TrimSpace(conv.KernelSessionID)
+	logicalID := strings.TrimSpace(conv.ConversationID)
+	if logicalID == "" {
+		logicalID = strings.TrimSpace(conv.ConversationKey)
+	}
+	primaryID := kernelID
+	if primaryID == "" {
+		primaryID = logicalID
+	}
+	workspace := strings.TrimSpace(conv.WorkspacePath)
+	recordsPath := strings.TrimSpace(conv.KernelRecordsPath)
+	if primaryID == "" && workspace == "" && recordsPath == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("Kimi Work 会话：")
+	b.WriteString(title)
+	if primaryID != "" {
+		b.WriteString("\n- 会话 ID：")
+		b.WriteString(primaryID)
+		if kernelID != "" && logicalID != "" && logicalID != kernelID {
+			b.WriteString("（逻辑 ID：")
+			b.WriteString(logicalID)
+			b.WriteString("）")
+		}
+	}
+	if workspace != "" {
+		b.WriteString("\n- 工作目录：")
+		b.WriteString(workspace)
+	}
+	if recordsPath != "" {
+		b.WriteString("\n- 记录文件：")
+		b.WriteString(recordsPath)
+		b.WriteString("\n读取提示：这是 Kimi Work 的 JSONL 事件日志（开头包含大量工具定义，请勿整文件直读）；请按行过滤 type 为 turn.prompt、prompt.steered、agent.message.appended 或 context.append_loop_event（event.type==\"content.part\"）的记录读取对话内容。")
+	}
+	return b.String()
+}
+
+func stripInjectedSystemBlocks(text string) string {
+	cleaned := strings.TrimSpace(text)
+	if cleaned == "" {
+		return ""
+	}
+	if strings.Contains(cleaned, "<system-reminder>") {
+		cleaned = strings.TrimSpace(injectedReminderPattern.ReplaceAllString(cleaned, ""))
+	}
+	for strings.HasPrefix(cleaned, "<system>") {
+		next := leadingSystemPattern.ReplaceAllString(cleaned, "")
+		if next == cleaned {
+			break
+		}
+		cleaned = strings.TrimSpace(next)
+	}
+	return cleaned
+}
 
 // SearchConversationBodies performs on-demand, read-only full-text search across
 // each conversation's wire.jsonl body (user prompts and assistant replies only).
@@ -524,6 +591,7 @@ var relevantRecordMarkers = [][]byte{
 	[]byte(`"prompt.steered"`),
 	[]byte(`"context.append_message"`),
 	[]byte(`"context.append_loop_event"`),
+	[]byte(`"agent.message.appended"`),
 	[]byte(`"prompt.completed"`),
 	[]byte(`"turn.ended"`),
 }
@@ -607,6 +675,7 @@ func applyWireRecord(record map[string]any, turns *[]conversationTurn, ensureTur
 				extractFlexibleText(record["content"]),
 			)
 		}
+		text = stripInjectedSystemBlocks(text)
 		if text == "" {
 			return
 		}
@@ -619,6 +688,7 @@ func applyWireRecord(record map[string]any, turns *[]conversationTurn, ensureTur
 			extractFlexibleText(record["text"]),
 			extractFlexibleText(record["input"]),
 		)
+		text = stripInjectedSystemBlocks(text)
 		if text == "" {
 			return
 		}
@@ -629,43 +699,18 @@ func applyWireRecord(record map[string]any, turns *[]conversationTurn, ensureTur
 		if !ok {
 			return
 		}
-		role, _ := msg["role"].(string)
-		switch role {
-		case "user":
-			text := extractFlexibleText(msg["content"])
-			if text == "" {
-				text = extractFlexibleText(msg["text"])
-			}
-			if text == "" {
-				return
-			}
-			msgID, _ := msg["id"].(string)
-			if len(*turns) > 0 {
-				last := &(*turns)[len(*turns)-1]
-				if (msgID != "" && last.PromptID == msgID) ||
-					(last.UserText == text && len(last.AssistantTexts) == 0 && len(last.Thinking) == 0 && len(last.Tools) == 0) {
-					return
-				}
-			}
-			*turns = append(*turns, conversationTurn{PromptID: msgID, UserText: text})
+		applyMessageRecord(msg, turns, ensureTurn)
 
-		case "assistant":
-			turn := ensureTurn()
-			thinks, texts := extractContentParts(msg["content"])
-			for _, t := range thinks {
-				appendUniqueText(&turn.Thinking, t)
-			}
-			for _, t := range texts {
-				appendUniqueText(&turn.AssistantTexts, t)
-			}
-			if rawCalls, ok := msg["toolCalls"].([]any); ok {
-				for _, item := range rawCalls {
-					if call, ok := extractToolCallFromMap(item); ok {
-						turn.Tools = append(turn.Tools, call)
-					}
-				}
-			}
+	case "agent.message.appended":
+		outer, ok := record["message"].(map[string]any)
+		if !ok {
+			return
 		}
+		msg, ok := outer["message"].(map[string]any)
+		if !ok {
+			msg = outer
+		}
+		applyMessageRecord(msg, turns, ensureTurn)
 
 	case "context.append_loop_event":
 		event, ok := record["event"].(map[string]any)
@@ -739,6 +784,57 @@ func applyWireRecord(record map[string]any, turns *[]conversationTurn, ensureTur
 			appendUniqueText(&turn.AssistantTexts, text)
 		}
 	}
+}
+
+func applyMessageRecord(msg map[string]any, turns *[]conversationTurn, ensureTurn func() *conversationTurn) {
+	role, _ := msg["role"].(string)
+	switch role {
+	case "user":
+		text := extractFlexibleText(msg["content"])
+		if text == "" {
+			text = extractFlexibleText(msg["text"])
+		}
+		text = stripInjectedSystemBlocks(text)
+		if text == "" {
+			return
+		}
+		msgID, _ := msg["id"].(string)
+		if len(*turns) > 0 {
+			last := &(*turns)[len(*turns)-1]
+			if (msgID != "" && last.PromptID == msgID) ||
+				(last.UserText == text && len(last.AssistantTexts) == 0 && len(last.Thinking) == 0 && len(last.Tools) == 0) {
+				return
+			}
+		}
+		*turns = append(*turns, conversationTurn{PromptID: msgID, UserText: text})
+
+	case "assistant":
+		turn := ensureTurn()
+		thinks, texts := extractContentParts(msg["content"])
+		for _, t := range thinks {
+			appendUniqueText(&turn.Thinking, t)
+		}
+		for _, t := range texts {
+			appendUniqueText(&turn.AssistantTexts, t)
+		}
+		if rawCalls, ok := msg["toolCalls"].([]any); ok {
+			for _, item := range rawCalls {
+				if call, ok := extractToolCallFromMap(item); ok {
+					appendUniqueToolCall(&turn.Tools, call)
+				}
+			}
+		}
+	}
+}
+
+func appendUniqueToolCall(list *[]conversationToolCall, call conversationToolCall) {
+	if len(*list) > 0 {
+		last := (*list)[len(*list)-1]
+		if last.Name == call.Name && last.Summary == call.Summary {
+			return
+		}
+	}
+	*list = append(*list, call)
 }
 
 func appendUniqueText(list *[]string, value string) {

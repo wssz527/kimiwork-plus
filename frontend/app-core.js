@@ -131,7 +131,7 @@ const VIEW_COPY = {
   overview: { title: '总览', lede: '查看连接状态、当前账号、子代理与今日用量，一键打开 Kimi Work。' },
   models: { title: '模型', lede: '添加 AI 服务商、勾选想用的模型并分配子代理角色，保存后自动同步到 Kimi Work。' },
   enhancements: { title: '增强', lede: '所有增强功能默认关闭或跟随官方默认，按需开启、即改即存。' },
-  conversations: { title: '会话', lede: '检索本机 Kimi Work 对话、复制会话 ID 与记录路径、导出 Markdown / HTML 或更换模型。' },
+  conversations: { title: '会话', lede: '检索本机 Kimi Work 对话、一键复制给其他 Agent 或原始记录路径、导出 Markdown / HTML 或更换模型。' },
   accounts: { title: '账号', lede: '保存多个 Kimi 账号并随时一键切换，所有登录信息加密保存在本机。' },
   usage: { title: '用量', lede: '查看本机用量统计、服务商余额与费用上限保护。' },
   maintenance: { title: '设置', lede: '连接与本机网关、跨设备加密迁移、外观皮肤、版本更新与诊断排障。' },
