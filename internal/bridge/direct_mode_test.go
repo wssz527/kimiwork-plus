@@ -285,15 +285,33 @@ func TestDirectModelCarriesCapabilitiesAndLimits(t *testing.T) {
 	}
 }
 
-func TestDirectModelDropsUnknownDefaultEffort(t *testing.T) {
-	document := directDocument(
-		[]any{directConnection("ok", "Ok", "deepseek", "https://ok.example/v1", "chat")},
-		[]any{directModel("deepseek-v4-flash", "ok", "responses",
-			"reasoningEfforts", []any{"low"}, "defaultEffort", "high")})
-	model := buildDirectPlan(document).providers[0].models[0]
-	if model.DefaultEffort != "" || len(model.SupportEfforts) != 1 {
-		t.Fatalf("efforts = %+v", model)
-	}
+func TestDirectModelNormalizesEffortsAndRequiresDefaultEffort(t *testing.T) {
+	t.Run("unknown default falls back to first supported effort", func(t *testing.T) {
+		document := directDocument(
+			[]any{directConnection("ok", "Ok", "deepseek", "https://ok.example/v1", "chat")},
+			[]any{directModel("deepseek-v4-flash", "ok", "responses",
+				"reasoningEfforts", []any{"low"}, "defaultEffort", "high")})
+		model := buildDirectPlan(document).providers[0].models[0]
+		if model.DefaultEffort != "low" || len(model.SupportEfforts) != 1 || model.SupportEfforts[0] != "low" {
+			t.Fatalf("efforts = %+v", model)
+		}
+	})
+	t.Run("missing default on preset efforts fills Kimi-valid defaultEffort", func(t *testing.T) {
+		document := directDocument(
+			[]any{directConnection("ok", "Ok", "qwen", "https://ok.example/v1", "chat")},
+			[]any{directModel("qwen4-max", "ok", "responses",
+				"reasoningEfforts", []any{"none", "minimal", "low", "high", "xhigh"})})
+		model := buildDirectPlan(document).providers[0].models[0]
+		want := []string{"off", "low", "high", "xhigh"}
+		if len(model.SupportEfforts) != len(want) || model.DefaultEffort != "low" {
+			t.Fatalf("efforts = %+v, want %v default low", model, want)
+		}
+		for i := range want {
+			if model.SupportEfforts[i] != want[i] {
+				t.Fatalf("efforts[%d] = %q, want %q", i, model.SupportEfforts[i], want[i])
+			}
+		}
+	})
 }
 
 func TestDirectSpecIsNilInGatewayMode(t *testing.T) {

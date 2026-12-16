@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"github.com/wssz527/kimiwork-plus/internal/protocol"
 )
 
 // Model is the subset of a saved catalog entry the contract probe needs. The
@@ -118,12 +120,15 @@ func Catalog(models []Model) *orderedObject {
 				set("input", modalitiesOf(row.InputModalities)).
 				set("output", []any{"text"}))
 		if len(row.ReasoningEffort) > 0 {
-			efforts := make([]any, len(row.ReasoningEffort))
-			for i, value := range row.ReasoningEffort {
-				efforts[i] = value
+			normalized, defaultEffort := protocol.NormalizeKimiEfforts(row.ReasoningEffort, row.DefaultEffort)
+			if len(normalized) > 0 {
+				efforts := make([]any, len(normalized))
+				for i, value := range normalized {
+					efforts[i] = value
+				}
+				entry.set("support_efforts", efforts)
+				entry.set("default_effort", defaultEffort)
 			}
-			entry.set("support_efforts", efforts)
-			entry.set("default_effort", firstNonEmpty(row.DefaultEffort, row.ReasoningEffort[0]))
 		}
 		if row.Protocol == "chat" {
 			kimi.set(row.ID, entry)

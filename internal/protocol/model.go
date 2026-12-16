@@ -837,6 +837,59 @@ func nativeCatalog(models []Model, api string, compatible bool) []byte {
 	return b.Bytes()
 }
 
+// NormalizeKimiEfforts maps model reasoning effort levels onto the exact six
+// wire levels Kimi Desktop 3.2.33's ByokSendGuard accepts (off, low, medium,
+// high, xhigh, max). Non-Kimi vendor names like "none" and "minimal" are mapped
+// to "off" and "low" so Kimi never rejects sends with byok-thinking-unsupported,
+// and a non-empty list always carries a valid default_effort.
+func NormalizeKimiEfforts(efforts []string, defaultEffort string) ([]string, string) {
+	if len(efforts) == 0 {
+		return nil, ""
+	}
+	seen := make(map[string]bool, len(efforts))
+	out := make([]string, 0, len(efforts))
+	for _, raw := range efforts {
+		level := normalizeKimiEffortToken(raw)
+		if level == "" || seen[level] {
+			continue
+		}
+		seen[level] = true
+		out = append(out, level)
+	}
+	if len(out) == 0 {
+		return nil, ""
+	}
+	def := normalizeKimiEffortToken(defaultEffort)
+	if def != "" && seen[def] {
+		return out, def
+	}
+	for _, level := range out {
+		if level != "off" {
+			return out, level
+		}
+	}
+	return out, out[0]
+}
+
+func normalizeKimiEffortToken(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "off", "none":
+		return "off"
+	case "minimal", "low":
+		return "low"
+	case "medium":
+		return "medium"
+	case "high":
+		return "high"
+	case "xhigh":
+		return "xhigh"
+	case "max":
+		return "max"
+	default:
+		return ""
+	}
+}
+
 func nativeModel(model Model) []byte {
 	var b bytes.Buffer
 	b.WriteString(`{"name":`)
@@ -864,19 +917,22 @@ func nativeModel(model Model) []byte {
 	}
 	b.WriteString(`],"output":["text"]}`)
 	if model.ReasoningEfforts != nil && len(*model.ReasoningEfforts) > 0 {
-		b.WriteString(`,"support_efforts":[`)
-		for i, effort := range *model.ReasoningEfforts {
-			if i > 0 {
-				b.WriteByte(',')
+		rawDefault := ""
+		if model.DefaultEffort != nil {
+			rawDefault = *model.DefaultEffort
+		}
+		efforts, effort := NormalizeKimiEfforts(*model.ReasoningEfforts, rawDefault)
+		if len(efforts) > 0 {
+			b.WriteString(`,"support_efforts":[`)
+			for i, value := range efforts {
+				if i > 0 {
+					b.WriteByte(',')
+				}
+				b.WriteString(quote(value))
 			}
+			b.WriteString(`],"default_effort":`)
 			b.WriteString(quote(effort))
 		}
-		b.WriteString(`],"default_effort":`)
-		effort := (*model.ReasoningEfforts)[0]
-		if model.DefaultEffort != nil && contains(*model.ReasoningEfforts, *model.DefaultEffort) {
-			effort = *model.DefaultEffort
-		}
-		b.WriteString(quote(effort))
 	}
 	b.WriteByte('}')
 	return b.Bytes()

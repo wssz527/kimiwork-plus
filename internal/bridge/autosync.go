@@ -116,10 +116,19 @@ func catalogSurfaceDigest(d core.Document) string {
 		if name == "" {
 			name = core.String(row["upstreamModelId"])
 		}
+		effortsDigest := digestList(row["reasoningEfforts"])
+		defaultEffortDigest := core.String(row["defaultEffort"])
+		if rawEfforts := directEfforts(row["reasoningEfforts"]); len(rawEfforts) > 0 {
+			normalizedEfforts, normalizedDefault := protocol.NormalizeKimiEfforts(rawEfforts, defaultEffortDigest)
+			if !sameEffortSlice(rawEfforts, normalizedEfforts) {
+				effortsDigest = strings.Join(normalizedEfforts, "\x00")
+				defaultEffortDigest = normalizedDefault
+			}
+		}
 		line("model", key, name,
 			strconv.FormatInt(documentInt64(row["contextWindow"]), 10), strconv.FormatInt(documentInt64(row["maxOutputTokens"]), 10),
 			strconv.FormatBool(row["tools"] == true), strconv.FormatBool(row["reasoning"] == true),
-			digestList(row["inputModalities"]), digestList(row["reasoningEfforts"]), core.String(row["defaultEffort"]))
+			digestList(row["inputModalities"]), effortsDigest, defaultEffortDigest)
 	}
 	return hex.EncodeToString(sum.Sum(nil))
 }
@@ -135,6 +144,18 @@ func digestLine(sum hash.Hash, parts ...string) {
 		_, _ = sum.Write([]byte{'|'})
 	}
 	_, _ = sum.Write([]byte{'\n'})
+}
+
+func sameEffortSlice(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func digestList(raw any) string {

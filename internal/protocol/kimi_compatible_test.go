@@ -354,3 +354,58 @@ func TestCompatibleIDsStayRoutableAfterDisable(t *testing.T) {
 		t.Fatalf("record model = %q", record.Model)
 	}
 }
+
+func TestNativeCatalogNormalizesNonKimiEfforts(t *testing.T) {
+	noneEfforts := []string{"none", "low", "medium", "xhigh"}
+	minimalEfforts := []string{"minimal", "low", "medium", "high", "xhigh"}
+	noneHighEfforts := []string{"none", "high"}
+	explicitNone := "none"
+
+	models := []protocol.Model{
+		chatModel("kimi-none-default", func(m *protocol.Model) {
+			m.ReasoningEfforts = &noneEfforts
+		}),
+		chatModel("kimi-minimal-default", func(m *protocol.Model) {
+			m.ReasoningEfforts = &minimalEfforts
+		}),
+		chatModel("kimi-explicit-none", func(m *protocol.Model) {
+			m.ReasoningEfforts = &noneHighEfforts
+			m.DefaultEffort = &explicitNone
+		}),
+		chatModel("kimi-none-high", func(m *protocol.Model) {
+			m.ReasoningEfforts = &noneHighEfforts
+		}),
+	}
+
+	raw := protocol.NativeCatalog(models, "http://127.0.0.1:1234/v1")
+	var parsed struct {
+		Kimi struct {
+			Models map[string]struct {
+				SupportEfforts []string `json:"support_efforts"`
+				DefaultEffort  string   `json:"default_effort"`
+			} `json:"models"`
+		} `json:"kimi"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, raw)
+	}
+	check := func(id string, wantEfforts []string, wantDefault string) {
+		t.Helper()
+		got, ok := parsed.Kimi.Models[id]
+		if !ok {
+			t.Fatalf("missing model %s", id)
+		}
+		if got.DefaultEffort != wantDefault || len(got.SupportEfforts) != len(wantEfforts) {
+			t.Fatalf("%s = %+v, want efforts=%v default=%q", id, got, wantEfforts, wantDefault)
+		}
+		for i := range wantEfforts {
+			if got.SupportEfforts[i] != wantEfforts[i] {
+				t.Fatalf("%s efforts[%d] = %q, want %q", id, i, got.SupportEfforts[i], wantEfforts[i])
+			}
+		}
+	}
+	check("kimi-none-default", []string{"off", "low", "medium", "xhigh"}, "low")
+	check("kimi-minimal-default", []string{"low", "medium", "high", "xhigh"}, "low")
+	check("kimi-explicit-none", []string{"off", "high"}, "off")
+	check("kimi-none-high", []string{"off", "high"}, "high")
+}

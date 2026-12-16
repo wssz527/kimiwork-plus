@@ -191,10 +191,33 @@ func TestGatewayPreservesReasoningOnSteerAndQueueWithThinkingEnabled(t *testing.
 			mustNot:  []string{`"kimi-private"`},
 		},
 		{
-			name:     "thinking disabled still strips prior reasoning",
-			payload:  `{"model":"kimi-code","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"turn 1"},{"role":"assistant","reasoning_content":"old-rc","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"tool output"},{"role":"user","content":"steered"}]}`,
-			mustHave: []string{`"call_1"`, `"steered"`},
-			mustNot:  []string{`"old-rc"`, `"reasoning_content"`},
+			name:     "thinking disabled strips prior completed text-only reasoning",
+			payload:  `{"model":"kimi-code","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"turn 1"},{"role":"assistant","reasoning_content":"old-text-rc","content":"reply 1"},{"role":"user","content":"turn 2"}]}`,
+			mustHave: []string{`"reply 1"`, `"turn 2"`},
+			mustNot:  []string{`"old-text-rc"`, `"reasoning_content"`},
+		},
+		{
+			name:     "thinking disabled preserves active tool-call reasoning on mid-turn steer",
+			payload:  `{"model":"kimi-code","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"turn 1"},{"role":"assistant","reasoning_content":"active-rc","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"tool output"},{"role":"user","content":"steered"}]}`,
+			mustHave: []string{`"call_1"`, `"steered"`, `"reasoning_content":"active-rc"`},
+		},
+		{
+			name:     "thinking disabled preserves tool-call reasoning on queued follow-up while stripping text-only reasoning",
+			payload:  `{"model":"kimi-code","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"turn 1"},{"role":"assistant","reasoning_content":"tool-rc","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"tool output"},{"role":"assistant","reasoning_content":"done-text-rc","content":"turn 1 done"},{"role":"user","content":"queued turn 2"}]}`,
+			mustHave: []string{`"call_1"`, `"reasoning_content":"tool-rc"`, `"turn 1 done"`, `"queued turn 2"`},
+			mustNot:  []string{`"done-text-rc"`},
+		},
+		{
+			name:     "thinking disabled still strips foreign content thinking blocks on prior turns",
+			payload:  `{"model":"kimi-code","thinking":{"type":"disabled"},"messages":[{"role":"user","content":"turn 1"},{"role":"assistant","reasoning_content":"foreign-rc","content":[{"type":"thinking","thinking":"kimi-private"},{"type":"text","text":"visible"}],"tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"tool output"},{"role":"assistant","content":"turn 1 done"},{"role":"user","content":"turn 2"}]}`,
+			mustHave: []string{`"call_1"`, `"visible"`, `"turn 2"`},
+			mustNot:  []string{`"kimi-private"`, `"foreign-rc"`},
+		},
+		{
+			name:     "enable_thinking true preserves tool-call reasoning across follow-up turns",
+			payload:  `{"model":"kimi-code","enable_thinking":true,"messages":[{"role":"user","content":"turn 1"},{"role":"assistant","reasoning_content":"step-rc","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"tool output"},{"role":"assistant","reasoning_content":"prior-text-rc","content":"done"},{"role":"user","content":"turn 2"}]}`,
+			mustHave: []string{`"reasoning_content":"step-rc"`, `"done"`, `"turn 2"`},
+			mustNot:  []string{`"prior-text-rc"`},
 		},
 	}
 
@@ -238,13 +261,29 @@ func TestGatewayPreservesReasoningOnSteerAndQueueWithThinkingEnabled(t *testing.
 }
 
 func TestCleanOpenAIHistoryPreservesActiveToolLoopOnMidTurnSteerWithoutThinkingParam(t *testing.T) {
-	payload := `{"model":"deepseek-reasoner","reasoning_effort":"high","messages":[{"role":"user","content":"turn 0"},{"role":"assistant","reasoning_content":"old-turn-0-rc","content":"old reply"},{"role":"user","content":"turn 1"},{"role":"assistant","reasoning_content":"active-tool-rc","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"tool output"},{"role":"user","content":"steer 1"},{"role":"user","content":"steer 2"}]}`
+	payload := `{"model":"deepseek-reasoner","reasoning_effort":"high","messages":[{"role":"user","content":"turn 0"},{"role":"assistant","reasoning_content":"old-turn-0-rc","content":"old reply"},{"role":"user","content":"turn 1"},{"role":"assistant","reasoning_content":"active-tool-rc","tool_calls":[{"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"tool output"},{"role":"system","content":"reminder"},{"role":"user","content":"steer 1"},{"role":"user","content":"steer 2"}]}`
 	got := string(cleanOpenAIHistory([]byte(payload), ProtocolChat))
 	if !json.Valid([]byte(got)) {
 		t.Fatalf("invalid json: %s", got)
 	}
 	if !strings.Contains(got, `"reasoning_content":"active-tool-rc"`) {
 		t.Fatalf("active tool-call reasoning_content was stripped on mid-turn steer: %s", got)
+	}
+	if strings.Contains(got, `"old-turn-0-rc"`) {
+		t.Fatalf("prior turn reasoning_content was not stripped: %s", got)
+	}
+}
+
+func TestCleanOpenAIHistoryIgnoresSystemReminderUserInActiveToolLoop(t *testing.T) {
+	payload := `{"model":"qwen3.7-plus","reasoning_effort":"max","messages":[{"role":"user","content":"turn 0"},{"role":"assistant","reasoning_content":"old-turn-0-rc","content":"old reply"},{"role":"user","content":"turn 1"},{"role":"assistant","reasoning_content":"step-1-rc","tool_calls":[{"id":"call_1","type":"function","function":{"name":"Bash","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_1","content":"ok"},{"role":"user","content":"<system-reminder><tools_added>mcp__canva</tools_added></system-reminder>"},{"role":"assistant","reasoning_content":"step-2-rc","tool_calls":[{"id":"call_2","type":"function","function":{"name":"Bash","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call_2","content":"ok2"}]}`
+	got := string(cleanOpenAIHistory([]byte(payload), ProtocolChat))
+	if !json.Valid([]byte(got)) {
+		t.Fatalf("invalid json: %s", got)
+	}
+	for _, want := range []string{`"reasoning_content":"step-1-rc"`, `"reasoning_content":"step-2-rc"`} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("active tool loop lost %s: %s", want, got)
+		}
 	}
 	if strings.Contains(got, `"old-turn-0-rc"`) {
 		t.Fatalf("prior turn reasoning_content was not stripped: %s", got)

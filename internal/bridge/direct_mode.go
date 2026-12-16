@@ -12,6 +12,7 @@ import (
 	"github.com/wssz527/kimiwork-plus/internal/byokdns"
 	"github.com/wssz527/kimiwork-plus/internal/core"
 	"github.com/wssz527/kimiwork-plus/internal/kimi"
+	"github.com/wssz527/kimiwork-plus/internal/protocol"
 )
 
 // Direct Mode turns the gateway's own catalog into the providers and models
@@ -331,10 +332,10 @@ func directModelOf(row map[string]any, id string) kimi.DirectModel {
 	if output := documentInt64(row["maxOutputTokens"]); output > 0 {
 		model.MaxOutputSize = output
 	}
-	model.SupportEfforts = directEfforts(row["reasoningEfforts"])
-	if effort := core.String(row["defaultEffort"]); effort != "" && containsText(model.SupportEfforts, effort) {
-		model.DefaultEffort = effort
-	}
+	model.SupportEfforts, model.DefaultEffort = protocol.NormalizeKimiEfforts(
+		directEfforts(row["reasoningEfforts"]),
+		core.String(row["defaultEffort"]),
+	)
 	return model
 }
 

@@ -44,7 +44,7 @@ func cleanOpenAIHistory(payload []byte, route string) []byte {
 	steerStart := len(rows)
 	if route == ProtocolChat {
 		thinkingEnabled, keepAllThinking, thinkingDisabled = chatThinkingMode(document)
-		if !keepAllThinking && !thinkingDisabled {
+		if !keepAllThinking {
 			steerStart = trailingSteerStart(rows)
 		}
 	}
@@ -67,7 +67,7 @@ func cleanOpenAIHistory(payload []byte, route string) []byte {
 			role, _ := rawString(item.values["role"])
 			switch role {
 			case "user":
-				if i < steerStart {
+				if i < steerStart && !(route == ProtocolChat && isSystemReminderUser(item)) {
 					cleanReasoning = true
 				}
 			case "assistant":
@@ -75,12 +75,17 @@ func cleanOpenAIHistory(payload []byte, route string) []byte {
 					break
 				}
 				stripReasoning := cleanReasoning
+				preserveReasoningContent := false
 				if route == ProtocolChat && stripReasoning {
 					if keepAllThinking || (thinkingEnabled && hasChatToolCalls(item)) {
 						stripReasoning = false
+					} else if thinkingDisabled && hasChatToolCalls(item) && !hasForeignContentThinking(item) {
+						// Always-thinking upstreams can still return reasoning_content on tool_calls
+						// even when Kimi sends thinking.type="disabled", and reject 400 if it is dropped.
+						preserveReasoningContent = true
 					}
 				}
-				if edited, keep := cleanOpenAIAssistant(item, route, stripReasoning); edited {
+				if edited, keep := cleanOpenAIAssistant(item, route, stripReasoning, preserveReasoningContent); edited {
 					changed = true
 					if !keep {
 						continue
@@ -102,6 +107,15 @@ func cleanOpenAIHistory(payload []byte, route string) []byte {
 func chatThinkingMode(document *Document) (enabled, keepAll, disabled bool) {
 	raw, ok := document.Get("thinking")
 	if !ok {
+		if enableRaw, hasEnable := document.Get("enable_thinking"); hasEnable {
+			trimmed := bytes.TrimSpace(enableRaw)
+			if bytes.Equal(trimmed, []byte("true")) {
+				return true, false, false
+			}
+			if bytes.Equal(trimmed, []byte("false")) {
+				return false, false, true
+			}
+		}
 		return false, false, false
 	}
 	trimmed := bytes.TrimSpace(raw)
@@ -135,22 +149,103 @@ func chatThinkingMode(document *Document) (enabled, keepAll, disabled bool) {
 // when the tail is not a mid-turn steer.
 func trailingSteerStart(rows []json.RawMessage) int {
 	i := len(rows) - 1
-	for i >= 0 && rowHasRole(rows[i], "user") {
-		i--
+	sawUser := false
+	for i >= 0 {
+		role := rowRole(rows[i])
+		if role == "user" {
+			sawUser = true
+			i--
+			continue
+		}
+		if role == "system" || role == "developer" {
+			i--
+			continue
+		}
+		break
 	}
-	if i < len(rows)-1 && i >= 0 && rowHasRole(rows[i], "tool") {
+	if sawUser && i >= 0 && rowRole(rows[i]) == "tool" {
 		return i + 1
 	}
 	return len(rows)
 }
 
-func rowHasRole(row json.RawMessage, want string) bool {
+func rowRole(row json.RawMessage) string {
 	item, err := Object(row)
 	if err != nil {
+		return ""
+	}
+	role, _ := rawString(item.values["role"])
+	return role
+}
+
+// isSystemReminderUser reports whether a role:"user" row carries only runtime
+// <system-reminder>...</system-reminder> blocks (such as Kimi 3.2.33's mid-loop
+// <tools_added> injection), which must not act as a turn boundary.
+func isSystemReminderUser(item *Document) bool {
+	content, ok := item.Get("content")
+	if !ok {
 		return false
 	}
-	role, ok := rawString(item.values["role"])
-	return ok && role == want
+	if text, ok := rawString(content); ok {
+		return isOnlySystemReminderText(text)
+	}
+	var parts []json.RawMessage
+	if json.Unmarshal(content, &parts) != nil || len(parts) == 0 {
+		return false
+	}
+	for _, part := range parts {
+		obj, err := Object(part)
+		if err != nil {
+			return false
+		}
+		typ, _ := rawString(obj.values["type"])
+		if typ != "text" {
+			return false
+		}
+		text, ok := rawString(obj.values["text"])
+		if !ok || !isOnlySystemReminderText(text) {
+			return false
+		}
+	}
+	return true
+}
+
+func isOnlySystemReminderText(text string) bool {
+	rest := strings.TrimSpace(text)
+	if rest == "" {
+		return false
+	}
+	for rest != "" {
+		if !strings.HasPrefix(rest, "<system-reminder>") {
+			return false
+		}
+		end := strings.Index(rest, "</system-reminder>")
+		if end < 0 {
+			return false
+		}
+		rest = strings.TrimSpace(rest[end+len("</system-reminder>"):])
+	}
+	return true
+}
+
+func hasForeignContentThinking(item *Document) bool {
+	content, ok := item.Get("content")
+	if !ok {
+		return false
+	}
+	var parts []json.RawMessage
+	if json.Unmarshal(content, &parts) != nil {
+		return false
+	}
+	for _, part := range parts {
+		if object, err := Object(part); err == nil {
+			typ, _ := rawString(object.values["type"])
+			if typ == "thinking" || typ == "redacted_thinking" || typ == "reasoning" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func historyRows(rows []json.RawMessage) []byte {
@@ -203,8 +298,11 @@ func isSyntheticItemID(id string) bool {
 	return true
 }
 
-func cleanOpenAIAssistant(item *Document, route string, cleanReasoning bool) (edited, keep bool) {
+func cleanOpenAIAssistant(item *Document, route string, cleanReasoning, preserveReasoningContent bool) (edited, keep bool) {
 	for _, key := range []string{"reasoning_content", "reasoning_details", "reasoning"} {
+		if preserveReasoningContent && key == "reasoning_content" {
+			continue
+		}
 		if _, exists := item.Get(key); cleanReasoning && exists {
 			item.Delete(key)
 			edited = true
