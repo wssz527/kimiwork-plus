@@ -82,10 +82,30 @@ const openUpdatesJS = `(() => {
   }
 })();`
 
+const openUsageJS = `(() => {
+  const open = () => { document.getElementById('nav-usage')?.click(); };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', open, { once: true });
+  } else {
+    open();
+  }
+})();`
+
+const openEnhancementsJS = `(() => {
+  const open = () => { document.getElementById('nav-enhancements')?.click(); };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', open, { once: true });
+  } else {
+    open();
+  }
+})();`
+
 var windowNavScripts = map[string]string{
 	"accounts":      openAccountsJS,
 	"conversations": openConversationsJS,
 	"updates":       openUpdatesJS,
+	"usage":         openUsageJS,
+	"enhancements":  openEnhancementsJS,
 }
 
 func singleInstanceEncryptionKey(stateDir string) [32]byte {
@@ -258,7 +278,8 @@ func main() {
 		func(target string) { window.SetURL(target) },
 		func(js string) { window.ExecJS(js) },
 	)
-	attachWindowAppearance(app, window, nav.OnNavigationFinished)
+	appearance := attachWindowAppearance(app, window, nav.OnNavigationFinished)
+	var trayPopover *trayPopoverController
 	var epMu sync.Mutex
 	endpointPath := filepath.Join(*dir, "desktop-endpoint.json")
 	var appliedEndpointInfo os.FileInfo
@@ -309,6 +330,9 @@ func main() {
 			if targetURL != "" {
 				window.SetURL(targetURL)
 			}
+			if trayPopover != nil {
+				trayPopover.setEndpoint(next)
+			}
 		})
 	}
 	openWindow = func() {
@@ -350,7 +374,8 @@ func main() {
 		tray.SetLabel("K+ · 页面加载失败")
 		tray.SetTooltip("KimiWork + · 页面加载失败")
 	})
-	installTray(app, tray, *dir, diagnostics, openWindow, nav)
+	nativeTray := installTray(app, tray, *dir, diagnostics, openWindow, nav)
+	trayPopover = installTrayPopover(app, tray, ep, *dir, appearance, openWindow, nav, nativeTray.open)
 	if err := app.Run(); err != nil {
 		app.Dialog.Error().SetTitle("KimiWork + 窗口启动失败").SetMessage("系统未能创建应用窗口。请重新打开应用；若仍失败，请导出窗口诊断。\n\n诊断信息：" + err.Error()).Show()
 		log.Printf("desktop_window_failed: %v", err)

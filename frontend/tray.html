@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="auto" data-skin="kimi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>KimiWork + 托盘概览</title>
+<script src="./theme-boot.js"></script>
+<link rel="stylesheet" href="./styles.css">
+<link rel="stylesheet" href="./tray.css">
+</head>
+<body class="tray-body">
+<main class="tray-shell" id="tray-root" aria-label="KimiWork + 快捷状态面板">
+  <header class="tray-head">
+    <div class="tray-brand">
+      <span class="tray-brand__mark" aria-hidden="true">K</span>
+      <div class="tray-brand__meta">
+        <strong class="tray-brand__name">KimiWork +</strong>
+        <span class="tray-status" id="tray-status-line">正在同步状态…</span>
+      </div>
+    </div>
+    <button class="iconbtn tray-refresh-btn" id="tray-refresh" type="button" title="刷新额度与用量" aria-label="刷新额度与用量">↻</button>
+  </header>
+
+  <button class="tray-update-pill" id="tray-update-pill" type="button" hidden>发现新版本 · 前往更新</button>
+
+  <section class="tray-primary-actions" aria-label="快捷打开">
+    <button class="btn btn--primary btn--sm tray-action-btn" id="tray-open-main" type="button">打开 KimiWork +</button>
+    <button class="btn btn--outline btn--sm tray-action-btn" id="tray-open-kimi" type="button">打开 Kimi</button>
+  </section>
+
+  <div class="tray-scroll">
+    <section class="tray-card" id="tray-kimi-quota-card" aria-labelledby="tray-kimi-quota-title">
+      <div class="tray-card__head">
+        <strong class="tray-card__title" id="tray-kimi-quota-title">Kimi 套餐额度</strong>
+        <button class="tray-link-btn" id="tray-goto-quota" type="button">查看全部</button>
+      </div>
+      <div class="tray-quota-bars" id="tray-kimi-quota-bars">
+        <p class="tray-empty" id="tray-kimi-quota-empty">正在读取当前账号额度…</p>
+      </div>
+    </section>
+
+    <section class="tray-card tray-usage-card" id="tray-usage-card" aria-labelledby="tray-usage-title">
+      <div class="tray-card__head">
+        <strong class="tray-card__title" id="tray-usage-title">今日用量</strong>
+        <button class="tray-link-btn" id="tray-goto-usage" type="button">统计明细</button>
+      </div>
+      <div class="tray-kpi-grid">
+        <div class="tray-kpi">
+          <span class="tray-kpi__label">请求次数</span>
+          <strong class="tray-kpi__val mono" id="tray-today-reqs">—</strong>
+        </div>
+        <div class="tray-kpi">
+          <span class="tray-kpi__label">总 Token</span>
+          <strong class="tray-kpi__val mono" id="tray-today-tokens">—</strong>
+        </div>
+        <div class="tray-kpi">
+          <span class="tray-kpi__label">估算费用</span>
+          <strong class="tray-kpi__val mono" id="tray-today-cost">—</strong>
+        </div>
+      </div>
+    </section>
+
+    <section class="tray-card" id="tray-thirdparty-card" aria-labelledby="tray-thirdparty-title" hidden>
+      <div class="tray-card__head">
+        <strong class="tray-card__title" id="tray-thirdparty-title">服务商余额</strong>
+        <button class="tray-link-btn" id="tray-goto-balances" type="button">管理来源</button>
+      </div>
+      <div class="tray-balance-list" id="tray-balance-list"></div>
+    </section>
+
+    <section class="tray-card" id="tray-accounts-card" aria-labelledby="tray-accounts-title" hidden>
+      <div class="tray-card__head">
+        <strong class="tray-card__title" id="tray-accounts-title">快捷切换账号</strong>
+        <button class="tray-link-btn" id="tray-goto-accounts" type="button">账号管理</button>
+      </div>
+      <div class="tray-account-list" id="tray-account-list"></div>
+    </section>
+  </div>
+
+  <p class="tray-notice" id="tray-notice" role="status" aria-live="polite" hidden></p>
+
+  <footer class="tray-foot">
+    <div class="tray-foot__links">
+      <button class="tray-foot-btn" id="tray-goto-conversations" type="button">会话</button>
+      <button class="tray-foot-btn" id="tray-goto-enhancements" type="button">增强</button>
+      <button class="tray-foot-btn" id="tray-goto-usage-foot" type="button">用量</button>
+    </div>
+    <button class="tray-foot-btn tray-foot-btn--danger" id="tray-quit" type="button" title="关闭面板（后台网关继续运行）">关闭面板</button>
+  </footer>
+</main>
+<script src="./tray.js" type="module"></script>
+</body>
+</html>

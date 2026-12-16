@@ -15,8 +15,14 @@ func TestWindowNavScriptsCoverAllTargets(t *testing.T) {
 		targets = append(targets, target)
 	}
 	slices.Sort(targets)
-	if !slices.Equal(targets, []string{"accounts", "conversations", "updates"}) {
+	if !slices.Equal(targets, []string{"accounts", "conversations", "enhancements", "updates", "usage"}) {
 		t.Fatalf("unexpected nav targets: %v", targets)
+	}
+	if !strings.Contains(openUsageJS, "nav-usage") || !strings.Contains(openEnhancementsJS, "nav-enhancements") {
+		t.Fatalf("usage/enhancements nav scripts missing top-level buttons")
+	}
+	if got := trayPopoverURL(bridge.Endpoint{URL: "http://127.0.0.1:8090", Key: "abc"}); got != "http://127.0.0.1:8090/tray.html#key=abc" {
+		t.Fatalf("unexpected trayPopoverURL: %q", got)
 	}
 	for _, needle := range []string{"__kwpOpenAccounts", "nav-accounts", "nav-maintenance", "settings-tab-accounts"} {
 		if !strings.Contains(openAccountsJS, needle) {

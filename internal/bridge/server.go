@@ -255,11 +255,19 @@ var statusByCode = map[string]int{
 	"invalid_ext_bridge_port":                 400,
 	"invalid_ext_bridge_settings":             400,
 	"ext_bridge_port_in_use":                  409,
+	"ext_bridge_not_running":                  409,
 	"ext_bridge_unavailable":                  503,
+	"cert_not_trusted":                        409,
 	"cert_install_cancelled":                  409,
 	"cert_uninstall_cancelled":                409,
 	"cert_install_failed":                     500,
 	"cert_uninstall_failed":                   500,
+	"sysproxy_conflict_pac":                   409,
+	"sysproxy_no_network_service":             409,
+	"sysproxy_apply_cancelled":                409,
+	"sysproxy_restore_cancelled":              409,
+	"sysproxy_apply_failed":                   500,
+	"sysproxy_restore_failed":                 500,
 }
 
 func fail(w http.ResponseWriter, e error) {
@@ -425,11 +433,19 @@ var messageByCode = map[string]string{
 	"invalid_ext_bridge_port":                  "浏览器扩展代理端口无效，请填写 1024 到 65535 之间的端口。",
 	"invalid_ext_bridge_settings":              "浏览器扩展接入参数无效，请检查后重试。",
 	"ext_bridge_port_in_use":                   "浏览器扩展代理端口已被占用，请更换端口后重试。",
+	"ext_bridge_not_running":                   "请先开启浏览器扩展接入后再配置系统分流。",
 	"ext_bridge_unavailable":                   "浏览器扩展接入服务暂未就绪，请稍后重试。",
+	"cert_not_trusted":                         "请先安装并信任本机专用证书，再开启系统自动分流。",
 	"cert_install_cancelled":                   "已取消安装证书；尚未信任本机专用证书前浏览器会拦截扩展连接。",
 	"cert_uninstall_cancelled":                 "已取消卸载本机专用证书。",
 	"cert_install_failed":                      "安装本机专用证书失败，请检查系统权限后重试。",
 	"cert_uninstall_failed":                    "卸载本机专用证书失败，请检查系统权限后重试。",
+	"sysproxy_conflict_pac":                    "检测到系统当前正在使用其他自动代理脚本，已保留原有设置；你可在下方手动分流中添加 1 行规则。",
+	"sysproxy_no_network_service":              "未找到可用的系统网络服务，请改用下方手动分流规则。",
+	"sysproxy_apply_cancelled":                 "已取消开启系统自动分流。",
+	"sysproxy_restore_cancelled":               "已取消恢复系统分流设置，可稍后在高级设置中手动清理。",
+	"sysproxy_apply_failed":                    "自动配置系统分流失败，请改用下方手动分流规则。",
+	"sysproxy_restore_failed":                  "恢复系统分流设置失败，请检查系统网络设置。",
 }
 
 func message(code string) string {
@@ -471,7 +487,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
 		if r.Method != "HEAD" {
-			_, _ = io.WriteString(w, s.extBridgePACScript())
+			_, _ = io.WriteString(w, s.extBridgePACScript(r.Context()))
 		}
 		return
 	}
@@ -715,10 +731,16 @@ func (s *Service) action(ctx context.Context, method, path string, in core.Docum
 			return s.configure(path, in)
 		case "/api/ext-bridge":
 			return s.saveExtBridge(in)
+		case "/api/ext-bridge/takeover":
+			return s.extBridgeTakeoverAction(ctx, in)
 		case "/api/ext-bridge/cert/install":
 			return s.extBridgeCertAction(ctx, true)
 		case "/api/ext-bridge/cert/uninstall":
 			return s.extBridgeCertAction(ctx, false)
+		case "/api/ext-bridge/sysproxy/apply":
+			return s.extBridgeSysProxyAction(ctx, true)
+		case "/api/ext-bridge/sysproxy/restore":
+			return s.extBridgeSysProxyAction(ctx, false)
 		case "/api/ext-bridge/test":
 			return s.extBridgeTestAction(ctx)
 		case "/api/backup/export", "/api/backup/import":

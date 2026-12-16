@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { createContext, SourceTextModule } from 'node:vm';
+import { createContext, runInContext, SourceTextModule } from 'node:vm';
 import { mountWhatsNew, WHATSNEW_SEEN_STORE, WHATSNEW_VERSION } from './whats-new.js';
 
 function makeEl(tag = 'div', id = '') {
@@ -11,6 +11,7 @@ function makeEl(tag = 'div', id = '') {
     tagName: tag.toUpperCase(),
     id,
     className: '',
+    classList: { toggle() {}, add() {}, remove() {} },
     textContent: '',
     hidden: false,
     disabled: false,
@@ -45,7 +46,12 @@ const ENH_IDS = [
   'enh-tr-toggle', 'enh-tr-badge', 'enh-tr-restart', 'enh-sidebar-toggle', 'enh-sidebar-badge', 'enh-sidebar-restart',
   'enh-resilience-toggle', 'enh-resilience-badge', 'resilience-retry-toggle', 'resilience-notify-toggle',
   'resilience-alerts-list', 'enh-proxy-toggle', 'enh-proxy-badge', 'enh-extbridge-toggle', 'enh-extbridge-badge',
-  'extbridge-modal-enabled', 'extbridge-modal-status', 'extbridge-stats-line', 'extbridge-cert-badge',
+  'enh-extbridge-model-tag', 'enh-extbridge-desc',
+  'extbridge-modal-enabled', 'extbridge-modal-status', 'extbridge-takeover-btn', 'extbridge-sysproxy-apply-btn',
+  'extbridge-sysproxy-restore-btn', 'extbridge-sysproxy-line', 'extbridge-stats-line',
+  'extbridge-active-model-callout', 'extbridge-active-model-name', 'extbridge-active-model-note',
+  'extbridge-guide-model-rule', 'extbridge-autosysproxy-toggle', 'extbridge-override-quick-toggle',
+  'extbridge-target-model-wrap', 'extbridge-advanced-fold', 'extbridge-cert-badge',
   'extbridge-cert-meta', 'extbridge-cert-install', 'extbridge-cert-uninstall', 'extbridge-model-select',
   'extbridge-override-toggle', 'extbridge-inject-toggle', 'extbridge-port-input', 'extbridge-save-port-btn',
   'extbridge-test-btn', 'extbridge-test-result', 'extbridge-clash-snippet', 'extbridge-omega-snippet',
@@ -75,11 +81,14 @@ function baseStateData() {
       enabled: false,
       port: 28766,
       targetModelId: '',
-      overrideOfficial: true,
+      overrideQuickActions: false,
+      overrideOfficial: false,
       injectModels: true,
+      autoSystemProxy: true,
       recommendedModelId: 'kimi-for-coding',
+      activeTargetModel: null,
       models: [{ id: 'kimi-for-coding', displayName: 'Kimi for Coding', providerLabel: 'Kimi Code (国内)', isKimiCode: true }],
-      runtime: { running: false, port: 28766, cert: { exists: false, trusted: false } },
+      runtime: { running: false, port: 28766, cert: { exists: false, trusted: false }, systemProxy: { supported: true, active: false, chainedProxy: '127.0.0.1:7890' } },
     },
     webTools: { provider: 'official' },
     kernelTuning: { policy: {}, officialDefaults: { compactionRatio: 0.85, reservedContext: 50000, imageMaxEdgePx: 2000, imageReadByteBudget: 262144, subagentTimeoutMs: 7200000 } },
@@ -223,41 +232,53 @@ test('whats-new tour respects fresh-install anti-collision and persists seen ver
     assert.equal(freshEnv.byId['whatsnew-backdrop'].hidden, true);
     assert.equal(freshEnv.store.get(WHATSNEW_SEEN_STORE), WHATSNEW_VERSION);
 
-    // 2) Upgrade user (unseen) gets the 4-slide tour
+    // 2) Upgrade user (including prior 1.2 preview user) gets the 5-slide feature guide
     const upgEnv = makeEnv();
+    upgEnv.store.set(WHATSNEW_SEEN_STORE, '1.2');
     const navigated = [];
-    const upgradeTour = mountWhatsNew({ onNavigate: (v) => navigated.push(v) });
+    const upgradeTour = mountWhatsNew({ onNavigate: (v, modal) => navigated.push([v, modal]) });
     upgradeTour.maybeAutoOpen({ models: [{ id: 'm1' }] }, { isFreshInstall: false });
     assert.equal(upgEnv.byId['whatsnew-backdrop'].hidden, false);
-    assert.equal(upgEnv.byId['whatsnew-dots'].children.length, 4);
+    assert.equal(upgEnv.byId['whatsnew-dots'].children.length, 5);
     assert.equal(upgEnv.byId['whatsnew-prev'].disabled, true);
     assert.equal(upgEnv.byId['whatsnew-art'].children.length, 1);
 
-    // Advance slide via Next button
-    await upgEnv.byId['whatsnew-next'].fire('click');
-    assert.equal(upgEnv.byId['whatsnew-prev'].disabled, false);
-    assert.match(upgEnv.byId['whatsnew-kicker'].textContent, /2 \/ 4/);
-
-    // CTA navigates to conversations and marks seen
+    // Slide 1 CTA opens enhancements -> extbridge modal directly
     await upgEnv.byId['whatsnew-cta'].fire('click');
-    assert.deepEqual(navigated, ['conversations']);
+    assert.deepEqual(navigated, [['enhancements', 'extbridge']]);
     assert.equal(upgEnv.byId['whatsnew-backdrop'].hidden, true);
     assert.equal(upgEnv.store.get(WHATSNEW_SEEN_STORE), WHATSNEW_VERSION);
+
+    // Reopen and advance to Slide 2 (sessions) -> CTA navigates to conversations
+    upgradeTour.open(0);
+    await upgEnv.byId['whatsnew-next'].fire('click');
+    assert.equal(upgEnv.byId['whatsnew-prev'].disabled, false);
+    assert.match(upgEnv.byId['whatsnew-kicker'].textContent, /2 \/ 5/);
+    await upgEnv.byId['whatsnew-cta'].fire('click');
+    assert.deepEqual(navigated[1], ['conversations', '']);
   } finally {
     globalThis.document = prevDoc;
     globalThis.localStorage = prevLS;
   }
 });
 
-test('v1.2 index.html enforces zero inline style attributes, zero 2M buttons, and zero dead MCP panel', () => {
+test('v1.2 index.html and tray.html enforce zero inline style attributes, zero 2M buttons, and zero dead MCP panel', () => {
   const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
+  const trayHtml = readFileSync(new URL('./tray.html', import.meta.url), 'utf8');
   assert.equal(/\sstyle="/i.test(html), false, 'CSP style-src self forbids inline style attributes');
   assert.equal(/\sonclick="/i.test(html), false, 'CSP forbids inline onclick handlers');
+  assert.equal(/\sstyle="/i.test(trayHtml), false, 'tray.html CSP style-src self forbids inline style attributes');
+  assert.equal(/\sonclick="/i.test(trayHtml), false, 'tray.html CSP forbids inline onclick handlers');
+  assert.ok(trayHtml.includes('打开 Kimi</button>'), 'tray.html uses concise unified 打开 Kimi button');
   assert.equal(html.includes('2097152'), false, 'no 2M token preset button in HTML');
   assert.equal(html.includes('id="m-budget-2m"'), false, 'no m-budget-2m button');
   assert.equal(html.includes('id="mcp-panel"'), false, 'dead legacy mcp-panel removed');
   assert.ok(html.includes('id="pm-manual-custom-model"'), 'manual custom model fallback present in provider modal');
   assert.ok(html.includes('id="ce-proxy-policy"'), 'per-provider proxy exit policy present in connection editor');
+  assert.ok(html.includes('id="enh-tab-interaction"') && html.includes('id="enh-tab-runtime"'), 'enhancements view uses 2 one-screen subtabs');
+  assert.ok(html.includes('id="extbridge-tab-basic"') && html.includes('id="extbridge-tab-advanced"'), 'extbridge modal uses 2 compact subtabs');
+  assert.equal(html.includes('id="extbridge-override-toggle"'), false, 'conflicting hijack-all-official switch removed from extbridge UI');
+  assert.ok(html.includes('官方 K2.8 模型'), 'extbridge modal explicitly notes official default uses K2.8');
   assert.ok(html.includes('data-hp-scope="sidebar"'), 'hotpatch sidebar scope pill present');
 });
 
@@ -511,7 +532,7 @@ test('enhancements page surfaces inline restart button when translation needs ma
   assert.equal(els['enh-tr-restart'].hidden, true);
 });
 
-test('browser extension bridge toggle, modal settings, cert install, and self-test wire to /api/ext-bridge*', async () => {
+test('browser extension bridge one-click takeover, active model callout, chained PAC status, and self-test wire to /api/ext-bridge*', async () => {
   const h = await mountEnhancementsHarness();
   const { els, core } = h;
   const calls = [];
@@ -519,21 +540,73 @@ test('browser extension bridge toggle, modal settings, cert install, and self-te
     const body = jsonBody(options);
     calls.push({ path, body });
     if (path === '/api/ext-bridge') {
+      const overrideQuick = body.overrideQuickActions ?? core.state.data.extBridge.overrideQuickActions;
+      const overrideOfficial = body.overrideOfficial ?? core.state.data.extBridge.overrideOfficial;
+      const targetId = body.targetModelId ?? ((overrideQuick || overrideOfficial) ? 'kimi-for-coding' : core.state.data.extBridge.targetModelId);
+      const next = {
+        ...core.state.data,
+        revision: 'rev-3',
+        extBridge: {
+          ...core.state.data.extBridge,
+          ...body,
+          overrideQuickActions: overrideQuick,
+          overrideOfficial,
+          targetModelId: targetId,
+          activeTargetModel: targetId
+            ? { id: 'kimi-for-coding', displayName: 'Kimi for Coding', providerLabel: 'Kimi Code (国内)', isKimiCode: true, available: true }
+            : null,
+        },
+      };
+      return h.okJson({ ok: true, state: next });
+    }
+    if (path === '/api/ext-bridge/takeover') {
+      const enabled = Boolean(body.enabled);
       const next = {
         ...core.state.data,
         revision: 'rev-2',
         extBridge: {
           ...core.state.data.extBridge,
-          ...body,
+          enabled,
+          overrideQuickActions: false,
+          overrideOfficial: false,
+          targetModelId: '',
+          activeTargetModel: null,
           runtime: {
-            running: Boolean(body.enabled ?? core.state.data.extBridge.enabled),
-            port: body.port ?? 28766,
-            listenAddr: `127.0.0.1:${body.port ?? 28766}`,
-            cert: { exists: true, trusted: false, fingerprintSha256: 'ABCDEF0123456789' },
+            running: enabled,
+            port: 28766,
+            listenAddr: enabled ? '127.0.0.1:28766' : '',
+            cert: { exists: true, trusted: true, fingerprintSha256: 'ABCDEF0123456789' },
+            systemProxy: { supported: true, active: enabled, configuredUrl: enabled ? 'http://127.0.0.1:28766/extbridge.pac' : '', chainedProxy: '127.0.0.1:7890' },
           },
         },
       };
-      return h.okJson({ ok: true, state: next });
+      return h.okJson({ ok: true, takeover: { ok: true, certTrusted: true, systemProxy: next.extBridge.runtime.systemProxy }, state: next });
+    }
+    if (path === '/api/ext-bridge/sysproxy/restore') {
+      const next = {
+        ...core.state.data,
+        extBridge: {
+          ...core.state.data.extBridge,
+          runtime: {
+            ...core.state.data.extBridge.runtime,
+            systemProxy: { supported: true, active: false, chainedProxy: '127.0.0.1:7890' },
+          },
+        },
+      };
+      return h.okJson({ ok: true, systemProxy: next.extBridge.runtime.systemProxy, state: next });
+    }
+    if (path === '/api/ext-bridge/sysproxy/apply') {
+      const next = {
+        ...core.state.data,
+        extBridge: {
+          ...core.state.data.extBridge,
+          runtime: {
+            ...core.state.data.extBridge.runtime,
+            systemProxy: { supported: true, active: true, configuredUrl: 'http://127.0.0.1:28766/extbridge.pac', chainedProxy: '127.0.0.1:7890' },
+          },
+        },
+      };
+      return h.okJson({ ok: true, systemProxy: next.extBridge.runtime.systemProxy, state: next });
     }
     if (path === '/api/ext-bridge/cert/install') {
       const next = {
@@ -557,26 +630,53 @@ test('browser extension bridge toggle, modal settings, cert install, and self-te
     return h.okJson({ ok: true });
   });
 
-  // Enable via instant switch
+  // Enable via instant switch -> invokes one-click takeover (inject-only default; official models passthrough)
   els['enh-extbridge-toggle'].checked = true;
   await els['enh-extbridge-toggle'].fire('change', { target: els['enh-extbridge-toggle'] });
   await new Promise((r) => setTimeout(r, 0));
-  assert.ok(calls.some((c) => c.path === '/api/ext-bridge' && c.body.enabled === true && c.body.revision === 'rev-1'));
+  assert.ok(calls.some((c) => c.path === '/api/ext-bridge/takeover' && c.body.enabled === true && c.body.revision === 'rev-1'));
   h.panel.render(core.state.data);
-  assert.equal(els['enh-extbridge-badge'].textContent, '待安装证书');
+  assert.equal(els['enh-extbridge-badge'].textContent, '已一键接入');
+  assert.equal(els['enh-extbridge-model-tag'].hidden, false);
+  assert.match(els['enh-extbridge-model-tag'].textContent, /已注入 1 个模型 · 官方直通/);
 
-  // Open modal -> renders model select and snippets
+  // Open modal -> default shows inject-first + official default (K2.8) for quick actions
   h.panel.openModal('extbridge');
-  assert.equal(els['extbridge-model-select'].children.length, 2, 'default option + 1 Kimi Code model');
+  assert.equal(els['extbridge-active-model-callout'].dataset.tone, 'ok');
+  assert.match(els['extbridge-active-model-name'].textContent, /下拉框自由选择/);
+  assert.match(els['extbridge-active-model-note'].textContent, /官方默认（调用官方 K2\.8 模型）/);
+  assert.match(els['extbridge-guide-model-rule'].textContent, /官方默认（调用官方 K2\.8 模型）/);
+  assert.match(els['extbridge-sysproxy-line'].textContent, /127\.0\.0\.1:7890/);
+  assert.equal(els['extbridge-model-select'].children.length, 2, 'official default option + 1 Kimi Code model');
+  assert.equal(els['extbridge-model-select'].children[0].textContent, '官方默认（调用官方 K2.8 模型）');
   assert.match(els['extbridge-clash-snippet'].textContent, /DOMAIN,agent-gw\.kimi\.com,KimiWorkExt/);
   assert.equal(els['extbridge-pac-snippet'].textContent, 'http://127.0.0.1:28766/extbridge.pac');
 
-  // Install CA -> updates badge to running
-  await els['extbridge-cert-install'].fire('click');
+  // Selecting a model in the quick-action dropdown sets overrideQuickActions=true & overrideOfficial=false
+  els['extbridge-model-select'].value = 'kimi-for-coding';
+  await els['extbridge-model-select'].fire('change', { target: els['extbridge-model-select'] });
   await new Promise((r) => setTimeout(r, 0));
-  assert.ok(calls.some((c) => c.path === '/api/ext-bridge/cert/install'));
+  assert.ok(calls.some((c) => c.path === '/api/ext-bridge' && c.body.overrideQuickActions === true && c.body.overrideOfficial === false && c.body.targetModelId === 'kimi-for-coding'));
   h.panel.render(core.state.data);
-  assert.equal(els['enh-extbridge-badge'].textContent, '运行中 · :28766');
+  assert.match(els['extbridge-active-model-name'].textContent, /划词模型：Kimi for Coding · Kimi Code/);
+  assert.match(els['enh-extbridge-model-tag'].textContent, /划词模型：Kimi for Coding/);
+
+  // Selecting back "" restores official default (K2.8)
+  els['extbridge-model-select'].value = '';
+  await els['extbridge-model-select'].fire('change', { target: els['extbridge-model-select'] });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(calls.some((c) => c.path === '/api/ext-bridge' && c.body.overrideQuickActions === false && c.body.targetModelId === ''));
+
+  // Restore system proxy -> shows one-click recover button; apply -> hides recover button
+  await els['extbridge-sysproxy-restore-btn'].fire('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(calls.some((c) => c.path === '/api/ext-bridge/sysproxy/restore'));
+  assert.equal(els['extbridge-sysproxy-apply-btn'].hidden, false);
+
+  await els['extbridge-sysproxy-apply-btn'].fire('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(calls.some((c) => c.path === '/api/ext-bridge/sysproxy/apply'));
+  assert.equal(els['extbridge-sysproxy-apply-btn'].hidden, true);
 
   // Self-test -> shows green banner
   await els['extbridge-test-btn'].fire('click');
@@ -584,4 +684,94 @@ test('browser extension bridge toggle, modal settings, cert install, and self-te
   assert.ok(calls.some((c) => c.path === '/api/ext-bridge/test'));
   assert.equal(els['extbridge-test-result'].hidden, false);
   assert.equal(els['extbridge-test-result'].dataset.tone, 'ok');
+});
+
+test('tray.js: never coerces null cost/balance/quota to 0 and queries { range: "today" }', async () => {
+  const src = readFileSync(new URL('./tray.js', import.meta.url), 'utf8');
+  const els = {};
+  const makeNode = (tag) => {
+    const node = {
+      tagName: String(tag || 'div').toUpperCase(),
+      textContent: '',
+      hidden: false,
+      disabled: false,
+      className: '',
+      dataset: {},
+      attrs: {},
+      children: [],
+      listeners: {},
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      getAttribute(k) { return this.attrs[k] ?? null; },
+      append(...items) { this.children.push(...items); },
+      replaceChildren(...items) { this.children = [...items]; },
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+    };
+    return node;
+  };
+  const ids = [
+    'tray-refresh', 'tray-open-main', 'tray-open-kimi', 'tray-update-pill',
+    'tray-goto-quota', 'tray-goto-usage', 'tray-goto-balances', 'tray-goto-accounts',
+    'tray-goto-conversations', 'tray-goto-enhancements', 'tray-goto-usage-foot', 'tray-quit',
+    'tray-notice', 'tray-status-line', 'tray-kimi-quota-title', 'tray-kimi-quota-bars',
+    'tray-today-reqs', 'tray-today-tokens', 'tray-today-cost',
+    'tray-thirdparty-card', 'tray-balance-list', 'tray-accounts-card', 'tray-account-list',
+  ];
+  for (const id of ids) els[id] = makeNode('div');
+
+  const fetched = [];
+  const doc = {
+    documentElement: { dataset: {} },
+    getElementById: (id) => els[id] || null,
+    createElement: (tag) => makeNode(tag),
+    addEventListener: () => {},
+  };
+  const ctx = createContext({
+    document: doc,
+    window: { addEventListener: () => {} },
+    location: { hash: '#key=test-tray-key' },
+    sessionStorage: { getItem: () => '', setItem: () => {} },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    Date,
+    Number,
+    Math,
+    Map,
+    Array,
+    String,
+    Boolean,
+    Promise,
+    Error,
+    decodeURIComponent,
+    fetch: async (path, init = {}) => {
+      fetched.push({ path, method: init.method || 'GET', body: init.body ? JSON.parse(init.body) : null });
+      const respond = (obj) => ({ ok: true, status: 200, json: async () => obj });
+      if (path === '/api/state') return respond({ gateway: { url: 'http://127.0.0.1:28765' }, models: [{ id: 'm1' }], extBridge: { enabled: true } });
+      if (path === '/api/quota/code') return respond({ state: { status: 'ok', windows: [{ key: 'limit_month_total', usedPercent: null, remainingPercent: null }] } });
+      if (path === '/api/usage/query') return respond({ summary: { requests: 0, totalTokens: null, estimatedCost: null, currency: 'USD' } });
+      if (path === '/api/quota' || path === '/api/quota/refresh') {
+        return respond({
+          records: [
+            { sourceId: 'ds', sourceName: 'DeepSeek', unit: 'CNY', remaining: null, used: null, status: 'error', errorReason: 'timeout' },
+            { sourceId: 'mm', sourceName: 'MiniMax', unit: '%', remaining: 82.5, used: 17.5, status: 'ok' },
+          ],
+        });
+      }
+      if (path === '/api/accounts') return respond({ accounts: { accounts: [] } });
+      if (path === '/api/accounts/quotas' || path === '/api/accounts/quotas/refresh') return respond({ accounts: [] });
+      if (path === '/api/updates') return respond({ state: 'up_to_date' });
+      return respond({});
+    },
+  });
+  ctx.globalThis = ctx;
+  runInContext(src, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+
+  const usageCall = fetched.find((f) => f.path === '/api/usage/query');
+  assert.deepEqual(usageCall?.body, { range: 'today' }, 'tray queries today usage with { range: "today" }');
+  assert.equal(els['tray-today-reqs'].textContent, '0 次');
+  assert.equal(els['tray-today-tokens'].textContent, '未提供');
+  assert.equal(els['tray-today-cost'].textContent, '未提供', 'null estimatedCost must never become 0.00');
+  assert.equal(els['tray-balance-list'].children.length, 2);
+  assert.equal(els['tray-balance-list'].children[0].children[1].textContent, '待刷新', 'null third-party balance must never become 0.00');
+  assert.equal(els['tray-balance-list'].children[1].children[1].textContent, '余 82.5%');
+  assert.match(els['tray-kimi-quota-bars'].children[0].textContent, /暂无数值/, 'null usedPercent must never draw a fake 0% bar');
 });

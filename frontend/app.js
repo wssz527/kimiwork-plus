@@ -957,7 +957,12 @@ function bindEvents() {
     onRunAction: (action) => runAction(action),
   });
   whatsNew = mountWhatsNew({
-    onNavigate: (view) => setView(view),
+    onNavigate: (view, modal) => {
+      setView(view);
+      if (modal && typeof enhancementsPanel?.openModal === 'function') {
+        enhancementsPanel.openModal(modal);
+      }
+    },
   });
   $('topbar-whatsnew')?.addEventListener('click', () => whatsNew.open(0));
   $('settings-open-whatsnew')?.addEventListener('click', () => whatsNew.open(0));
@@ -1765,7 +1770,7 @@ function bindEvents() {
     { label: '添加 AI 服务商', meta: '操作', run: () => openOnboardWizard() },
     { label: '导出加密配置包（.kwp）', meta: '迁移', run: () => { setView('maintenance'); setSubtab('maintenance', 'data'); enhancementsPanel.openModal('backupExport'); } },
     { label: '配置 Kimi 浏览器扩展接入', meta: '增强', run: () => { setView('enhancements'); enhancementsPanel.openModal('extbridge'); } },
-    { label: '查看新版亮点导览', meta: '引导', run: () => whatsNew.open(0) },
+    { label: '查看功能用法引导', meta: '引导', run: () => whatsNew.open(0) },
     { label: '切换外观明暗模式', meta: '外观', run: () => applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark') },
     { label: '切换界面皮肤（Kimi 原生 / 经典款）', meta: '外观', run: () => applySkin(document.documentElement.dataset.skin === 'classic' ? 'kimi' : 'classic') },
     { label: '检查版本更新', meta: '维护', run: () => openUpdatesPanel() },

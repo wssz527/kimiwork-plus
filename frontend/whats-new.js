@@ -1,7 +1,19 @@
 import { $, setHidden, setText } from './ui-primitives.js';
 
-const WHATSNEW_VERSION = '1.2';
+const WHATSNEW_VERSION = '1.2.1';
 const WHATSNEW_SEEN_STORE = 'kwg.panel.whatsnew.seen';
+
+function compareSemver(a, b) {
+  const pa = String(a || '').replace(/^v/i, '').split('.').map((n) => Number(n) || 0);
+  const pb = String(b || '').replace(/^v/i, '').split('.').map((n) => Number(n) || 0);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i += 1) {
+    const da = pa[i] || 0;
+    const db = pb[i] || 0;
+    if (da !== db) return da - db;
+  }
+  return 0;
+}
 
 function svgEl(tag, attrs = {}, children = []) {
   const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
@@ -22,7 +34,31 @@ function buildIllustration(kind) {
     'aria-hidden': 'true',
   });
 
-  if (kind === 'desktop') {
+  if (kind === 'extbridge') {
+    svg.append(
+      svgEl('rect', { x: 20, y: 16, width: 204, height: 124, rx: 14, class: 'wn-card' }),
+      svgEl('rect', { x: 20, y: 16, width: 204, height: 24, rx: 14, class: 'wn-side' }),
+      svgEl('circle', { cx: 36, cy: 28, r: 3.5, class: 'wn-muted' }),
+      svgEl('circle', { cx: 48, cy: 28, r: 3.5, class: 'wn-muted' }),
+      svgEl('circle', { cx: 60, cy: 28, r: 3.5, class: 'wn-muted' }),
+      svgEl('rect', { x: 34, y: 52, width: 92, height: 8, rx: 4, class: 'wn-ink' }),
+      svgEl('rect', { x: 34, y: 68, width: 78, height: 6, rx: 3, class: 'wn-muted' }),
+      svgEl('rect', { x: 34, y: 82, width: 88, height: 16, rx: 6, class: 'wn-accent-soft' }),
+      svgEl('rect', { x: 42, y: 88, width: 52, height: 4, rx: 2, class: 'wn-accent' }),
+      svgEl('rect', { x: 140, y: 46, width: 72, height: 84, rx: 10, class: 'wn-row' }),
+      svgEl('rect', { x: 148, y: 56, width: 54, height: 12, rx: 6, class: 'wn-accent-soft' }),
+      svgEl('rect', { x: 148, y: 76, width: 50, height: 6, rx: 3, class: 'wn-ink' }),
+      svgEl('rect', { x: 148, y: 88, width: 42, height: 6, rx: 3, class: 'wn-muted' }),
+      svgEl('rect', { x: 148, y: 108, width: 54, height: 14, rx: 7, class: 'wn-accent' }),
+      svgEl('path', { d: 'M228 78 H252', class: 'wn-lock' }),
+      svgEl('rect', { x: 256, y: 30, width: 84, height: 96, rx: 14, class: 'wn-card' }),
+      svgEl('rect', { x: 268, y: 46, width: 60, height: 16, rx: 8, class: 'wn-accent-soft' }),
+      svgEl('rect', { x: 276, y: 52, width: 44, height: 4, rx: 2, class: 'wn-accent' }),
+      svgEl('rect', { x: 268, y: 72, width: 60, height: 18, rx: 7, class: 'wn-row' }),
+      svgEl('rect', { x: 276, y: 78, width: 42, height: 6, rx: 3, class: 'wn-ink' }),
+      svgEl('rect', { x: 268, y: 98, width: 60, height: 14, rx: 7, class: 'wn-pill' }),
+    );
+  } else if (kind === 'desktop') {
     svg.append(
       svgEl('rect', { x: 22, y: 16, width: 316, height: 124, rx: 14, class: 'wn-card' }),
       svgEl('rect', { x: 22, y: 16, width: 84, height: 124, rx: 14, class: 'wn-side' }),
@@ -100,56 +136,70 @@ function buildIllustration(kind) {
 
 const SLIDES = [
   {
-    id: 'desktop',
-    kicker: '界面焕新',
-    title: '原生桌面质感，常用开关即改即存',
-    lead: '全面清理繁杂表单墙，新增顶层「增强」入口，所有高级参数改为居中轻量弹窗，设置页也精简为三大清晰分区。',
+    id: 'extbridge',
+    kicker: '浏览器扩展一键接入',
+    title: '向侧边栏注入本机模型，按需替换划词翻译模型',
+    lead: '一键开启后自动配置系统分流（自动串联现有 Clash / 系统代理，也兼容 TUN），把你本机网关里的 Kimi Code 与第三方模型直接注入 Chrome / Edge 扩展下拉框，不改官方扩展包。',
     bullets: [
-      '全部增强插件默认保持关闭或跟随官方默认，旧版配置 100% 自动保留。',
-      '服务商管理与模型参数统一居中弹窗，保留 40 家服务商与自定义模型双入口。',
-      '「原生」与「经典」双皮肤及浅深色模式完整延续。',
+      '怎么用：点「一键开启接入」并确认一次证书提示，等扩展列表刷新后，在侧边栏下拉框里就能直接选你的 Kimi Code / 第三方模型——选官方走官方额度，选第三方走第三方额度，绝不偷偷替换。',
+      '网页划词翻译/解释：默认为「官方默认（调用官方 K2.8 模型，消耗官方 Work 额度）」；在扩展弹窗下拉框里改选任意本机网关模型后，仅替换划词翻译/解释，不影响侧边栏手选官方模型。',
+      '实时确认生效：「增强」页和弹窗顶部直接标出当前模式与划词模型，发一条消息即可看到「已转发」次数与实际服务模型。',
     ],
-    ctaLabel: '前往「增强」页看看',
+    ctaLabel: '去配置扩展接入',
     targetView: 'enhancements',
+    targetModal: 'extbridge',
   },
   {
     id: 'sessions',
-    kicker: '会话资产中心',
-    title: '盘活 Kimi Work 本地对话记录',
-    lead: '「会话」页不再堆满下拉框，升级为清爽的本地会话资产中心，同时支持在 Kimi Work 左侧栏右键直达。',
+    kicker: '跨 Agent 交接 · 省缓存',
+    title: '一键复制会话，让其他 Agent 直接接着干',
+    lead: '长任务做到一半想交给 Kimi Code、Claude Code、Codex 或新会话继续执行？不用从头复述背景、白白重烧一遍上下文和提示词缓存。',
     bullets: [
-      '一键「复制会话给其他 Agent」（含工作目录、记录路径与读取提示）或直接复制原始 wire.jsonl 路径，粘贴给任意 Agent 工具即可直读。',
-      '开启「搜正文」快速检索历史对话内容，并高亮展示命中片段。',
-      '支持干净导出 Markdown 与可离线分享的精美排版 HTML，自动脱敏密钥与个人目录。',
+      '怎么用：在「会话」页点「复制给 Agent」（或在「增强」页开启侧边栏右键菜单，在 Kimi 左侧列表右键直接复制），粘贴进目标 Agent 对话框说一句“接着做”，对方就能直读完整本地记录。',
+      '找旧记录：打开「会话」页顶部「搜正文」，按需只读扫描本地聊天内容并高亮定位命中片段。',
+      '分享归档：支持一键导出干净 Markdown 与离线排版 HTML，自动脱敏密钥与个人目录。',
     ],
     ctaLabel: '打开「会话」中心',
     targetView: 'conversations',
   },
   {
     id: 'enhancements',
-    kicker: '体验与稳定补强',
-    title: '翻译隐身优化、代理分流与防断流',
-    lead: '针对日常使用第三方模型的高频痛点，把实用增强集中放进「增强」页，需要哪项开哪项。',
+    kicker: '日常高频痛点增强',
+    title: '思考翻译隐身、瞬断自动救回与分流代理',
+    lead: '把日常用第三方模型最常碰到的麻烦集中放进「增强」页，需要哪项开哪项，关闭立即清理不留残留。',
     bullets: [
-      '思考过程翻译折叠时彻底隐身，展开后紧贴标题下方以极简胶囊呈现。',
-      '支持按服务商单独指定直连或走代理（本机地址强制直连），瞬断自动退避救回并给清晰报错提醒。',
-      '内核调优明确标注 Kimi 3.2.33 官方默认值，支持一键恢复默认。',
+      '思考过程翻译：英文推理难读时开启；折叠时彻底隐身，点开思考块才在标题下方浮现翻译胶囊（内置免费翻译，也可按需改走自定义模型）。',
+      '瞬断救回与报错提醒：默认开启；发包前遇网络抖动或限流自动退避重试（绝不重发已开始输出的回答），余额不足直接给出清楚提醒。',
+      '分流代理与内核调优：可一键探测系统代理按服务商分别设直连或代理；内核调优明确标出 Kimi 3.2.33 官方默认基线，随时一键还原。',
     ],
-    ctaLabel: '配置增强项',
+    ctaLabel: '前往「增强」页',
     targetView: 'enhancements',
   },
   {
     id: 'accounts',
-    kicker: '账号与跨设备迁移',
-    title: '多账号明牌余量 & Mac / Windows 加密搬家',
-    lead: '切号前直接看到各账号余量不再盲选；换电脑时用口令加密的 .kwp 文件一次搬走全套配置。',
+    kicker: '多账号明牌余量 & 加密搬家',
+    title: '切号前看清余量，43 家服务商余额同屏查',
+    lead: '不用再盲切 Kimi 账号，也不用一个个打开官网查余额；换新电脑时一个口令加密文件就能整套搬走。',
     bullets: [
-      '「账号」页直接展示各保存账号的月度与 5 小时余量（5 分钟本地缓存，异常如实提示）。',
-      '「设置 → 数据与外观」支持导出/导入 .kwp 加密配置包，含服务商、密钥与模型参数。',
-      '随时可在「设置 → 更新与诊断」重播本导览，升级回退版本同样安全兼容。',
+      '多账号余量：在「账号」页直接看到每个保存账号的月度（黑/蓝双色条）与 5 小时窗口余量，挑余量足的号一键切换。',
+      '第三方与中转站余额：在「用量 → 额度总览」一键启用 MiniMax、智谱、硅基流动、OpenRouter 及常见中转站的只读余额查询（绝不触发计费请求）。',
+      '跨设备搬家：在「设置 → 数据与外观」导出 .kwp 口令加密配置包，在 Mac 与 Windows 之间一次迁移全部服务商、密钥与模型参数。',
     ],
     ctaLabel: '查看账号与余量',
     targetView: 'accounts',
+  },
+  {
+    id: 'desktop',
+    kicker: '顺手操作技巧',
+    title: '原生轻量交互与全局快捷指令',
+    lead: '告别满屏表单墙：高频开关即改即存，多参数配置居中弹窗完成，随时按快捷键直达任意页面。',
+    bullets: [
+      '全局快捷指令：随时按 ⌘K（Windows 为 Ctrl+K）输入关键词，秒切页面或直接打开常用功能弹窗。',
+      '自定义模型双入口：添加服务商后，既可在顶部输入模型 ID 回车快加，也能点底部手动填写完整上下文长度与工具/思考/图片/视频能力。',
+      '随时重看引导：点右上角「功能引导」或到「设置 → 更新与诊断」即可随时重播本指南。',
+    ],
+    ctaLabel: '',
+    targetView: '',
   },
 ];
 
@@ -242,9 +292,7 @@ function mountWhatsNew({ onNavigate } = {}) {
     if (autoChecked || !stateData || !backdrop) return;
     autoChecked = true;
     const seen = readSeenVersion();
-    const [major, minor] = WHATSNEW_VERSION.split('.').map(Number);
-    const [seenMajor, seenMinor] = seen.replace(/^v/, '').split('.').map(Number);
-    if (seenMajor > major || (seenMajor === major && seenMinor >= minor)) return;
+    if (seen && compareSemver(seen, WHATSNEW_VERSION) >= 0) return;
     // Never collide with the first-run quickstart guide for brand-new users.
     if (isFreshInstall) {
       markSeenVersion();
@@ -276,7 +324,7 @@ function mountWhatsNew({ onNavigate } = {}) {
     const slide = SLIDES[index];
     close();
     if (slide?.targetView && typeof onNavigate === 'function') {
-      onNavigate(slide.targetView);
+      onNavigate(slide.targetView, slide.targetModal || '');
     }
   });
 

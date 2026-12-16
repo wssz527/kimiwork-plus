@@ -1221,25 +1221,27 @@
       return;
     }
     const wrap = node('div', 'plus-overview');
+    const top = node('div', 'plus-overview__top');
     if (current) {
-      wrap.append(node('strong', 'plus-overview__value', accountName(current)));
+      top.append(node('strong', 'plus-overview__value', accountName(current)));
       const meta = [];
       if (current.lastUsedAt) meta.push('上次使用 ' + stamp(current.lastUsedAt));
       if (book.accounts.length > 1) meta.push('共 ' + book.accounts.length + ' 个已保存账号');
-      if (meta.length) wrap.append(node('small', null, meta.join(' · ')));
+      if (meta.length) top.append(node('small', null, meta.join(' · ')));
       const tokenNotice = accountTokenNotice(current);
       if (tokenNotice) {
         const hint = node('small', 'plus-account__health', tokenNotice.text);
         hint.dataset.health = tokenNotice.level;
-        wrap.append(hint);
+        top.append(hint);
       }
     } else if (!book.accounts.length) {
-      wrap.append(node('strong', 'plus-overview__value', '沿用当前官方登录'));
-      wrap.append(node('small', null, '单账号无需设置；需要多账号切换时可在账号页保存。'));
+      top.append(node('strong', 'plus-overview__value', '沿用当前官方登录'));
+      top.append(node('small', null, '单账号无需设置；需要多账号切换时可在账号页保存。'));
     } else {
-      wrap.append(node('strong', 'plus-overview__value', '沿用当前官方登录'));
-      wrap.append(node('small', null, '可在账号页保存当前登录，或切换到已保存的账号。'));
+      top.append(node('strong', 'plus-overview__value', '沿用当前官方登录'));
+      top.append(node('small', null, '可在账号页保存当前登录，或切换到已保存的账号。'));
     }
+    wrap.append(top);
     const activation = book.activation || {};
     if (textOf(activation.state)) wrap.append(activationLine(activation));
     else if (book.pendingAccountId) wrap.append(node('small', 'plus-overview__meta', '已设为下次启动的默认账号，打开 Kimi Work 后会自动登录'));

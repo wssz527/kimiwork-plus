@@ -33,6 +33,7 @@ const (
 
 	selfTestHeader     = "X-KimiWork-ExtBridge-SelfTest"
 	trustCacheTTL      = 15 * time.Second
+	sysProxyCacheTTL   = 5 * time.Second
 	maxModelsBodyBytes = 4 << 20
 )
 
@@ -57,24 +58,32 @@ type Options struct {
 	UpstreamTransport func() *http.Transport
 	// TargetOrigin overrides "https://agent-gw.kimi.com" in unit tests.
 	TargetOrigin   string
-	VerifyTrust    func(ctx context.Context, caCertPath string, leafPEM []byte, sha1Hex string) (bool, error)
-	InstallTrust   func(ctx context.Context, caCertPath string) error
-	UninstallTrust func(ctx context.Context, caCertPath, sha1Hex string) error
+	VerifyTrust         func(ctx context.Context, caCertPath string, leafPEM []byte, sha1Hex string) (bool, error)
+	InstallTrust        func(ctx context.Context, caCertPath string) error
+	UninstallTrust      func(ctx context.Context, caCertPath, sha1Hex string) error
+	DetectChain         func(ctx context.Context, selfPort int) SystemProxyChain
+	InspectSysProxy     func(ctx context.Context, port int) SystemProxyStatus
+	ApplySysProxy       func(ctx context.Context, stateDir, pacURL string) error
+	RestoreSysProxy     func(ctx context.Context, stateDir string, port int) error
+	InstallAndApply     func(ctx context.Context, caCertPath, stateDir, pacURL string) (bool, error)
+	RestoreAndUninstall func(ctx context.Context, caCertPath, sha1Hex, stateDir string, port int) error
+	SilentSysProxy      *bool
 }
 
-// Status reports the live runtime and certificate state of the extension relay.
+// Status reports the live runtime, certificate, and OS proxy state of the extension relay.
 type Status struct {
-	Running             bool     `json:"running"`
-	ListenAddr          string   `json:"listenAddr,omitempty"`
-	Port                int      `json:"port"`
-	PACURL              string   `json:"pacUrl,omitempty"`
-	TargetHost          string   `json:"targetHost"`
-	Cert                CertInfo `json:"cert"`
-	InterceptedRequests int64    `json:"interceptedRequests"`
-	PassthroughRequests int64    `json:"passthroughRequests"`
-	LastModel           string   `json:"lastModel,omitempty"`
-	LastError           string   `json:"lastError,omitempty"`
-	LastAt              int64    `json:"lastAt,omitempty"`
+	Running             bool              `json:"running"`
+	ListenAddr          string            `json:"listenAddr,omitempty"`
+	Port                int               `json:"port"`
+	PACURL              string            `json:"pacUrl,omitempty"`
+	TargetHost          string            `json:"targetHost"`
+	Cert                CertInfo          `json:"cert"`
+	SystemProxy         SystemProxyStatus `json:"systemProxy"`
+	InterceptedRequests int64             `json:"interceptedRequests"`
+	PassthroughRequests int64             `json:"passthroughRequests"`
+	LastModel           string            `json:"lastModel,omitempty"`
+	LastError           string            `json:"lastError,omitempty"`
+	LastAt              int64             `json:"lastAt,omitempty"`
 }
 
 // SelfTestResult summarizes a live end-to-end CONNECT + TLS + /models probe.
@@ -112,6 +121,10 @@ type Manager struct {
 	trustValue    bool
 	trustError    string
 	trustCertSHA1 string
+
+	sysProxyChecked time.Time
+	sysProxyPort    int
+	sysProxyValue   SystemProxyStatus
 
 	connsMu sync.Mutex
 	conns   map[net.Conn]struct{}
@@ -158,22 +171,35 @@ func NewManager(opts Options) *Manager {
 	return m
 }
 
-// PACScript generates a Proxy Auto-Config script that routes only TargetHost
-// through the local relay with graceful DIRECT fallback when stopped.
-func PACScript(port int, enabled bool) string {
-	if !enabled || port < 1024 || port > 65535 {
-		return "function FindProxyForURL(url, host) {\n  return \"DIRECT\";\n}\n"
+// PACScript returns the live Proxy Auto-Config script for the relay, chaining
+// any active OS manual proxy (and bypass rules) for non-target hosts.
+func (m *Manager) PACScript(ctx context.Context) string {
+	running, _, port := m.currentListen()
+	if port == 0 {
+		port = m.currentConfig().Port
 	}
-	return fmt.Sprintf(
-		"function FindProxyForURL(url, host) {\n"+
-			"  var h = (host || \"\").toLowerCase();\n"+
-			"  if (h === %q) {\n"+
-			"    return \"PROXY 127.0.0.1:%d; DIRECT\";\n"+
-			"  }\n"+
-			"  return \"DIRECT\";\n"+
-			"}\n",
-		TargetHost, port,
-	)
+	if port == 0 {
+		port = core.DefaultExtBridgePort
+	}
+	chain := m.detectChain(ctx, port)
+	return PACScriptWithChain(port, running, chain)
+}
+
+func (m *Manager) detectChain(ctx context.Context, selfPort int) SystemProxyChain {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if m.opts.DetectChain != nil {
+		return sanitizeChain(m.opts.DetectChain(ctx, selfPort), selfPort)
+	}
+	return detectSystemProxyChain(ctx, selfPort)
+}
+
+func (m *Manager) isSilentSysProxy() bool {
+	if m.opts.SilentSysProxy != nil {
+		return *m.opts.SilentSysProxy
+	}
+	return systemProxySilentLifecycle()
 }
 
 // Configure applies updated ExtBridgeSettings. When enabled on the same port,
@@ -236,11 +262,22 @@ func (m *Manager) Configure(cfg core.ExtBridgeSettings) error {
 	return nil
 }
 
-// Close shuts down the listener and any active hijacked tunnels.
+// Close shuts down the listener and any active hijacked tunnels. On platforms
+// that support silent per-user PAC cleanup (Windows HKCU), it also restores
+// AutoConfigURL so browsers revert immediately on exit.
 func (m *Manager) Close() error {
 	m.mu.Lock()
+	port := m.listenPort
+	if port == 0 {
+		port = m.cfg.Port
+	}
 	srv, ln := m.detachLocked()
 	m.mu.Unlock()
+	if m.isSilentSysProxy() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = m.runRestoreSysProxy(ctx, port)
+		cancel()
+	}
 	m.shutdownServer(srv, ln)
 	if m.defaultTrans != nil {
 		m.defaultTrans.CloseIdleConnections()
@@ -295,6 +332,7 @@ func (m *Manager) Status(ctx context.Context) Status {
 		port = core.DefaultExtBridgePort
 	}
 	cert := m.certInfo(ctx, false)
+	sysProxy := m.sysProxyInfo(ctx, port, false)
 	m.telemetryMu.RLock()
 	lastModel := m.lastModel
 	lastErr := m.lastError
@@ -312,12 +350,238 @@ func (m *Manager) Status(ctx context.Context) Status {
 		PACURL:              pacURL,
 		TargetHost:          TargetHost,
 		Cert:                cert,
+		SystemProxy:         sysProxy,
 		InterceptedRequests: m.intercepted.Load(),
 		PassthroughRequests: m.passthrough.Load(),
 		LastModel:           lastModel,
 		LastError:           lastErr,
 		LastAt:              lastAt,
 	}
+}
+
+// SyncSilentSystemProxy applies or restores OS PAC silently on platforms that
+// require no elevation prompt (Windows HKCU). On macOS it is a no-op so startup
+// or background sync never pops an unexpected password dialog.
+func (m *Manager) SyncSilentSystemProxy(ctx context.Context) {
+	if !m.isSilentSysProxy() {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	running, addr, port := m.currentListen()
+	cfg := m.currentConfig()
+	if !running || !cfg.Enabled || !cfg.AutoSystemProxy {
+		_ = m.runRestoreSysProxy(ctx, port)
+		m.invalidateSysProxyCache()
+		return
+	}
+	cert := m.certInfo(ctx, true)
+	if !cert.Trusted {
+		return
+	}
+	pacURL := "http://" + addr + "/extbridge.pac"
+	if err := m.runApplySysProxy(ctx, pacURL); err == nil {
+		m.invalidateSysProxyCache()
+	}
+}
+
+// ApplySystemProxy configures the OS automatic proxy (PAC) to point at the
+// running relay. Refuses to enable OS PAC unless our local CA is trusted.
+func (m *Manager) ApplySystemProxy(ctx context.Context) (SystemProxyStatus, error) {
+	running, addr, port := m.currentListen()
+	if !running || addr == "" {
+		return m.sysProxyInfo(ctx, port, true), errors.New("ext_bridge_not_running")
+	}
+	cert := m.certInfo(ctx, true)
+	if !cert.Trusted {
+		return m.sysProxyInfo(ctx, port, true), errors.New("cert_not_trusted")
+	}
+	pacURL := "http://" + addr + "/extbridge.pac"
+	if err := m.runApplySysProxy(ctx, pacURL); err != nil {
+		m.invalidateSysProxyCache()
+		return m.sysProxyInfo(ctx, port, true), err
+	}
+	m.invalidateSysProxyCache()
+	return m.sysProxyInfo(ctx, port, true), nil
+}
+
+// RestoreSystemProxy removes KimiWork +'s OS automatic proxy (PAC) entry if
+// currently active, restoring any backed-up user setting.
+func (m *Manager) RestoreSystemProxy(ctx context.Context) (SystemProxyStatus, error) {
+	_, _, port := m.currentListen()
+	if port == 0 {
+		port = m.currentConfig().Port
+	}
+	if err := m.runRestoreSysProxy(ctx, port); err != nil {
+		m.invalidateSysProxyCache()
+		return m.sysProxyInfo(ctx, port, true), err
+	}
+	m.invalidateSysProxyCache()
+	return m.sysProxyInfo(ctx, port, true), nil
+}
+
+// OneClickTakeover executes the end-to-end enable/disable takeover flow:
+//   - When enabling: starts the relay, ensures CA exists, installs CA + applies
+//     OS PAC (combining both into one single macOS authorization dialog when
+//     needed), and returns live cert & OS proxy status.
+//   - When disabling: restores OS PAC if currently ours (never trapping disable
+//     if macOS prompt is cancelled) and stops the relay.
+func (m *Manager) OneClickTakeover(ctx context.Context, cfg core.ExtBridgeSettings) (TakeoverResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !cfg.Enabled {
+		_, _, port := m.currentListen()
+		if port == 0 {
+			port = cfg.Port
+		}
+		if port == 0 {
+			port = core.DefaultExtBridgePort
+		}
+		var warning string
+		curSys := m.sysProxyInfo(ctx, port, true)
+		if curSys.Active || IsOurPACURL(curSys.ConfiguredURL, 0) {
+			if err := m.runRestoreSysProxy(ctx, port); err != nil {
+				warning = shortErrCode(err)
+			}
+			m.invalidateSysProxyCache()
+		}
+		if err := m.Configure(cfg); err != nil {
+			return TakeoverResult{OK: false}, err
+		}
+		cert := m.certInfo(ctx, false)
+		return TakeoverResult{
+			OK:          true,
+			CertTrusted: cert.Trusted,
+			SystemProxy: m.sysProxyInfo(ctx, port, true),
+			Warning:     warning,
+		}, nil
+	}
+
+	if err := m.Configure(cfg); err != nil {
+		return TakeoverResult{OK: false}, err
+	}
+	_, addr, port := m.currentListen()
+	pacURL := "http://" + addr + "/extbridge.pac"
+
+	if _, _, _, err := m.ca.ensureCA(); err != nil {
+		return TakeoverResult{OK: false}, err
+	}
+	cert := m.certInfo(ctx, true)
+	sysProxy := m.sysProxyInfo(ctx, port, true)
+	res := TakeoverResult{
+		CertTrusted: cert.Trusted,
+		SystemProxy: sysProxy,
+	}
+
+	switch {
+	case !cert.Trusted && cfg.AutoSystemProxy:
+		pacConflict, err := m.runInstallAndApply(ctx, m.ca.certPath(), pacURL)
+		m.invalidateTrustCache()
+		m.invalidateSysProxyCache()
+		cert = m.certInfo(ctx, true)
+		sysProxy = m.sysProxyInfo(ctx, port, true)
+		res.CertInstalled = cert.Trusted
+		res.CertTrusted = cert.Trusted
+		res.SystemProxy = sysProxy
+		res.CombinedPrompted = true
+		if err != nil {
+			return res, err
+		}
+		if pacConflict || sysProxy.ConflictPAC {
+			res.Warning = "sysproxy_conflict_pac"
+		}
+		res.OK = cert.Trusted
+		return res, nil
+
+	case !cert.Trusted && !cfg.AutoSystemProxy:
+		cert, err := m.InstallCA(ctx)
+		res.CertInstalled = cert.Trusted
+		res.CertTrusted = cert.Trusted
+		res.SystemProxy = m.sysProxyInfo(ctx, port, true)
+		if err != nil {
+			return res, err
+		}
+		res.OK = cert.Trusted
+		return res, nil
+
+	case cert.Trusted && cfg.AutoSystemProxy && !sysProxy.Active:
+		if sysProxy.ConflictPAC {
+			res.Warning = "sysproxy_conflict_pac"
+			res.OK = true
+			return res, nil
+		}
+		if err := m.runApplySysProxy(ctx, pacURL); err != nil {
+			m.invalidateSysProxyCache()
+			res.SystemProxy = m.sysProxyInfo(ctx, port, true)
+			if shortErrCode(err) == "sysproxy_conflict_pac" {
+				res.Warning = "sysproxy_conflict_pac"
+				res.OK = true
+				return res, nil
+			}
+			return res, err
+		}
+		m.invalidateSysProxyCache()
+		res.SystemProxy = m.sysProxyInfo(ctx, port, true)
+		res.OK = true
+		return res, nil
+
+	default:
+		if !cfg.AutoSystemProxy && sysProxy.Active && m.isSilentSysProxy() {
+			_ = m.runRestoreSysProxy(ctx, port)
+			m.invalidateSysProxyCache()
+			res.SystemProxy = m.sysProxyInfo(ctx, port, true)
+		}
+		res.OK = true
+		return res, nil
+	}
+}
+
+func shortErrCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	code := err.Error()
+	if idx := strings.Index(code, ":"); idx > 0 {
+		code = strings.TrimSpace(code[:idx])
+	}
+	return code
+}
+
+func (m *Manager) runApplySysProxy(ctx context.Context, pacURL string) error {
+	fn := m.opts.ApplySysProxy
+	if fn == nil {
+		fn = applySystemProxy
+	}
+	return fn(ctx, m.opts.StateDir, pacURL)
+}
+
+func (m *Manager) runRestoreSysProxy(ctx context.Context, port int) error {
+	fn := m.opts.RestoreSysProxy
+	if fn == nil {
+		fn = restoreSystemProxy
+	}
+	return fn(ctx, m.opts.StateDir, port)
+}
+
+func (m *Manager) runInstallAndApply(ctx context.Context, caCertPath, pacURL string) (bool, error) {
+	fn := m.opts.InstallAndApply
+	if fn == nil {
+		fn = installCATrustAndApplySystemProxy
+	}
+	return fn(ctx, caCertPath, m.opts.StateDir, pacURL)
+}
+
+func (m *Manager) runRestoreAndUninstall(ctx context.Context, caCertPath, sha1Hex string, port int) error {
+	if m.opts.RestoreAndUninstall != nil {
+		return m.opts.RestoreAndUninstall(ctx, caCertPath, sha1Hex, m.opts.StateDir, port)
+	}
+	if m.opts.UninstallTrust != nil {
+		_ = m.runRestoreSysProxy(ctx, port)
+		return m.opts.UninstallTrust(ctx, caCertPath, sha1Hex)
+	}
+	return restoreSystemProxyAndUninstallCATrust(ctx, caCertPath, sha1Hex, m.opts.StateDir, port)
 }
 
 // InstallCA ensures the scoped CA exists and installs it in the OS trust store.
@@ -337,23 +601,27 @@ func (m *Manager) InstallCA(ctx context.Context) (CertInfo, error) {
 	return m.certInfo(ctx, true), nil
 }
 
-// UninstallCA removes the local CA from the OS trust store.
+// UninstallCA restores any active KimiWork+ OS PAC first and removes our local
+// CA from the OS trust store (combined into one admin dialog on macOS).
 func (m *Manager) UninstallCA(ctx context.Context) (CertInfo, error) {
+	_, _, port := m.currentListen()
+	if port == 0 {
+		port = m.currentConfig().Port
+	}
 	cert, _, _, err := m.ca.loadExisting()
 	if err != nil {
 		m.invalidateTrustCache()
+		m.invalidateSysProxyCache()
 		return CertInfo{Exists: false, Trusted: false}, nil
 	}
 	_, sha1Hex := certFingerprints(cert)
-	uninstaller := m.opts.UninstallTrust
-	if uninstaller == nil {
-		uninstaller = uninstallCATrust
-	}
-	if err := uninstaller(ctx, m.ca.certPath(), sha1Hex); err != nil {
+	if err := m.runRestoreAndUninstall(ctx, m.ca.certPath(), sha1Hex, port); err != nil {
 		m.invalidateTrustCache()
+		m.invalidateSysProxyCache()
 		return m.certInfo(ctx, true), err
 	}
 	m.invalidateTrustCache()
+	m.invalidateSysProxyCache()
 	return m.certInfo(ctx, true), nil
 }
 
@@ -364,6 +632,45 @@ func (m *Manager) invalidateTrustCache() {
 	m.trustError = ""
 	m.trustCertSHA1 = ""
 	m.mu.Unlock()
+}
+
+func (m *Manager) invalidateSysProxyCache() {
+	m.mu.Lock()
+	m.sysProxyChecked = time.Time{}
+	m.sysProxyPort = 0
+	m.sysProxyValue = SystemProxyStatus{}
+	m.mu.Unlock()
+}
+
+func (m *Manager) sysProxyInfo(ctx context.Context, port int, forceRefresh bool) SystemProxyStatus {
+	if port == 0 {
+		port = core.DefaultExtBridgePort
+	}
+	m.mu.Lock()
+	if !forceRefresh && m.sysProxyPort == port && !m.sysProxyChecked.IsZero() && time.Since(m.sysProxyChecked) < sysProxyCacheTTL {
+		cached := m.sysProxyValue
+		m.mu.Unlock()
+		return cached
+	}
+	m.mu.Unlock()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	inspector := m.opts.InspectSysProxy
+	if inspector == nil {
+		inspector = inspectSystemProxy
+	}
+	st := inspector(checkCtx, port)
+
+	m.mu.Lock()
+	m.sysProxyChecked = time.Now()
+	m.sysProxyPort = port
+	m.sysProxyValue = st
+	m.mu.Unlock()
+	return st
 }
 
 func (m *Manager) certInfo(ctx context.Context, forceRefresh bool) CertInfo {
@@ -539,12 +846,11 @@ func (m *Manager) handleProxy(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		switch r.URL.Path {
 		case "/extbridge.pac":
-			running, _, port := m.currentListen()
 			w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(http.StatusOK)
 			if r.Method != http.MethodHead {
-				_, _ = io.WriteString(w, PACScript(port, running))
+				_, _ = io.WriteString(w, m.PACScript(r.Context()))
 			}
 			return
 		case "/health":
@@ -860,7 +1166,7 @@ func (m *Manager) mergeInjectedModels(doc map[string]any, cfg core.ExtBridgeSett
 	}
 	doc["data"] = merged
 	doc["cache_ttl_seconds"] = 30
-	if targetExists {
+	if cfg.OverrideOfficial && targetExists {
 		doc["default_model_id"] = ModelPrefix + cfg.TargetModelID
 	}
 }
@@ -982,9 +1288,14 @@ func (m *Manager) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	if stripped, ok := strings.CutPrefix(rawModel, ModelPrefix); ok && strings.TrimSpace(stripped) != "" {
 		targetModelID = strings.TrimSpace(stripped)
 		intercept = true
-	} else if cfg.OverrideOfficial && strings.TrimSpace(cfg.TargetModelID) != "" {
-		targetModelID = strings.TrimSpace(cfg.TargetModelID)
-		intercept = true
+	} else if strings.TrimSpace(cfg.TargetModelID) != "" {
+		if cfg.OverrideOfficial {
+			targetModelID = strings.TrimSpace(cfg.TargetModelID)
+			intercept = true
+		} else if cfg.OverrideQuickActions && isQuickActionRequest(payload, rawModel) {
+			targetModelID = strings.TrimSpace(cfg.TargetModelID)
+			intercept = true
+		}
 	}
 
 	if !intercept {
@@ -1039,6 +1350,65 @@ func (m *Manager) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	m.intercepted.Add(1)
 	m.recordSuccess(targetModelID)
 	gw.ServeHTTP(w, internalReq)
+}
+
+// isQuickActionRequest distinguishes the Kimi browser extension's webpage
+// selection quick-explain / quick-translate popup requests (which hardcode
+// official k2d8* and carry no tools) from normal sidepanel chat turns where
+// the user explicitly chose an official model in the dropdown.
+func isQuickActionRequest(payload map[string]any, rawModel string) bool {
+	if rawTools, ok := payload["tools"].([]any); ok && len(rawTools) > 0 {
+		return false
+	}
+	msgs, _ := payload["messages"].([]any)
+	if len(msgs) == 0 {
+		return false
+	}
+	hasSelectionMarkers := false
+	for _, raw := range msgs {
+		msg, _ := raw.(map[string]any)
+		if msg == nil {
+			continue
+		}
+		role, _ := msg["role"].(string)
+		text := extractPayloadText(msg["content"])
+		if text == "" {
+			continue
+		}
+		if role == "system" || role == "developer" {
+			trimmed := strings.TrimSpace(text)
+			if strings.HasPrefix(trimmed, "Explain the selected page text to help an unfamiliar reader") ||
+				strings.HasPrefix(trimmed, "Translate only the selected term into the requested target language") ||
+				strings.HasPrefix(trimmed, "You translate a passage the reader selected on a web page.") {
+				return true
+			}
+		}
+		if role == "user" && strings.Contains(text, "⟦") && strings.Contains(text, "⟧") {
+			hasSelectionMarkers = true
+		}
+	}
+	return hasSelectionMarkers && strings.HasPrefix(strings.ToLower(strings.TrimSpace(rawModel)), "k2d")
+}
+
+func extractPayloadText(content any) string {
+	switch v := content.(type) {
+	case string:
+		return v
+	case []any:
+		var b strings.Builder
+		for _, item := range v {
+			part, _ := item.(map[string]any)
+			if part == nil {
+				continue
+			}
+			if t, _ := part["text"].(string); t != "" {
+				b.WriteString(t)
+			}
+		}
+		return b.String()
+	default:
+		return ""
+	}
 }
 
 func (m *Manager) forwardUpstream(w http.ResponseWriter, r *http.Request, bufferedBody []byte) {

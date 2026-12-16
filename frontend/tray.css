@@ -1,0 +1,379 @@
+/* Tray popover card — shares Kimi Native / Classic theme tokens from styles.css */
+html, body.tray-body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--ink);
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tray-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: 12px 12px 10px;
+  gap: 10px;
+  box-sizing: border-box;
+  background: var(--bg);
+}
+
+.tray-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.tray-brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.tray-brand__mark {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: var(--ink);
+  color: var(--bg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  font-weight: 800;
+  flex-shrink: 0;
+}
+
+.tray-brand__meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.tray-brand__name {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink);
+  line-height: 1.2;
+}
+
+.tray-status {
+  font-size: 11.5px;
+  color: var(--ink-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tray-refresh-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  font-size: 14px;
+  flex-shrink: 0;
+}
+
+.tray-update-pill {
+  flex-shrink: 0;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--accent-soft, var(--rule));
+  background: var(--accent-soft, var(--surface));
+  color: var(--accent, var(--ink));
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tray-update-pill:hover {
+  filter: brightness(0.97);
+}
+
+.tray-primary-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.tray-action-btn {
+  width: 100%;
+  justify-content: center;
+  min-height: 34px;
+}
+
+.tray-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-right: 1px;
+}
+
+.tray-card {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 11px;
+  border: 1px solid var(--rule-soft);
+  background: var(--surface);
+}
+
+.tray-card__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tray-card__title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tray-link-btn {
+  border: 0;
+  background: transparent;
+  padding: 2px 4px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--ink-3);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.tray-link-btn:hover {
+  color: var(--ink);
+  background: var(--hover);
+}
+
+.tray-quota-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.tray-bar-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.tray-bar-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+.tray-bar-label {
+  color: var(--ink-2);
+  font-weight: 500;
+}
+
+.tray-bar-val {
+  color: var(--ink);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.tray-bar-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--sunk);
+  overflow: hidden;
+  display: flex;
+}
+
+.tray-bar-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.tray-bar-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tray-swatch-pair {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.tray-empty {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-3);
+}
+
+.tray-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.tray-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--sunk);
+}
+
+.tray-kpi__label {
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.tray-kpi__val {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tray-balance-list,
+.tray-account-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.tray-balance-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  background: var(--sunk);
+  font-size: 12px;
+}
+
+.tray-balance-name {
+  color: var(--ink-2);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tray-balance-val {
+  color: var(--ink);
+  font-weight: 600;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.tray-account-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  background: var(--sunk);
+  color: var(--ink);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tray-account-btn:hover:not(:disabled) {
+  border-color: var(--rule);
+  background: var(--hover);
+}
+
+.tray-account-btn[data-active="true"] {
+  border-color: var(--rule);
+  background: var(--surface);
+  font-weight: 600;
+}
+
+.tray-account-btn:disabled {
+  opacity: 0.72;
+  cursor: default;
+}
+
+.tray-account-meta {
+  font-size: 11px;
+  color: var(--ink-3);
+  flex-shrink: 0;
+}
+
+.tray-notice {
+  margin: 0;
+  padding: 6px 9px;
+  border-radius: 8px;
+  background: var(--sunk);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  flex-shrink: 0;
+}
+
+.tray-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--rule-soft);
+  flex-shrink: 0;
+}
+
+.tray-foot__links {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.tray-foot-btn {
+  border: 0;
+  background: transparent;
+  padding: 5px 8px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-2);
+  cursor: pointer;
+}
+
+.tray-foot-btn:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.tray-foot-btn--danger:hover {
+  color: var(--bad, #dc2626);
+}

@@ -1,4 +1,4 @@
-import { API, request, setHidden, setText, showToast, state } from './app-core.js';
+import { API, request, setHidden, setSubtab, setText, showToast, state } from './app-core.js';
 import { $, el } from './ui-primitives.js';
 
 const KERNEL_IMAGE_PRESETS = [
@@ -65,6 +65,7 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
   let busyProxy = false;
   let busyExtBridge = false;
   let busyExtBridgeCert = false;
+  let busyExtBridgeSysProxy = false;
   let busyExtBridgeTest = false;
   let busyKernel = false;
   let busyBackup = false;
@@ -86,8 +87,16 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     const node = modals[name];
     if (!node) return;
     setHidden(node, false);
+    if (name === 'translation' || name === 'extbridge') {
+      setSubtab('enhancements', 'interaction', { persist: false });
+    } else if (name === 'resilience' || name === 'proxy' || name === 'kernel' || name === 'web') {
+      setSubtab('enhancements', 'runtime', { persist: false });
+    }
     if (name === 'proxy') renderProxyModal(state.data);
-    if (name === 'extbridge') renderExtBridgeModal(state.data);
+    if (name === 'extbridge') {
+      setSubtab('extbridge', 'basic', { persist: false });
+      renderExtBridgeModal(state.data);
+    }
     if (name === 'resilience') renderResilienceModal(state.data);
     if (name === 'kernel') renderKernelModal(state.data);
     if (name === 'backupExport') resetBackupExportModal();
@@ -221,6 +230,46 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     }
   }
 
+  function resolveExtBridgeTarget(eb) {
+    const targetId = String(eb?.targetModelId || '').trim();
+    if (!targetId) return null;
+    if (eb?.activeTargetModel && typeof eb.activeTargetModel === 'object') {
+      const a = eb.activeTargetModel;
+      const displayName = String(a.displayName || a.id || targetId);
+      const providerLabel = String(a.providerLabel || '');
+      return {
+        id: String(a.id || targetId),
+        displayName,
+        providerLabel,
+        label: providerLabel ? `${displayName} · ${providerLabel}` : displayName,
+        isKimiCode: a.isKimiCode === true,
+        available: a.available !== false,
+      };
+    }
+    const models = Array.isArray(eb?.models) ? eb.models : [];
+    const hit = models.find((m) => m.id === targetId);
+    if (hit) {
+      const displayName = String(hit.displayName || hit.id || targetId);
+      const providerLabel = String(hit.providerLabel || '');
+      return {
+        id: String(hit.id || targetId),
+        displayName,
+        providerLabel,
+        label: providerLabel ? `${displayName} · ${providerLabel}` : displayName,
+        isKimiCode: hit.isKimiCode === true,
+        available: true,
+      };
+    }
+    return {
+      id: targetId,
+      displayName: targetId,
+      providerLabel: '',
+      label: targetId,
+      isKimiCode: false,
+      available: false,
+    };
+  }
+
   function extBridgeClashRule(port) {
     const p = Number(port) || 28766;
     return [
@@ -241,9 +290,18 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
       });
       applyUpdatedState(res?.state);
       if (!silent) {
-        if (patch.enabled === true) {
+        if (patch.targetModelId !== undefined || patch.overrideQuickActions !== undefined) {
+          const nextEb = res?.state?.extBridge || {};
+          const target = resolveExtBridgeTarget(nextEb);
+          showToast(
+            nextEb.overrideQuickActions === true && target
+              ? `网页划词翻译/解释模型已设为：${target.label}`
+              : '网页划词翻译/解释已设为官方默认（调用官方 K2.8 模型）。',
+            'ok',
+          );
+        } else if (patch.enabled === true) {
           const trusted = res?.state?.extBridge?.runtime?.cert?.trusted === true;
-          showToast(trusted ? '已开启 Kimi 浏览器扩展接入。' : '扩展中转已启动，请按指引安装本机专用证书并配置浏览器分流。', 'ok');
+          showToast(trusted ? '已开启 Kimi 浏览器扩展接入。' : '扩展中转已启动，请点击「一键开启接入」完成证书与系统分流配置。', 'ok');
         } else if (patch.enabled === false) {
           showToast('已关闭 Kimi 浏览器扩展接入。', 'ok');
         } else {
@@ -257,6 +315,81 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
       return false;
     } finally {
       busyExtBridge = false;
+    }
+  }
+
+  async function runExtBridgeTakeover(enabled, extraPatch = {}) {
+    if (busyExtBridge || !state.data) return false;
+    busyExtBridge = true;
+    renderExtBridgeModal(state.data);
+    try {
+      const res = await request(API.extBridgeTakeover, {
+        method: 'POST',
+        body: {
+          revision: state.data.revision,
+          enabled: Boolean(enabled),
+          ...(enabled ? { injectModels: true, overrideOfficial: false } : {}),
+          ...extraPatch,
+        },
+      });
+      applyUpdatedState(res?.state);
+      const tk = res?.takeover || {};
+      const nextEb = res?.state?.extBridge || {};
+      const target = resolveExtBridgeTarget(nextEb);
+      const sp = tk.systemProxy || nextEb?.runtime?.systemProxy || {};
+      if (enabled) {
+        if (tk.warning === 'sysproxy_conflict_pac' || sp.conflictPac) {
+          setSubtab('extbridge', 'advanced', { persist: false });
+          const fold = $('extbridge-advanced-fold');
+          if (fold) fold.open = true;
+          showToast('证书与中转已就绪，但系统正在使用其他自动代理脚本未覆盖，请在「高级与分流」手动规则中复制 1 行配置。', 'warn');
+        } else if (sp.active) {
+          const hasReplace = nextEb.overrideQuickActions === true;
+          const modelNote = hasReplace && target && target.available ? `，划词模型为「${target.label}」` : '，已在扩展下拉框加入本机模型';
+          const chainNote = sp.chainedProxy ? `（已自动串联现有代理 ${sp.chainedProxy}）` : '';
+          showToast(`已一键开启浏览器扩展接入${modelNote}${chainNote}。`, 'ok');
+        } else {
+          showToast('浏览器扩展中转已启动。', 'ok');
+        }
+      } else if (tk.warning === 'sysproxy_restore_cancelled') {
+        showToast('已关闭扩展接入；系统分流还原被取消，可稍后在高级设置中点击「还原系统分流」。', 'warn');
+      } else {
+        showToast('已关闭浏览器扩展接入，并还原系统分流设置。', 'ok');
+      }
+      return true;
+    } catch (error) {
+      showToast(error?.message || (enabled ? '一键开启浏览器扩展接入失败。' : '关闭浏览器扩展接入失败。'), 'error');
+      render(state.data);
+      return false;
+    } finally {
+      busyExtBridge = false;
+      renderExtBridgeModal(state.data);
+    }
+  }
+
+  async function runExtBridgeSysProxy(apply) {
+    if (busyExtBridgeSysProxy) return;
+    busyExtBridgeSysProxy = true;
+    renderExtBridgeModal(state.data);
+    try {
+      const res = await request(apply ? API.extBridgeSysProxyApply : API.extBridgeSysProxyRestore, {
+        method: 'POST',
+        body: {},
+      });
+      applyUpdatedState(res?.state);
+      const sp = res?.systemProxy || res?.state?.extBridge?.runtime?.systemProxy || {};
+      if (apply) {
+        const chainNote = sp.chainedProxy ? `（已串联现有代理 ${sp.chainedProxy}）` : '';
+        showToast(`系统自动分流已生效${chainNote}。`, 'ok');
+      } else {
+        showToast('已还原系统自动分流设置。', 'ok');
+      }
+    } catch (error) {
+      showToast(error?.message || (apply ? '恢复系统分流失败。' : '还原系统分流失败。'), 'error');
+      if (typeof onRefresh === 'function') void onRefresh({ silent: true, force: true });
+    } finally {
+      busyExtBridgeSysProxy = false;
+      renderExtBridgeModal(state.data);
     }
   }
 
@@ -297,7 +430,7 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
           msg = `连通正常：本机中转已监听（${r.listenAddr || ''}），证书受系统信任，HTTPS 握手成功，已准备注入 ${Number(r.injectedModelCount || 0)} 个模型（${Number(r.durationMs || 0)} ms）。`;
         } else if (!r.proxyRunning) {
           tone = 'bad';
-          msg = '本机中转尚未启动，请先打开上方「启用本机扩展中转」开关。';
+          msg = '本机中转尚未启动，请先点击上方「一键开启接入」或打开开关。';
         } else if (r.tlsHandshakeOk && r.modelsEndpointOk && !r.certTrusted) {
           tone = 'warn';
           msg = `本机中转与模型注入已就绪（${Number(r.injectedModelCount || 0)} 个模型），但系统尚未信任本机专用证书；请先点上方「一键安装证书」。`;
@@ -326,25 +459,93 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     const eb = data?.extBridge || {};
     const rt = eb.runtime || {};
     const cert = rt.cert || {};
+    const sp = rt.systemProxy || {};
     const port = Number(rt.port || eb.port || 28766);
+    const enabled = eb.enabled === true;
+    const autoSysProxy = eb.autoSystemProxy !== false;
+    const overrideQuick = eb.overrideQuickActions === true;
+    const modelsCount = Array.isArray(eb.models) ? eb.models.length : 0;
+    const target = resolveExtBridgeTarget(eb);
 
     const enabledToggle = $('extbridge-modal-enabled');
-    if (enabledToggle) enabledToggle.checked = eb.enabled === true;
+    if (enabledToggle) {
+      enabledToggle.checked = enabled;
+      enabledToggle.disabled = busyExtBridge;
+    }
 
     const modalStatus = $('extbridge-modal-status');
     if (modalStatus) {
-      if (!eb.enabled) {
+      if (!enabled) {
         setText(modalStatus, '未开启');
         modalStatus.dataset.tone = 'neutral';
-      } else if (rt.running && cert.trusted) {
-        setText(modalStatus, `运行中 · 127.0.0.1:${port}`);
+      } else if (rt.running && cert.trusted && sp.active) {
+        setText(modalStatus, '已一键接入');
         modalStatus.dataset.tone = 'ok';
+      } else if (rt.running && cert.trusted) {
+        setText(modalStatus, autoSysProxy ? '待启用系统分流' : `运行中 · 手动分流 :${port}`);
+        modalStatus.dataset.tone = autoSysProxy ? 'warn' : 'ok';
       } else if (rt.running) {
-        setText(modalStatus, `已监听 :${port} · 待装证书`);
+        setText(modalStatus, '待安装证书');
         modalStatus.dataset.tone = 'warn';
       } else {
         setText(modalStatus, '未监听（检查端口）');
         modalStatus.dataset.tone = 'bad';
+      }
+    }
+
+    const takeoverBtn = $('extbridge-takeover-btn');
+    if (takeoverBtn) {
+      takeoverBtn.disabled = busyExtBridge || busyExtBridgeCert || busyExtBridgeSysProxy;
+      if (busyExtBridge) {
+        setText(takeoverBtn, '正在处理…');
+      } else if (!enabled) {
+        setText(takeoverBtn, '一键开启接入');
+      } else if (!cert.trusted) {
+        setText(takeoverBtn, '安装证书并生效');
+      } else if (autoSysProxy && !sp.active && !sp.conflictPac) {
+        setText(takeoverBtn, '开启系统分流');
+      } else {
+        setText(takeoverBtn, '关闭接入');
+      }
+      takeoverBtn.classList?.toggle('btn--primary', !enabled || !cert.trusted || (autoSysProxy && !sp.active && !sp.conflictPac));
+      takeoverBtn.classList?.toggle('btn--outline', enabled && cert.trusted && (!autoSysProxy || sp.active || sp.conflictPac));
+    }
+
+    const sysApplyBtn = $('extbridge-sysproxy-apply-btn');
+    if (sysApplyBtn) {
+      const showRecover = enabled && rt.running && cert.trusted && !sp.active && !sp.conflictPac && sp.supported !== false;
+      setHidden(sysApplyBtn, !showRecover);
+      sysApplyBtn.disabled = busyExtBridgeSysProxy || busyExtBridge;
+      setText(sysApplyBtn, busyExtBridgeSysProxy ? '正在恢复…' : '恢复系统分流');
+    }
+
+    const sysRestoreBtn = $('extbridge-sysproxy-restore-btn');
+    if (sysRestoreBtn) {
+      const canRestore = Boolean(sp.active || (sp.configuredUrl && String(sp.configuredUrl).includes('/extbridge.pac')));
+      setHidden(sysRestoreBtn, !canRestore);
+      sysRestoreBtn.disabled = busyExtBridgeSysProxy || busyExtBridge;
+      setText(sysRestoreBtn, busyExtBridgeSysProxy ? '正在还原…' : '还原系统分流');
+    }
+
+    const sysProxyLine = $('extbridge-sysproxy-line');
+    if (sysProxyLine) {
+      if (sp.conflictPac) {
+        setText(sysProxyLine, `检测到系统正在使用其他自动代理脚本（${sp.conflictPacUrl || '已配置'}），为免覆盖原有规则未自动替换；请切到「高级与分流」页签查看手动分流规则。`);
+      } else if (enabled && rt.running && cert.trusted && sp.active) {
+        if (sp.chainedProxy) {
+          setText(sysProxyLine, `系统自动分流已生效（仅分流扩展域名，其余网站已自动串联现有代理 ${sp.chainedProxy}）。`);
+        } else {
+          setText(sysProxyLine, '系统自动分流已生效（仅分流扩展域名，其余网站直连或继续走 TUN）。');
+        }
+      } else if (enabled && rt.running && cert.trusted && !sp.active) {
+        setText(sysProxyLine, autoSysProxy
+          ? '系统自动分流当前未生效（可能被代理软件重设）；点右侧「恢复系统分流」即可一键重新挂回。'
+          : `当前使用手动分流模式（本机中转 127.0.0.1:${port}），如需免手动配置可在「高级与分流」页签开启自动系统分流。`);
+      } else if (enabled && !cert.trusted) {
+        setText(sysProxyLine, '尚未安装本机专用证书；点击「完成证书安装并接入」，确认一次系统提示后即可立即生效。');
+      } else {
+        const chainHint = sp.chainedProxy ? `（已探测到现有系统代理 ${sp.chainedProxy}，开启后会自动串联，不冲突）` : '（兼容无代理与 TUN 模式，关闭即自动还原）';
+        setText(sysProxyLine, `开启时自动配置系统分流并安装专用证书${chainHint}。`);
       }
     }
 
@@ -354,24 +555,58 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
         setText(statsLine, `最近异常：${rt.lastError}`);
       } else if (Number(rt.interceptedRequests || 0) > 0 || Number(rt.passthroughRequests || 0) > 0) {
         const parts = [`已转发 ${Number(rt.interceptedRequests || 0)} 次`];
-        if (rt.lastModel) parts.push(`最近模型 ${rt.lastModel}`);
-        parts.push(`直通 ${Number(rt.passthroughRequests || 0)} 次`);
+        if (rt.lastModel) parts.push(`最近实际服务模型 ${rt.lastModel}`);
+        parts.push(`直通官方 ${Number(rt.passthroughRequests || 0)} 次`);
         setText(statsLine, parts.join(' · '));
       } else {
-        setText(statsLine, '开启后在本机监听专属端口，KimiWork + 退出时浏览器会自动恢复直连。');
+        setText(statsLine, '发一条侧边栏消息后，这里会实时显示「已转发」次数与最近实际提供服务的模型名称。');
+      }
+    }
+
+    const callout = $('extbridge-active-model-callout');
+    const calloutName = $('extbridge-active-model-name');
+    const calloutNote = $('extbridge-active-model-note');
+    if (callout && calloutName && calloutNote) {
+      if (!enabled) {
+        callout.dataset.tone = 'neutral';
+        setText(calloutName, '尚未开启');
+        setText(calloutNote, '点击「一键开启接入」后，即可在扩展侧边栏下拉框选择本机网关模型；网页划词默认为官方默认（调用官方 K2.8 模型）。');
+      } else if (overrideQuick && target && !target.available) {
+        callout.dataset.tone = 'bad';
+        setText(calloutName, `划词替换模型已停用（${target.id}）`);
+        setText(calloutNote, '划词请求会被拦截报错（绝不静默扣 Work 额度），请在下方改选已启用模型或切回「官方默认」。');
+      } else if (overrideQuick && target) {
+        callout.dataset.tone = cert.trusted ? 'ok' : 'warn';
+        setText(calloutName, `下拉框自由选择 · 划词模型：${target.label}`);
+        setText(calloutNote, cert.trusted
+          ? `已向扩展下拉框加入 ${modelsCount} 个本机模型（选官方走官方、选本机模型走本机网关）；仅网页划词翻译/解释改走「${target.label}」。`
+          : '划词模型已指定，完成上方证书安装后即可在浏览器扩展中生效。');
+      } else {
+        callout.dataset.tone = cert.trusted ? 'ok' : 'warn';
+        setText(calloutName, `下拉框自由选择（已注入 ${modelsCount} 个本机模型）`);
+        setText(calloutNote, '侧边栏选官方模型走官方额度，选本机模型走本机网关；网页划词翻译/解释为官方默认（调用官方 K2.8 模型）。');
+      }
+    }
+
+    const guideModelRule = $('extbridge-guide-model-rule');
+    if (guideModelRule) {
+      if (overrideQuick && target && target.available) {
+        setText(guideModelRule, `扩展下拉框缓存约 5 分钟自动刷新（重载扩展可立即生效）；侧边栏选官方走官方、选本机模型走本机网关，网页划词翻译/解释已指定由「${target.label}」服务。`);
+      } else {
+        setText(guideModelRule, '开启后扩展模型列表缓存约 5 分钟自动刷新（重载扩展可立即看到本机模型）；侧边栏选官方走官方、选本机模型走本机网关，网页划词为官方默认（调用官方 K2.8 模型）。');
       }
     }
 
     const certBadge = $('extbridge-cert-badge');
     if (certBadge) {
       if (cert.trusted) {
-        setText(certBadge, '已受系统信任');
+        setText(certBadge, '证书已信任');
         certBadge.dataset.tone = 'ok';
       } else if (cert.exists) {
-        setText(certBadge, '已生成 · 未安装信任');
+        setText(certBadge, '证书待信任');
         certBadge.dataset.tone = 'warn';
       } else {
-        setText(certBadge, '尚未生成');
+        setText(certBadge, '证书未生成');
         certBadge.dataset.tone = 'neutral';
       }
     }
@@ -390,25 +625,23 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
 
     const installBtn = $('extbridge-cert-install');
     if (installBtn) {
-      installBtn.disabled = busyExtBridgeCert;
+      installBtn.disabled = busyExtBridgeCert || busyExtBridge;
       setText(installBtn, busyExtBridgeCert ? '正在处理…' : (cert.trusted ? '重新安装证书' : '一键安装证书'));
     }
     const uninstallBtn = $('extbridge-cert-uninstall');
     if (uninstallBtn) {
-      uninstallBtn.disabled = busyExtBridgeCert;
+      uninstallBtn.disabled = busyExtBridgeCert || busyExtBridge;
       setHidden(uninstallBtn, !cert.exists && !cert.trusted);
     }
 
     const modelSel = $('extbridge-model-select');
     if (modelSel) {
       const models = Array.isArray(eb.models) ? eb.models : [];
-      const currentTarget = String(eb.targetModelId || '');
+      const selectedQuickId = overrideQuick ? String(eb.targetModelId || '') : '';
       const opts = [];
       const emptyOpt = document.createElement('option');
       emptyOpt.value = '';
-      emptyOpt.textContent = models.length
-        ? '不默认替换（仅在扩展模型菜单手动选用）'
-        : '尚未添加可用模型（请先在「模型」页添加 Kimi Code 或第三方模型）';
+      emptyOpt.textContent = '官方默认（调用官方 K2.8 模型）';
       opts.push(emptyOpt);
       for (const m of models) {
         const opt = document.createElement('option');
@@ -418,20 +651,18 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
         opt.textContent = `${prefix}${m.displayName || m.id}${suffix}`;
         opts.push(opt);
       }
-      if (currentTarget && !models.some((m) => m.id === currentTarget)) {
+      if (selectedQuickId && !models.some((m) => m.id === selectedQuickId)) {
         const staleOpt = document.createElement('option');
-        staleOpt.value = currentTarget;
-        staleOpt.textContent = `${currentTarget}（当前模型已停用，请重选）`;
+        staleOpt.value = selectedQuickId;
+        staleOpt.textContent = `${selectedQuickId}（当前模型已停用，请重选）`;
         opts.push(staleOpt);
       }
       modelSel.replaceChildren(...opts);
-      modelSel.value = currentTarget;
+      modelSel.value = selectedQuickId;
     }
 
-    const overrideToggle = $('extbridge-override-toggle');
-    if (overrideToggle) overrideToggle.checked = eb.overrideOfficial !== false;
-    const injectToggle = $('extbridge-inject-toggle');
-    if (injectToggle) injectToggle.checked = eb.injectModels !== false;
+    const autoSysToggle = $('extbridge-autosysproxy-toggle');
+    if (autoSysToggle) autoSysToggle.checked = autoSysProxy;
 
     const portInput = $('extbridge-port-input');
     if (portInput && document.activeElement !== portInput) {
@@ -925,7 +1156,9 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     const ebEnabled = eb.enabled === true;
     const ebRt = eb.runtime || {};
     const ebCert = ebRt.cert || {};
+    const ebSp = ebRt.systemProxy || {};
     const ebPort = Number(ebRt.port || eb.port || 28766);
+    const ebTarget = resolveExtBridgeTarget(eb);
     const ebToggle = $('enh-extbridge-toggle');
     if (ebToggle) ebToggle.checked = ebEnabled;
     const ebBadge = $('enh-extbridge-badge');
@@ -933,15 +1166,43 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
       if (!ebEnabled) {
         setText(ebBadge, '未开启');
         ebBadge.dataset.tone = 'neutral';
-      } else if (ebRt.running && ebCert.trusted) {
-        setText(ebBadge, `运行中 · :${ebPort}`);
+      } else if (ebRt.running && ebCert.trusted && ebSp.active) {
+        setText(ebBadge, '已一键接入');
         ebBadge.dataset.tone = 'ok';
+      } else if (ebRt.running && ebCert.trusted) {
+        setText(ebBadge, eb.autoSystemProxy !== false ? '待恢复分流' : `运行中 · :${ebPort}`);
+        ebBadge.dataset.tone = eb.autoSystemProxy !== false ? 'warn' : 'ok';
       } else if (ebRt.running) {
         setText(ebBadge, '待安装证书');
         ebBadge.dataset.tone = 'warn';
       } else {
         setText(ebBadge, '端口待检查');
         ebBadge.dataset.tone = 'bad';
+      }
+    }
+    const ebModelTag = $('enh-extbridge-model-tag');
+    const ebOverrideQuick = eb.overrideQuickActions === true;
+    const ebModelsCount = Array.isArray(eb.models) ? eb.models.length : 0;
+    if (ebModelTag) {
+      if (ebEnabled && ebOverrideQuick && ebTarget) {
+        setText(ebModelTag, ebTarget.available ? `划词模型：${ebTarget.label}` : `划词模型已停用：${ebTarget.id}`);
+        setHidden(ebModelTag, false);
+      } else if (ebEnabled) {
+        setText(ebModelTag, `已注入 ${ebModelsCount} 个模型 · 官方直通`);
+        setHidden(ebModelTag, false);
+      } else {
+        setHidden(ebModelTag, true);
+      }
+    }
+    const ebDesc = $('enh-extbridge-desc');
+    if (ebDesc) {
+      const countNote = Number(ebRt.interceptedRequests || 0) > 0 ? `（已转发 ${Number(ebRt.interceptedRequests)} 次）` : '';
+      if (ebEnabled && ebOverrideQuick && ebTarget && ebTarget.available) {
+        setText(ebDesc, `侧边栏下拉框自由选官方或本机模型，网页划词翻译/解释已指定由「${ebTarget.label}」服务${countNote}。`);
+      } else if (ebEnabled) {
+        setText(ebDesc, `已在扩展下拉框加入 ${ebModelsCount} 个本机模型（选官方走官方、选第三方走第三方）；划词为官方默认（官方 K2.8）${countNote}。`);
+      } else {
+        setText(ebDesc, '一键把本机网关模型加入 Chrome / Edge 扩展下拉框（选官方走官方、选第三方走第三方），划词翻译/解释默认走官方 K2.8，可按需改选本机模型。');
       }
     }
 
@@ -1089,19 +1350,40 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
 
     // Browser extension bridge controls
     $('enh-extbridge-toggle')?.addEventListener('change', (event) => {
-      void saveExtBridge({ enabled: Boolean(event.target.checked) });
+      void runExtBridgeTakeover(Boolean(event.target.checked));
     });
     $('extbridge-modal-enabled')?.addEventListener('change', (event) => {
-      void saveExtBridge({ enabled: Boolean(event.target.checked) });
+      void runExtBridgeTakeover(Boolean(event.target.checked));
     });
+    $('extbridge-takeover-btn')?.addEventListener('click', () => {
+      const eb = state.data?.extBridge || {};
+      const rt = eb.runtime || {};
+      const cert = rt.cert || {};
+      const sp = rt.systemProxy || {};
+      const enabled = eb.enabled === true;
+      const autoSys = eb.autoSystemProxy !== false;
+      const needsEnableOrFinish = !enabled || !cert.trusted || (autoSys && !sp.active && !sp.conflictPac);
+      void runExtBridgeTakeover(needsEnableOrFinish);
+    });
+    $('extbridge-sysproxy-apply-btn')?.addEventListener('click', () => { void runExtBridgeSysProxy(true); });
+    $('extbridge-sysproxy-restore-btn')?.addEventListener('click', () => { void runExtBridgeSysProxy(false); });
     $('extbridge-model-select')?.addEventListener('change', (event) => {
-      void saveExtBridge({ targetModelId: String(event.target.value || '') });
+      const val = String(event.target.value || '').trim();
+      void saveExtBridge({
+        targetModelId: val,
+        overrideQuickActions: Boolean(val),
+        overrideOfficial: false,
+        injectModels: true,
+      });
     });
-    $('extbridge-override-toggle')?.addEventListener('change', (event) => {
-      void saveExtBridge({ overrideOfficial: Boolean(event.target.checked) });
-    });
-    $('extbridge-inject-toggle')?.addEventListener('change', (event) => {
-      void saveExtBridge({ injectModels: Boolean(event.target.checked) });
+    $('extbridge-autosysproxy-toggle')?.addEventListener('change', (event) => {
+      const autoSys = Boolean(event.target.checked);
+      const enabled = state.data?.extBridge?.enabled === true;
+      if (enabled) {
+        void runExtBridgeTakeover(true, { autoSystemProxy: autoSys });
+      } else {
+        void saveExtBridge({ autoSystemProxy: autoSys });
+      }
     });
     $('extbridge-save-port-btn')?.addEventListener('click', () => {
       const raw = Number($('extbridge-port-input')?.value || 0);

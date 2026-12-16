@@ -57,6 +57,21 @@ func platformWindowOptions(opts application.WebviewWindowOptions) application.We
 	return opts
 }
 
+func platformTrayPopoverOptions(opts application.WebviewWindowOptions) application.WebviewWindowOptions {
+	opts.Frameless = true
+	opts.AlwaysOnTop = true
+	opts.DisableResize = true
+	opts.Hidden = true
+	opts.BackgroundColour = initialWindowBackground(C.kwpIsSystemDarkMode() != 0)
+	opts.Mac = application.MacWindow{
+		TitleBar:      application.MacTitleBarHidden,
+		CornerType:    application.MacWindowCornerTypeRounded,
+		CornerRadius:  14,
+		DisableShadow: false,
+	}
+	return opts
+}
+
 func applyPlatformWindowTheme(window *application.WebviewWindow, mode, skin string) {
 	if window == nil {
 		return

@@ -59,10 +59,21 @@ func normalizeThemeMode(raw string) string {
 }
 
 type windowAppearanceController struct {
-	mu     sync.Mutex
-	mode   string
-	skin   string
-	window *application.WebviewWindow
+	mu           sync.Mutex
+	mode         string
+	skin         string
+	window       *application.WebviewWindow
+	extraWindows []*application.WebviewWindow
+}
+
+func (c *windowAppearanceController) addWindow(w *application.WebviewWindow) {
+	if c == nil || w == nil {
+		return
+	}
+	c.mu.Lock()
+	c.extraWindows = append(c.extraWindows, w)
+	c.mu.Unlock()
+	c.apply()
 }
 
 func attachWindowAppearance(app *application.App, window *application.WebviewWindow, onNavigationComplete func()) *windowAppearanceController {
@@ -145,10 +156,25 @@ func (c *windowAppearanceController) onSystemThemeChanged() {
 }
 
 func (c *windowAppearanceController) apply() {
-	if c.window == nil {
+	c.mu.Lock()
+	mainWin := c.window
+	extras := append([]*application.WebviewWindow(nil), c.extraWindows...)
+	mode := c.mode
+	skin := c.skin
+	c.mu.Unlock()
+	if mainWin == nil && len(extras) == 0 {
 		return
 	}
 	application.InvokeAsync(func() {
-		applyPlatformWindowTheme(c.window, c.currentMode(), c.currentSkin())
+		if mainWin != nil {
+			applyPlatformWindowTheme(mainWin, mode, skin)
+		}
+		for _, w := range extras {
+			if w == nil {
+				continue
+			}
+			applyPlatformWindowTheme(w, mode, skin)
+			w.ExecJS(`if (window.__kwpTraySyncTheme) window.__kwpTraySyncTheme();`)
+		}
 	})
 }

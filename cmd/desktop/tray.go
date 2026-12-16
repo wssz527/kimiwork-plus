@@ -502,7 +502,7 @@ func trayOpenWorkFailureMessage(err error) string {
 	}
 }
 
-func installTray(app *application.App, tray *application.SystemTray, dir string, diagnostics *windowDiagnostics, openWindow func(), nav *windowNavController) {
+func installTray(app *application.App, tray *application.SystemTray, dir string, diagnostics *windowDiagnostics, openWindow func(), nav *windowNavController) *trayController {
 	client := accountTrayClient{dir: dir, client: &http.Client{Timeout: trayHTTPTimeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
 	menu := app.NewMenu()
 	updateItem := menu.Add(trayUpdatePlaceholder)
@@ -512,13 +512,13 @@ func installTray(app *application.App, tray *application.SystemTray, dir string,
 		application.InvokeAsync(func() { nav.RequestOpenUpdates() })
 	})
 	menu.Add("打开 KimiWork +").OnClick(func(*application.Context) { openWindow() })
-	menu.Add("打开 Kimi Work").OnClick(func(*application.Context) {
+	menu.Add("打开 Kimi").OnClick(func(*application.Context) {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), trayOpenWorkTimeout)
 			defer cancel()
 			if err := client.openWork(ctx); err != nil {
 				application.InvokeAsync(func() {
-					app.Dialog.Error().SetTitle("无法打开 Kimi Work").SetMessage(trayOpenWorkFailureMessage(err)).Show()
+					app.Dialog.Error().SetTitle("无法打开 Kimi").SetMessage(trayOpenWorkFailureMessage(err)).Show()
 				})
 			}
 		}()
@@ -570,4 +570,5 @@ func installTray(app *application.App, tray *application.SystemTray, dir string,
 	}
 	tray.OnClick(controller.open)
 	tray.OnRightClick(controller.open)
+	return controller
 }

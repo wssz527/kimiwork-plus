@@ -9,6 +9,7 @@ import (
 
 	"github.com/wssz527/kimiwork-plus/internal/core"
 	"github.com/wssz527/kimiwork-plus/internal/extbridge"
+	"github.com/wssz527/kimiwork-plus/internal/protocol"
 )
 
 // AttachExtBridge creates and attaches an extbridge.Manager wired to this
@@ -60,13 +61,16 @@ func (s *Service) SyncExtBridge(d core.Document) error {
 	if mgr == nil {
 		return nil
 	}
-	return mgr.Configure(core.ReadExtBridgeSettings(d))
+	if err := mgr.Configure(core.ReadExtBridgeSettings(d)); err != nil {
+		return err
+	}
+	mgr.SyncSilentSystemProxy(context.Background())
+	return nil
 }
 
-func (s *Service) extBridgePACScript() string {
+func (s *Service) extBridgePACScript(ctx context.Context) string {
 	if mgr := s.extBridgeManager(); mgr != nil {
-		st := mgr.Status(context.Background())
-		return extbridge.PACScript(st.Port, st.Running)
+		return mgr.PACScript(ctx)
 	}
 	if s.Store != nil {
 		if d, _, err := s.Store.Read(); err == nil {
@@ -94,15 +98,42 @@ func (s *Service) extBridgeState(d core.Document) core.Document {
 			TargetHost: extbridge.TargetHost,
 		}
 	}
+	var activeTarget any
+	if cfg.TargetModelID != "" {
+		found := false
+		for _, m := range models {
+			if m.ID == cfg.TargetModelID {
+				activeTarget = core.Document{
+					"id":            m.ID,
+					"displayName":   m.DisplayName,
+					"providerLabel": m.ProviderLabel,
+					"isKimiCode":    m.IsKimiCode,
+					"available":     true,
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			activeTarget = core.Document{
+				"id":          cfg.TargetModelID,
+				"displayName": cfg.TargetModelID,
+				"available":   false,
+			}
+		}
+	}
 	return core.Document{
-		"enabled":            cfg.Enabled,
-		"port":               cfg.Port,
-		"targetModelId":      cfg.TargetModelID,
-		"overrideOfficial":   cfg.OverrideOfficial,
-		"injectModels":       cfg.InjectModels,
-		"recommendedModelId": recommended,
-		"models":             models,
-		"runtime":            runtimeStatus,
+		"enabled":              cfg.Enabled,
+		"port":                 cfg.Port,
+		"targetModelId":        cfg.TargetModelID,
+		"overrideQuickActions": cfg.OverrideQuickActions,
+		"overrideOfficial":     cfg.OverrideOfficial,
+		"injectModels":         cfg.InjectModels,
+		"autoSystemProxy":      cfg.AutoSystemProxy,
+		"recommendedModelId":   recommended,
+		"activeTargetModel":    activeTarget,
+		"models":               models,
+		"runtime":              runtimeStatus,
 	}
 }
 
@@ -149,13 +180,18 @@ func (s *Service) extBridgeModels(d core.Document) []extbridge.GatewayModel {
 		if ctxWin <= 0 {
 			ctxWin = intFromAny(m["contextLimit"])
 		}
-		var efforts []string
+		var (
+			efforts       []string
+			defaultEffort string
+		)
 		if m["reasoning"] == true {
+			var rawEfforts []string
 			for _, e := range core.Rows(m["reasoningEfforts"]) {
 				if es := core.String(e); es != "" {
-					efforts = append(efforts, es)
+					rawEfforts = append(rawEfforts, es)
 				}
 			}
+			efforts, defaultEffort = protocol.NormalizeKimiEfforts(rawEfforts, core.String(m["defaultEffort"]))
 		}
 		out = append(out, extbridge.GatewayModel{
 			ID:               id,
@@ -163,7 +199,7 @@ func (s *Service) extBridgeModels(d core.Document) []extbridge.GatewayModel {
 			ProviderLabel:    providerLabel,
 			ContextWindow:    ctxWin,
 			SupportedEfforts: efforts,
-			DefaultEffort:    core.String(m["defaultEffort"]),
+			DefaultEffort:    defaultEffort,
 			IsKimiCode:       isKimiCode,
 		})
 	}
@@ -220,6 +256,12 @@ func (s *Service) saveExtBridge(in core.Document) (any, error) {
 				return nil, errors.New("invalid_ext_bridge_settings")
 			}
 			nextCfg.Enabled = v
+		case "overrideQuickActions":
+			v, ok := val.(bool)
+			if !ok {
+				return nil, errors.New("invalid_ext_bridge_settings")
+			}
+			nextCfg.OverrideQuickActions = v
 		case "overrideOfficial":
 			v, ok := val.(bool)
 			if !ok {
@@ -232,6 +274,12 @@ func (s *Service) saveExtBridge(in core.Document) (any, error) {
 				return nil, errors.New("invalid_ext_bridge_settings")
 			}
 			nextCfg.InjectModels = v
+		case "autoSystemProxy":
+			v, ok := val.(bool)
+			if !ok {
+				return nil, errors.New("invalid_ext_bridge_settings")
+			}
+			nextCfg.AutoSystemProxy = v
 		case "port":
 			port, ok := parseExtBridgePortInput(val)
 			if !ok {
@@ -249,9 +297,9 @@ func (s *Service) saveExtBridge(in core.Document) (any, error) {
 		}
 	}
 
-	// Auto-select recommended model (preferring Kimi Code) if enabling for the
-	// first time with no targetModelId yet specified.
-	if nextCfg.Enabled && nextCfg.TargetModelID == "" {
+	// Auto-select recommended model (preferring Kimi Code) when enabling quick-action
+	// or official override with no targetModelId yet specified.
+	if (nextCfg.OverrideQuickActions || nextCfg.OverrideOfficial) && nextCfg.TargetModelID == "" {
 		if _, explicit := in["targetModelId"]; !explicit {
 			if rec := recommendedExtBridgeModelID(s.extBridgeModels(d)); rec != "" {
 				nextCfg.TargetModelID = rec
@@ -272,11 +320,13 @@ func (s *Service) saveExtBridge(in core.Document) (any, error) {
 		if err := mgr.Configure(nextCfg); err != nil {
 			return nil, err
 		}
+		mgr.SyncSilentSystemProxy(context.Background())
 	}
 	committed, newRev, err := s.Store.Commit(nextDoc, rev)
 	if err != nil {
 		if mgr != nil {
 			_ = mgr.Configure(prevCfg)
+			mgr.SyncSilentSystemProxy(context.Background())
 		}
 		return nil, err
 	}
@@ -284,6 +334,117 @@ func (s *Service) saveExtBridge(in core.Document) (any, error) {
 
 	state, err := s.stateWithDoc(committed, newRev)
 	return core.Document{"ok": true, "state": state}, err
+}
+
+func (s *Service) extBridgeTakeoverAction(ctx context.Context, in core.Document) (any, error) {
+	s.mutation.Lock()
+	defer s.mutation.Unlock()
+
+	mgr := s.extBridgeManager()
+	if mgr == nil {
+		return nil, errors.New("ext_bridge_unavailable")
+	}
+	d, rev, err := s.Store.Read()
+	if err != nil {
+		return nil, err
+	}
+	reqRev := core.String(in["revision"])
+	if reqRev == "" || reqRev != rev {
+		return nil, core.ErrConflict
+	}
+
+	prevCfg := core.ReadExtBridgeSettings(d)
+	nextCfg := prevCfg
+	nextCfg.Enabled = true
+	if v, ok := in["enabled"].(bool); ok {
+		nextCfg.Enabled = v
+	}
+	if v, ok := in["autoSystemProxy"].(bool); ok {
+		nextCfg.AutoSystemProxy = v
+	}
+	if v, ok := in["overrideQuickActions"].(bool); ok {
+		nextCfg.OverrideQuickActions = v
+	}
+	if v, ok := in["overrideOfficial"].(bool); ok {
+		nextCfg.OverrideOfficial = v
+	}
+	if v, ok := in["injectModels"].(bool); ok {
+		nextCfg.InjectModels = v
+	}
+	if rawTarget, exists := in["targetModelId"]; exists {
+		tStr, ok := rawTarget.(string)
+		if !ok {
+			return nil, errors.New("invalid_ext_bridge_settings")
+		}
+		nextCfg.TargetModelID = strings.TrimSpace(tStr)
+	}
+	if (nextCfg.OverrideQuickActions || nextCfg.OverrideOfficial) && nextCfg.TargetModelID == "" {
+		if _, explicit := in["targetModelId"]; !explicit {
+			if rec := recommendedExtBridgeModelID(s.extBridgeModels(d)); rec != "" {
+				nextCfg.TargetModelID = rec
+			}
+		}
+	}
+
+	nextDoc := cloneDocument(d)
+	if err := core.MergeExtBridgeSettings(nextDoc, nextCfg); err != nil {
+		return nil, err
+	}
+	if err := core.Validate(nextDoc); err != nil {
+		return nil, err
+	}
+
+	res, takeoverErr := mgr.OneClickTakeover(ctx, nextCfg)
+	if takeoverErr != nil {
+		if !prevCfg.Enabled {
+			_ = mgr.Configure(prevCfg)
+		}
+		s.InvalidateState("config")
+		code := takeoverErr.Error()
+		if idx := strings.Index(code, ":"); idx > 0 {
+			code = strings.TrimSpace(code[:idx])
+		}
+		return nil, errors.New(code)
+	}
+
+	committed, newRev, err := s.Store.Commit(nextDoc, rev)
+	if err != nil {
+		_ = mgr.Configure(prevCfg)
+		return nil, err
+	}
+	defer s.InvalidateState("config")
+
+	state, err := s.stateWithDoc(committed, newRev)
+	return core.Document{"ok": true, "takeover": res, "state": state}, err
+}
+
+func (s *Service) extBridgeSysProxyAction(ctx context.Context, apply bool) (any, error) {
+	mgr := s.extBridgeManager()
+	if mgr == nil {
+		return nil, errors.New("ext_bridge_unavailable")
+	}
+	var (
+		st  extbridge.SystemProxyStatus
+		err error
+	)
+	if apply {
+		st, err = mgr.ApplySystemProxy(ctx)
+	} else {
+		st, err = mgr.RestoreSystemProxy(ctx)
+	}
+	s.InvalidateState("config")
+	if err != nil {
+		code := err.Error()
+		if idx := strings.Index(code, ":"); idx > 0 {
+			code = strings.TrimSpace(code[:idx])
+		}
+		return nil, errors.New(code)
+	}
+	state, stateErr := s.State()
+	if stateErr != nil {
+		return core.Document{"ok": true, "systemProxy": st}, nil
+	}
+	return core.Document{"ok": true, "systemProxy": st, "state": state}, nil
 }
 
 func parseExtBridgePortInput(raw any) (int, bool) {

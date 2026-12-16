@@ -53,20 +53,24 @@ type SidebarMenuSettings struct {
 // relay (routing agent-gw.kimi.com sidepanel inference to KimiWork+ gateway
 // models such as Kimi Code or third-party providers). Defaults to disabled.
 type ExtBridgeSettings struct {
-	Enabled          bool   `json:"enabled"`
-	Port             int    `json:"port"`
-	TargetModelID    string `json:"targetModelId"`
-	OverrideOfficial bool   `json:"overrideOfficial"`
-	InjectModels     bool   `json:"injectModels"`
+	Enabled              bool   `json:"enabled"`
+	Port                 int    `json:"port"`
+	TargetModelID        string `json:"targetModelId"`
+	OverrideQuickActions bool   `json:"overrideQuickActions"`
+	OverrideOfficial     bool   `json:"overrideOfficial"`
+	InjectModels         bool   `json:"injectModels"`
+	AutoSystemProxy      bool   `json:"autoSystemProxy"`
 }
 
 func DefaultExtBridgeSettings() ExtBridgeSettings {
 	return ExtBridgeSettings{
-		Enabled:          false,
-		Port:             DefaultExtBridgePort,
-		TargetModelID:    "",
-		OverrideOfficial: true,
-		InjectModels:     true,
+		Enabled:              false,
+		Port:                 DefaultExtBridgePort,
+		TargetModelID:        "",
+		OverrideQuickActions: false,
+		OverrideOfficial:     false,
+		InjectModels:         true,
+		AutoSystemProxy:      true,
 	}
 }
 
@@ -361,7 +365,7 @@ func validateExtBridgeDocument(raw any) error {
 	}
 	for key, val := range obj {
 		switch key {
-		case "enabled", "overrideOfficial", "injectModels":
+		case "enabled", "overrideQuickActions", "overrideOfficial", "injectModels", "autoSystemProxy":
 			if val != nil {
 				if _, ok := val.(bool); !ok {
 					return errors.New("invalid_ext_bridge_settings")
@@ -408,11 +412,17 @@ func ReadExtBridgeSettings(d Document) ExtBridgeSettings {
 	if s, ok := obj["targetModelId"].(string); ok {
 		out.TargetModelID = strings.TrimSpace(s)
 	}
+	if v, ok := obj["overrideQuickActions"].(bool); ok {
+		out.OverrideQuickActions = v
+	}
 	if v, ok := obj["overrideOfficial"].(bool); ok {
 		out.OverrideOfficial = v
 	}
 	if v, ok := obj["injectModels"].(bool); ok {
 		out.InjectModels = v
+	}
+	if v, ok := obj["autoSystemProxy"].(bool); ok {
+		out.AutoSystemProxy = v
 	}
 	return out
 }
@@ -441,10 +451,12 @@ func MergeExtBridgeSettings(d Document, in ExtBridgeSettings) error {
 		return nil
 	}
 	entry := map[string]any{
-		"enabled":          in.Enabled,
-		"port":             in.Port,
-		"overrideOfficial": in.OverrideOfficial,
-		"injectModels":     in.InjectModels,
+		"enabled":              in.Enabled,
+		"port":                 in.Port,
+		"overrideQuickActions": in.OverrideQuickActions,
+		"overrideOfficial":     in.OverrideOfficial,
+		"injectModels":         in.InjectModels,
+		"autoSystemProxy":      in.AutoSystemProxy,
 	}
 	if in.TargetModelID != "" {
 		entry["targetModelId"] = in.TargetModelID

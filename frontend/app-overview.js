@@ -1482,6 +1482,12 @@ function renderIntegrationMode(data) {
   const restartRequired = directSaved ? directRestartRequired(data) : nativeRestartReceipt(data);
   const pendingSync = saved !== effective || (directSaved && !directImportComplete(data)) || cleanupPending;
 
+  const troubleshootRow = $('native-troubleshoot');
+  if (troubleshootRow) {
+    const showLegacyDirectRow = directSaved || effective === 'direct' || cleanupPending || Boolean(state.integrationModeConfirm);
+    setHidden(troubleshootRow, !showLegacyDirectRow);
+  }
+
   if (dom.integrationModeState) {
     const showState = pendingSync || (directSaved && directUnsupported) || restartRequired;
     const transition = integrationModeTransition(data);

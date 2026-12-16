@@ -60,6 +60,7 @@ func TestExtBridgeAPILifecycleAndRealGatewayForwarding(t *testing.T) {
 
 	svc, rt, _, dir := newV12TestService(t)
 	var trusted atomic.Bool
+	var pacActive atomic.Bool
 	mgr := extbridge.NewManager(extbridge.Options{
 		StateDir:   dir,
 		Gateway:    func() http.Handler { return svc.Gateway },
@@ -79,6 +80,35 @@ func TestExtBridgeAPILifecycleAndRealGatewayForwarding(t *testing.T) {
 			return nil
 		},
 		UninstallTrust: func(context.Context, string, string) error {
+			trusted.Store(false)
+			return nil
+		},
+		DetectChain: func(context.Context, int) extbridge.SystemProxyChain {
+			return extbridge.SystemProxyChain{Active: true, HTTPProxy: "127.0.0.1:7890", HTTPSProxy: "127.0.0.1:7890"}
+		},
+		InspectSysProxy: func(_ context.Context, p int) extbridge.SystemProxyStatus {
+			st := extbridge.SystemProxyStatus{Supported: true, ChainedProxy: "127.0.0.1:7890", Services: []string{"Ethernet"}}
+			if pacActive.Load() {
+				st.Active = true
+				st.ConfiguredURL = fmt.Sprintf("http://127.0.0.1:%d/extbridge.pac", p)
+			}
+			return st
+		},
+		ApplySysProxy: func(context.Context, string, string) error {
+			pacActive.Store(true)
+			return nil
+		},
+		RestoreSysProxy: func(context.Context, string, int) error {
+			pacActive.Store(false)
+			return nil
+		},
+		InstallAndApply: func(context.Context, string, string, string) (bool, error) {
+			trusted.Store(true)
+			pacActive.Store(true)
+			return false, nil
+		},
+		RestoreAndUninstall: func(context.Context, string, string, string, int) error {
+			pacActive.Store(false)
 			trusted.Store(false)
 			return nil
 		},
@@ -156,7 +186,7 @@ func TestExtBridgeAPILifecycleAndRealGatewayForwarding(t *testing.T) {
 		t.Fatalf("failed port bind must not persist enabled=true")
 	}
 
-	// 4. Enable on free port -> auto-selects recommended kimi-for-coding model and starts proxy.
+	// 4. Enable on free port -> defaults to inject-only (overrideOfficial=false, overrideQuickActions=false).
 	port := pickBridgeFreePort(t)
 	code, res = v12Request(t, svc, http.MethodPost, "/api/ext-bridge", core.Document{
 		"revision": rev,
@@ -170,17 +200,57 @@ func TestExtBridgeAPILifecycleAndRealGatewayForwarding(t *testing.T) {
 	rev = core.String(state["revision"])
 	eb = core.Object(state["extBridge"])
 	rtObj := core.Object(eb["runtime"])
-	if eb["enabled"] != true || eb["targetModelId"] != "kimi-for-coding" || rtObj["running"] != true {
-		t.Fatalf("unexpected enabled extBridge state: %#v", eb)
+	if eb["enabled"] != true || eb["overrideOfficial"] != false || eb["overrideQuickActions"] != false || eb["targetModelId"] != "" || rtObj["running"] != true {
+		t.Fatalf("unexpected enabled inject-only extBridge state: %#v", eb)
 	}
 
-	// 5. Unauthenticated GET /extbridge.pac works on Service.
+	// 4b. Enabling overrideQuickActions auto-selects recommended kimi-for-coding model.
+	code, res = v12Request(t, svc, http.MethodPost, "/api/ext-bridge", core.Document{
+		"revision":             rev,
+		"overrideQuickActions": true,
+	})
+	if code != 200 {
+		t.Fatalf("enable overrideQuickActions = %d: %#v", code, res)
+	}
+	state = core.Object(res["state"])
+	rev = core.String(state["revision"])
+	eb = core.Object(state["extBridge"])
+	activeTarget := core.Object(eb["activeTargetModel"])
+	if eb["overrideQuickActions"] != true || eb["overrideOfficial"] != false || eb["targetModelId"] != "kimi-for-coding" || activeTarget["displayName"] != "Kimi for Coding" || activeTarget["available"] != true {
+		t.Fatalf("unexpected quick-action override extBridge state: %#v", eb)
+	}
+
+	// 5. Unauthenticated GET /extbridge.pac works on Service and chains upstream system proxy.
 	pacReq := httptest.NewRequest(http.MethodGet, svc.Endpoint.URL+"/extbridge.pac", nil)
 	pacReq.Host = strings.TrimPrefix(svc.Endpoint.URL, "http://")
 	pacRec := httptest.NewRecorder()
 	svc.ServeHTTP(pacRec, pacReq)
-	if pacRec.Code != 200 || !strings.Contains(pacRec.Body.String(), fmt.Sprintf("127.0.0.1:%d", port)) {
+	if pacRec.Code != 200 || !strings.Contains(pacRec.Body.String(), fmt.Sprintf("127.0.0.1:%d", port)) || !strings.Contains(pacRec.Body.String(), "127.0.0.1:7890") {
 		t.Fatalf("unexpected /extbridge.pac (%d): %s", pacRec.Code, pacRec.Body.String())
+	}
+
+	// 5b. One-click takeover installs cert + applies OS PAC in one step, and sysproxy restore/apply endpoints work.
+	code, tkRes := v12Request(t, svc, http.MethodPost, "/api/ext-bridge/takeover", core.Document{
+		"revision":        rev,
+		"enabled":         true,
+		"autoSystemProxy": true,
+	})
+	if code != 200 || tkRes["ok"] != true {
+		t.Fatalf("takeover enable = %d: %#v", code, tkRes)
+	}
+	state = core.Object(tkRes["state"])
+	rev = core.String(state["revision"])
+	tkObj := core.Object(tkRes["takeover"])
+	if tkObj["certTrusted"] != true || core.Object(tkObj["systemProxy"])["active"] != true {
+		t.Fatalf("expected certTrusted + systemProxy active after takeover: %#v", tkObj)
+	}
+	code, spRes := v12Request(t, svc, http.MethodPost, "/api/ext-bridge/sysproxy/restore", core.Document{})
+	if code != 200 || core.Object(spRes["systemProxy"])["active"] != false {
+		t.Fatalf("sysproxy/restore = %d: %#v", code, spRes)
+	}
+	code, spRes = v12Request(t, svc, http.MethodPost, "/api/ext-bridge/sysproxy/apply", core.Document{})
+	if code != 200 || core.Object(spRes["systemProxy"])["active"] != true {
+		t.Fatalf("sysproxy/apply = %d: %#v", code, spRes)
 	}
 
 	// 6. Install CA via API -> SelfTest passes.
@@ -194,6 +264,7 @@ func TestExtBridgeAPILifecycleAndRealGatewayForwarding(t *testing.T) {
 	}
 
 	// 7. End-to-end HTTPS CONNECT -> extBridge -> REAL protocol.Gateway -> mock Kimi Code upstream!
+	// Tests BOTH injected kwp/kimi-for-coding AND quick-translate replacement (while overrideOfficial stays false).
 	caPath := core.String(core.Object(certRes["cert"])["certPath"])
 	caPEM, err := os.ReadFile(caPath)
 	if err != nil {
@@ -211,19 +282,23 @@ func TestExtBridgeAPILifecycleAndRealGatewayForwarding(t *testing.T) {
 		},
 		Timeout: 10 * time.Second,
 	}
-	chatReq, _ := http.NewRequest(http.MethodPost, "https://agent-gw.kimi.com/coding/v1/chat/completions",
-		bytes.NewBufferString(`{"model":"k2p5","messages":[{"role":"user","content":"hello from extension"}]}`))
-	chatReq.Header.Set("Content-Type", "application/json")
-	chatReq.Header.Set("Origin", "chrome-extension://bnlffdbcfnanfbknnlaflhlhkocccckg")
-	chatReq.Header.Set("X-Kimi-Chat-Id", "browser-ext-session-1")
-	chatResp, err := extClient.Do(chatReq)
-	if err != nil {
-		t.Fatalf("extension chat through real Runtime gateway: %v", err)
-	}
-	chatBytes, _ := io.ReadAll(chatResp.Body)
-	chatResp.Body.Close()
-	if chatResp.StatusCode != 200 || !strings.Contains(string(chatBytes), "routed-via-kimi-code-gateway") {
-		t.Fatalf("real gateway forwarding failed (%d): %s", chatResp.StatusCode, string(chatBytes))
+	for _, bodyStr := range []string{
+		`{"model":"kwp/kimi-for-coding","messages":[{"role":"user","content":"hello from extension dropdown"}]}`,
+		`{"model":"k2d8","messages":[{"role":"system","content":"Translate only the selected term into the requested target language, even when its language differs from the page."},{"role":"user","content":"Translate the selected term into Chinese: ⟦hello⟧"}]}`,
+	} {
+		chatReq, _ := http.NewRequest(http.MethodPost, "https://agent-gw.kimi.com/coding/v1/chat/completions", bytes.NewBufferString(bodyStr))
+		chatReq.Header.Set("Content-Type", "application/json")
+		chatReq.Header.Set("Origin", "chrome-extension://bnlffdbcfnanfbknnlaflhlhkocccckg")
+		chatReq.Header.Set("X-Kimi-Chat-Id", "browser-ext-session-1")
+		chatResp, err := extClient.Do(chatReq)
+		if err != nil {
+			t.Fatalf("extension chat through real Runtime gateway: %v", err)
+		}
+		chatBytes, _ := io.ReadAll(chatResp.Body)
+		chatResp.Body.Close()
+		if chatResp.StatusCode != 200 || !strings.Contains(string(chatBytes), "routed-via-kimi-code-gateway") {
+			t.Fatalf("real gateway forwarding failed (%d): %s", chatResp.StatusCode, string(chatBytes))
+		}
 	}
 
 	// 8. Uninstall CA via API -> SelfTest reports untrusted.
@@ -238,12 +313,14 @@ func TestExtBridgeAPILifecycleAndRealGatewayForwarding(t *testing.T) {
 
 	// 9. Disable & restore defaults -> top-level extBridge key omitted cleanly for v1.1.24 rollback.
 	code, res = v12Request(t, svc, http.MethodPost, "/api/ext-bridge", core.Document{
-		"revision":         rev,
-		"enabled":          false,
-		"port":             core.DefaultExtBridgePort,
-		"targetModelId":    "",
-		"overrideOfficial": true,
-		"injectModels":     true,
+		"revision":             rev,
+		"enabled":              false,
+		"port":                 core.DefaultExtBridgePort,
+		"targetModelId":        "",
+		"overrideQuickActions": false,
+		"overrideOfficial":     false,
+		"injectModels":         true,
+		"autoSystemProxy":      true,
 	})
 	if code != 200 {
 		t.Fatalf("restore defaults = %d: %#v", code, res)

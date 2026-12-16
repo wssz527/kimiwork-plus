@@ -89,7 +89,7 @@
       <div class="topbar__meta">
         <span class="sync-pill" id="sync-pill" hidden role="status"><span class="sync-pill__dot" aria-hidden="true"></span><span id="sync-pill-text">正在后台同步…</span></span>
         <p class="mono" id="sync">尚未同步</p>
-        <button class="btn btn--quiet btn--sm" id="topbar-whatsnew" type="button" title="查看 v1.2 新版亮点"><svg class="icon" aria-hidden="true"><use href="#i-sparkle"/></svg>新版亮点</button>
+        <button class="btn btn--quiet btn--sm" id="topbar-whatsnew" type="button" title="查看新功能用法与操作引导"><svg class="icon" aria-hidden="true"><use href="#i-sparkle"/></svg>功能引导</button>
         <button class="btn btn--quiet btn--sm" id="refresh" type="button"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>刷新</button>
         <div class="win-controls" id="win-controls" aria-label="窗口控制">
           <button class="win-btn" id="win-minimize" type="button" aria-label="最小化" title="最小化">
@@ -590,130 +590,131 @@
       <!-- 3. 增强（新一级入口） -->
       <section class="view" id="view-enhancements" data-view="enhancements" aria-labelledby="enhancements-heading" hidden>
         <h2 class="sr-only" id="enhancements-heading">Kimi Work 体验增强</h2>
+        <div class="subtabs" role="tablist" aria-label="增强分区">
+          <button type="button" role="tab" id="enh-tab-interaction" data-subtab-group="enhancements" data-subtab="interaction" aria-selected="true" aria-controls="enh-pane-interaction" tabindex="0">交互与扩展</button>
+          <button type="button" role="tab" id="enh-tab-runtime" data-subtab-group="enhancements" data-subtab="runtime" aria-selected="false" aria-controls="enh-pane-runtime" tabindex="-1">网络与内核</button>
+        </div>
 
-        <div class="setting-section">
-          <div class="setting-section__head">
-            <h3>页面与会话体验</h3>
-            <p class="hint">页面交互与代理默认关闭，网关瞬断自动救回默认开启；所有增强项均可随时开关，关闭后立即清理，绝不修改官方安装包。</p>
-          </div>
-          <div class="setting-group">
-            <div class="setting-row">
-              <div class="setting-row__icon"><svg class="icon" aria-hidden="true"><use href="#i-sparkle"/></svg></div>
-              <div class="setting-row__info">
-                <div class="setting-row__title-line">
-                  <strong class="setting-row__title">思考过程实时翻译</strong>
-                  <span class="status-pill" id="enh-tr-badge" data-tone="neutral">已关闭</span>
-                </div>
-                <p class="setting-row__desc">仅在展开思考过程时于标题下方浮现极简切换胶囊，折叠态完全隐身，代码与链接保持原样。</p>
-              </div>
-              <div class="setting-row__controls">
-                <button class="btn btn--primary btn--sm" type="button" id="enh-tr-restart" hidden>重启 Kimi 生效</button>
-                <button class="btn btn--outline btn--sm" type="button" data-open-enh-modal="translation">配置</button>
-                <label class="kwp-switch" aria-label="启用思考过程实时翻译"><input type="checkbox" id="enh-tr-toggle"><span class="kwp-switch__track"></span></label>
-              </div>
+        <div class="subtab-pane" id="enh-pane-interaction" data-subtab-group="enhancements" data-subtab-pane="interaction" role="tabpanel" aria-labelledby="enh-tab-interaction">
+          <div class="setting-section">
+            <div class="setting-section__head">
+              <h3>页面与浏览器扩展增强</h3>
+              <p class="hint">页面与扩展增强均默认关闭，随时开关、关闭即清理，绝不修改官方安装包。</p>
             </div>
-
-            <div class="setting-row">
-              <div class="setting-row__icon"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></div>
-              <div class="setting-row__info">
-                <div class="setting-row__title-line">
-                  <strong class="setting-row__title">侧边栏右键复制会话给其他 Agent</strong>
-                  <span class="status-pill" id="enh-sidebar-badge" data-tone="neutral">已关闭</span>
+            <div class="setting-group">
+              <div class="setting-row">
+                <div class="setting-row__icon"><svg class="icon" aria-hidden="true"><use href="#i-sparkle"/></svg></div>
+                <div class="setting-row__info">
+                  <div class="setting-row__title-line">
+                    <strong class="setting-row__title">思考过程实时翻译</strong>
+                    <span class="status-pill" id="enh-tr-badge" data-tone="neutral">已关闭</span>
+                  </div>
+                  <p class="setting-row__desc">读英文推理太吃力？开启后仅在展开思考块时于标题下方浮现翻译胶囊，折叠时完全隐藏，代码与链接保持原样。</p>
                 </div>
-                <p class="setting-row__desc">在 Kimi Work 左侧会话列表右键菜单追加「复制会话给其他 Agent」（含工作目录、记录路径与读取提示）和「复制原始路径（wire.jsonl）」。</p>
+                <div class="setting-row__controls">
+                  <button class="btn btn--primary btn--sm" type="button" id="enh-tr-restart" hidden>重启 Kimi 生效</button>
+                  <button class="btn btn--outline btn--sm" type="button" data-open-enh-modal="translation">配置</button>
+                  <label class="kwp-switch" aria-label="启用思考过程实时翻译"><input type="checkbox" id="enh-tr-toggle"><span class="kwp-switch__track"></span></label>
+                </div>
               </div>
-              <div class="setting-row__controls">
-                <button class="btn btn--primary btn--sm" type="button" id="enh-sidebar-restart" hidden>重启 Kimi 生效</button>
-                <label class="kwp-switch" aria-label="启用侧边栏右键复制增强"><input type="checkbox" id="enh-sidebar-toggle"><span class="kwp-switch__track"></span></label>
+
+              <div class="setting-row">
+                <div class="setting-row__icon"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></div>
+                <div class="setting-row__info">
+                  <div class="setting-row__title-line">
+                    <strong class="setting-row__title">侧边栏右键复制会话给其他 Agent</strong>
+                    <span class="status-pill" id="enh-sidebar-badge" data-tone="neutral">已关闭</span>
+                  </div>
+                  <p class="setting-row__desc">长任务想交给 Kimi Code、Claude Code、Codex 或新会话接着干？开启后在 Kimi 左侧列表右键一键复制，粘贴给对方即可直读完整本地记录，省去重述上下文和重烧重复缓存。</p>
+                </div>
+                <div class="setting-row__controls">
+                  <button class="btn btn--primary btn--sm" type="button" id="enh-sidebar-restart" hidden>重启 Kimi 生效</button>
+                  <label class="kwp-switch" aria-label="启用侧边栏右键复制增强"><input type="checkbox" id="enh-sidebar-toggle"><span class="kwp-switch__track"></span></label>
+                </div>
+              </div>
+
+              <div class="setting-row">
+                <div class="setting-row__icon"><svg class="icon" aria-hidden="true"><use href="#i-zap"/></svg></div>
+                <div class="setting-row__info">
+                  <div class="setting-row__title-line">
+                    <strong class="setting-row__title">Kimi 浏览器扩展接入（走 Code / 第三方额度）</strong>
+                    <span class="status-pill" id="enh-extbridge-badge" data-tone="neutral">未开启</span>
+                    <span class="tag extbridge-row-model" id="enh-extbridge-model-tag" hidden></span>
+                  </div>
+                  <p class="setting-row__desc" id="enh-extbridge-desc">一键把本机网关模型加入 Chrome / Edge 扩展下拉框（选官方走官方、选第三方走第三方），划词翻译/解释可按需指定固定模型，不改官方扩展。</p>
+                </div>
+                <div class="setting-row__controls">
+                  <button class="btn btn--outline btn--sm" type="button" data-open-enh-modal="extbridge">配置</button>
+                  <label class="kwp-switch" aria-label="启用 Kimi 浏览器扩展接入"><input type="checkbox" id="enh-extbridge-toggle"><span class="kwp-switch__track"></span></label>
+                </div>
               </div>
             </div>
           </div>
         </div>
 
-        <div class="setting-section">
-          <div class="setting-section__head">
-            <h3>网络与稳定运行</h3>
-            <p class="hint">仅针对本机网关的第三方模型请求生效，不干扰 Kimi 官方内置能力。</p>
-          </div>
-          <div class="setting-group">
-            <div class="setting-row">
-              <div class="setting-row__icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg></div>
-              <div class="setting-row__info">
-                <div class="setting-row__title-line">
-                  <strong class="setting-row__title">网关瞬断自动救回与报错提醒</strong>
-                  <span class="status-pill" id="enh-resilience-badge" data-tone="neutral">已关闭</span>
-                </div>
-                <p class="setting-row__desc">发包前遇 429 / 502 / 503 / 529 自动退避重试（绝不重发已开始流式输出的请求），余额不足或 Key 失效即时给出清晰提醒。</p>
-              </div>
-              <div class="setting-row__controls">
-                <button class="btn btn--outline btn--sm" type="button" data-open-enh-modal="resilience">配置</button>
-                <label class="kwp-switch" aria-label="启用网关瞬断救回与报错提醒"><input type="checkbox" id="enh-resilience-toggle"><span class="kwp-switch__track"></span></label>
-              </div>
+        <div class="subtab-pane" id="enh-pane-runtime" data-subtab-group="enhancements" data-subtab-pane="runtime" role="tabpanel" aria-labelledby="enh-tab-runtime" hidden>
+          <div class="setting-section">
+            <div class="setting-section__head">
+              <h3>网络保护、内核调优与搜索</h3>
+              <p class="hint" id="enh-kernel-defaults">Kimi 3.2.33 官方默认：上下文 85% · 预留 50K，传图 2000px · 256KB，子代理超时 120 分钟</p>
             </div>
-
-            <div class="setting-row">
-              <div class="setting-row__icon"><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg></div>
-              <div class="setting-row__info">
-                <div class="setting-row__title-line">
-                  <strong class="setting-row__title">按服务商分流网络代理</strong>
-                  <span class="status-pill" id="enh-proxy-badge" data-tone="neutral">未开启</span>
+            <div class="setting-group">
+              <div class="setting-row">
+                <div class="setting-row__icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg></div>
+                <div class="setting-row__info">
+                  <div class="setting-row__title-line">
+                    <strong class="setting-row__title">网关瞬断自动救回与报错提醒</strong>
+                    <span class="status-pill" id="enh-resilience-badge" data-tone="neutral">已关闭</span>
+                  </div>
+                  <p class="setting-row__desc">发包前遇 429 / 502 / 503 / 529 自动退避重试（绝不重发已开始流式输出的请求），余额不足或 Key 失效即时给出清晰提醒。</p>
                 </div>
-                <p class="setting-row__desc">支持一键探测系统代理，按服务商单独指定直连或走代理，本机地址始终强制直连；含认证信息时加密保存。</p>
-              </div>
-              <div class="setting-row__controls">
-                <button class="btn btn--outline btn--sm" type="button" data-open-enh-modal="proxy">配置</button>
-                <label class="kwp-switch" aria-label="启用按服务商分流代理"><input type="checkbox" id="enh-proxy-toggle"><span class="kwp-switch__track"></span></label>
-              </div>
-            </div>
-
-            <div class="setting-row">
-              <div class="setting-row__icon"><svg class="icon" aria-hidden="true"><use href="#i-zap"/></svg></div>
-              <div class="setting-row__info">
-                <div class="setting-row__title-line">
-                  <strong class="setting-row__title">Kimi 浏览器扩展接入（走 Code / 第三方额度）</strong>
-                  <span class="status-pill" id="enh-extbridge-badge" data-tone="neutral">未开启</span>
+                <div class="setting-row__controls">
+                  <button class="btn btn--outline btn--sm" type="button" data-open-enh-modal="resilience">配置</button>
+                  <label class="kwp-switch" aria-label="启用网关瞬断救回与报错提醒"><input type="checkbox" id="enh-resilience-toggle"><span class="kwp-switch__track"></span></label>
                 </div>
-                <p class="setting-row__desc">不修改 Chrome / Edge 官方扩展包、不影响商店自动更新；让浏览器侧边栏对话改走 Kimi Code 或已配置的第三方模型额度。</p>
               </div>
-              <div class="setting-row__controls">
-                <button class="btn btn--outline btn--sm" type="button" data-open-enh-modal="extbridge">配置</button>
-                <label class="kwp-switch" aria-label="启用 Kimi 浏览器扩展接入"><input type="checkbox" id="enh-extbridge-toggle"><span class="kwp-switch__track"></span></label>
-              </div>
-            </div>
-          </div>
-        </div>
 
-        <div class="setting-section">
-          <div class="setting-section__head">
-            <h3>内核调优与搜索替换</h3>
-            <p class="hint" id="enh-kernel-defaults">Kimi 3.2.33 官方默认：上下文 85% · 预留 50K，传图 2000px · 256KB，子代理超时 120 分钟</p>
-          </div>
-          <div class="setting-group">
-            <div class="setting-row">
-              <div class="setting-row__icon"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg></div>
-              <div class="setting-row__info">
-                <div class="setting-row__title-line">
-                  <strong class="setting-row__title">Kimi Work 内核调优</strong>
-                  <span class="status-pill" id="enh-kernel-badge" data-tone="neutral">跟随官方默认</span>
+              <div class="setting-row">
+                <div class="setting-row__icon"><svg class="icon" aria-hidden="true"><use href="#i-globe"/></svg></div>
+                <div class="setting-row__info">
+                  <div class="setting-row__title-line">
+                    <strong class="setting-row__title">按服务商分流网络代理</strong>
+                    <span class="status-pill" id="enh-proxy-badge" data-tone="neutral">未开启</span>
+                  </div>
+                  <p class="setting-row__desc">支持一键探测系统代理，按服务商单独指定直连或走代理，本机地址始终强制直连；含认证信息时加密保存。</p>
                 </div>
-                <p class="setting-row__desc">按需微调长对话上下文压缩时机、传图分辨率上限与子代理超时上限，随时可一键恢复官方默认。</p>
+                <div class="setting-row__controls">
+                  <button class="btn btn--outline btn--sm" type="button" data-open-enh-modal="proxy">配置</button>
+                  <label class="kwp-switch" aria-label="启用按服务商分流代理"><input type="checkbox" id="enh-proxy-toggle"><span class="kwp-switch__track"></span></label>
+                </div>
               </div>
-              <div class="setting-row__controls">
-                <button class="btn btn--outline btn--sm" type="button" data-open-enh-modal="kernel">配置</button>
-              </div>
-            </div>
 
-            <div class="setting-row">
-              <div class="setting-row__icon"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg></div>
-              <div class="setting-row__info">
-                <div class="setting-row__title-line">
-                  <strong class="setting-row__title">Tavily 联网搜索替换</strong>
-                  <span class="status-pill" id="enh-web-badge" data-tone="neutral">沿用官方搜索</span>
+              <div class="setting-row">
+                <div class="setting-row__icon"><svg class="icon" aria-hidden="true"><use href="#i-sliders"/></svg></div>
+                <div class="setting-row__info">
+                  <div class="setting-row__title-line">
+                    <strong class="setting-row__title">Kimi Work 内核调优</strong>
+                    <span class="status-pill" id="enh-kernel-badge" data-tone="neutral">跟随官方默认</span>
+                  </div>
+                  <p class="setting-row__desc">按需微调长对话上下文压缩时机、传图分辨率上限与子代理超时上限，随时可一键恢复官方默认。</p>
                 </div>
-                <p class="setting-row__desc">默认沿用 Kimi 官方联网搜索；如需用自有 Tavily 额度可在此按需替换。</p>
+                <div class="setting-row__controls">
+                  <button class="btn btn--outline btn--sm" type="button" data-open-enh-modal="kernel">配置</button>
+                </div>
               </div>
-              <div class="setting-row__controls">
-                <button class="btn btn--outline btn--sm" type="button" data-open-enh-modal="web">配置</button>
+
+              <div class="setting-row">
+                <div class="setting-row__icon"><svg class="icon" aria-hidden="true"><use href="#i-search"/></svg></div>
+                <div class="setting-row__info">
+                  <div class="setting-row__title-line">
+                    <strong class="setting-row__title">Tavily 联网搜索替换</strong>
+                    <span class="status-pill" id="enh-web-badge" data-tone="neutral">沿用官方搜索</span>
+                  </div>
+                  <p class="setting-row__desc">默认沿用 Kimi 官方联网搜索；如需用自有 Tavily 额度可在此按需替换。</p>
+                </div>
+                <div class="setting-row__controls">
+                  <button class="btn btn--outline btn--sm" type="button" data-open-enh-modal="web">配置</button>
+                </div>
               </div>
             </div>
           </div>
@@ -727,7 +728,8 @@
             <div class="band__head">
               <div>
                 <h2 id="conversations-heading">本地会话资产中心</h2>
-                <p id="conv-guide-text">检索本机 Kimi Work 对话、一键复制给其他 Agent（含工作目录与记录路径）或复制原始路径、导出干净 Markdown / 排版 HTML、打开工作目录或更换模型。</p>
+                <p id="conv-guide-text">检索本机 Kimi Work 对话、一键复制给其他 Agent、搜正文、导出干净文档或更换模型。</p>
+                <p class="hint conv-asset-tip" id="conv-asset-tip">跨 Agent 交接省缓存：长任务做到一半想交给 Kimi Code、Claude Code、Codex 或新会话继续干？点下方「复制给 Agent」（或复制会话 ID / 在 Kimi 左侧栏右键）粘贴过去，对方可直接读取完整本地记录，省掉从头复述上下文和重烧重复缓存。</p>
               </div>
               <div class="action-line action-line--start"><button class="btn btn--outline btn--sm" id="conv-refresh" type="button"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>刷新会话</button></div>
             </div>
@@ -817,7 +819,7 @@
                 </div>
               </div>
 
-              <div class="setting-row setting-row--stack" id="native-troubleshoot">
+              <div class="setting-row setting-row--stack" id="native-troubleshoot" hidden>
                 <div class="setting-row__top">
                   <div class="setting-row__info">
                     <strong class="setting-row__title">模型接入模式</strong>
@@ -1045,15 +1047,15 @@
           </section>
 
           <section class="band" id="service-troubleshoot" aria-labelledby="service-troubleshoot-heading">
-            <div class="band__head"><div><h2 id="service-troubleshoot-heading">引导与排障诊断</h2><p id="preview-service-note">重看新版亮点、快速上手引导，或执行常用排障与导出脱敏日志。</p></div></div>
+            <div class="band__head"><div><h2 id="service-troubleshoot-heading">引导与排障诊断</h2><p id="preview-service-note">重看功能用法引导、快速上手步骤，或执行常用排障与导出脱敏日志。</p></div></div>
             <div class="setting-group">
               <div class="setting-row">
                 <div class="setting-row__info">
-                  <strong class="setting-row__title">新版亮点与上手引导</strong>
-                  <p class="setting-row__desc">随时重播 v1.2 新功能图文导览，或重新在总览页展示快速上手步骤。</p>
+                  <strong class="setting-row__title">功能用法引导与上手手册</strong>
+                  <p class="setting-row__desc">随时重播浏览器扩展一键接入、跨 Agent 会话交接省缓存、多账号余量等全部实用功能的用法介绍。</p>
                 </div>
                 <div class="setting-row__controls">
-                  <button class="btn btn--outline btn--sm" id="settings-open-whatsnew" type="button"><svg class="icon" aria-hidden="true"><use href="#i-sparkle"/></svg>查看新版亮点</button>
+                  <button class="btn btn--outline btn--sm" id="settings-open-whatsnew" type="button"><svg class="icon" aria-hidden="true"><use href="#i-sparkle"/></svg>查看功能引导</button>
                   <button class="btn btn--quiet btn--sm" id="settings-reopen-guide" type="button">重显新手引导</button>
                 </div>
               </div>
@@ -1195,100 +1197,129 @@
     <div class="kwp-modal__head">
       <div>
         <h3 id="extbridge-modal-title">Kimi 浏览器扩展接入</h3>
-        <p class="hint">仅处理本机浏览器发往 agent-gw.kimi.com 的扩展对话请求；账号登录与商店自动更新原样直通，关闭即恢复官方默认。</p>
+        <p class="hint">在 Chrome / Edge 扩展下拉框加入本机网关模型，划词翻译/解释按需指定固定模型；不改官方扩展包。</p>
       </div>
       <button class="iconbtn" type="button" data-close-enh-modal="extbridge" aria-label="关闭浏览器扩展接入配置"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
     </div>
     <div class="kwp-modal__body">
-      <div class="setting-group">
-        <div class="setting-row">
-          <div class="setting-row__info">
-            <div class="setting-row__title-line">
-              <strong class="setting-row__title">启用本机扩展中转</strong>
-              <span class="status-pill" id="extbridge-modal-status" data-tone="neutral">未开启</span>
+      <div class="subtabs extbridge-modal-tabs" role="tablist" aria-label="扩展接入配置分区">
+        <button type="button" role="tab" id="extbridge-tab-basic" data-subtab-group="extbridge" data-subtab="basic" aria-selected="true" aria-controls="extbridge-pane-basic" tabindex="0">常规</button>
+        <button type="button" role="tab" id="extbridge-tab-advanced" data-subtab-group="extbridge" data-subtab="advanced" aria-selected="false" aria-controls="extbridge-pane-advanced" tabindex="-1">高级与分流</button>
+      </div>
+
+      <div class="subtab-pane" id="extbridge-pane-basic" data-subtab-group="extbridge" data-subtab-pane="basic" role="tabpanel" aria-labelledby="extbridge-tab-basic">
+        <div class="extbridge-hero-card">
+          <div class="extbridge-hero-card__top">
+            <div class="setting-row__info">
+              <div class="setting-row__title-line">
+                <strong class="setting-row__title">一键接入浏览器扩展</strong>
+                <span class="status-pill" id="extbridge-modal-status" data-tone="neutral">未开启</span>
+              </div>
+              <p class="setting-row__desc" id="extbridge-sysproxy-line">开启时自动配置系统分流并兼容现有代理（首次确认一次证书安装）；关闭即自动还原。</p>
+              <p class="setting-row__desc" id="extbridge-stats-line">发一条消息后，这里会实时显示「已转发」次数与最近实际服务模型。</p>
             </div>
-            <p class="setting-row__desc" id="extbridge-stats-line">开启后在本机监听专属端口，KimiWork + 退出时浏览器会自动恢复直连。</p>
+            <div class="extbridge-hero-card__actions">
+              <button class="btn btn--primary btn--sm" id="extbridge-takeover-btn" type="button">一键开启接入</button>
+              <button class="btn btn--outline btn--sm" id="extbridge-sysproxy-apply-btn" type="button" hidden>恢复系统分流</button>
+              <label class="kwp-switch" aria-label="启用本机扩展中转"><input type="checkbox" id="extbridge-modal-enabled"><span class="kwp-switch__track"></span></label>
+            </div>
           </div>
-          <label class="kwp-switch" aria-label="启用本机扩展中转"><input type="checkbox" id="extbridge-modal-enabled"><span class="kwp-switch__track"></span></label>
+
+          <div class="extbridge-model-callout" id="extbridge-active-model-callout" data-tone="neutral">
+            <span class="extbridge-model-callout__label">当前生效方式</span>
+            <strong class="extbridge-model-callout__value" id="extbridge-active-model-name">尚未开启</strong>
+            <span class="extbridge-model-callout__note" id="extbridge-active-model-note">点击「一键开启接入」后，即可在扩展侧边栏下拉框自由选择官方或本机网关模型。</span>
+          </div>
         </div>
+
+        <div class="extbridge-quick-card">
+          <div class="extbridge-quick-card__head">
+            <strong class="setting-row__title">网页划词翻译 / 解释模型</strong>
+            <p class="setting-row__desc">划词悬浮条没有模型下拉框；「官方默认」会调用官方 K2.8 模型（消耗官方 Work 额度），也可改选下方任意本机网关模型，不影响侧边栏手动选择官方模型。</p>
+          </div>
+          <label class="field" id="extbridge-target-model-wrap" for="extbridge-model-select">
+            <span class="sr-only">网页划词翻译与解释模型</span>
+            <select id="extbridge-model-select" class="setting-select setting-select--wide"></select>
+          </label>
+        </div>
+
+        <p class="hint extbridge-basic-note" id="extbridge-guide-model-rule">开启后扩展模型列表缓存约 5 分钟自动刷新（重载扩展可立即看到本机模型）；侧边栏选官方走官方、选本机模型走本机网关，网页划词保持官方默认（调用官方 K2.8 模型）。</p>
       </div>
 
-      <div class="modal-subblock">
-        <div class="extbridge-head">
-          <h4>第一步 · 本机专用证书（仅限 agent-gw.kimi.com）</h4>
-          <span class="status-pill" id="extbridge-cert-badge" data-tone="neutral">尚未生成</span>
-        </div>
-        <p class="hint">该证书在底层锁定仅允许签发 agent-gw.kimi.com，浏览器会自动拒绝它签发的任何其他网站证书；私钥仅留在本机，随时可卸载。</p>
-        <p class="hint mono" id="extbridge-cert-meta" hidden></p>
-        <div class="action-line action-line--start">
-          <button class="btn btn--primary btn--sm" id="extbridge-cert-install" type="button">一键安装证书</button>
-          <button class="btn btn--quiet btn--sm" id="extbridge-cert-uninstall" type="button" hidden>卸载证书</button>
-        </div>
-      </div>
-
-      <div class="modal-subblock">
-        <h4>第二步 · 选择扩展使用的模型</h4>
-        <label class="field" for="extbridge-model-select">
-          <span class="field__label">默认转发模型（推荐选已配置的 Kimi Code 模型）</span>
-          <select id="extbridge-model-select" class="setting-select setting-select--wide"></select>
-        </label>
+      <div class="subtab-pane" id="extbridge-pane-advanced" data-subtab-group="extbridge" data-subtab-pane="advanced" role="tabpanel" aria-labelledby="extbridge-tab-advanced" hidden>
         <div class="setting-group">
           <div class="setting-row setting-row--compact">
             <div class="setting-row__info">
-              <strong class="setting-row__title">自动替换扩展中的官方模型请求</strong>
-              <p class="setting-row__desc">开启后，即使扩展里选着官方 Kimi 模型发消息，也会自动改走上方所选模型，避免误耗 Work 额度。</p>
+              <strong class="setting-row__title">开启时自动配置系统分流（推荐）</strong>
+              <p class="setting-row__desc">自动仅将扩展域名指到本机中转，其余网站串联现有系统代理或直连/TUN，关闭时自动还原。</p>
             </div>
-            <label class="kwp-switch" aria-label="自动替换扩展中的官方模型请求"><input type="checkbox" id="extbridge-override-toggle"><span class="kwp-switch__track"></span></label>
-          </div>
-          <div class="setting-row setting-row--compact">
-            <div class="setting-row__info">
-              <strong class="setting-row__title">向扩展模型下拉框注入本机模型</strong>
-              <p class="setting-row__desc">把 KimiWork + 里已启用的全部模型加入扩展的模型菜单，方便在浏览器侧边栏按需切换。</p>
-            </div>
-            <label class="kwp-switch" aria-label="向扩展模型下拉框注入本机模型"><input type="checkbox" id="extbridge-inject-toggle"><span class="kwp-switch__track"></span></label>
+            <label class="kwp-switch" aria-label="开启时自动配置系统分流"><input type="checkbox" id="extbridge-autosysproxy-toggle"><span class="kwp-switch__track"></span></label>
           </div>
         </div>
-      </div>
 
-      <div class="modal-subblock">
-        <h4>第三步 · 浏览器分流规则（任选一种）与连通测试</h4>
-        <div class="extbridge-port-row">
-          <label class="field extbridge-port-field" for="extbridge-port-input">
-            <span class="field__label">本机中转端口（1024–65535）</span>
-            <input id="extbridge-port-input" class="mono" type="number" min="1024" max="65535" step="1" placeholder="28766">
-          </label>
-          <div class="action-line action-line--start">
-            <button class="btn btn--outline btn--sm" id="extbridge-save-port-btn" type="button">应用端口</button>
-            <button class="btn btn--primary btn--sm" id="extbridge-test-btn" type="button">测试连通</button>
+        <div class="modal-subblock">
+          <div class="extbridge-head">
+            <div class="setting-row__title-line">
+              <h4>本机专用证书（仅限 agent-gw.kimi.com）</h4>
+              <span class="status-pill" id="extbridge-cert-badge" data-tone="neutral">尚未生成</span>
+            </div>
+            <div class="action-line action-line--start">
+              <button class="btn btn--outline btn--sm" id="extbridge-cert-install" type="button">一键安装证书</button>
+              <button class="btn btn--quiet btn--sm" id="extbridge-cert-uninstall" type="button" hidden>卸载证书</button>
+              <button class="btn btn--quiet btn--sm" id="extbridge-sysproxy-restore-btn" type="button" hidden>还原系统分流</button>
+            </div>
           </div>
+          <p class="hint">证书仅允许签发 agent-gw.kimi.com，浏览器会自动拒绝它签发的任何其他网站证书；卸载证书时同步清理系统分流。</p>
+          <p class="hint mono" id="extbridge-cert-meta" hidden></p>
         </div>
-        <div class="extbridge-test-banner" id="extbridge-test-result" hidden role="status"></div>
 
-        <div class="extbridge-rule-grid">
-          <div class="extbridge-rule-card">
-            <div class="extbridge-rule-card__head">
-              <strong>Clash / Mihomo / FlClash（推荐）</strong>
-              <button class="btn btn--outline btn--xs" id="extbridge-copy-clash" type="button">复制规则</button>
+        <div class="modal-subblock">
+          <h4>端口与连通自检</h4>
+          <div class="extbridge-port-row">
+            <label class="field extbridge-port-field" for="extbridge-port-input">
+              <span class="field__label">本机中转端口（1024–65535）</span>
+              <input id="extbridge-port-input" class="mono" type="number" min="1024" max="65535" step="1" placeholder="28766">
+            </label>
+            <div class="action-line action-line--start">
+              <button class="btn btn--outline btn--sm" id="extbridge-save-port-btn" type="button">应用端口</button>
+              <button class="btn btn--primary btn--sm" id="extbridge-test-btn" type="button">测试连通</button>
             </div>
-            <pre class="extbridge-rule-code mono" id="extbridge-clash-snippet"></pre>
           </div>
-          <div class="extbridge-rule-card">
-            <div class="extbridge-rule-card__head">
-              <strong>ZeroOmega / SwitchyOmega 扩展</strong>
-              <button class="btn btn--outline btn--xs" id="extbridge-copy-omega" type="button">复制地址</button>
-            </div>
-            <p class="hint">新建 HTTP 情景模式指向下方地址，并把域名 <code class="mono">agent-gw.kimi.com</code> 设为该情景：</p>
-            <code class="extbridge-rule-inline mono" id="extbridge-omega-snippet">127.0.0.1:28766</code>
-          </div>
-          <div class="extbridge-rule-card">
-            <div class="extbridge-rule-card__head">
-              <strong>系统自动代理 PAC（未用 Clash 时）</strong>
-              <button class="btn btn--outline btn--xs" id="extbridge-copy-pac" type="button">复制 PAC 地址</button>
-            </div>
-            <p class="hint">在系统网络设置中开启「自动代理配置」并填入此地址，仅对扩展域名生效：</p>
-            <code class="extbridge-rule-inline mono" id="extbridge-pac-snippet">http://127.0.0.1:28766/extbridge.pac</code>
-          </div>
+          <div class="extbridge-test-banner" id="extbridge-test-result" hidden role="status"></div>
         </div>
+
+        <details class="extbridge-fold" id="extbridge-advanced-fold">
+          <summary class="extbridge-fold__summary">
+            <span>手动分流规则（仅在装了 ZeroOmega 扩展或已有其他 PAC 时需要）</span>
+          </summary>
+          <div class="extbridge-fold__body">
+            <div class="extbridge-rule-grid">
+              <div class="extbridge-rule-card">
+                <div class="extbridge-rule-card__head">
+                  <strong>Clash / Mihomo / FlClash</strong>
+                  <button class="btn btn--outline btn--xs" id="extbridge-copy-clash" type="button">复制规则</button>
+                </div>
+                <pre class="extbridge-rule-code mono" id="extbridge-clash-snippet"></pre>
+              </div>
+              <div class="extbridge-rule-card">
+                <div class="extbridge-rule-card__head">
+                  <strong>ZeroOmega / SwitchyOmega 扩展</strong>
+                  <button class="btn btn--outline btn--xs" id="extbridge-copy-omega" type="button">复制地址</button>
+                </div>
+                <p class="hint">新建 HTTP 情景模式指向下方地址，并把域名 <code class="mono">agent-gw.kimi.com</code> 设为该情景：</p>
+                <code class="extbridge-rule-inline mono" id="extbridge-omega-snippet">127.0.0.1:28766</code>
+              </div>
+              <div class="extbridge-rule-card">
+                <div class="extbridge-rule-card__head">
+                  <strong>系统自动代理 PAC 地址</strong>
+                  <button class="btn btn--outline btn--xs" id="extbridge-copy-pac" type="button">复制 PAC 地址</button>
+                </div>
+                <p class="hint">若需手动在系统网络设置中填入自动代理地址，复制下方链接即可：</p>
+                <code class="extbridge-rule-inline mono" id="extbridge-pac-snippet">http://127.0.0.1:28766/extbridge.pac</code>
+              </div>
+            </div>
+          </div>
+        </details>
       </div>
     </div>
   </div>
@@ -1521,11 +1552,11 @@
   </div>
 </div>
 
-<!-- HarmonyOS 风格「新版亮点」导览 -->
+<!-- HarmonyOS 风格「功能引导」导览 -->
 <div class="whatsnew-backdrop" id="whatsnew-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="whatsnew-title">
   <div class="whatsnew-dialog">
     <div class="whatsnew-head">
-      <span class="whatsnew-kicker" id="whatsnew-kicker">新版亮点 · 1 / 4</span>
+      <span class="whatsnew-kicker" id="whatsnew-kicker">功能引导 · 1 / 5</span>
       <button class="btn btn--quiet btn--sm" id="whatsnew-skip" type="button">跳过</button>
     </div>
     <div class="whatsnew-art" id="whatsnew-art"></div>
