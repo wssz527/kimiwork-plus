@@ -559,7 +559,7 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
         parts.push(`直通官方 ${Number(rt.passthroughRequests || 0)} 次`);
         setText(statsLine, parts.join(' · '));
       } else {
-        setText(statsLine, '发一条侧边栏消息后，这里会实时显示「已转发」次数与最近实际提供服务的模型名称。');
+        setText(statsLine, '在浏览器扩展侧边栏发一条消息后，这里会实时显示「已转发」次数与最近实际提供服务的模型名称。');
       }
     }
 
@@ -570,30 +570,30 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
       if (!enabled) {
         callout.dataset.tone = 'neutral';
         setText(calloutName, '尚未开启');
-        setText(calloutNote, '点击「一键开启接入」后，即可在扩展侧边栏下拉框选择本机网关模型；网页划词默认为官方默认（调用官方 K2.8 模型）。');
+        setText(calloutNote, '点击「一键开启接入」即可代理 Chrome / Edge 的 Kimi 浏览器扩展，在浏览器扩展侧边栏下拉框选择本机网关模型；网页划词为官方默认（调用官方 K2.8 模型）。');
       } else if (overrideQuick && target && !target.available) {
         callout.dataset.tone = 'bad';
         setText(calloutName, `划词替换模型已停用（${target.id}）`);
         setText(calloutNote, '划词请求会被拦截报错（绝不静默扣 Work 额度），请在下方改选已启用模型或切回「官方默认」。');
       } else if (overrideQuick && target) {
         callout.dataset.tone = cert.trusted ? 'ok' : 'warn';
-        setText(calloutName, `下拉框自由选择 · 划词模型：${target.label}`);
+        setText(calloutName, `浏览器扩展下拉框自由选择 · 划词模型：${target.label}`);
         setText(calloutNote, cert.trusted
-          ? `已向扩展下拉框加入 ${modelsCount} 个本机模型（选官方走官方、选本机模型走本机网关）；仅网页划词翻译/解释改走「${target.label}」。`
+          ? `已向浏览器扩展侧边栏下拉框加入 ${modelsCount} 个本机模型（选官方走官方、选本机模型走本机网关）；仅网页划词翻译/解释改走「${target.label}」。`
           : '划词模型已指定，完成上方证书安装后即可在浏览器扩展中生效。');
       } else {
         callout.dataset.tone = cert.trusted ? 'ok' : 'warn';
-        setText(calloutName, `下拉框自由选择（已注入 ${modelsCount} 个本机模型）`);
-        setText(calloutNote, '侧边栏选官方模型走官方额度，选本机模型走本机网关；网页划词翻译/解释为官方默认（调用官方 K2.8 模型）。');
+        setText(calloutName, `浏览器扩展下拉框自由选择（已注入 ${modelsCount} 个本机模型）`);
+        setText(calloutNote, '浏览器扩展侧边栏选官方模型走官方额度，选本机模型走本机网关；网页划词翻译/解释为官方默认（调用官方 K2.8 模型）。');
       }
     }
 
     const guideModelRule = $('extbridge-guide-model-rule');
     if (guideModelRule) {
       if (overrideQuick && target && target.available) {
-        setText(guideModelRule, `扩展下拉框缓存约 5 分钟自动刷新（重载扩展可立即生效）；侧边栏选官方走官方、选本机模型走本机网关，网页划词翻译/解释已指定由「${target.label}」服务。`);
+        setText(guideModelRule, `浏览器扩展下拉框缓存约 5 分钟自动刷新（重载扩展可立即生效）；浏览器扩展侧边栏选官方走官方、选本机模型走本机网关，网页划词翻译/解释已指定由「${target.label}」服务。`);
       } else {
-        setText(guideModelRule, '开启后扩展模型列表缓存约 5 分钟自动刷新（重载扩展可立即看到本机模型）；侧边栏选官方走官方、选本机模型走本机网关，网页划词为官方默认（调用官方 K2.8 模型）。');
+        setText(guideModelRule, '开启后浏览器扩展模型列表缓存约 5 分钟自动刷新（重载扩展可立即看到本机模型）；浏览器扩展侧边栏选官方走官方、选本机模型走本机网关，网页划词为官方默认（调用官方 K2.8 模型）。');
       }
     }
 
@@ -1198,11 +1198,11 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     if (ebDesc) {
       const countNote = Number(ebRt.interceptedRequests || 0) > 0 ? `（已转发 ${Number(ebRt.interceptedRequests)} 次）` : '';
       if (ebEnabled && ebOverrideQuick && ebTarget && ebTarget.available) {
-        setText(ebDesc, `侧边栏下拉框自由选官方或本机模型，网页划词翻译/解释已指定由「${ebTarget.label}」服务${countNote}。`);
+        setText(ebDesc, `已接入浏览器扩展：浏览器扩展侧边栏下拉框自由选官方或本机模型，网页划词翻译/解释已指定由「${ebTarget.label}」服务${countNote}。`);
       } else if (ebEnabled) {
-        setText(ebDesc, `已在扩展下拉框加入 ${ebModelsCount} 个本机模型（选官方走官方、选第三方走第三方）；划词为官方默认（官方 K2.8）${countNote}。`);
+        setText(ebDesc, `已接入浏览器扩展：浏览器扩展侧边栏已加入 ${ebModelsCount} 个本机模型（选官方走官方、选本机走本机）；划词为官方默认（官方 K2.8）${countNote}。`);
       } else {
-        setText(ebDesc, '一键把本机网关模型加入 Chrome / Edge 扩展下拉框（选官方走官方、选第三方走第三方），划词翻译/解释默认走官方 K2.8，可按需改选本机模型。');
+        setText(ebDesc, '一键接入并代理 Chrome / Edge 中的 Kimi 浏览器扩展：向浏览器扩展侧边栏下拉框加入本机模型（选官方走官方、选本机走本机），网页划词默认为官方 K2.8，也可按需改选本机模型。');
       }
     }
 

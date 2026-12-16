@@ -622,10 +622,10 @@
                 <div class="setting-row__icon"><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg></div>
                 <div class="setting-row__info">
                   <div class="setting-row__title-line">
-                    <strong class="setting-row__title">侧边栏右键复制会话给其他 Agent</strong>
+                    <strong class="setting-row__title">Kimi Work 侧边栏右键复制会话给其他 Agent</strong>
                     <span class="status-pill" id="enh-sidebar-badge" data-tone="neutral">已关闭</span>
                   </div>
-                  <p class="setting-row__desc">长任务想交给 Kimi Code、Claude Code、Codex 或新会话接着干？开启后在 Kimi 左侧列表右键一键复制，粘贴给对方即可直读完整本地记录，省去重述上下文和重烧重复缓存。</p>
+                  <p class="setting-row__desc">长任务想交给 Kimi Code、WorkBuddy（豆包工作）、ZCode 等其他 Agent 或新会话接着干？开启后在 Kimi 左侧列表右键一键复制，粘贴给对方即可直读完整本地记录，省去重述上下文和重烧重复缓存。</p>
                 </div>
                 <div class="setting-row__controls">
                   <button class="btn btn--primary btn--sm" type="button" id="enh-sidebar-restart" hidden>重启 Kimi 生效</button>
@@ -641,7 +641,7 @@
                     <span class="status-pill" id="enh-extbridge-badge" data-tone="neutral">未开启</span>
                     <span class="tag extbridge-row-model" id="enh-extbridge-model-tag" hidden></span>
                   </div>
-                  <p class="setting-row__desc" id="enh-extbridge-desc">一键把本机网关模型加入 Chrome / Edge 扩展下拉框（选官方走官方、选第三方走第三方），划词翻译/解释可按需指定固定模型，不改官方扩展。</p>
+                  <p class="setting-row__desc" id="enh-extbridge-desc">一键接入并代理 Chrome / Edge 中的 Kimi 浏览器扩展：向浏览器扩展侧边栏下拉框加入本机模型（选官方走官方、选第三方走第三方），网页划词默认为官方 K2.8，也可按需改选本机模型。</p>
                 </div>
                 <div class="setting-row__controls">
                   <button class="btn btn--outline btn--sm" type="button" data-open-enh-modal="extbridge">配置</button>
@@ -729,7 +729,7 @@
               <div>
                 <h2 id="conversations-heading">本地会话资产中心</h2>
                 <p id="conv-guide-text">检索本机 Kimi Work 对话、一键复制给其他 Agent、搜正文、导出干净文档或更换模型。</p>
-                <p class="hint conv-asset-tip" id="conv-asset-tip">跨 Agent 交接省缓存：长任务做到一半想交给 Kimi Code、Claude Code、Codex 或新会话继续干？点下方「复制给 Agent」（或复制会话 ID / 在 Kimi 左侧栏右键）粘贴过去，对方可直接读取完整本地记录，省掉从头复述上下文和重烧重复缓存。</p>
+                <p class="hint conv-asset-tip" id="conv-asset-tip">跨 Agent 交接省缓存：长任务做到一半想交给 Kimi Code、WorkBuddy（豆包工作）、ZCode 等其他 Agent 或新会话继续干？点下方「复制给 Agent」（或复制会话 ID / 在 Kimi 左侧栏右键）粘贴过去，对方可直接读取完整本地记录，省掉从头复述上下文和重烧重复缓存。</p>
               </div>
               <div class="action-line action-line--start"><button class="btn btn--outline btn--sm" id="conv-refresh" type="button"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>刷新会话</button></div>
             </div>
@@ -1197,7 +1197,7 @@
     <div class="kwp-modal__head">
       <div>
         <h3 id="extbridge-modal-title">Kimi 浏览器扩展接入</h3>
-        <p class="hint">在 Chrome / Edge 扩展下拉框加入本机网关模型，划词翻译/解释按需指定固定模型；不改官方扩展包。</p>
+        <p class="hint">一键接入并代理 Chrome / Edge 中的 Kimi 浏览器扩展：浏览器扩展侧边栏可直接选用本机模型，网页划词按需改选本机模型；不改官方扩展包。</p>
       </div>
       <button class="iconbtn" type="button" data-close-enh-modal="extbridge" aria-label="关闭浏览器扩展接入配置"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
     </div>
@@ -1212,11 +1212,11 @@
           <div class="extbridge-hero-card__top">
             <div class="setting-row__info">
               <div class="setting-row__title-line">
-                <strong class="setting-row__title">一键接入浏览器扩展</strong>
+                <strong class="setting-row__title">一键接入 Kimi 浏览器扩展</strong>
                 <span class="status-pill" id="extbridge-modal-status" data-tone="neutral">未开启</span>
               </div>
-              <p class="setting-row__desc" id="extbridge-sysproxy-line">开启时自动配置系统分流并兼容现有代理（首次确认一次证书安装）；关闭即自动还原。</p>
-              <p class="setting-row__desc" id="extbridge-stats-line">发一条消息后，这里会实时显示「已转发」次数与最近实际服务模型。</p>
+              <p class="setting-row__desc" id="extbridge-sysproxy-line">开启时自动代理浏览器扩展域名并兼容现有系统代理（首次确认一次证书安装）；关闭即自动还原。</p>
+              <p class="setting-row__desc" id="extbridge-stats-line">在浏览器扩展侧边栏发一条消息后，这里会实时显示「已转发」次数与最近实际服务模型。</p>
             </div>
             <div class="extbridge-hero-card__actions">
               <button class="btn btn--primary btn--sm" id="extbridge-takeover-btn" type="button">一键开启接入</button>
@@ -1228,14 +1228,14 @@
           <div class="extbridge-model-callout" id="extbridge-active-model-callout" data-tone="neutral">
             <span class="extbridge-model-callout__label">当前生效方式</span>
             <strong class="extbridge-model-callout__value" id="extbridge-active-model-name">尚未开启</strong>
-            <span class="extbridge-model-callout__note" id="extbridge-active-model-note">点击「一键开启接入」后，即可在扩展侧边栏下拉框自由选择官方或本机网关模型。</span>
+            <span class="extbridge-model-callout__note" id="extbridge-active-model-note">点击「一键开启接入」即可代理 Chrome / Edge 的 Kimi 浏览器扩展，在浏览器扩展侧边栏下拉框自由选择官方或本机网关模型。</span>
           </div>
         </div>
 
         <div class="extbridge-quick-card">
           <div class="extbridge-quick-card__head">
             <strong class="setting-row__title">网页划词翻译 / 解释模型</strong>
-            <p class="setting-row__desc">划词悬浮条没有模型下拉框；「官方默认」会调用官方 K2.8 模型（消耗官方 Work 额度），也可改选下方任意本机网关模型，不影响侧边栏手动选择官方模型。</p>
+            <p class="setting-row__desc">浏览器扩展的网页划词悬浮条没有模型下拉框；「官方默认」会调用官方 K2.8 模型（消耗官方 Work 额度），也可改选下方任意本机网关模型，不影响在浏览器扩展侧边栏手动选择官方模型。</p>
           </div>
           <label class="field" id="extbridge-target-model-wrap" for="extbridge-model-select">
             <span class="sr-only">网页划词翻译与解释模型</span>
@@ -1243,7 +1243,7 @@
           </label>
         </div>
 
-        <p class="hint extbridge-basic-note" id="extbridge-guide-model-rule">开启后扩展模型列表缓存约 5 分钟自动刷新（重载扩展可立即看到本机模型）；侧边栏选官方走官方、选本机模型走本机网关，网页划词保持官方默认（调用官方 K2.8 模型）。</p>
+        <p class="hint extbridge-basic-note" id="extbridge-guide-model-rule">开启后浏览器扩展模型列表缓存约 5 分钟自动刷新（重载扩展可立即看到本机模型）；浏览器扩展侧边栏选官方走官方、选本机模型走本机网关，网页划词保持官方默认（调用官方 K2.8 模型）。</p>
       </div>
 
       <div class="subtab-pane" id="extbridge-pane-advanced" data-subtab-group="extbridge" data-subtab-pane="advanced" role="tabpanel" aria-labelledby="extbridge-tab-advanced" hidden>
