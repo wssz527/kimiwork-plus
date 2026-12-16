@@ -40,11 +40,17 @@ function makeEl(tag = 'div', id = '') {
 }
 
 const ENH_IDS = [
-  'enh-modal-translation', 'enh-modal-resilience', 'enh-modal-proxy', 'enh-modal-kernel',
+  'enh-modal-translation', 'enh-modal-resilience', 'enh-modal-proxy', 'enh-modal-extbridge', 'enh-modal-kernel',
   'enh-modal-web', 'backup-export-modal', 'backup-import-modal',
   'enh-tr-toggle', 'enh-tr-badge', 'enh-tr-restart', 'enh-sidebar-toggle', 'enh-sidebar-badge', 'enh-sidebar-restart',
   'enh-resilience-toggle', 'enh-resilience-badge', 'resilience-retry-toggle', 'resilience-notify-toggle',
-  'resilience-alerts-list', 'enh-proxy-toggle', 'enh-proxy-badge', 'enh-kernel-badge', 'enh-kernel-defaults',
+  'resilience-alerts-list', 'enh-proxy-toggle', 'enh-proxy-badge', 'enh-extbridge-toggle', 'enh-extbridge-badge',
+  'extbridge-modal-enabled', 'extbridge-modal-status', 'extbridge-stats-line', 'extbridge-cert-badge',
+  'extbridge-cert-meta', 'extbridge-cert-install', 'extbridge-cert-uninstall', 'extbridge-model-select',
+  'extbridge-override-toggle', 'extbridge-inject-toggle', 'extbridge-port-input', 'extbridge-save-port-btn',
+  'extbridge-test-btn', 'extbridge-test-result', 'extbridge-clash-snippet', 'extbridge-omega-snippet',
+  'extbridge-pac-snippet', 'extbridge-copy-clash', 'extbridge-copy-omega', 'extbridge-copy-pac',
+  'enh-kernel-badge', 'enh-kernel-defaults',
   'enh-web-badge', 'nav-enhancements-count', 'kernel-official-banner', 'kernel-image-group',
   'kernel-timeout-group', 'kernel-tuning-status', 'kernel-reset-all',
   'proxy-url-input', 'proxy-auth-hint', 'proxy-modal-enabled', 'proxy-conn-list',
@@ -65,6 +71,16 @@ function baseStateData() {
     sidebarMenu: { enabled: false, runtime: { state: 'disabled' } },
     resilience: { enabled: false, retryTransient: false, notifyErrors: false },
     proxy: { enabled: false, url: '', hasAuth: false },
+    extBridge: {
+      enabled: false,
+      port: 28766,
+      targetModelId: '',
+      overrideOfficial: true,
+      injectModels: true,
+      recommendedModelId: 'kimi-for-coding',
+      models: [{ id: 'kimi-for-coding', displayName: 'Kimi for Coding', providerLabel: 'Kimi Code (国内)', isKimiCode: true }],
+      runtime: { running: false, port: 28766, cert: { exists: false, trusted: false } },
+    },
     webTools: { provider: 'official' },
     kernelTuning: { policy: {}, officialDefaults: { compactionRatio: 0.85, reservedContext: 50000, imageMaxEdgePx: 2000, imageReadByteBudget: 262144, subagentTimeoutMs: 7200000 } },
     connections: { saved: [{ id: 'deepseek-main', name: 'DeepSeek', baseURL: 'https://api.deepseek.com', proxyPolicy: '' }] },
@@ -493,4 +509,79 @@ test('enhancements page surfaces inline restart button when translation needs ma
   });
   assert.equal(els['enh-tr-badge'].textContent, '运行中');
   assert.equal(els['enh-tr-restart'].hidden, true);
+});
+
+test('browser extension bridge toggle, modal settings, cert install, and self-test wire to /api/ext-bridge*', async () => {
+  const h = await mountEnhancementsHarness();
+  const { els, core } = h;
+  const calls = [];
+  h.respondWith(async (path, options) => {
+    const body = jsonBody(options);
+    calls.push({ path, body });
+    if (path === '/api/ext-bridge') {
+      const next = {
+        ...core.state.data,
+        revision: 'rev-2',
+        extBridge: {
+          ...core.state.data.extBridge,
+          ...body,
+          runtime: {
+            running: Boolean(body.enabled ?? core.state.data.extBridge.enabled),
+            port: body.port ?? 28766,
+            listenAddr: `127.0.0.1:${body.port ?? 28766}`,
+            cert: { exists: true, trusted: false, fingerprintSha256: 'ABCDEF0123456789' },
+          },
+        },
+      };
+      return h.okJson({ ok: true, state: next });
+    }
+    if (path === '/api/ext-bridge/cert/install') {
+      const next = {
+        ...core.state.data,
+        extBridge: {
+          ...core.state.data.extBridge,
+          runtime: {
+            ...core.state.data.extBridge.runtime,
+            cert: { exists: true, trusted: true, fingerprintSha256: 'ABCDEF0123456789' },
+          },
+        },
+      };
+      return h.okJson({ ok: true, state: next });
+    }
+    if (path === '/api/ext-bridge/test') {
+      return h.okJson({
+        ok: true,
+        result: { ok: true, proxyRunning: true, certTrusted: true, tlsHandshakeOk: true, modelsEndpointOk: true, injectedModelCount: 1, listenAddr: '127.0.0.1:28766', durationMs: 6 },
+      });
+    }
+    return h.okJson({ ok: true });
+  });
+
+  // Enable via instant switch
+  els['enh-extbridge-toggle'].checked = true;
+  await els['enh-extbridge-toggle'].fire('change', { target: els['enh-extbridge-toggle'] });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(calls.some((c) => c.path === '/api/ext-bridge' && c.body.enabled === true && c.body.revision === 'rev-1'));
+  h.panel.render(core.state.data);
+  assert.equal(els['enh-extbridge-badge'].textContent, '待安装证书');
+
+  // Open modal -> renders model select and snippets
+  h.panel.openModal('extbridge');
+  assert.equal(els['extbridge-model-select'].children.length, 2, 'default option + 1 Kimi Code model');
+  assert.match(els['extbridge-clash-snippet'].textContent, /DOMAIN,agent-gw\.kimi\.com,KimiWorkExt/);
+  assert.equal(els['extbridge-pac-snippet'].textContent, 'http://127.0.0.1:28766/extbridge.pac');
+
+  // Install CA -> updates badge to running
+  await els['extbridge-cert-install'].fire('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(calls.some((c) => c.path === '/api/ext-bridge/cert/install'));
+  h.panel.render(core.state.data);
+  assert.equal(els['enh-extbridge-badge'].textContent, '运行中 · :28766');
+
+  // Self-test -> shows green banner
+  await els['extbridge-test-btn'].fire('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(calls.some((c) => c.path === '/api/ext-bridge/test'));
+  assert.equal(els['extbridge-test-result'].hidden, false);
+  assert.equal(els['extbridge-test-result'].dataset.tone, 'ok');
 });

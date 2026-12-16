@@ -53,6 +53,7 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     translation: $('enh-modal-translation'),
     resilience: $('enh-modal-resilience'),
     proxy: $('enh-modal-proxy'),
+    extbridge: $('enh-modal-extbridge'),
     kernel: $('enh-modal-kernel'),
     web: $('enh-modal-web'),
     backupExport: $('backup-export-modal'),
@@ -62,6 +63,9 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
   let busySidebar = false;
   let busyResilience = false;
   let busyProxy = false;
+  let busyExtBridge = false;
+  let busyExtBridgeCert = false;
+  let busyExtBridgeTest = false;
   let busyKernel = false;
   let busyBackup = false;
   let busyRestart = false;
@@ -83,6 +87,7 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     if (!node) return;
     setHidden(node, false);
     if (name === 'proxy') renderProxyModal(state.data);
+    if (name === 'extbridge') renderExtBridgeModal(state.data);
     if (name === 'resilience') renderResilienceModal(state.data);
     if (name === 'kernel') renderKernelModal(state.data);
     if (name === 'backupExport') resetBackupExportModal();
@@ -94,6 +99,9 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     if (!name || name === 'proxy') {
       const field = $('proxy-url-input');
       if (field) field.value = '';
+    }
+    if (!name || name === 'extbridge') {
+      setHidden($('extbridge-test-result'), true);
     }
     if (name) {
       setHidden(modals[name], true);
@@ -211,6 +219,228 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     } finally {
       busyProxy = false;
     }
+  }
+
+  function extBridgeClashRule(port) {
+    const p = Number(port) || 28766;
+    return [
+      '# proxies 段落增加本机中转：',
+      `- { name: KimiWorkExt, type: http, server: 127.0.0.1, port: ${p} }`,
+      '# rules 顶部增加扩展精确分流：',
+      '- DOMAIN,agent-gw.kimi.com,KimiWorkExt',
+    ].join('\n');
+  }
+
+  async function saveExtBridge(patch, { silent = false } = {}) {
+    if (busyExtBridge || !state.data) return false;
+    busyExtBridge = true;
+    try {
+      const res = await request(API.extBridge, {
+        method: 'POST',
+        body: { revision: state.data.revision, ...patch },
+      });
+      applyUpdatedState(res?.state);
+      if (!silent) {
+        if (patch.enabled === true) {
+          const trusted = res?.state?.extBridge?.runtime?.cert?.trusted === true;
+          showToast(trusted ? '已开启 Kimi 浏览器扩展接入。' : '扩展中转已启动，请按指引安装本机专用证书并配置浏览器分流。', 'ok');
+        } else if (patch.enabled === false) {
+          showToast('已关闭 Kimi 浏览器扩展接入。', 'ok');
+        } else {
+          showToast('浏览器扩展接入设置已保存。', 'ok');
+        }
+      }
+      return true;
+    } catch (error) {
+      showToast(error?.message || '保存浏览器扩展接入设置失败。', 'error');
+      render(state.data);
+      return false;
+    } finally {
+      busyExtBridge = false;
+    }
+  }
+
+  async function runExtBridgeCert(install) {
+    if (busyExtBridgeCert) return;
+    busyExtBridgeCert = true;
+    renderExtBridgeModal(state.data);
+    try {
+      const res = await request(install ? API.extBridgeCertInstall : API.extBridgeCertUninstall, {
+        method: 'POST',
+        body: {},
+      });
+      applyUpdatedState(res?.state);
+      showToast(install ? '本机专用证书已安装并受系统信任。' : '已卸载本机专用证书。', 'ok');
+    } catch (error) {
+      showToast(error?.message || (install ? '安装本机专用证书失败。' : '卸载本机专用证书失败。'), 'error');
+      if (typeof onRefresh === 'function') void onRefresh({ silent: true, force: true });
+    } finally {
+      busyExtBridgeCert = false;
+      renderExtBridgeModal(state.data);
+    }
+  }
+
+  async function runExtBridgeTest() {
+    if (busyExtBridgeTest) return;
+    busyExtBridgeTest = true;
+    const btn = $('extbridge-test-btn');
+    const banner = $('extbridge-test-result');
+    if (btn) { btn.disabled = true; setText(btn, '正在测试…'); }
+    try {
+      const res = await request(API.extBridgeTest, { method: 'POST', body: {} });
+      const r = res?.result || {};
+      if (banner) {
+        let msg = '';
+        let tone = 'warn';
+        if (r.ok) {
+          tone = 'ok';
+          msg = `连通正常：本机中转已监听（${r.listenAddr || ''}），证书受系统信任，HTTPS 握手成功，已准备注入 ${Number(r.injectedModelCount || 0)} 个模型（${Number(r.durationMs || 0)} ms）。`;
+        } else if (!r.proxyRunning) {
+          tone = 'bad';
+          msg = '本机中转尚未启动，请先打开上方「启用本机扩展中转」开关。';
+        } else if (r.tlsHandshakeOk && r.modelsEndpointOk && !r.certTrusted) {
+          tone = 'warn';
+          msg = `本机中转与模型注入已就绪（${Number(r.injectedModelCount || 0)} 个模型），但系统尚未信任本机专用证书；请先点上方「一键安装证书」。`;
+        } else {
+          tone = 'bad';
+          msg = `连通测试未通过：${r.error || '请检查端口与证书状态后重试。'}`;
+        }
+        banner.dataset.tone = tone;
+        setText(banner, msg);
+        setHidden(banner, false);
+      }
+      if (typeof onRefresh === 'function') void onRefresh({ silent: true, force: true });
+    } catch (error) {
+      if (banner) {
+        banner.dataset.tone = 'bad';
+        setText(banner, error?.message || '连通测试失败。');
+        setHidden(banner, false);
+      }
+    } finally {
+      busyExtBridgeTest = false;
+      if (btn) { btn.disabled = false; setText(btn, '测试连通'); }
+    }
+  }
+
+  function renderExtBridgeModal(data) {
+    const eb = data?.extBridge || {};
+    const rt = eb.runtime || {};
+    const cert = rt.cert || {};
+    const port = Number(rt.port || eb.port || 28766);
+
+    const enabledToggle = $('extbridge-modal-enabled');
+    if (enabledToggle) enabledToggle.checked = eb.enabled === true;
+
+    const modalStatus = $('extbridge-modal-status');
+    if (modalStatus) {
+      if (!eb.enabled) {
+        setText(modalStatus, '未开启');
+        modalStatus.dataset.tone = 'neutral';
+      } else if (rt.running && cert.trusted) {
+        setText(modalStatus, `运行中 · 127.0.0.1:${port}`);
+        modalStatus.dataset.tone = 'ok';
+      } else if (rt.running) {
+        setText(modalStatus, `已监听 :${port} · 待装证书`);
+        modalStatus.dataset.tone = 'warn';
+      } else {
+        setText(modalStatus, '未监听（检查端口）');
+        modalStatus.dataset.tone = 'bad';
+      }
+    }
+
+    const statsLine = $('extbridge-stats-line');
+    if (statsLine) {
+      if (rt.lastError) {
+        setText(statsLine, `最近异常：${rt.lastError}`);
+      } else if (Number(rt.interceptedRequests || 0) > 0 || Number(rt.passthroughRequests || 0) > 0) {
+        const parts = [`已转发 ${Number(rt.interceptedRequests || 0)} 次`];
+        if (rt.lastModel) parts.push(`最近模型 ${rt.lastModel}`);
+        parts.push(`直通 ${Number(rt.passthroughRequests || 0)} 次`);
+        setText(statsLine, parts.join(' · '));
+      } else {
+        setText(statsLine, '开启后在本机监听专属端口，KimiWork + 退出时浏览器会自动恢复直连。');
+      }
+    }
+
+    const certBadge = $('extbridge-cert-badge');
+    if (certBadge) {
+      if (cert.trusted) {
+        setText(certBadge, '已受系统信任');
+        certBadge.dataset.tone = 'ok';
+      } else if (cert.exists) {
+        setText(certBadge, '已生成 · 未安装信任');
+        certBadge.dataset.tone = 'warn';
+      } else {
+        setText(certBadge, '尚未生成');
+        certBadge.dataset.tone = 'neutral';
+      }
+    }
+
+    const certMeta = $('extbridge-cert-meta');
+    if (certMeta) {
+      if (cert.exists && cert.fingerprintSha256) {
+        const shortFp = String(cert.fingerprintSha256).slice(0, 16);
+        const exp = cert.expiresAt ? String(cert.expiresAt).slice(0, 10) : '';
+        setText(certMeta, `SHA-256 ${shortFp}…${exp ? ` · 有效期至 ${exp}` : ''}`);
+        setHidden(certMeta, false);
+      } else {
+        setHidden(certMeta, true);
+      }
+    }
+
+    const installBtn = $('extbridge-cert-install');
+    if (installBtn) {
+      installBtn.disabled = busyExtBridgeCert;
+      setText(installBtn, busyExtBridgeCert ? '正在处理…' : (cert.trusted ? '重新安装证书' : '一键安装证书'));
+    }
+    const uninstallBtn = $('extbridge-cert-uninstall');
+    if (uninstallBtn) {
+      uninstallBtn.disabled = busyExtBridgeCert;
+      setHidden(uninstallBtn, !cert.exists && !cert.trusted);
+    }
+
+    const modelSel = $('extbridge-model-select');
+    if (modelSel) {
+      const models = Array.isArray(eb.models) ? eb.models : [];
+      const currentTarget = String(eb.targetModelId || '');
+      const opts = [];
+      const emptyOpt = document.createElement('option');
+      emptyOpt.value = '';
+      emptyOpt.textContent = models.length
+        ? '不默认替换（仅在扩展模型菜单手动选用）'
+        : '尚未添加可用模型（请先在「模型」页添加 Kimi Code 或第三方模型）';
+      opts.push(emptyOpt);
+      for (const m of models) {
+        const opt = document.createElement('option');
+        opt.value = m.id;
+        const prefix = m.isKimiCode ? '[推荐 · Kimi Code] ' : '';
+        const suffix = m.providerLabel ? ` · ${m.providerLabel}` : '';
+        opt.textContent = `${prefix}${m.displayName || m.id}${suffix}`;
+        opts.push(opt);
+      }
+      if (currentTarget && !models.some((m) => m.id === currentTarget)) {
+        const staleOpt = document.createElement('option');
+        staleOpt.value = currentTarget;
+        staleOpt.textContent = `${currentTarget}（当前模型已停用，请重选）`;
+        opts.push(staleOpt);
+      }
+      modelSel.replaceChildren(...opts);
+      modelSel.value = currentTarget;
+    }
+
+    const overrideToggle = $('extbridge-override-toggle');
+    if (overrideToggle) overrideToggle.checked = eb.overrideOfficial !== false;
+    const injectToggle = $('extbridge-inject-toggle');
+    if (injectToggle) injectToggle.checked = eb.injectModels !== false;
+
+    const portInput = $('extbridge-port-input');
+    if (portInput && document.activeElement !== portInput) {
+      portInput.value = String(port);
+    }
+
+    setText($('extbridge-clash-snippet'), extBridgeClashRule(port));
+    setText($('extbridge-omega-snippet'), `127.0.0.1:${port}`);
+    setText($('extbridge-pac-snippet'), `http://127.0.0.1:${port}/extbridge.pac`);
   }
 
   async function saveKernelTuning(policyPatch, { resetAll = false } = {}) {
@@ -690,6 +920,31 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
       proxyBadge.dataset.tone = proxyEnabled ? 'ok' : 'neutral';
     }
 
+    // 4b. Browser extension bridge row summary
+    const eb = data?.extBridge || {};
+    const ebEnabled = eb.enabled === true;
+    const ebRt = eb.runtime || {};
+    const ebCert = ebRt.cert || {};
+    const ebPort = Number(ebRt.port || eb.port || 28766);
+    const ebToggle = $('enh-extbridge-toggle');
+    if (ebToggle) ebToggle.checked = ebEnabled;
+    const ebBadge = $('enh-extbridge-badge');
+    if (ebBadge) {
+      if (!ebEnabled) {
+        setText(ebBadge, '未开启');
+        ebBadge.dataset.tone = 'neutral';
+      } else if (ebRt.running && ebCert.trusted) {
+        setText(ebBadge, `运行中 · :${ebPort}`);
+        ebBadge.dataset.tone = 'ok';
+      } else if (ebRt.running) {
+        setText(ebBadge, '待安装证书');
+        ebBadge.dataset.tone = 'warn';
+      } else {
+        setText(ebBadge, '端口待检查');
+        ebBadge.dataset.tone = 'bad';
+      }
+    }
+
     // 5. Kernel tuning row summary
     const ktBadge = $('enh-kernel-badge');
     if (ktBadge) {
@@ -713,6 +968,7 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
       sbEnabled,
       resEnabled,
       proxyEnabled,
+      ebEnabled,
       kernelTuningStatusLabel(data) !== '跟随官方默认',
       webProv === 'tavily',
     ].filter(Boolean).length;
@@ -723,6 +979,7 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     }
 
     if (modals.proxy && !modals.proxy.hidden) renderProxyModal(data);
+    if (modals.extbridge && !modals.extbridge.hidden) renderExtBridgeModal(data);
     if (modals.resilience && !modals.resilience.hidden) renderResilienceModal(data);
     if (modals.kernel && !modals.kernel.hidden) renderKernelModal(data);
     renderGatewayCopyRow(data);
@@ -828,6 +1085,46 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     $('proxy-clear-btn')?.addEventListener('click', async () => {
       const ok = await saveProxySettings({ enabled: false, clearUrl: true });
       if (ok && $('proxy-url-input')) $('proxy-url-input').value = '';
+    });
+
+    // Browser extension bridge controls
+    $('enh-extbridge-toggle')?.addEventListener('change', (event) => {
+      void saveExtBridge({ enabled: Boolean(event.target.checked) });
+    });
+    $('extbridge-modal-enabled')?.addEventListener('change', (event) => {
+      void saveExtBridge({ enabled: Boolean(event.target.checked) });
+    });
+    $('extbridge-model-select')?.addEventListener('change', (event) => {
+      void saveExtBridge({ targetModelId: String(event.target.value || '') });
+    });
+    $('extbridge-override-toggle')?.addEventListener('change', (event) => {
+      void saveExtBridge({ overrideOfficial: Boolean(event.target.checked) });
+    });
+    $('extbridge-inject-toggle')?.addEventListener('change', (event) => {
+      void saveExtBridge({ injectModels: Boolean(event.target.checked) });
+    });
+    $('extbridge-save-port-btn')?.addEventListener('click', () => {
+      const raw = Number($('extbridge-port-input')?.value || 0);
+      if (!Number.isInteger(raw) || raw < 1024 || raw > 65535) {
+        showToast('请输入 1024 到 65535 之间的有效端口。', 'error');
+        return;
+      }
+      void saveExtBridge({ port: raw });
+    });
+    $('extbridge-cert-install')?.addEventListener('click', () => { void runExtBridgeCert(true); });
+    $('extbridge-cert-uninstall')?.addEventListener('click', () => { void runExtBridgeCert(false); });
+    $('extbridge-test-btn')?.addEventListener('click', () => { void runExtBridgeTest(); });
+    $('extbridge-copy-clash')?.addEventListener('click', () => {
+      const port = Number(state.data?.extBridge?.runtime?.port || state.data?.extBridge?.port || 28766);
+      void copyText(extBridgeClashRule(port), '已复制 Clash / Mihomo 精确分流规则');
+    });
+    $('extbridge-copy-omega')?.addEventListener('click', () => {
+      const port = Number(state.data?.extBridge?.runtime?.port || state.data?.extBridge?.port || 28766);
+      void copyText(`127.0.0.1:${port}`, '已复制 ZeroOmega / SwitchyOmega 本机代理地址');
+    });
+    $('extbridge-copy-pac')?.addEventListener('click', () => {
+      const port = Number(state.data?.extBridge?.runtime?.port || state.data?.extBridge?.port || 28766);
+      void copyText(`http://127.0.0.1:${port}/extbridge.pac`, '已复制系统自动代理 PAC 地址');
     });
 
     // Kernel reset all

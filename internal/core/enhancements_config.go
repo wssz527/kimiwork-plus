@@ -14,6 +14,9 @@ const (
 	ProxySettingsKey       = "proxy"
 	ResilienceSettingsKey  = "resilience"
 	SidebarMenuSettingsKey = "sidebarMenu"
+	ExtBridgeSettingsKey   = "extBridge"
+
+	DefaultExtBridgePort = 28766
 
 	ProxyPolicySystem = "system"
 	ProxyPolicyDirect = "direct"
@@ -44,6 +47,27 @@ type ResilienceSettings struct {
 
 type SidebarMenuSettings struct {
 	Enabled bool `json:"enabled"`
+}
+
+// ExtBridgeSettings configures the optional Kimi browser extension local HTTPS
+// relay (routing agent-gw.kimi.com sidepanel inference to KimiWork+ gateway
+// models such as Kimi Code or third-party providers). Defaults to disabled.
+type ExtBridgeSettings struct {
+	Enabled          bool   `json:"enabled"`
+	Port             int    `json:"port"`
+	TargetModelID    string `json:"targetModelId"`
+	OverrideOfficial bool   `json:"overrideOfficial"`
+	InjectModels     bool   `json:"injectModels"`
+}
+
+func DefaultExtBridgeSettings() ExtBridgeSettings {
+	return ExtBridgeSettings{
+		Enabled:          false,
+		Port:             DefaultExtBridgePort,
+		TargetModelID:    "",
+		OverrideOfficial: true,
+		InjectModels:     true,
+	}
 }
 
 type SystemProxyInfo struct {
@@ -297,6 +321,135 @@ func validateSidebarMenuDocument(raw any) error {
 			return errors.New("invalid_sidebar_menu_settings")
 		}
 	}
+	return nil
+}
+
+func validateExtBridgePort(raw any) (int, error) {
+	if raw == nil {
+		return DefaultExtBridgePort, nil
+	}
+	var port int
+	switch v := raw.(type) {
+	case int:
+		port = v
+	case int64:
+		port = int(v)
+	case float64:
+		if v != float64(int(v)) {
+			return 0, errors.New("invalid_ext_bridge_port")
+		}
+		port = int(v)
+	default:
+		return 0, errors.New("invalid_ext_bridge_port")
+	}
+	if port == 0 {
+		return DefaultExtBridgePort, nil
+	}
+	if port < 1024 || port > 65535 {
+		return 0, errors.New("invalid_ext_bridge_port")
+	}
+	return port, nil
+}
+
+func validateExtBridgeDocument(raw any) error {
+	if raw == nil {
+		return nil
+	}
+	obj := Object(raw)
+	if obj == nil {
+		return errors.New("invalid_ext_bridge_settings")
+	}
+	for key, val := range obj {
+		switch key {
+		case "enabled", "overrideOfficial", "injectModels":
+			if val != nil {
+				if _, ok := val.(bool); !ok {
+					return errors.New("invalid_ext_bridge_settings")
+				}
+			}
+		case "port":
+			if _, err := validateExtBridgePort(val); err != nil {
+				return err
+			}
+		case "targetModelId":
+			if val != nil {
+				s, ok := val.(string)
+				if !ok || len(s) > 256 {
+					return errors.New("invalid_ext_bridge_settings")
+				}
+				for _, r := range s {
+					if r < 0x20 || r == 0x7f {
+						return errors.New("invalid_ext_bridge_settings")
+					}
+				}
+			}
+		default:
+			return errors.New("invalid_ext_bridge_settings")
+		}
+	}
+	return nil
+}
+
+func ReadExtBridgeSettings(d Document) ExtBridgeSettings {
+	out := DefaultExtBridgeSettings()
+	if d == nil {
+		return out
+	}
+	obj := Object(d[ExtBridgeSettingsKey])
+	if obj == nil {
+		return out
+	}
+	if v, ok := obj["enabled"].(bool); ok {
+		out.Enabled = v
+	}
+	if port, err := validateExtBridgePort(obj["port"]); err == nil {
+		out.Port = port
+	}
+	if s, ok := obj["targetModelId"].(string); ok {
+		out.TargetModelID = strings.TrimSpace(s)
+	}
+	if v, ok := obj["overrideOfficial"].(bool); ok {
+		out.OverrideOfficial = v
+	}
+	if v, ok := obj["injectModels"].(bool); ok {
+		out.InjectModels = v
+	}
+	return out
+}
+
+func MergeExtBridgeSettings(d Document, in ExtBridgeSettings) error {
+	if d == nil {
+		return errors.New("invalid_ext_bridge_settings")
+	}
+	if in.Port == 0 {
+		in.Port = DefaultExtBridgePort
+	}
+	if in.Port < 1024 || in.Port > 65535 {
+		return errors.New("invalid_ext_bridge_port")
+	}
+	in.TargetModelID = strings.TrimSpace(in.TargetModelID)
+	if len(in.TargetModelID) > 256 {
+		return errors.New("invalid_ext_bridge_settings")
+	}
+	for _, r := range in.TargetModelID {
+		if r < 0x20 || r == 0x7f {
+			return errors.New("invalid_ext_bridge_settings")
+		}
+	}
+	if in == DefaultExtBridgeSettings() {
+		delete(d, ExtBridgeSettingsKey)
+		return nil
+	}
+	entry := map[string]any{
+		"enabled":          in.Enabled,
+		"port":             in.Port,
+		"overrideOfficial": in.OverrideOfficial,
+		"injectModels":     in.InjectModels,
+	}
+	if in.TargetModelID != "" {
+		entry["targetModelId"] = in.TargetModelID
+	}
+	d[ExtBridgeSettingsKey] = entry
 	return nil
 }
 

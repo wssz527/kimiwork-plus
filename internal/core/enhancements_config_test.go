@@ -28,6 +28,9 @@ func TestEnhancementSettingsDefaultsAndRollbackCompatibility(t *testing.T) {
 	if got := ReadSidebarMenuSettings(legacy); got != (SidebarMenuSettings{}) {
 		t.Fatalf("default sidebarMenu settings = %+v, want zero value", got)
 	}
+	if got := ReadExtBridgeSettings(legacy); got != DefaultExtBridgeSettings() {
+		t.Fatalf("default extBridge settings = %+v, want %+v", got, DefaultExtBridgeSettings())
+	}
 	conn := Object(Rows(legacy["connections"])[0])
 	if got := ConnectionProxyPolicy(conn); got != ProxyPolicySystem {
 		t.Fatalf("default connection proxyPolicy = %q, want %q", got, ProxyPolicySystem)
@@ -42,6 +45,9 @@ func TestEnhancementSettingsDefaultsAndRollbackCompatibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := MergeSidebarMenuSettings(legacy, SidebarMenuSettings{Enabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := MergeExtBridgeSettings(legacy, ExtBridgeSettings{Enabled: true, Port: 28766, TargetModelID: "k3.1-pro", OverrideOfficial: true, InjectModels: true}); err != nil {
 		t.Fatal(err)
 	}
 	if err := Validate(legacy); err != nil {
@@ -60,7 +66,10 @@ func TestEnhancementSettingsDefaultsAndRollbackCompatibility(t *testing.T) {
 	if err := MergeSidebarMenuSettings(legacy, SidebarMenuSettings{}); err != nil {
 		t.Fatal(err)
 	}
-	for _, key := range []string{ProxySettingsKey, ResilienceSettingsKey, SidebarMenuSettingsKey} {
+	if err := MergeExtBridgeSettings(legacy, DefaultExtBridgeSettings()); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{ProxySettingsKey, ResilienceSettingsKey, SidebarMenuSettingsKey, ExtBridgeSettingsKey} {
 		if _, exists := legacy[key]; exists {
 			t.Fatalf("resetting %q left key in document: %#v", key, legacy[key])
 		}
@@ -189,6 +198,10 @@ func TestMergeAndValidateEnhancementSettings(t *testing.T) {
 		{SidebarMenuSettingsKey, true, "invalid_sidebar_menu_settings"},
 		{SidebarMenuSettingsKey, Document{"enabled": 1}, "invalid_sidebar_menu_settings"},
 		{SidebarMenuSettingsKey, Document{"unknown": false}, "invalid_sidebar_menu_settings"},
+		{ExtBridgeSettingsKey, true, "invalid_ext_bridge_settings"},
+		{ExtBridgeSettingsKey, Document{"port": 80}, "invalid_ext_bridge_port"},
+		{ExtBridgeSettingsKey, Document{"port": 70000}, "invalid_ext_bridge_port"},
+		{ExtBridgeSettingsKey, Document{"unknown": true}, "invalid_ext_bridge_settings"},
 	}
 	for _, tc := range invalidDocs {
 		doc := base()

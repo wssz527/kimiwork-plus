@@ -1,0 +1,1362 @@
+package extbridge
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/wssz527/kimiwork-plus/internal/core"
+	"github.com/wssz527/kimiwork-plus/internal/protocol"
+)
+
+const (
+	// ModelPrefix namespaces KimiWork+ models inside the official Kimi browser
+	// extension dropdown so they never collide with official model IDs.
+	ModelPrefix = "kwp/"
+
+	selfTestHeader     = "X-KimiWork-ExtBridge-SelfTest"
+	trustCacheTTL      = 15 * time.Second
+	maxModelsBodyBytes = 4 << 20
+)
+
+// GatewayModel describes a locally enabled KimiWork+ model exposed to the Kimi
+// browser extension.
+type GatewayModel struct {
+	ID               string   `json:"id"`
+	DisplayName      string   `json:"displayName"`
+	ProviderLabel    string   `json:"providerLabel,omitempty"`
+	ContextWindow    int      `json:"contextWindow,omitempty"`
+	SupportedEfforts []string `json:"supportedEfforts,omitempty"`
+	DefaultEffort    string   `json:"defaultEffort,omitempty"`
+	IsKimiCode       bool     `json:"isKimiCode,omitempty"`
+}
+
+// Options configures a Manager instance.
+type Options struct {
+	StateDir          string
+	Gateway           func() http.Handler
+	GatewayKey        func() string
+	ListModels        func() []GatewayModel
+	UpstreamTransport func() *http.Transport
+	// TargetOrigin overrides "https://agent-gw.kimi.com" in unit tests.
+	TargetOrigin   string
+	VerifyTrust    func(ctx context.Context, caCertPath string, leafPEM []byte, sha1Hex string) (bool, error)
+	InstallTrust   func(ctx context.Context, caCertPath string) error
+	UninstallTrust func(ctx context.Context, caCertPath, sha1Hex string) error
+}
+
+// Status reports the live runtime and certificate state of the extension relay.
+type Status struct {
+	Running             bool     `json:"running"`
+	ListenAddr          string   `json:"listenAddr,omitempty"`
+	Port                int      `json:"port"`
+	PACURL              string   `json:"pacUrl,omitempty"`
+	TargetHost          string   `json:"targetHost"`
+	Cert                CertInfo `json:"cert"`
+	InterceptedRequests int64    `json:"interceptedRequests"`
+	PassthroughRequests int64    `json:"passthroughRequests"`
+	LastModel           string   `json:"lastModel,omitempty"`
+	LastError           string   `json:"lastError,omitempty"`
+	LastAt              int64    `json:"lastAt,omitempty"`
+}
+
+// SelfTestResult summarizes a live end-to-end CONNECT + TLS + /models probe.
+type SelfTestResult struct {
+	OK                 bool   `json:"ok"`
+	ProxyRunning       bool   `json:"proxyRunning"`
+	CertExists         bool   `json:"certExists"`
+	CertTrusted        bool   `json:"certTrusted"`
+	TLSHandshakeOK     bool   `json:"tlsHandshakeOk"`
+	ModelsEndpointOK   bool   `json:"modelsEndpointOk"`
+	InjectedModelCount int    `json:"injectedModelCount"`
+	ListenAddr         string `json:"listenAddr,omitempty"`
+	Error              string `json:"error,omitempty"`
+	DurationMS         int64  `json:"durationMs"`
+}
+
+// Manager runs the optional local HTTP CONNECT relay for the official Kimi
+// browser extension. Only TargetHost (agent-gw.kimi.com) is TLS-terminated;
+// all other domains pass through blindly as TCP tunnels.
+type Manager struct {
+	opts          Options
+	ca            *caStore
+	targetOrigin  string
+	selfTestNonce string
+	defaultTrans  *http.Transport
+
+	mu            sync.Mutex
+	cfg           core.ExtBridgeSettings
+	running       bool
+	listenAddr    string
+	listenPort    int
+	server        *http.Server
+	listener      net.Listener
+	trustChecked  time.Time
+	trustValue    bool
+	trustError    string
+	trustCertSHA1 string
+
+	connsMu sync.Mutex
+	conns   map[net.Conn]struct{}
+
+	intercepted atomic.Int64
+	passthrough atomic.Int64
+
+	telemetryMu sync.RWMutex
+	lastModel   string
+	lastError   string
+	lastAt      int64
+}
+
+// NewManager creates an idle extension bridge Manager. Call Configure to start.
+func NewManager(opts Options) *Manager {
+	origin := strings.TrimRight(strings.TrimSpace(opts.TargetOrigin), "/")
+	if origin == "" {
+		origin = "https://" + TargetHost
+	}
+	nonceBytes := make([]byte, 16)
+	_, _ = rand.Read(nonceBytes)
+	m := &Manager{
+		opts:          opts,
+		ca:            newCAStore(opts.StateDir),
+		targetOrigin:  origin,
+		selfTestNonce: hex.EncodeToString(nonceBytes),
+		cfg:           core.DefaultExtBridgeSettings(),
+		conns:         make(map[net.Conn]struct{}),
+	}
+	// Direct dial (Proxy: nil) prevents both self-loops and indirect
+	// Clash/Mihomo/ZeroOmega -> extbridge -> Clash loops for agent-gw.kimi.com.
+	m.defaultTrans = &http.Transport{
+		Proxy: nil,
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          32,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	return m
+}
+
+// PACScript generates a Proxy Auto-Config script that routes only TargetHost
+// through the local relay with graceful DIRECT fallback when stopped.
+func PACScript(port int, enabled bool) string {
+	if !enabled || port < 1024 || port > 65535 {
+		return "function FindProxyForURL(url, host) {\n  return \"DIRECT\";\n}\n"
+	}
+	return fmt.Sprintf(
+		"function FindProxyForURL(url, host) {\n"+
+			"  var h = (host || \"\").toLowerCase();\n"+
+			"  if (h === %q) {\n"+
+			"    return \"PROXY 127.0.0.1:%d; DIRECT\";\n"+
+			"  }\n"+
+			"  return \"DIRECT\";\n"+
+			"}\n",
+		TargetHost, port,
+	)
+}
+
+// Configure applies updated ExtBridgeSettings. When enabled on the same port,
+// routing options update live without restarting the listener.
+func (m *Manager) Configure(cfg core.ExtBridgeSettings) error {
+	if cfg.Port == 0 {
+		cfg.Port = core.DefaultExtBridgePort
+	}
+	if cfg.Port < 1024 || cfg.Port > 65535 {
+		return errors.New("invalid_ext_bridge_port")
+	}
+
+	m.mu.Lock()
+	if !cfg.Enabled {
+		m.cfg = cfg
+		srv, ln := m.detachLocked()
+		m.mu.Unlock()
+		m.shutdownServer(srv, ln)
+		return nil
+	}
+
+	if m.running && m.listenPort == cfg.Port {
+		m.cfg = cfg
+		m.mu.Unlock()
+		return nil
+	}
+	m.mu.Unlock()
+
+	if _, _, _, err := m.ca.ensureCA(); err != nil {
+		return err
+	}
+	ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", cfg.Port))
+	if err != nil {
+		return errors.New("ext_bridge_port_in_use")
+	}
+	srv := &http.Server{
+		Handler:           http.HandlerFunc(m.handleProxy),
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       90 * time.Second,
+	}
+
+	m.mu.Lock()
+	oldSrv, oldLn := m.detachLocked()
+	m.cfg = cfg
+	m.running = true
+	m.listenAddr = ln.Addr().String()
+	if tcp, ok := ln.Addr().(*net.TCPAddr); ok {
+		m.listenPort = tcp.Port
+	} else {
+		m.listenPort = cfg.Port
+	}
+	m.server = srv
+	m.listener = ln
+	m.mu.Unlock()
+
+	m.shutdownServer(oldSrv, oldLn)
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+	return nil
+}
+
+// Close shuts down the listener and any active hijacked tunnels.
+func (m *Manager) Close() error {
+	m.mu.Lock()
+	srv, ln := m.detachLocked()
+	m.mu.Unlock()
+	m.shutdownServer(srv, ln)
+	if m.defaultTrans != nil {
+		m.defaultTrans.CloseIdleConnections()
+	}
+	return nil
+}
+
+func (m *Manager) detachLocked() (*http.Server, net.Listener) {
+	srv := m.server
+	ln := m.listener
+	m.running = false
+	m.listenAddr = ""
+	m.listenPort = 0
+	m.server = nil
+	m.listener = nil
+	return srv, ln
+}
+
+func (m *Manager) shutdownServer(srv *http.Server, ln net.Listener) {
+	if srv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = srv.Shutdown(ctx)
+		cancel()
+	}
+	if ln != nil {
+		_ = ln.Close()
+	}
+	m.closeAllConns()
+}
+
+func (m *Manager) currentConfig() core.ExtBridgeSettings {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.cfg
+}
+
+func (m *Manager) currentListen() (bool, string, int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.running, m.listenAddr, m.listenPort
+}
+
+// Status returns runtime, certificate, and telemetry state. Trust checks are
+// cached briefly so frequent UI state polls do not spawn OS tools every second.
+func (m *Manager) Status(ctx context.Context) Status {
+	running, addr, port := m.currentListen()
+	cfg := m.currentConfig()
+	if port == 0 {
+		port = cfg.Port
+	}
+	if port == 0 {
+		port = core.DefaultExtBridgePort
+	}
+	cert := m.certInfo(ctx, false)
+	m.telemetryMu.RLock()
+	lastModel := m.lastModel
+	lastErr := m.lastError
+	lastAt := m.lastAt
+	m.telemetryMu.RUnlock()
+
+	pacURL := ""
+	if running && addr != "" {
+		pacURL = "http://" + addr + "/extbridge.pac"
+	}
+	return Status{
+		Running:             running,
+		ListenAddr:          addr,
+		Port:                port,
+		PACURL:              pacURL,
+		TargetHost:          TargetHost,
+		Cert:                cert,
+		InterceptedRequests: m.intercepted.Load(),
+		PassthroughRequests: m.passthrough.Load(),
+		LastModel:           lastModel,
+		LastError:           lastErr,
+		LastAt:              lastAt,
+	}
+}
+
+// InstallCA ensures the scoped CA exists and installs it in the OS trust store.
+func (m *Manager) InstallCA(ctx context.Context) (CertInfo, error) {
+	if _, _, _, err := m.ca.ensureCA(); err != nil {
+		return CertInfo{}, err
+	}
+	installer := m.opts.InstallTrust
+	if installer == nil {
+		installer = installCATrust
+	}
+	if err := installer(ctx, m.ca.certPath()); err != nil {
+		m.invalidateTrustCache()
+		return m.certInfo(ctx, true), err
+	}
+	m.invalidateTrustCache()
+	return m.certInfo(ctx, true), nil
+}
+
+// UninstallCA removes the local CA from the OS trust store.
+func (m *Manager) UninstallCA(ctx context.Context) (CertInfo, error) {
+	cert, _, _, err := m.ca.loadExisting()
+	if err != nil {
+		m.invalidateTrustCache()
+		return CertInfo{Exists: false, Trusted: false}, nil
+	}
+	_, sha1Hex := certFingerprints(cert)
+	uninstaller := m.opts.UninstallTrust
+	if uninstaller == nil {
+		uninstaller = uninstallCATrust
+	}
+	if err := uninstaller(ctx, m.ca.certPath(), sha1Hex); err != nil {
+		m.invalidateTrustCache()
+		return m.certInfo(ctx, true), err
+	}
+	m.invalidateTrustCache()
+	return m.certInfo(ctx, true), nil
+}
+
+func (m *Manager) invalidateTrustCache() {
+	m.mu.Lock()
+	m.trustChecked = time.Time{}
+	m.trustValue = false
+	m.trustError = ""
+	m.trustCertSHA1 = ""
+	m.mu.Unlock()
+}
+
+func (m *Manager) certInfo(ctx context.Context, forceRefresh bool) CertInfo {
+	cert, _, _, err := m.ca.loadExisting()
+	if err != nil {
+		return CertInfo{Exists: false, Trusted: false}
+	}
+	sha256Hex, sha1Hex := certFingerprints(cert)
+	info := CertInfo{
+		Exists:            true,
+		CertPath:          m.ca.certPath(),
+		FingerprintSHA256: sha256Hex,
+		FingerprintSHA1:   sha1Hex,
+		ExpiresAt:         cert.NotAfter.UTC().Format(time.RFC3339),
+	}
+
+	m.mu.Lock()
+	if !forceRefresh && m.trustCertSHA1 == sha1Hex && !m.trustChecked.IsZero() && time.Since(m.trustChecked) < trustCacheTTL {
+		info.Trusted = m.trustValue
+		info.TrustCheckError = m.trustError
+		m.mu.Unlock()
+		return info
+	}
+	m.mu.Unlock()
+
+	_, leafPEM, leafErr := m.ca.targetLeaf()
+	if leafErr != nil {
+		info.TrustCheckError = leafErr.Error()
+		return info
+	}
+	verifier := m.opts.VerifyTrust
+	if verifier == nil {
+		verifier = verifyCertTrusted
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	trusted, checkErr := verifier(checkCtx, info.CertPath, leafPEM, sha1Hex)
+	errStr := ""
+	if checkErr != nil {
+		errStr = checkErr.Error()
+	}
+
+	m.mu.Lock()
+	m.trustChecked = time.Now()
+	m.trustValue = trusted
+	m.trustError = errStr
+	m.trustCertSHA1 = sha1Hex
+	m.mu.Unlock()
+
+	info.Trusted = trusted
+	info.TrustCheckError = errStr
+	return info
+}
+
+// SelfTest executes a real loopback CONNECT + TLS handshake + /coding/v1/models
+// check against the running relay without touching external servers.
+func (m *Manager) SelfTest(ctx context.Context) SelfTestResult {
+	started := time.Now()
+	running, addr, _ := m.currentListen()
+	cert := m.certInfo(ctx, true)
+	res := SelfTestResult{
+		ProxyRunning: running,
+		CertExists:   cert.Exists,
+		CertTrusted:  cert.Trusted,
+		ListenAddr:   addr,
+	}
+	defer func() {
+		res.DurationMS = time.Since(started).Milliseconds()
+	}()
+	if !running || addr == "" {
+		res.Error = "ext_bridge_not_running"
+		return res
+	}
+	pool, err := m.ca.certPool()
+	if err != nil {
+		res.Error = err.Error()
+		return res
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	dialer := &net.Dialer{Timeout: 3 * time.Second}
+	rawConn, err := dialer.DialContext(dialCtx, "tcp4", addr)
+	if err != nil {
+		res.Error = "proxy_connect_failed: " + err.Error()
+		return res
+	}
+	defer rawConn.Close()
+	_ = rawConn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	connectReq := fmt.Sprintf("CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n", TargetHost, TargetHost)
+	if _, err := io.WriteString(rawConn, connectReq); err != nil {
+		res.Error = "connect_write_failed: " + err.Error()
+		return res
+	}
+	br := bufio.NewReader(rawConn)
+	connectResp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil || connectResp.StatusCode != http.StatusOK {
+		if err != nil {
+			res.Error = "connect_response_failed: " + err.Error()
+		} else {
+			res.Error = fmt.Sprintf("connect_status_%d", connectResp.StatusCode)
+		}
+		return res
+	}
+
+	tlsConn := tls.Client(&bufferedConn{Conn: rawConn, r: br}, &tls.Config{
+		ServerName: TargetHost,
+		RootCAs:    pool,
+		MinVersion: tls.VersionTLS12,
+	})
+	if err := tlsConn.HandshakeContext(dialCtx); err != nil {
+		res.Error = "tls_handshake_failed: " + err.Error()
+		return res
+	}
+	res.TLSHandshakeOK = true
+
+	httpReq := fmt.Sprintf(
+		"GET /coding/v1/models HTTP/1.1\r\n"+
+			"Host: %s\r\n"+
+			"Origin: chrome-extension://kimiwork-self-test\r\n"+
+			"%s: %s\r\n"+
+			"Connection: close\r\n\r\n",
+		TargetHost, selfTestHeader, m.selfTestNonce,
+	)
+	if _, err := io.WriteString(tlsConn, httpReq); err != nil {
+		res.Error = "models_write_failed: " + err.Error()
+		return res
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(tlsConn), &http.Request{Method: http.MethodGet})
+	if err != nil {
+		res.Error = "models_read_failed: " + err.Error()
+		return res
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		if err != nil {
+			res.Error = "models_body_failed: " + err.Error()
+		} else {
+			res.Error = fmt.Sprintf("models_status_%d", resp.StatusCode)
+		}
+		return res
+	}
+	var doc struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		res.Error = "models_invalid_json"
+		return res
+	}
+	injected := 0
+	for _, item := range doc.Data {
+		if strings.HasPrefix(item.ID, ModelPrefix) {
+			injected++
+		}
+	}
+	res.ModelsEndpointOK = true
+	res.InjectedModelCount = injected
+	res.OK = res.ProxyRunning && res.TLSHandshakeOK && res.ModelsEndpointOK && res.CertTrusted
+	if !res.CertTrusted && res.Error == "" {
+		res.Error = "cert_not_trusted"
+	}
+	return res
+}
+
+func (m *Manager) handleProxy(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodConnect {
+		m.handleConnect(w, r)
+		return
+	}
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		switch r.URL.Path {
+		case "/extbridge.pac":
+			running, _, port := m.currentListen()
+			w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = io.WriteString(w, PACScript(port, running))
+			}
+			return
+		case "/health":
+			running, addr, port := m.currentListen()
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"ok":         running,
+					"targetHost": TargetHost,
+					"listenAddr": addr,
+					"port":       port,
+				})
+			}
+			return
+		}
+	}
+	http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+}
+
+func (m *Manager) handleConnect(w http.ResponseWriter, r *http.Request) {
+	host, port, err := splitHostPortDefault(r.Host, "443")
+	if err != nil || host == "" {
+		http.Error(w, "bad host", http.StatusBadRequest)
+		return
+	}
+	if m.isSelfHostPort(host, port) {
+		http.Error(w, "loop prevented", http.StatusBadGateway)
+		return
+	}
+	if strings.EqualFold(host, TargetHost) && port == "443" {
+		m.handleTargetConnect(w)
+		return
+	}
+	m.handleBlindTunnel(w, net.JoinHostPort(host, port))
+}
+
+func (m *Manager) handleTargetConnect(w http.ResponseWriter) {
+	leafCert, _, err := m.ca.targetLeaf()
+	if err != nil {
+		m.recordError("leaf_cert_error: " + err.Error())
+		http.Error(w, "certificate error", http.StatusInternalServerError)
+		return
+	}
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+		return
+	}
+	rawConn, bufRW, err := hj.Hijack()
+	if err != nil {
+		return
+	}
+	if _, err := io.WriteString(rawConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		_ = rawConn.Close()
+		return
+	}
+	var baseConn net.Conn = rawConn
+	if bufRW != nil && bufRW.Reader.Buffered() > 0 {
+		baseConn = &bufferedConn{Conn: rawConn, r: bufRW.Reader}
+	}
+	tlsConn := tls.Server(baseConn, &tls.Config{
+		Certificates: []tls.Certificate{*leafCert},
+		MinVersion:   tls.VersionTLS12,
+		NextProtos:   []string{"http/1.1"},
+	})
+	tracked := m.trackConn(tlsConn)
+	inner := &http.Server{
+		Handler:           http.HandlerFunc(m.handleTargetHTTP),
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       90 * time.Second,
+	}
+	_ = inner.Serve(newSingleConnListener(tracked))
+}
+
+func (m *Manager) handleBlindTunnel(w http.ResponseWriter, targetAddr string) {
+	upstream, err := net.DialTimeout("tcp", targetAddr, 15*time.Second)
+	if err != nil {
+		http.Error(w, "upstream dial failed", http.StatusBadGateway)
+		return
+	}
+	hj, ok := w.(http.Hijacker)
+	if !ok {
+		_ = upstream.Close()
+		http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+		return
+	}
+	clientRaw, bufRW, err := hj.Hijack()
+	if err != nil {
+		_ = upstream.Close()
+		return
+	}
+	if _, err := io.WriteString(clientRaw, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+		_ = upstream.Close()
+		_ = clientRaw.Close()
+		return
+	}
+	var clientConn net.Conn = clientRaw
+	if bufRW != nil && bufRW.Reader.Buffered() > 0 {
+		clientConn = &bufferedConn{Conn: clientRaw, r: bufRW.Reader}
+	}
+	trackedClient := m.trackConn(clientConn)
+	trackedUpstream := m.trackConn(upstream)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(trackedUpstream, trackedClient)
+		closeWrite(upstream)
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(trackedClient, trackedUpstream)
+		closeWrite(clientRaw)
+	}()
+	wg.Wait()
+	_ = trackedClient.Close()
+	_ = trackedUpstream.Close()
+}
+
+func (m *Manager) handleTargetHTTP(w http.ResponseWriter, r *http.Request) {
+	origin := r.Header.Get("Origin")
+	if r.Method == http.MethodOptions && isExtensionOrigin(origin) {
+		writeCORSHeaders(w, origin, r.Header.Get("Access-Control-Request-Headers"))
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
+	if !m.isExtensionRequest(r) {
+		m.passthrough.Add(1)
+		m.forwardUpstream(w, r, nil)
+		return
+	}
+
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/coding/v1/models":
+		cfg := m.currentConfig()
+		if !cfg.InjectModels && !m.isSelfTest(r) {
+			m.passthrough.Add(1)
+			m.forwardUpstream(w, r, nil)
+			return
+		}
+		m.handleModels(w, r, cfg)
+	case r.Method == http.MethodPost && r.URL.Path == "/coding/v1/chat/completions":
+		m.handleChatCompletions(w, r)
+	default:
+		m.passthrough.Add(1)
+		m.forwardUpstream(w, r, nil)
+	}
+}
+
+func (m *Manager) isSelfTest(r *http.Request) bool {
+	got := r.Header.Get(selfTestHeader)
+	if got == "" || m.selfTestNonce == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(m.selfTestNonce)) == 1
+}
+
+func (m *Manager) isExtensionRequest(r *http.Request) bool {
+	if m.isSelfTest(r) {
+		return true
+	}
+	if isExtensionOrigin(r.Header.Get("Origin")) {
+		return true
+	}
+	if r.Header.Get("X-Msh-Track-Id") != "" && r.Header.Get("X-Kimi-Chat-Id") != "" {
+		return true
+	}
+	if r.Method == http.MethodGet && r.URL.Path == "/coding/v1/models" &&
+		r.Header.Get("X-Language") != "" && !strings.Contains(r.UserAgent(), "Electron/") {
+		return true
+	}
+	return false
+}
+
+func isExtensionOrigin(origin string) bool {
+	lower := strings.ToLower(strings.TrimSpace(origin))
+	return strings.HasPrefix(lower, "chrome-extension://") ||
+		strings.HasPrefix(lower, "moz-extension://") ||
+		strings.HasPrefix(lower, "safari-web-extension://") ||
+		strings.HasPrefix(lower, "extension://")
+}
+
+func writeCORSHeaders(w http.ResponseWriter, origin, reqHeaders string) {
+	if !isExtensionOrigin(origin) {
+		return
+	}
+	h := w.Header()
+	h.Set("Access-Control-Allow-Origin", origin)
+	h.Set("Access-Control-Allow-Credentials", "true")
+	h.Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+	if reqHeaders != "" {
+		h.Set("Access-Control-Allow-Headers", reqHeaders)
+	} else {
+		h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Language, X-Msh-Track-Id, X-Kimi-Chat-Id, X-Kimi-Message-Id")
+	}
+	h.Add("Vary", "Origin")
+}
+
+func (m *Manager) handleModels(w http.ResponseWriter, r *http.Request, cfg core.ExtBridgeSettings) {
+	origin := r.Header.Get("Origin")
+	if m.isSelfTest(r) {
+		base := map[string]any{
+			"object":            "list",
+			"default_model_id":  "",
+			"cache_ttl_seconds": 30,
+			"data":              []any{},
+		}
+		m.mergeInjectedModels(base, cfg)
+		writeCORSHeaders(w, origin, "")
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(base)
+		return
+	}
+
+	upReq, err := m.buildUpstreamRequest(r, nil, true)
+	if err != nil {
+		m.recordError("models_request_failed")
+		writeOpenAIError(w, origin, http.StatusBadGateway, "upstream_error", "无法连接官方扩展服务，请检查网络后重试。")
+		return
+	}
+	resp, err := m.upstreamClient().Do(upReq)
+	if err != nil {
+		m.recordError("models_upstream_unreachable")
+		writeOpenAIError(w, origin, http.StatusBadGateway, "upstream_error", "无法连接官方扩展服务，请检查网络后重试。")
+		return
+	}
+	defer resp.Body.Close()
+
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxModelsBodyBytes+1))
+	if readErr != nil || len(body) > maxModelsBodyBytes {
+		m.recordError("models_upstream_read_failed")
+		writeOpenAIError(w, origin, http.StatusBadGateway, "upstream_error", "读取扩展模型列表失败。")
+		return
+	}
+
+	if resp.StatusCode != http.StatusOK {
+		copyResponseHeaders(w.Header(), resp.Header, false)
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(body)
+		return
+	}
+
+	var doc map[string]any
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&doc); err != nil || doc == nil {
+		copyResponseHeaders(w.Header(), resp.Header, false)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+		return
+	}
+
+	m.mergeInjectedModels(doc, cfg)
+	out, err := json.Marshal(doc)
+	if err != nil {
+		copyResponseHeaders(w.Header(), resp.Header, false)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(body)
+		return
+	}
+	copyResponseHeaders(w.Header(), resp.Header, true)
+	if isExtensionOrigin(origin) && w.Header().Get("Access-Control-Allow-Origin") == "" {
+		writeCORSHeaders(w, origin, "")
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(out)
+}
+
+func (m *Manager) mergeInjectedModels(doc map[string]any, cfg core.ExtBridgeSettings) {
+	models := m.listModels()
+	if len(models) == 0 {
+		return
+	}
+	ordered := orderGatewayModels(models, cfg.TargetModelID)
+	seen := make(map[string]struct{}, len(ordered))
+	merged := make([]any, 0, len(ordered)+4)
+	targetExists := false
+	for _, gm := range ordered {
+		if gm.ID == "" {
+			continue
+		}
+		extID := ModelPrefix + gm.ID
+		if _, dup := seen[extID]; dup {
+			continue
+		}
+		seen[extID] = struct{}{}
+		if cfg.TargetModelID != "" && gm.ID == cfg.TargetModelID {
+			targetExists = true
+		}
+		merged = append(merged, buildExtensionModelEntry(gm))
+	}
+	if existing, ok := doc["data"].([]any); ok {
+		for _, raw := range existing {
+			obj, _ := raw.(map[string]any)
+			if obj != nil {
+				if id, _ := obj["id"].(string); id != "" {
+					if _, dup := seen[id]; dup {
+						continue
+					}
+					seen[id] = struct{}{}
+				}
+			}
+			merged = append(merged, raw)
+		}
+	}
+	doc["data"] = merged
+	doc["cache_ttl_seconds"] = 30
+	if targetExists {
+		doc["default_model_id"] = ModelPrefix + cfg.TargetModelID
+	}
+}
+
+func orderGatewayModels(models []GatewayModel, targetID string) []GatewayModel {
+	out := append([]GatewayModel(nil), models...)
+	sort.SliceStable(out, func(i, j int) bool {
+		a, b := out[i], out[j]
+		if targetID != "" {
+			aTarget := a.ID == targetID
+			bTarget := b.ID == targetID
+			if aTarget != bTarget {
+				return aTarget
+			}
+		}
+		if a.IsKimiCode != b.IsKimiCode {
+			return a.IsKimiCode
+		}
+		return false
+	})
+	return out
+}
+
+func buildExtensionModelEntry(gm GatewayModel) map[string]any {
+	name := strings.TrimSpace(gm.DisplayName)
+	if name == "" {
+		name = gm.ID
+	}
+	if provider := strings.TrimSpace(gm.ProviderLabel); provider != "" {
+		name = name + " · " + provider
+	} else {
+		name = name + " · KimiWork+"
+	}
+	desc := "经本机 KimiWork + 网关转发"
+	if provider := strings.TrimSpace(gm.ProviderLabel); provider != "" {
+		desc = "经本机 KimiWork + 转发 · " + provider
+	}
+	ctxWin := gm.ContextWindow
+	if ctxWin <= 0 {
+		ctxWin = 131072
+	}
+	entry := map[string]any{
+		"id":                 ModelPrefix + gm.ID,
+		"object":             "model",
+		"display_name":       name,
+		"description":        desc,
+		"max_context_tokens": ctxWin,
+	}
+	if len(gm.SupportedEfforts) > 0 {
+		opts := make([]map[string]any, 0, len(gm.SupportedEfforts))
+		for _, effort := range gm.SupportedEfforts {
+			e := strings.TrimSpace(effort)
+			if e == "" {
+				continue
+			}
+			opts = append(opts, map[string]any{
+				"effort":       e,
+				"display_name": effortDisplayName(e),
+			})
+		}
+		if len(opts) > 0 {
+			entry["reasoning_effort_options"] = opts
+			if def := strings.TrimSpace(gm.DefaultEffort); def != "" {
+				entry["default_reasoning_effort"] = def
+			} else {
+				entry["default_reasoning_effort"] = opts[0]["effort"]
+			}
+		}
+	}
+	return entry
+}
+
+func effortDisplayName(effort string) string {
+	switch strings.ToLower(effort) {
+	case "low":
+		return "Low"
+	case "medium":
+		return "Medium"
+	case "high":
+		return "High"
+	case "xhigh":
+		return "XHigh"
+	case "max":
+		return "Max"
+	case "off", "none":
+		return "Off"
+	default:
+		return effort
+	}
+}
+
+func (m *Manager) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
+	origin := r.Header.Get("Origin")
+	limited := io.LimitReader(r.Body, protocol.BodyLimit+1)
+	body, err := io.ReadAll(limited)
+	if err != nil {
+		writeOpenAIError(w, origin, http.StatusBadRequest, "invalid_request_error", "读取请求内容失败。")
+		return
+	}
+	if len(body) > protocol.BodyLimit {
+		writeOpenAIError(w, origin, http.StatusRequestEntityTooLarge, "request_too_large", "请求体超过本机网关大小限制。")
+		return
+	}
+
+	var payload map[string]any
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&payload); err != nil || payload == nil {
+		m.passthrough.Add(1)
+		m.forwardUpstream(w, r, body)
+		return
+	}
+
+	rawModel, _ := payload["model"].(string)
+	cfg := m.currentConfig()
+
+	targetModelID := ""
+	intercept := false
+	if stripped, ok := strings.CutPrefix(rawModel, ModelPrefix); ok && strings.TrimSpace(stripped) != "" {
+		targetModelID = strings.TrimSpace(stripped)
+		intercept = true
+	} else if cfg.OverrideOfficial && strings.TrimSpace(cfg.TargetModelID) != "" {
+		targetModelID = strings.TrimSpace(cfg.TargetModelID)
+		intercept = true
+	}
+
+	if !intercept {
+		m.passthrough.Add(1)
+		m.forwardUpstream(w, r, body)
+		return
+	}
+
+	if m.opts.ListModels != nil && !m.hasModel(targetModelID) {
+		msg := "KimiWork + 浏览器扩展目标模型不可用（" + targetModelID + "），请在 KimiWork + 增强页重新选择已启用的模型。"
+		m.recordError(msg)
+		writeOpenAIError(w, origin, http.StatusConflict, "ext_bridge_model_unavailable", msg)
+		return
+	}
+
+	gw := m.getGateway()
+	gwKey := m.getGatewayKey()
+	if gw == nil || gwKey == "" {
+		msg := "KimiWork + 本机网关暂未就绪，请打开 KimiWork + 检查状态。"
+		m.recordError(msg)
+		writeOpenAIError(w, origin, http.StatusServiceUnavailable, "gateway_unavailable", msg)
+		return
+	}
+
+	payload["model"] = targetModelID
+	rewritten, err := json.Marshal(payload)
+	if err != nil {
+		m.recordError("rewrite_request_failed")
+		writeOpenAIError(w, origin, http.StatusInternalServerError, "internal_error", "构造本机网关转发请求失败。")
+		return
+	}
+
+	internalReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, "http://127.0.0.1/v1/chat/completions", bytes.NewReader(rewritten))
+	if err != nil {
+		m.recordError("internal_request_failed")
+		writeOpenAIError(w, origin, http.StatusInternalServerError, "internal_error", "构造本机网关转发请求失败。")
+		return
+	}
+	internalReq.ContentLength = int64(len(rewritten))
+	internalReq.Header.Set("Content-Type", "application/json")
+	internalReq.Header.Set("Authorization", "Bearer "+gwKey)
+	if accept := r.Header.Get("Accept"); accept != "" {
+		internalReq.Header.Set("Accept", accept)
+	}
+	if chatID := strings.TrimSpace(r.Header.Get("X-Kimi-Chat-Id")); chatID != "" {
+		internalReq.Header.Set("X-Session-Id", chatID)
+	}
+
+	if isExtensionOrigin(origin) {
+		writeCORSHeaders(w, origin, "")
+	}
+	m.intercepted.Add(1)
+	m.recordSuccess(targetModelID)
+	gw.ServeHTTP(w, internalReq)
+}
+
+func (m *Manager) forwardUpstream(w http.ResponseWriter, r *http.Request, bufferedBody []byte) {
+	upReq, err := m.buildUpstreamRequest(r, bufferedBody, false)
+	if err != nil {
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+		return
+	}
+	resp, err := m.upstreamClient().Do(upReq)
+	if err != nil {
+		http.Error(w, "upstream unreachable", http.StatusBadGateway)
+		return
+	}
+	defer resp.Body.Close()
+
+	copyResponseHeaders(w.Header(), resp.Header, false)
+	w.WriteHeader(resp.StatusCode)
+
+	flusher, canFlush := w.(http.Flusher)
+	isStream := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
+	if !isStream || !canFlush {
+		_, _ = io.Copy(w, resp.Body)
+		return
+	}
+	buf := make([]byte, 4096)
+	for {
+		n, readErr := resp.Body.Read(buf)
+		if n > 0 {
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				return
+			}
+			flusher.Flush()
+		}
+		if readErr != nil {
+			return
+		}
+	}
+}
+
+func (m *Manager) buildUpstreamRequest(r *http.Request, bufferedBody []byte, stripAcceptEncoding bool) (*http.Request, error) {
+	targetURL := m.targetOrigin + r.URL.RequestURI()
+	var body io.Reader
+	if bufferedBody != nil {
+		body = bytes.NewReader(bufferedBody)
+	} else if r.Body != nil {
+		body = r.Body
+	}
+	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, body)
+	if err != nil {
+		return nil, err
+	}
+	if bufferedBody != nil {
+		upReq.ContentLength = int64(len(bufferedBody))
+	} else if r.ContentLength >= 0 {
+		upReq.ContentLength = r.ContentLength
+	}
+	copyRequestHeaders(upReq.Header, r.Header, stripAcceptEncoding)
+	return upReq, nil
+}
+
+func (m *Manager) wrapTransport(tr *http.Transport) *http.Transport {
+	if tr.Proxy == nil {
+		return tr
+	}
+	baseProxy := tr.Proxy
+	tr.Proxy = func(req *http.Request) (*url.URL, error) {
+		u, err := baseProxy(req)
+		if err != nil || u == nil {
+			return u, err
+		}
+		if m.isSelfURL(u) {
+			return nil, nil
+		}
+		return u, nil
+	}
+	return tr
+}
+
+func (m *Manager) upstreamClient() *http.Client {
+	tr := m.defaultTrans
+	if m.opts.UpstreamTransport != nil {
+		if base := m.opts.UpstreamTransport(); base != nil {
+			tr = m.wrapTransport(base.Clone())
+		}
+	}
+	return &http.Client{
+		Transport: tr,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func (m *Manager) isSelfURL(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	host := u.Hostname()
+	port := u.Port()
+	if port == "" {
+		if strings.EqualFold(u.Scheme, "https") {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return m.isSelfHostPort(host, port)
+}
+
+func (m *Manager) isSelfHostPort(host, portStr string) bool {
+	_, _, listenPort := m.currentListen()
+	if listenPort <= 0 {
+		return false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port != listenPort {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(host))
+	if lower == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(lower)
+	return ip != nil && ip.IsLoopback()
+}
+
+func (m *Manager) listModels() []GatewayModel {
+	if m.opts.ListModels == nil {
+		return nil
+	}
+	return m.opts.ListModels()
+}
+
+func (m *Manager) hasModel(id string) bool {
+	for _, gm := range m.listModels() {
+		if gm.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) getGateway() http.Handler {
+	if m.opts.Gateway == nil {
+		return nil
+	}
+	return m.opts.Gateway()
+}
+
+func (m *Manager) getGatewayKey() string {
+	if m.opts.GatewayKey == nil {
+		return ""
+	}
+	return m.opts.GatewayKey()
+}
+
+func (m *Manager) recordSuccess(modelID string) {
+	m.telemetryMu.Lock()
+	m.lastModel = modelID
+	m.lastError = ""
+	m.lastAt = time.Now().UnixMilli()
+	m.telemetryMu.Unlock()
+}
+
+func (m *Manager) recordError(msg string) {
+	m.telemetryMu.Lock()
+	m.lastError = msg
+	m.lastAt = time.Now().UnixMilli()
+	m.telemetryMu.Unlock()
+}
+
+func (m *Manager) trackConn(c net.Conn) net.Conn {
+	tc := &trackedConn{Conn: c, m: m}
+	m.connsMu.Lock()
+	m.conns[tc] = struct{}{}
+	m.connsMu.Unlock()
+	return tc
+}
+
+func (m *Manager) untrackConn(c net.Conn) {
+	m.connsMu.Lock()
+	delete(m.conns, c)
+	m.connsMu.Unlock()
+}
+
+func (m *Manager) closeAllConns() {
+	m.connsMu.Lock()
+	all := make([]net.Conn, 0, len(m.conns))
+	for c := range m.conns {
+		all = append(all, c)
+	}
+	m.conns = make(map[net.Conn]struct{})
+	m.connsMu.Unlock()
+	for _, c := range all {
+		_ = c.Close()
+	}
+}
+
+type trackedConn struct {
+	net.Conn
+	m    *Manager
+	once sync.Once
+}
+
+func (t *trackedConn) Close() error {
+	var err error
+	t.once.Do(func() {
+		t.m.untrackConn(t)
+		err = t.Conn.Close()
+	})
+	return err
+}
+
+type bufferedConn struct {
+	net.Conn
+	r io.Reader
+}
+
+func (b *bufferedConn) Read(p []byte) (int, error) {
+	return b.r.Read(p)
+}
+
+type singleConnListener struct {
+	conn   net.Conn
+	served atomic.Bool
+	closed atomic.Bool
+}
+
+func newSingleConnListener(conn net.Conn) *singleConnListener {
+	return &singleConnListener{conn: conn}
+}
+
+func (l *singleConnListener) Accept() (net.Conn, error) {
+	if l.closed.Load() || !l.served.CompareAndSwap(false, true) {
+		return nil, net.ErrClosed
+	}
+	return l.conn, nil
+}
+
+func (l *singleConnListener) Close() error {
+	l.closed.Store(true)
+	return nil
+}
+
+func (l *singleConnListener) Addr() net.Addr {
+	return l.conn.LocalAddr()
+}
+
+func splitHostPortDefault(raw, defaultPort string) (string, string, error) {
+	if strings.Contains(raw, ":") {
+		return net.SplitHostPort(raw)
+	}
+	return raw, defaultPort, nil
+}
+
+func closeWrite(c net.Conn) {
+	if cw, ok := c.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
+}
+
+func writeOpenAIError(w http.ResponseWriter, origin string, status int, code, msg string) {
+	if isExtensionOrigin(origin) {
+		writeCORSHeaders(w, origin, "")
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{
+			"message": msg,
+			"type":    "kimiwork_ext_bridge_error",
+			"code":    code,
+		},
+	})
+}
+
+var hopByHopHeaders = map[string]struct{}{
+	"Connection":          {},
+	"Proxy-Connection":    {},
+	"Keep-Alive":          {},
+	"Proxy-Authenticate":  {},
+	"Proxy-Authorization": {},
+	"Te":                  {},
+	"Trailer":             {},
+	"Transfer-Encoding":   {},
+	"Upgrade":             {},
+}
+
+func copyRequestHeaders(dst, src http.Header, stripAcceptEncoding bool) {
+	for k, vals := range src {
+		ck := http.CanonicalHeaderKey(k)
+		if _, hop := hopByHopHeaders[ck]; hop {
+			continue
+		}
+		if ck == "Host" {
+			continue
+		}
+		if stripAcceptEncoding && ck == "Accept-Encoding" {
+			continue
+		}
+		for _, v := range vals {
+			dst.Add(k, v)
+		}
+	}
+}
+
+func copyResponseHeaders(dst, src http.Header, rewrittenBody bool) {
+	for k, vals := range src {
+		ck := http.CanonicalHeaderKey(k)
+		if _, hop := hopByHopHeaders[ck]; hop {
+			continue
+		}
+		if rewrittenBody && (ck == "Content-Length" || ck == "Content-Encoding") {
+			continue
+		}
+		for _, v := range vals {
+			dst.Add(k, v)
+		}
+	}
+}

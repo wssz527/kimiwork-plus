@@ -273,6 +273,9 @@ func validate(d Document, normalize bool) error {
 	if err := validateSidebarMenuDocument(d[SidebarMenuSettingsKey]); err != nil {
 		return err
 	}
+	if err := validateExtBridgeDocument(d[ExtBridgeSettingsKey]); err != nil {
+		return err
+	}
 	if err := validateCompatibleModelIDs(models); err != nil {
 		return err
 	}

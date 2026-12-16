@@ -21,6 +21,7 @@ import (
 
 	"github.com/wssz527/kimiwork-plus/internal/appupdate"
 	"github.com/wssz527/kimiwork-plus/internal/core"
+	"github.com/wssz527/kimiwork-plus/internal/extbridge"
 	"github.com/wssz527/kimiwork-plus/internal/hotpatch"
 	"github.com/wssz527/kimiwork-plus/internal/platform"
 	"github.com/wssz527/kimiwork-plus/internal/quota"
@@ -45,6 +46,7 @@ type Service struct {
 	Migration   *MigrationCoordinator
 	Updates     *appupdate.Manager
 	Hotpatch    *hotpatch.Manager
+	ExtBridge   *extbridge.Manager
 	OpenURL     func(string) error
 	ExportDir   string
 	StateDir    string
@@ -173,6 +175,9 @@ func (s *Service) Close(ctx context.Context) error {
 	if s.Updates != nil {
 		s.Updates.Close()
 	}
+	if mgr := s.extBridgeManager(); mgr != nil {
+		err = errors.Join(err, mgr.Close())
+	}
 	if s.OnClose != nil {
 		err = errors.Join(err, s.OnClose(ctx))
 	} else if s.autoSync != nil {
@@ -247,6 +252,14 @@ var statusByCode = map[string]int{
 	"backup_too_large":                        413,
 	"conversation_records_missing":            404,
 	"workspace_path_missing":                  404,
+	"invalid_ext_bridge_port":                 400,
+	"invalid_ext_bridge_settings":             400,
+	"ext_bridge_port_in_use":                  409,
+	"ext_bridge_unavailable":                  503,
+	"cert_install_cancelled":                  409,
+	"cert_uninstall_cancelled":                409,
+	"cert_install_failed":                     500,
+	"cert_uninstall_failed":                   500,
 }
 
 func fail(w http.ResponseWriter, e error) {
@@ -409,6 +422,14 @@ var messageByCode = map[string]string{
 	"backup_invalid_format":                    "备份文件格式无效或已损坏，请确认选择了有效的 .kwp 文件。",
 	"backup_wrong_passphrase":                  "口令不正确或文件已损坏，请核对口令后重试。",
 	"invalid_backup_mode":                      "导入模式无效，请选择合并或覆盖。",
+	"invalid_ext_bridge_port":                  "浏览器扩展代理端口无效，请填写 1024 到 65535 之间的端口。",
+	"invalid_ext_bridge_settings":              "浏览器扩展接入参数无效，请检查后重试。",
+	"ext_bridge_port_in_use":                   "浏览器扩展代理端口已被占用，请更换端口后重试。",
+	"ext_bridge_unavailable":                   "浏览器扩展接入服务暂未就绪，请稍后重试。",
+	"cert_install_cancelled":                   "已取消安装证书；尚未信任本机专用证书前浏览器会拦截扩展连接。",
+	"cert_uninstall_cancelled":                 "已取消卸载本机专用证书。",
+	"cert_install_failed":                      "安装本机专用证书失败，请检查系统权限后重试。",
+	"cert_uninstall_failed":                    "卸载本机专用证书失败，请检查系统权限后重试。",
 }
 
 func message(code string) string {
@@ -443,6 +464,15 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if site := r.Header.Get("Sec-Fetch-Site"); site != "" && site != "none" && site != "same-origin" {
 		fail(w, errors.New("origin_refused"))
+		return
+	}
+	if (r.Method == "GET" || r.Method == "HEAD") && r.URL.Path == "/extbridge.pac" {
+		w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		if r.Method != "HEAD" {
+			_, _ = io.WriteString(w, s.extBridgePACScript())
+		}
 		return
 	}
 	if r.Method == "GET" || r.Method == "HEAD" {
@@ -683,6 +713,14 @@ func (s *Service) action(ctx context.Context, method, path string, in core.Docum
 			return s.updatesAction(ctx, path, in)
 		case "/api/workspace", "/api/models", "/api/connections", "/api/connections/delete", "/api/subagents", "/api/translation", "/api/budget/save", "/api/integration-mode", "/api/kimi-k3-compatibility", "/api/auto-takeover", "/api/proxy", "/api/resilience", "/api/sidebar-menu":
 			return s.configure(path, in)
+		case "/api/ext-bridge":
+			return s.saveExtBridge(in)
+		case "/api/ext-bridge/cert/install":
+			return s.extBridgeCertAction(ctx, true)
+		case "/api/ext-bridge/cert/uninstall":
+			return s.extBridgeCertAction(ctx, false)
+		case "/api/ext-bridge/test":
+			return s.extBridgeTestAction(ctx)
 		case "/api/backup/export", "/api/backup/import":
 			return s.backupAction(ctx, path, in)
 		case "/api/gateway/credentials":
@@ -1158,6 +1196,7 @@ func (s *Service) stateWithDoc(d core.Document, rev string) (core.Document, erro
 		"autoTakeover":        core.AutoTakeover(d),
 		"proxy":               s.proxyState(d),
 		"resilience":          core.ReadResilienceSettings(d),
+		"extBridge":           s.extBridgeState(d),
 		"recentAlerts":        []any{},
 		"kernelTuning": core.Document{
 			"policy":           core.Document{"imageMode": "inherit", "subagentMode": "inherit"},

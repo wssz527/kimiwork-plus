@@ -167,6 +167,12 @@ func run() error {
 		return e
 	}
 	service := &bridge.Service{Store: store, StateDir: *dir, Keys: keys, Migration: migration, Updates: updates, Gateway: gateway, OnConfig: gateway.Apply, Extra: gateway.Action}
+	service.AttachExtBridge()
+	if doc, _, docErr := store.Read(); docErr == nil {
+		if syncErr := service.SyncExtBridge(doc); syncErr != nil {
+			fmt.Fprintln(os.Stderr, "ext-bridge startup skipped:", core.ErrorCode(syncErr))
+		}
+	}
 	var patches *hotpatch.Manager
 	patches, e = hotpatch.NewManager(hotpatch.Options{
 		StateDir:       *dir,

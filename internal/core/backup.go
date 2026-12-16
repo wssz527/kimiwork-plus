@@ -52,6 +52,7 @@ var portableBackupKeys = []string{
 	ProxySettingsKey,
 	ResilienceSettingsKey,
 	SidebarMenuSettingsKey,
+	ExtBridgeSettingsKey,
 	"integrationMode",
 	AutoTakeoverKey,
 	KimiK3CompatibilityKey,

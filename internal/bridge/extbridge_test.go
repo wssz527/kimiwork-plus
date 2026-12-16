@@ -1,0 +1,255 @@
+package bridge
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/wssz527/kimiwork-plus/internal/core"
+	"github.com/wssz527/kimiwork-plus/internal/extbridge"
+)
+
+func pickBridgeFreePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("pickBridgeFreePort: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+func TestExtBridgeAPILifecycleAndRealGatewayForwarding(t *testing.T) {
+	// Mock real Kimi Code upstream that protocol.Gateway forwards to.
+	mockCodeUpstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":      "chatcmpl-code-1",
+			"object":  "chat.completion",
+			"created": 1700000000,
+			"model":   req["model"],
+			"choices": []any{map[string]any{
+				"index":         0,
+				"finish_reason": "stop",
+				"message":       map[string]any{"role": "assistant", "content": "routed-via-kimi-code-gateway"},
+			}},
+			"usage": map[string]any{"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20},
+		})
+	}))
+	defer mockCodeUpstream.Close()
+
+	svc, rt, _, dir := newV12TestService(t)
+	var trusted atomic.Bool
+	mgr := extbridge.NewManager(extbridge.Options{
+		StateDir:   dir,
+		Gateway:    func() http.Handler { return svc.Gateway },
+		GatewayKey: func() string { return rt.Token() },
+		ListModels: func() []extbridge.GatewayModel {
+			d, _, err := svc.Store.Read()
+			if err != nil {
+				return nil
+			}
+			return svc.extBridgeModels(d)
+		},
+		VerifyTrust: func(context.Context, string, []byte, string) (bool, error) {
+			return trusted.Load(), nil
+		},
+		InstallTrust: func(context.Context, string) error {
+			trusted.Store(true)
+			return nil
+		},
+		UninstallTrust: func(context.Context, string, string) error {
+			trusted.Store(false)
+			return nil
+		},
+	})
+	svc.ExtBridge = mgr
+	defer mgr.Close()
+
+	// 1. Default state is OFF.
+	code, state := v12Request(t, svc, http.MethodGet, "/api/state", nil)
+	if code != 200 {
+		t.Fatalf("GET /api/state = %d", code)
+	}
+	eb := core.Object(state["extBridge"])
+	if eb["enabled"] != false || eb["port"] != float64(core.DefaultExtBridgePort) {
+		t.Fatalf("unexpected default extBridge state: %#v", eb)
+	}
+	rev := core.String(state["revision"])
+
+	// 2. Seed a Kimi Code connection + model so recommendedModelId picks it.
+	code, res := v12Request(t, svc, http.MethodPost, "/api/workspace", core.Document{
+		"revision": rev,
+		"connections": []any{
+			core.Document{
+				"id":               "conn-kimi-code",
+				"name":             "Kimi Code (国内)",
+				"providerPresetId": "kimi-code-cn",
+				"baseURL":          mockCodeUpstream.URL,
+				"apiKeyEnv":        "KIMI_CODE_KEY",
+				"apiKey":           "sk-kimi-code-test-secret",
+				"protocols":        []any{"chat"},
+			},
+		},
+		"models": []any{
+			core.Document{
+				"id":               "kimi-for-coding",
+				"name":             "Kimi for Coding",
+				"connectionId":     "conn-kimi-code",
+				"upstreamModelId":  "kimi-for-coding",
+				"protocol":         "chat",
+				"contextWindow":    float64(262144),
+				"tools":            true,
+				"reasoning":        true,
+				"reasoningEfforts": []any{"low", "medium", "high"},
+				"defaultEffort":    "medium",
+			},
+		},
+	})
+	if code != 200 {
+		t.Fatalf("seed workspace = %d: %#v", code, res)
+	}
+	state = core.Object(res["state"])
+	rev = core.String(state["revision"])
+	eb = core.Object(state["extBridge"])
+	if eb["recommendedModelId"] != "kimi-for-coding" {
+		t.Fatalf("expected recommendedModelId=kimi-for-coding, got %#v", eb["recommendedModelId"])
+	}
+
+	// 3. Occupy a port to verify port-in-use returns 409 and does NOT save enabled=true.
+	busyLn, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	busyPort := busyLn.Addr().(*net.TCPAddr).Port
+	code, errResp := v12Request(t, svc, http.MethodPost, "/api/ext-bridge", core.Document{
+		"revision": rev,
+		"enabled":  true,
+		"port":     busyPort,
+	})
+	_ = busyLn.Close()
+	if code != 409 {
+		t.Fatalf("expected 409 on busy port, got %d: %#v", code, errResp)
+	}
+	doc, rev, _ := svc.Store.Read()
+	if core.ReadExtBridgeSettings(doc).Enabled {
+		t.Fatalf("failed port bind must not persist enabled=true")
+	}
+
+	// 4. Enable on free port -> auto-selects recommended kimi-for-coding model and starts proxy.
+	port := pickBridgeFreePort(t)
+	code, res = v12Request(t, svc, http.MethodPost, "/api/ext-bridge", core.Document{
+		"revision": rev,
+		"enabled":  true,
+		"port":     port,
+	})
+	if code != 200 {
+		t.Fatalf("enable ext-bridge = %d: %#v", code, res)
+	}
+	state = core.Object(res["state"])
+	rev = core.String(state["revision"])
+	eb = core.Object(state["extBridge"])
+	rtObj := core.Object(eb["runtime"])
+	if eb["enabled"] != true || eb["targetModelId"] != "kimi-for-coding" || rtObj["running"] != true {
+		t.Fatalf("unexpected enabled extBridge state: %#v", eb)
+	}
+
+	// 5. Unauthenticated GET /extbridge.pac works on Service.
+	pacReq := httptest.NewRequest(http.MethodGet, svc.Endpoint.URL+"/extbridge.pac", nil)
+	pacReq.Host = strings.TrimPrefix(svc.Endpoint.URL, "http://")
+	pacRec := httptest.NewRecorder()
+	svc.ServeHTTP(pacRec, pacReq)
+	if pacRec.Code != 200 || !strings.Contains(pacRec.Body.String(), fmt.Sprintf("127.0.0.1:%d", port)) {
+		t.Fatalf("unexpected /extbridge.pac (%d): %s", pacRec.Code, pacRec.Body.String())
+	}
+
+	// 6. Install CA via API -> SelfTest passes.
+	code, certRes := v12Request(t, svc, http.MethodPost, "/api/ext-bridge/cert/install", core.Document{})
+	if code != 200 || certRes["ok"] != true {
+		t.Fatalf("cert/install = %d: %#v", code, certRes)
+	}
+	code, testRes := v12Request(t, svc, http.MethodPost, "/api/ext-bridge/test", core.Document{})
+	if code != 200 || testRes["ok"] != true {
+		t.Fatalf("ext-bridge/test = %d: %#v", code, testRes)
+	}
+
+	// 7. End-to-end HTTPS CONNECT -> extBridge -> REAL protocol.Gateway -> mock Kimi Code upstream!
+	caPath := core.String(core.Object(certRes["cert"])["certPath"])
+	caPEM, err := os.ReadFile(caPath)
+	if err != nil {
+		t.Fatalf("read ca.crt: %v", err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		t.Fatalf("failed to parse CA PEM")
+	}
+	proxyURL, _ := url.Parse(fmt.Sprintf("http://127.0.0.1:%d", port))
+	extClient := &http.Client{
+		Transport: &http.Transport{
+			Proxy:           http.ProxyURL(proxyURL),
+			TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
+		},
+		Timeout: 10 * time.Second,
+	}
+	chatReq, _ := http.NewRequest(http.MethodPost, "https://agent-gw.kimi.com/coding/v1/chat/completions",
+		bytes.NewBufferString(`{"model":"k2p5","messages":[{"role":"user","content":"hello from extension"}]}`))
+	chatReq.Header.Set("Content-Type", "application/json")
+	chatReq.Header.Set("Origin", "chrome-extension://bnlffdbcfnanfbknnlaflhlhkocccckg")
+	chatReq.Header.Set("X-Kimi-Chat-Id", "browser-ext-session-1")
+	chatResp, err := extClient.Do(chatReq)
+	if err != nil {
+		t.Fatalf("extension chat through real Runtime gateway: %v", err)
+	}
+	chatBytes, _ := io.ReadAll(chatResp.Body)
+	chatResp.Body.Close()
+	if chatResp.StatusCode != 200 || !strings.Contains(string(chatBytes), "routed-via-kimi-code-gateway") {
+		t.Fatalf("real gateway forwarding failed (%d): %s", chatResp.StatusCode, string(chatBytes))
+	}
+
+	// 8. Uninstall CA via API -> SelfTest reports untrusted.
+	code, certRes = v12Request(t, svc, http.MethodPost, "/api/ext-bridge/cert/uninstall", core.Document{})
+	if code != 200 || certRes["ok"] != true {
+		t.Fatalf("cert/uninstall = %d: %#v", code, certRes)
+	}
+	code, testRes = v12Request(t, svc, http.MethodPost, "/api/ext-bridge/test", core.Document{})
+	if code != 200 || testRes["ok"] != false {
+		t.Fatalf("expected SelfTest failure after uninstall, got (%d): %#v", code, testRes)
+	}
+
+	// 9. Disable & restore defaults -> top-level extBridge key omitted cleanly for v1.1.24 rollback.
+	code, res = v12Request(t, svc, http.MethodPost, "/api/ext-bridge", core.Document{
+		"revision":         rev,
+		"enabled":          false,
+		"port":             core.DefaultExtBridgePort,
+		"targetModelId":    "",
+		"overrideOfficial": true,
+		"injectModels":     true,
+	})
+	if code != 200 {
+		t.Fatalf("restore defaults = %d: %#v", code, res)
+	}
+	doc, _, _ = svc.Store.Read()
+	if _, exists := doc[core.ExtBridgeSettingsKey]; exists {
+		t.Fatalf("restoring extBridge defaults must omit key from gateway.json, got %#v", doc[core.ExtBridgeSettingsKey])
+	}
+}

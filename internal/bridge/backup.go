@@ -300,6 +300,7 @@ func (s *Service) importBackup(ctx context.Context, in core.Document) (core.Docu
 	if s.ScheduleAutoSync != nil {
 		s.ScheduleAutoSync("/api/workspace", previous, committed)
 	}
+	_ = s.SyncExtBridge(committed)
 
 	return core.Document{
 		"ok":      true,
@@ -378,7 +379,7 @@ func applyBackupReplace(dst, src core.Document) {
 	keys := []string{
 		"connections", "models", "subagents", "translation", "budget",
 		"context", "kernelTuning",
-		core.ProxySettingsKey, core.ResilienceSettingsKey, core.SidebarMenuSettingsKey,
+		core.ProxySettingsKey, core.ResilienceSettingsKey, core.SidebarMenuSettingsKey, core.ExtBridgeSettingsKey,
 		"integrationMode", core.AutoTakeoverKey, core.KimiK3CompatibilityKey,
 	}
 	for _, key := range keys {
@@ -397,7 +398,7 @@ func applyBackupMerge(dst, src core.Document) {
 	dst["models"] = mergeRowsByID(core.Rows(dst["models"]), core.Rows(src["models"]))
 	for _, key := range []string{
 		"subagents", "translation", "budget", "context", "kernelTuning",
-		core.ProxySettingsKey, core.ResilienceSettingsKey, core.SidebarMenuSettingsKey,
+		core.ProxySettingsKey, core.ResilienceSettingsKey, core.SidebarMenuSettingsKey, core.ExtBridgeSettingsKey,
 		"integrationMode", core.AutoTakeoverKey, core.KimiK3CompatibilityKey,
 	} {
 		if val, ok := src[key]; ok && val != nil {

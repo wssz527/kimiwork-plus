@@ -665,6 +665,21 @@
                 <label class="kwp-switch" aria-label="启用按服务商分流代理"><input type="checkbox" id="enh-proxy-toggle"><span class="kwp-switch__track"></span></label>
               </div>
             </div>
+
+            <div class="setting-row">
+              <div class="setting-row__icon"><svg class="icon" aria-hidden="true"><use href="#i-zap"/></svg></div>
+              <div class="setting-row__info">
+                <div class="setting-row__title-line">
+                  <strong class="setting-row__title">Kimi 浏览器扩展接入（走 Code / 第三方额度）</strong>
+                  <span class="status-pill" id="enh-extbridge-badge" data-tone="neutral">未开启</span>
+                </div>
+                <p class="setting-row__desc">不修改 Chrome / Edge 官方扩展包、不影响商店自动更新；让浏览器侧边栏对话改走 Kimi Code 或已配置的第三方模型额度。</p>
+              </div>
+              <div class="setting-row__controls">
+                <button class="btn btn--outline btn--sm" type="button" data-open-enh-modal="extbridge">配置</button>
+                <label class="kwp-switch" aria-label="启用 Kimi 浏览器扩展接入"><input type="checkbox" id="enh-extbridge-toggle"><span class="kwp-switch__track"></span></label>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -1169,6 +1184,111 @@
       <div class="modal-subblock">
         <h4>各服务商出口策略（即改即存）</h4>
         <div id="proxy-conn-list" class="setting-group"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 增强配置弹窗：3b. Kimi 浏览器扩展接入 -->
+<div class="kwp-modal" id="enh-modal-extbridge" hidden role="dialog" aria-modal="true" aria-labelledby="extbridge-modal-title">
+  <div class="kwp-modal__dialog kwp-modal__dialog--lg">
+    <div class="kwp-modal__head">
+      <div>
+        <h3 id="extbridge-modal-title">Kimi 浏览器扩展接入</h3>
+        <p class="hint">仅处理本机浏览器发往 agent-gw.kimi.com 的扩展对话请求；账号登录与商店自动更新原样直通，关闭即恢复官方默认。</p>
+      </div>
+      <button class="iconbtn" type="button" data-close-enh-modal="extbridge" aria-label="关闭浏览器扩展接入配置"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="kwp-modal__body">
+      <div class="setting-group">
+        <div class="setting-row">
+          <div class="setting-row__info">
+            <div class="setting-row__title-line">
+              <strong class="setting-row__title">启用本机扩展中转</strong>
+              <span class="status-pill" id="extbridge-modal-status" data-tone="neutral">未开启</span>
+            </div>
+            <p class="setting-row__desc" id="extbridge-stats-line">开启后在本机监听专属端口，KimiWork + 退出时浏览器会自动恢复直连。</p>
+          </div>
+          <label class="kwp-switch" aria-label="启用本机扩展中转"><input type="checkbox" id="extbridge-modal-enabled"><span class="kwp-switch__track"></span></label>
+        </div>
+      </div>
+
+      <div class="modal-subblock">
+        <div class="extbridge-head">
+          <h4>第一步 · 本机专用证书（仅限 agent-gw.kimi.com）</h4>
+          <span class="status-pill" id="extbridge-cert-badge" data-tone="neutral">尚未生成</span>
+        </div>
+        <p class="hint">该证书在底层锁定仅允许签发 agent-gw.kimi.com，浏览器会自动拒绝它签发的任何其他网站证书；私钥仅留在本机，随时可卸载。</p>
+        <p class="hint mono" id="extbridge-cert-meta" hidden></p>
+        <div class="action-line action-line--start">
+          <button class="btn btn--primary btn--sm" id="extbridge-cert-install" type="button">一键安装证书</button>
+          <button class="btn btn--quiet btn--sm" id="extbridge-cert-uninstall" type="button" hidden>卸载证书</button>
+        </div>
+      </div>
+
+      <div class="modal-subblock">
+        <h4>第二步 · 选择扩展使用的模型</h4>
+        <label class="field" for="extbridge-model-select">
+          <span class="field__label">默认转发模型（推荐选已配置的 Kimi Code 模型）</span>
+          <select id="extbridge-model-select" class="setting-select setting-select--wide"></select>
+        </label>
+        <div class="setting-group">
+          <div class="setting-row setting-row--compact">
+            <div class="setting-row__info">
+              <strong class="setting-row__title">自动替换扩展中的官方模型请求</strong>
+              <p class="setting-row__desc">开启后，即使扩展里选着官方 Kimi 模型发消息，也会自动改走上方所选模型，避免误耗 Work 额度。</p>
+            </div>
+            <label class="kwp-switch" aria-label="自动替换扩展中的官方模型请求"><input type="checkbox" id="extbridge-override-toggle"><span class="kwp-switch__track"></span></label>
+          </div>
+          <div class="setting-row setting-row--compact">
+            <div class="setting-row__info">
+              <strong class="setting-row__title">向扩展模型下拉框注入本机模型</strong>
+              <p class="setting-row__desc">把 KimiWork + 里已启用的全部模型加入扩展的模型菜单，方便在浏览器侧边栏按需切换。</p>
+            </div>
+            <label class="kwp-switch" aria-label="向扩展模型下拉框注入本机模型"><input type="checkbox" id="extbridge-inject-toggle"><span class="kwp-switch__track"></span></label>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-subblock">
+        <h4>第三步 · 浏览器分流规则（任选一种）与连通测试</h4>
+        <div class="extbridge-port-row">
+          <label class="field extbridge-port-field" for="extbridge-port-input">
+            <span class="field__label">本机中转端口（1024–65535）</span>
+            <input id="extbridge-port-input" class="mono" type="number" min="1024" max="65535" step="1" placeholder="28766">
+          </label>
+          <div class="action-line action-line--start">
+            <button class="btn btn--outline btn--sm" id="extbridge-save-port-btn" type="button">应用端口</button>
+            <button class="btn btn--primary btn--sm" id="extbridge-test-btn" type="button">测试连通</button>
+          </div>
+        </div>
+        <div class="extbridge-test-banner" id="extbridge-test-result" hidden role="status"></div>
+
+        <div class="extbridge-rule-grid">
+          <div class="extbridge-rule-card">
+            <div class="extbridge-rule-card__head">
+              <strong>Clash / Mihomo / FlClash（推荐）</strong>
+              <button class="btn btn--outline btn--xs" id="extbridge-copy-clash" type="button">复制规则</button>
+            </div>
+            <pre class="extbridge-rule-code mono" id="extbridge-clash-snippet"></pre>
+          </div>
+          <div class="extbridge-rule-card">
+            <div class="extbridge-rule-card__head">
+              <strong>ZeroOmega / SwitchyOmega 扩展</strong>
+              <button class="btn btn--outline btn--xs" id="extbridge-copy-omega" type="button">复制地址</button>
+            </div>
+            <p class="hint">新建 HTTP 情景模式指向下方地址，并把域名 <code class="mono">agent-gw.kimi.com</code> 设为该情景：</p>
+            <code class="extbridge-rule-inline mono" id="extbridge-omega-snippet">127.0.0.1:28766</code>
+          </div>
+          <div class="extbridge-rule-card">
+            <div class="extbridge-rule-card__head">
+              <strong>系统自动代理 PAC（未用 Clash 时）</strong>
+              <button class="btn btn--outline btn--xs" id="extbridge-copy-pac" type="button">复制 PAC 地址</button>
+            </div>
+            <p class="hint">在系统网络设置中开启「自动代理配置」并填入此地址，仅对扩展域名生效：</p>
+            <code class="extbridge-rule-inline mono" id="extbridge-pac-snippet">http://127.0.0.1:28766/extbridge.pac</code>
+          </div>
+        </div>
       </div>
     </div>
   </div>
