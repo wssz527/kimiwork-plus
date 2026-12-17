@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	accountQuotaCacheTTL     = 5 * time.Minute
+	accountQuotaCacheTTL     = 45 * time.Second
 	accountQuotaMaxInFlight  = 3
 	accountQuotaFetchTimeout = 8 * time.Second
 )
@@ -40,11 +40,12 @@ type accountQuotaRequest struct {
 }
 
 type accountQuotaCache struct {
-	mu      sync.Mutex
-	entries map[string]*accountQuotaRequest
-	slots   chan struct{}
-	now     func() time.Time
-	fetch   func(ctx context.Context, apiKey string) (quota.CodeUsagePayload, string, *int)
+	mu              sync.Mutex
+	entries         map[string]*accountQuotaRequest
+	slots           chan struct{}
+	now             func() time.Time
+	fetch           func(ctx context.Context, apiKey string) (quota.CodeUsagePayload, string, *int)
+	fetchMembership func(ctx context.Context, tokens []string) ([]quota.CodeUsageWindow, string, *int)
 }
 
 func newAccountQuotaCache() *accountQuotaCache {
@@ -59,7 +60,79 @@ func newAccountQuotaCache() *accountQuotaCache {
 		fetch: func(ctx context.Context, apiKey string) (quota.CodeUsagePayload, string, *int) {
 			return quota.FetchCodeUsageForKey(ctx, client, apiKey)
 		},
+		fetchMembership: func(ctx context.Context, tokens []string) ([]quota.CodeUsageWindow, string, *int) {
+			return quota.FetchWorkMembershipQuota(ctx, client, tokens)
+		},
 	}
+}
+
+func extractAccountWebTokens(raw json.RawMessage) []string {
+	var session kimi.AccountSession
+	if json.Unmarshal(raw, &session) != nil {
+		return nil
+	}
+	out := make([]string, 0, 4)
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		for _, prev := range out {
+			if prev == v {
+				return
+			}
+		}
+		out = append(out, v)
+	}
+	for _, field := range []string{"accessToken", "access_token"} {
+		add(core.String(session.KimiWeb[field]))
+	}
+	for _, item := range session.LocalStorage {
+		if item.Key == "access_token" || item.Key == "accessToken" {
+			add(item.Value)
+		}
+	}
+	for _, ck := range session.Cookies {
+		if strings.EqualFold(strings.TrimSpace(ck.Name), "kimi-auth") {
+			add(ck.Value)
+		}
+	}
+	return out
+}
+
+func (n *Native) currentWorkWebTokens() []string {
+	out := make([]string, 0, 6)
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		for _, prev := range out {
+			if prev == v {
+				return
+			}
+		}
+		out = append(out, v)
+	}
+	if n != nil && n.controller != nil {
+		for _, tok := range n.controller.KimiWebTokens() {
+			add(tok)
+		}
+	}
+	if n != nil && n.accounts != nil && n.accounts.vault != nil {
+		vault := n.accounts.vault
+		vault.mu.Lock()
+		idx, err := vault.read()
+		vault.mu.Unlock()
+		if err == nil && idx.CurrentID != "" {
+			if raw, rawErr := vault.sessionBackground(idx.CurrentID); rawErr == nil {
+				for _, tok := range extractAccountWebTokens(raw) {
+					add(tok)
+				}
+			}
+		}
+	}
+	return out
 }
 
 func (c *accountQuotaCache) invalidate(accountID string) {
@@ -144,25 +217,80 @@ func (c *accountQuotaCache) fetchAccount(ctx context.Context, vault *accountVaul
 		return entry
 	}
 	key := extractAccountCodeKey(raw)
-	if key == "" {
+	webTokens := extractAccountWebTokens(raw)
+	if key == "" && len(webTokens) == 0 {
 		entry.Status, entry.fetchedAt = "not_configured", c.now()
 		return entry
 	}
 	fetchCtx, cancel := context.WithTimeout(ctx, accountQuotaFetchTimeout)
 	defer cancel()
-	payload, code, status := c.fetch(fetchCtx, key)
-	if code != "" {
-		entry.Status, entry.ErrorReason = "error", code
-		if status != nil && (*status == http.StatusUnauthorized || *status == http.StatusForbidden) {
+
+	var (
+		codePayload quota.CodeUsagePayload
+		codeErr     string
+		codeStatus  *int
+	)
+	if key != "" && c.fetch != nil {
+		codePayload, codeErr, codeStatus = c.fetch(fetchCtx, key)
+	}
+
+	var (
+		memberWindows []quota.CodeUsageWindow
+		memberErr     string
+		memberStatus  *int
+	)
+	if len(webTokens) > 0 && c.fetchMembership != nil {
+		memberWindows, memberErr, memberStatus = c.fetchMembership(fetchCtx, webTokens)
+	}
+
+	merged := make([]quota.CodeUsageWindow, 0, len(memberWindows)+len(codePayload.Windows))
+	if codeErr == "" && len(codePayload.Windows) > 0 {
+		merged = append(merged, codePayload.Windows...)
+	}
+	if memberErr == "" && len(memberWindows) > 0 {
+		merged = mergeBridgeQuotaWindows(merged, memberWindows)
+	}
+
+	if len(merged) > 0 || (codeErr == "" && codePayload.Wallet != nil) {
+		entry.Status, entry.fetchedAt = "ok", c.now()
+		if key != "" {
+			entry.accountTag = quota.AccountTag(key)
+		}
+		entry.ObservedAt = entry.fetchedAt.UTC().Format(time.RFC3339)
+		entry.Windows = merged
+		if codeErr == "" {
+			entry.Wallet = codePayload.Wallet
+		}
+		return entry
+	}
+
+	if codeErr == "invalid_response" {
+		// Free accounts often receive HTTP 200 with empty `usages` from /coding/v1/usages.
+		// Surface a clear free-account hint instead of a scary schema-mismatch error.
+		entry.Status, entry.ErrorReason = "error", "free_account_quota_pending"
+		return entry
+	}
+	if codeErr != "" {
+		entry.Status, entry.ErrorReason = "error", codeErr
+		if codeStatus != nil && (*codeStatus == http.StatusUnauthorized || *codeStatus == http.StatusForbidden) {
 			entry.Status, entry.ErrorReason = "expired", "account_credentials_rejected"
 			entry.fetchedAt = c.now()
 		}
 		return entry
 	}
-	entry.Status, entry.fetchedAt, entry.accountTag = "ok", c.now(), quota.AccountTag(key)
-	entry.ObservedAt = entry.fetchedAt.UTC().Format(time.RFC3339)
-	entry.Windows = append(entry.Windows, payload.Windows...)
-	entry.Wallet = payload.Wallet
+	if memberErr != "" {
+		if memberErr == "empty_membership_quota" {
+			entry.Status, entry.ErrorReason = "error", "free_account_quota_pending"
+			return entry
+		}
+		entry.Status, entry.ErrorReason = "error", memberErr
+		if memberStatus != nil && (*memberStatus == http.StatusUnauthorized || *memberStatus == http.StatusForbidden) {
+			entry.Status, entry.ErrorReason = "expired", "account_credentials_rejected"
+			entry.fetchedAt = c.now()
+		}
+		return entry
+	}
+	entry.Status, entry.fetchedAt = "not_configured", c.now()
 	return entry
 }
 
@@ -207,6 +335,26 @@ func (n *Native) readAccountQuotas(ctx context.Context, forceRefresh bool) (core
 	if n.quota != nil && n.quota.code != nil {
 		live = n.quota.code.State()
 	}
+	var liveWorkWindows []quota.CodeUsageWindow
+	if n.controller != nil {
+		needLiveCurrent := false
+		for i, row := range index.Accounts {
+			if row.ID == latest.CurrentID {
+				e := results[i]
+				if e.Status != "ok" || !containsQuotaWindowKey(e.Windows, "limit_month_total") {
+					needLiveCurrent = true
+				}
+				break
+			}
+		}
+		if needLiveCurrent {
+			cdpCtx, cdpCancel := context.WithTimeout(ctx, 3*time.Second)
+			if status, cdpErr := n.controller.AccountQuotaStatus(cdpCtx); cdpErr == nil && !status.Empty() {
+				liveWorkWindows = convertWorkQuotaWindows(status)
+			}
+			cdpCancel()
+		}
+	}
 	out := make([]accountQuotaEntry, 0, len(results))
 	for i, row := range index.Accounts {
 		for _, current := range latest.Accounts {
@@ -215,28 +363,30 @@ func (n *Native) readAccountQuotas(ctx context.Context, forceRefresh bool) (core
 			}
 			entry := results[i]
 			entry.AccountID, entry.Name, entry.Current = row.ID, current.Name, row.ID == latest.CurrentID
-			if entry.Current && entry.accountTag != "" && live.Status == "ok" && !live.Stale && live.ReadingSource != nil && *live.ReadingSource == quota.CodeSourceWork && live.AccountMasked != nil && *live.AccountMasked == entry.accountTag {
-				entry.Windows = mergeAccountQuotaWindows(entry.Windows, live.Windows)
+			if entry.Current {
+				if live.Status == "ok" && !live.Stale && live.ReadingSource != nil && *live.ReadingSource == quota.CodeSourceWork &&
+					(entry.accountTag == "" || live.AccountMasked == nil || *live.AccountMasked == entry.accountTag || *live.AccountMasked == "work-session") {
+					entry.Windows = mergeBridgeQuotaWindows(entry.Windows, live.Windows)
+					if len(entry.Windows) > 0 && entry.Status != "ok" {
+						entry.Status = "ok"
+						entry.ErrorReason = ""
+						if live.ObservedAt != nil {
+							entry.ObservedAt = *live.ObservedAt
+						}
+					}
+				}
+				if len(liveWorkWindows) > 0 {
+					entry.Windows = mergeBridgeQuotaWindows(entry.Windows, liveWorkWindows)
+					if len(entry.Windows) > 0 && entry.Status != "ok" {
+						entry.Status = "ok"
+						entry.ErrorReason = ""
+						entry.ObservedAt = time.Now().UTC().Format(time.RFC3339)
+					}
+				}
 			}
 			out = append(out, entry)
 			break
 		}
 	}
 	return core.Document{"available": true, "accounts": out, "ttlMs": accountQuotaCacheTTL.Milliseconds()}, nil
-}
-
-func mergeAccountQuotaWindows(primary, supplement []quota.CodeUsageWindow) []quota.CodeUsageWindow {
-	seen := make(map[string]bool, len(primary))
-	out := make([]quota.CodeUsageWindow, 0, len(primary)+len(supplement))
-	for _, w := range primary {
-		seen[w.Key] = true
-		out = append(out, w)
-	}
-	for _, w := range supplement {
-		if !seen[w.Key] {
-			seen[w.Key] = true
-			out = append(out, w)
-		}
-	}
-	return out
 }

@@ -486,6 +486,69 @@ func TestV12AccountQuotasCacheAndHonestStatuses(t *testing.T) {
 	}
 }
 
+func TestV12AccountQuotaFreeAccountMembershipFallback(t *testing.T) {
+	dir := t.TempDir()
+	keys := newV12MemKeys()
+	vault := newAccountVault(dir, keys)
+
+	freeSess, _ := json.Marshal(kimi.AccountSession{
+		SchemaVersion: kimi.AccountSessionSchema,
+		UserID:        "user-free-1083",
+		Name:          "登月者1083",
+		KimiCode:      map[string]any{"apiKey": "sk-free-empty-code"},
+		KimiWeb:       map[string]any{"accessToken": "web-tok-free"},
+	})
+	freeAcc, err := vault.capture(accountCapture{UserID: "user-free-1083", Name: "登月者1083", Session: freeSess})
+	if err != nil {
+		t.Fatal(err)
+	}
+	offlineSess, _ := json.Marshal(kimi.AccountSession{
+		SchemaVersion: kimi.AccountSessionSchema,
+		UserID:        "user-free-offline",
+		Name:          "离线免费号",
+		KimiCode:      map[string]any{"apiKey": "sk-free-offline"},
+	})
+	offlineFree, err := vault.capture(accountCapture{UserID: "user-free-offline", Name: "离线免费号", Session: offlineSess})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cache := newAccountQuotaCache()
+	cache.fetch = func(ctx context.Context, apiKey string) (quota.CodeUsagePayload, string, *int) {
+		// Free accounts receive empty usages from /coding/v1/usages -> invalid_response.
+		return quota.CodeUsagePayload{}, "invalid_response", nil
+	}
+	cache.fetchMembership = func(ctx context.Context, tokens []string) ([]quota.CodeUsageWindow, string, *int) {
+		if len(tokens) > 0 && tokens[0] == "web-tok-free" {
+			return []quota.CodeUsageWindow{
+				{Key: "limit_month_total", Label: "免费额度", UsedRatio: 0.2, UsedPercent: 20, RemainingPercent: 80},
+			}, "", nil
+		}
+		return nil, "credential_missing", nil
+	}
+
+	n := &Native{
+		accounts:      &accountManager{vault: vault},
+		accountQuotas: cache,
+	}
+	out, err := n.readAccountQuotas(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]accountQuotaEntry{}
+	for _, r := range out["accounts"].([]accountQuotaEntry) {
+		byID[r.AccountID] = r
+	}
+	gotFree := byID[freeAcc.ID]
+	if gotFree.Status != "ok" || len(gotFree.Windows) != 1 || gotFree.Windows[0].Label != "免费额度" || gotFree.Windows[0].RemainingPercent != 80 {
+		t.Fatalf("expected free account to recover via membership quota, got %#v", gotFree)
+	}
+	gotOffline := byID[offlineFree.ID]
+	if gotOffline.ErrorReason != "free_account_quota_pending" {
+		t.Fatalf("expected friendly free_account_quota_pending instead of invalid_response, got %#v", gotOffline)
+	}
+}
+
 func TestV12AlertStoreRateLimitAndRingBuffer(t *testing.T) {
 	store := newAlertStore()
 	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)

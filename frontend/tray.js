@@ -61,7 +61,50 @@ function readAccessKey() {
 
 let accessKey = readAccessKey();
 let loading = false;
+let liveRefreshing = false;
 let switchingAccount = false;
+let lastMetricsRequests = -1;
+let lastEmittedHeight = 0;
+
+function syncPopoverHeight() {
+  try {
+    if (typeof document.querySelector !== 'function' || typeof getComputedStyle !== 'function') return;
+    const shell = document.querySelector('.tray-shell');
+    if (!shell) return;
+    const cs = getComputedStyle(shell);
+    const padV = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+    const gap = parseFloat(cs.rowGap || cs.gap) || 0;
+    let total = padV;
+    let visibleCount = 0;
+    for (const child of shell.children || []) {
+      if (!child || child.hidden) continue;
+      visibleCount += 1;
+      if (child.classList?.contains('tray-scroll')) {
+        const scs = getComputedStyle(child);
+        const sgap = parseFloat(scs.rowGap || scs.gap) || 0;
+        let inner = 0;
+        let cardCount = 0;
+        for (const card of child.children || []) {
+          if (!card || card.hidden) continue;
+          cardCount += 1;
+          inner += card.getBoundingClientRect?.().height || 0;
+        }
+        if (cardCount > 1) inner += sgap * (cardCount - 1);
+        total += inner;
+      } else {
+        total += child.getBoundingClientRect?.().height || 0;
+      }
+    }
+    if (visibleCount > 1) total += gap * (visibleCount - 1);
+    const raw = Math.ceil(total + 4);
+    const clamped = Math.max(260, Math.min(480, raw));
+    const bucket = Math.min(480, Math.max(260, Math.ceil(clamped / 20) * 20));
+    if (bucket !== lastEmittedHeight) {
+      lastEmittedHeight = bucket;
+      postWailsEvent('kwp:tray:size:' + bucket);
+    }
+  } catch { /* ignore in test/headless envs */ }
+}
 
 async function apiFetch(path, { method = 'GET', body } = {}) {
   if (!accessKey) accessKey = readAccessKey();
@@ -174,7 +217,7 @@ function renderKimiQuota(codeResp, accountName) {
       head.className = 'tray-bar-head';
       const lbl = document.createElement('span');
       lbl.className = 'tray-bar-label';
-      lbl.textContent = '月总额度';
+      lbl.textContent = monthTotal.label || '月总额度';
       const val = document.createElement('span');
       val.className = 'tray-bar-val';
       val.textContent = `${clampedTotal.toFixed(1).replace(/\.0$/, '')}% · ${remText}`;
@@ -440,8 +483,49 @@ async function refreshAll({ force = false } = {}) {
       acctQuotasRes.status === 'fulfilled' ? acctQuotasRes.value : null,
     );
     renderUpdateBanner(updRes.status === 'fulfilled' ? updRes.value : null);
+    syncPopoverHeight();
+
+    // Auto-refresh stale quotas silently when popover opens so users don't have to click Refresh manually.
+    const reqNow = Number(stateData?.metrics?.requests ?? -1);
+    const requestsChanged = reqNow >= 0 && lastMetricsRequests >= 0 && reqNow !== lastMetricsRequests;
+    if (reqNow >= 0) lastMetricsRequests = reqNow;
+    if (!force && !liveRefreshing) {
+      const codeData = codeRes.status === 'fulfilled' ? (codeRes.value?.state || codeRes.value) : null;
+      const obsMs = codeData?.observedAt ? Date.parse(codeData.observedAt) : NaN;
+      const codeStale = !codeData
+        || codeData.status === 'not_read'
+        || codeData.status === 'stale'
+        || !Number.isFinite(obsMs)
+        || (Date.now() - obsMs > 15000);
+      const quotaRecords = quotaRes.status === 'fulfilled' ? (quotaRes.value?.records || []) : [];
+      const hasThirdParty = Array.isArray(quotaRecords) && quotaRecords.some((r) => r && r.status !== 'unsupported');
+      const acctCount = Array.isArray(accountsBook?.accounts) ? accountsBook.accounts.length : 0;
+      if (requestsChanged || codeStale) {
+        liveRefreshing = true;
+        const bgTasks = [
+          apiFetch('/api/quota/code', { method: 'POST', body: { action: 'refresh' } }),
+          hasThirdParty ? apiFetch('/api/quota/refresh', { method: 'POST', body: {} }) : Promise.resolve(null),
+          acctCount > 1 ? apiFetch('/api/accounts/quotas/refresh', { method: 'POST', body: {} }) : Promise.resolve(null),
+        ];
+        void Promise.allSettled(bgTasks).then(([liveCode, liveQuota, liveAcct]) => {
+          if (liveCode.status === 'fulfilled' && liveCode.value) {
+            renderKimiQuota(liveCode.value, currentAcct?.name || '');
+          }
+          if (liveQuota.status === 'fulfilled' && liveQuota.value) {
+            renderThirdPartyBalances(liveQuota.value);
+          }
+          if (liveAcct.status === 'fulfilled' && liveAcct.value && accountsRes.status === 'fulfilled') {
+            renderAccounts(accountsRes.value, liveAcct.value);
+          }
+          syncPopoverHeight();
+        }).finally(() => {
+          liveRefreshing = false;
+        });
+      }
+    }
   } catch {
     setText($('tray-status-line'), '暂未连上本机后台服务');
+    syncPopoverHeight();
   } finally {
     loading = false;
     if (refreshBtn) refreshBtn.disabled = false;

@@ -74,6 +74,7 @@
     unauthorized: '面板会话密钥已失效，请重新打开面板',
     request_failed: '读取失败，稍后重试',
     code_local_needs_adoption: '需要先采用本机 Kimi Code 登录',
+    free_account_quota_pending: '免费账号额度待读取，打开 Kimi 后刷新即可查看',
   };
 
   function codeReasonText(code, notes = []) {
@@ -205,7 +206,7 @@
       const hasCode = Boolean(monthCode && number(monthCode.usedPercent) !== null);
       const row = node('div', 'quota-row plus-window');
       const head = node('div', 'quota-row__head');
-      head.append(node('span', 'quota-row__title plus-window__label', '月总额度'));
+      head.append(node('span', 'quota-row__title plus-window__label', textOf(monthTotal.label) || '月总额度'));
       const nums = node('div', 'quota-row__nums plus-window__right');
       const totalText = percent(monthTotal.usedPercent);
       nums.append(node('strong', 'plus-window__value', totalText === null ? '未提供' : '已用 ' + totalText));
@@ -482,7 +483,7 @@
     return task;
   }
 
-  async function maybeRefreshQuota({ maxAgeMs = 30000, includeMagpie = false } = {}) {
+  async function maybeRefreshQuota({ maxAgeMs = 10000, includeMagpie = false } = {}) {
     if (code.loading || code.refreshing) return;
     const current = code.state || stateData()?.codeUsage || null;
     if (!hasAvailableCodeSource(current)) return;
@@ -801,7 +802,11 @@
       return node('div', 'acct-quota acct-quota--muted', '暂无法读取本地加密登录状态');
     }
     if (status !== 'ok') {
-      const reason = codeReasonText(textOf(entry.errorReason));
+      const errCode = textOf(entry.errorReason);
+      if (errCode === 'free_account_quota_pending') {
+        return node('div', 'acct-quota acct-quota--muted', '免费账号额度待读取，打开 Kimi 后刷新即可查看');
+      }
+      const reason = codeReasonText(errCode);
       return node('div', 'acct-quota acct-quota--warn', '余量读取失败' + (reason ? '（' + reason + '）' : ''));
     }
     const windows = Array.isArray(entry.windows) ? entry.windows : [];
@@ -843,7 +848,7 @@
           segC.setAttribute('data-fill', (codeUsed).toFixed(1).padStart(4, '0'));
           track.append(segA, segC);
         } else {
-          const seg = node('span', 'quota-seg quota-seg--code');
+          const seg = node('span', 'quota-seg ' + (textOf(win.key) === 'limit_month_total' ? 'quota-seg--agent' : 'quota-seg--code'));
           seg.setAttribute('data-fill', (clamped).toFixed(1).padStart(4, '0'));
           track.append(seg);
         }
@@ -852,7 +857,7 @@
       box.append(row);
     };
 
-    if (monthTotal) appendMiniBar('月总额度', monthTotal, monthCode);
+    if (monthTotal) appendMiniBar(textOf(monthTotal.label) || '月总额度', monthTotal, monthCode);
     else if (monthCode) appendMiniBar('月度 Code 额度', monthCode);
     if (week) appendMiniBar(textOf(week.label) || '每周窗口', week);
     if (fiveHour) appendMiniBar(textOf(fiveHour.label) || '5 小时窗口', fiveHour);

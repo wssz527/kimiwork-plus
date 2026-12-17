@@ -511,6 +511,26 @@ function editingBusy() {
     || (state.conns && state.conns.editing && (state.conns.editing.discovering || connEditing)));
 }
 
+let usageQuotaTimer = null;
+function schedulePostRequestQuotaRefresh() {
+  if (typeof document !== 'undefined' && document.hidden) return;
+  if (!state.key) return;
+  if (usageQuotaTimer !== null) {
+    window.clearTimeout(usageQuotaTimer);
+  }
+  usageQuotaTimer = window.setTimeout(() => {
+    usageQuotaTimer = null;
+    if (typeof document !== 'undefined' && document.hidden) return;
+    if (!state.key) return;
+    void plusPanel.maybeRefreshQuota?.({ maxAgeMs: 4000, includeMagpie: state.view === 'usage' });
+    if (state.view === 'accounts') {
+      void plusPanel.refreshAccountQuotas?.({ force: true });
+    } else if (state.view === 'usage') {
+      void usagePanel.reload?.({ liveQuota: true });
+    }
+  }, 2500);
+}
+
 function handleSSEEvent(frame) {
   if (!frame) return;
   const payload = frame.data && typeof frame.data === 'object' ? frame.data : null;
@@ -526,8 +546,13 @@ function handleSSEEvent(frame) {
     if (topics.includes('hotpatch') && !state.hotpatchBusy) {
       void loadProviders({ force: true });
     }
-    if (topics.includes('usage') && state.view === 'overview' && (typeof document === 'undefined' || !document.hidden)) {
-      void refreshOverviewToday({ force: true });
+    if (topics.includes('usage') && (typeof document === 'undefined' || !document.hidden)) {
+      if (state.view === 'overview') {
+        void refreshOverviewToday({ force: true });
+      }
+      if (typeof schedulePostRequestQuotaRefresh === 'function') {
+        schedulePostRequestQuotaRefresh();
+      }
     }
   }
 }
@@ -554,6 +579,10 @@ function startPolling() {
 
 function stopPolling() {
   stateSync.stop();
+  if (usageQuotaTimer !== null) {
+    window.clearTimeout(usageQuotaTimer);
+    usageQuotaTimer = null;
+  }
   if (state.timer !== null) {
     window.clearInterval(state.timer);
     state.timer = null;

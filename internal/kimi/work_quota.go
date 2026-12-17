@@ -19,13 +19,15 @@ type WorkQuotaWindow struct {
 // WorkQuotaStatus holds the quota windows reported by the official Kimi Work
 // client for the currently signed-in account.
 type WorkQuotaStatus struct {
-	Monthly  *WorkQuotaWindow `json:"monthly,omitempty"`
-	SevenDay *WorkQuotaWindow `json:"sevenDay,omitempty"`
-	FiveHour *WorkQuotaWindow `json:"fiveHour,omitempty"`
+	Monthly   *WorkQuotaWindow `json:"monthly,omitempty"`
+	MonthCode *WorkQuotaWindow `json:"monthCode,omitempty"`
+	SevenDay  *WorkQuotaWindow `json:"sevenDay,omitempty"`
+	FiveHour  *WorkQuotaWindow `json:"fiveHour,omitempty"`
+	IsFree    bool             `json:"isFree,omitempty"`
 }
 
 func (s WorkQuotaStatus) Empty() bool {
-	return s.Monthly == nil && s.SevenDay == nil && s.FiveHour == nil
+	return s.Monthly == nil && s.MonthCode == nil && s.SevenDay == nil && s.FiveHour == nil
 }
 
 // accountQuotaSurface is an optional extension of accountSurface implemented by
@@ -71,8 +73,16 @@ func parseWorkQuotaStatusMap(raw map[string]any) (WorkQuotaStatus, bool) {
 		return WorkQuotaStatus{}, false
 	}
 	var out WorkQuotaStatus
+	if isFree, ok := raw["isFree"].(bool); ok {
+		out.IsFree = isFree
+	} else if isPaid, ok := raw["isPaid"].(bool); ok && !isPaid {
+		out.IsFree = true
+	}
 	if w := parseWorkQuotaWindow(raw["monthly"]); w != nil {
 		out.Monthly = w
+	}
+	if w := parseWorkQuotaWindow(raw["monthCode"]); w != nil {
+		out.MonthCode = w
 	}
 	if w := parseWorkQuotaWindow(raw["sevenDay"]); w != nil {
 		out.SevenDay = w

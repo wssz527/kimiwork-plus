@@ -123,26 +123,84 @@ func (q *nativeQuota) providerCodeConnection() (string, string) {
 	return "", ""
 }
 
-func (q *nativeQuota) configureWorkHooks(fetch func(context.Context) (kimi.WorkQuotaStatus, error), label func() string) {
+func (q *nativeQuota) configureWorkHooks(
+	cdpFetch func(context.Context) (kimi.WorkQuotaStatus, error),
+	webTokens func() []string,
+	label func() string,
+) {
 	if q == nil || q.code == nil {
 		return
 	}
+	client := &http.Client{
+		Timeout:       8 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
 	var workQuota func(context.Context) []quota.CodeUsageWindow
-	if fetch != nil {
+	if cdpFetch != nil || webTokens != nil {
 		workQuota = func(ctx context.Context) []quota.CodeUsageWindow {
-			status, err := fetch(ctx)
-			if err != nil || status.Empty() {
-				return nil
+			var windows []quota.CodeUsageWindow
+			if webTokens != nil {
+				if tokens := webTokens(); len(tokens) > 0 {
+					if ws, code, _ := quota.FetchWorkMembershipQuota(ctx, client, tokens); code == "" && len(ws) > 0 {
+						windows = ws
+					}
+				}
 			}
-			return convertWorkQuotaWindows(status)
+			// Fall back to or supplement from live Kimi Work CDP page (essential when
+			// disk accessToken has rotated or free-tier creditLeftRatio is only in live state).
+			needCDP := len(windows) == 0 || !containsQuotaWindowKey(windows, "limit_month_total")
+			if needCDP && cdpFetch != nil {
+				if status, err := cdpFetch(ctx); err == nil && !status.Empty() {
+					cdpWindows := convertWorkQuotaWindows(status)
+					windows = mergeBridgeQuotaWindows(windows, cdpWindows)
+				}
+			}
+			return windows
 		}
 	}
 	q.code.SetWorkHooks(workQuota, label)
 	_, _ = q.code.Action(context.Background(), quota.CodeActionDetect, nil)
 }
 
+func containsQuotaWindowKey(windows []quota.CodeUsageWindow, key string) bool {
+	for _, w := range windows {
+		if w.Key == key {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeBridgeQuotaWindows(primary, supplement []quota.CodeUsageWindow) []quota.CodeUsageWindow {
+	if len(supplement) == 0 {
+		return primary
+	}
+	seen := make(map[string]bool, len(primary))
+	for _, w := range primary {
+		seen[w.Key] = true
+	}
+	var head []quota.CodeUsageWindow
+	var tail []quota.CodeUsageWindow
+	for _, w := range supplement {
+		if w.Key == "" || seen[w.Key] {
+			continue
+		}
+		seen[w.Key] = true
+		if w.Key == "limit_month_total" || w.Key == "limit_month_code" {
+			head = append(head, w)
+		} else {
+			tail = append(tail, w)
+		}
+	}
+	out := make([]quota.CodeUsageWindow, 0, len(head)+len(primary)+len(tail))
+	out = append(out, head...)
+	out = append(out, primary...)
+	out = append(out, tail...)
+	return out
+}
+
 func convertWorkQuotaWindows(status kimi.WorkQuotaStatus) []quota.CodeUsageWindow {
-	out := make([]quota.CodeUsageWindow, 0, 3)
+	out := make([]quota.CodeUsageWindow, 0, 4)
 	appendWindow := func(key, label string, src *kimi.WorkQuotaWindow) {
 		if src == nil || src.UsedRatio < 0 || src.UsedRatio > 1 {
 			return
@@ -165,7 +223,12 @@ func convertWorkQuotaWindows(status kimi.WorkQuotaStatus) []quota.CodeUsageWindo
 		}
 		out = append(out, win)
 	}
-	appendWindow("limit_month_total", "月总额度", status.Monthly)
+	monthLabel := "月总额度"
+	if status.IsFree {
+		monthLabel = "免费额度"
+	}
+	appendWindow("limit_month_total", monthLabel, status.Monthly)
+	appendWindow("limit_month_code", "月度（Kimi Code 部分）", status.MonthCode)
 	appendWindow("limit_7d", "每周窗口", status.SevenDay)
 	appendWindow("limit_5h", "5 小时窗口", status.FiveHour)
 	return out

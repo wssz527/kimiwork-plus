@@ -373,3 +373,25 @@ func TestIsQuickActionRequestDiscrimination(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildExtensionModelEntryCleanLabels(t *testing.T) {
+	e1 := buildExtensionModelEntry(GatewayModel{
+		ID:            "minimax-cn/kimi-DeepSeek-Flash",
+		DisplayName:   "minimax-cn/kimi-DeepSeek-Flash",
+		ProviderLabel: "MiniMax（国内）",
+	})
+	if e1["display_name"] != "kimi-DeepSeek-Flash" {
+		t.Fatalf("expected stripped clean display_name without duplicate provider, got %#v", e1["display_name"])
+	}
+	if e1["description"] != "MiniMax（国内） · 本机网关" {
+		t.Fatalf("expected concise 1-line description, got %#v", e1["description"])
+	}
+	e2 := buildExtensionModelEntry(GatewayModel{
+		ID:            "k3.1-pro",
+		DisplayName:   "K3.1 Pro",
+		ProviderLabel: "Kimi Code（国内）",
+	})
+	if e2["display_name"] != "K3.1 Pro" || e2["description"] != "Kimi Code（国内） · 本机网关" {
+		t.Fatalf("unexpected K3.1 Pro entry: %#v", e2)
+	}
+}

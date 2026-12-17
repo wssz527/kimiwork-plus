@@ -240,6 +240,11 @@ func TestExtBridgeAPILifecycleAndRealGatewayForwarding(t *testing.T) {
 	}
 	state = core.Object(tkRes["state"])
 	rev = core.String(state["revision"])
+	// Saving extBridge must NOT trigger bogus connections.apply.state=failed / restartRequired=true.
+	connsState := core.Object(state["connections"])
+	if connsState["restartRequired"] != false || core.Object(connsState["apply"])["state"] != "applied" {
+		t.Fatalf("extBridge save must keep connections applied without triggering restart-panel: %#v", connsState)
+	}
 	tkObj := core.Object(tkRes["takeover"])
 	if tkObj["certTrusted"] != true || core.Object(tkObj["systemProxy"])["active"] != true {
 		t.Fatalf("expected certTrusted + systemProxy active after takeover: %#v", tkObj)

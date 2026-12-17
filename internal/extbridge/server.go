@@ -1193,16 +1193,18 @@ func orderGatewayModels(models []GatewayModel, targetID string) []GatewayModel {
 func buildExtensionModelEntry(gm GatewayModel) map[string]any {
 	name := strings.TrimSpace(gm.DisplayName)
 	if name == "" {
-		name = gm.ID
+		name = strings.TrimSpace(gm.ID)
 	}
-	if provider := strings.TrimSpace(gm.ProviderLabel); provider != "" {
-		name = name + " · " + provider
-	} else {
-		name = name + " · KimiWork+"
+	if slash := strings.Index(name, "/"); slash > 0 && slash < len(name)-1 {
+		prefix := name[:slash]
+		// Strip raw provider-slug prefixes like "minimax-cn/" while keeping clean model names.
+		if !strings.ContainsAny(prefix, " \t") {
+			name = strings.TrimSpace(name[slash+1:])
+		}
 	}
-	desc := "经本机 KimiWork + 网关转发"
+	desc := "KimiWork + 本机网关"
 	if provider := strings.TrimSpace(gm.ProviderLabel); provider != "" {
-		desc = "经本机 KimiWork + 转发 · " + provider
+		desc = provider + " · 本机网关"
 	}
 	ctxWin := gm.ContextWindow
 	if ctxWin <= 0 {

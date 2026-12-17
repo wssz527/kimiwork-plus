@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -13,8 +14,11 @@ import (
 )
 
 const (
-	trayPopoverWidth    = 356
-	trayPopoverHeight   = 504
+	trayPopoverWidth    = 316
+	trayPopoverHeight   = 350
+	trayPopoverMinH     = 260
+	trayPopoverMaxH     = 480
+	trayPopoverStepH    = 20
 	trayPopoverOffset   = 8
 	trayBlurDebounceMS  = 280
 )
@@ -29,6 +33,7 @@ type trayPopoverController struct {
 	nav          *windowNavController
 	fallbackMenu func()
 	currentURL   string
+	currentH     atomic.Int32
 	failed       atomic.Bool
 	lastHiddenMS atomic.Int64
 }
@@ -68,6 +73,7 @@ func installTrayPopover(
 		fallbackMenu: fallbackMenu,
 		currentURL:   initialURL,
 	}
+	p.currentH.Store(trayPopoverHeight)
 	if appearance != nil {
 		appearance.addWindow(win)
 	}
@@ -120,7 +126,35 @@ func installTrayPopover(
 		p.hide()
 		app.Quit()
 	})
+	for h := trayPopoverMinH; h <= trayPopoverMaxH; h += trayPopoverStepH {
+		targetH := h
+		app.Event.On(fmt.Sprintf("kwp:tray:size:%d", targetH), func(*application.CustomEvent) {
+			p.resize(targetH)
+		})
+	}
 	return p
+}
+
+func (p *trayPopoverController) resize(height int) {
+	if p == nil || p.window == nil {
+		return
+	}
+	if height < trayPopoverMinH {
+		height = trayPopoverMinH
+	}
+	if height > trayPopoverMaxH {
+		height = trayPopoverMaxH
+	}
+	if int(p.currentH.Load()) == height {
+		return
+	}
+	p.currentH.Store(int32(height))
+	application.InvokeAsync(func() {
+		p.window.SetSize(trayPopoverWidth, height)
+		if p.window.IsVisible() && p.tray != nil {
+			_ = p.tray.PositionWindow(p.window, trayPopoverOffset)
+		}
+	})
 }
 
 func (p *trayPopoverController) hide() {

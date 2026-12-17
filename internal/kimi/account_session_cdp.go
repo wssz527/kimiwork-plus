@@ -627,24 +627,29 @@ func (a *cdpActions) accountQuotaStatus(ctx context.Context, page accountPage) (
 }
 
 // accountQuotaStatusExpression invokes the official Work preload's
-// `kimiAgentAPI.getQuotaStatus()` and normalizes both the processed shape
-// (`{monthly, sevenDay, fiveHour}`) and raw shape (`{monthly, ratelimit7d, ratelimit5h}`).
+// `kimiAgentAPI.getQuotaStatus()` and normalizes Kimi 3.2.33's `usageStats`
+// shape (`{usageStats:{monthly,sevenDay,fiveHour}, creditLeftRatio, isPaid, resetAt}`),
+// legacy `{quota:{...}}` / top-level shapes, and free-tier `creditLeftRatio`.
 const accountQuotaStatusExpression = `(function(){
+function pickNum(v){
+  if (typeof v === "number" && Number.isFinite(v)) return v;
+  if (typeof v === "string" && v.trim() !== "") {
+    var n = Number(v);
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
 function pickRatio(obj){
   if (!obj || typeof obj !== "object") return null;
-  for (var k of ["ratio", "usedRatio", "used_ratio"]) {
-    var v = obj[k];
-    if (typeof v === "number" && Number.isFinite(v)) return v;
-    if (typeof v === "string" && v.trim() !== "") {
-      var n = Number(v);
-      if (Number.isFinite(n)) return n;
-    }
+  for (var k of ["ratio", "usedRatio", "used_ratio", "amountUsedRatio", "amount_used_ratio"]) {
+    var n = pickNum(obj[k]);
+    if (n !== null) return n;
   }
   return null;
 }
 function pickReset(obj){
   if (!obj || typeof obj !== "object") return "";
-  for (var k of ["resetAt", "resetTime", "reset_time"]) {
+  for (var k of ["resetAt", "resetTime", "reset_time", "expireTime", "expire_time"]) {
     var v = obj[k];
     if (typeof v === "string" && v.trim() !== "") return v.trim();
     if (typeof v === "number" && Number.isFinite(v) && v > 0) return v;
@@ -669,12 +674,37 @@ try {
     var root = res;
     if (root.quota && typeof root.quota === "object") root = root.quota;
     else if (root.data && typeof root.data === "object") root = root.data;
+    var stats = (root.usageStats && typeof root.usageStats === "object") ? root.usageStats : root;
     var out = {};
-    var m = readEntry(root.monthly || root.month || root.limit_month_total);
+    if (root.isPaid === false) out.isFree = true;
+    var m = readEntry(stats.monthly || root.monthly || root.month || root.limit_month_total || root.subscriptionBalance || root.subscription_balance);
+    if (!m) {
+      var used = pickNum(root.creditUsedRatio);
+      var left = pickNum(root.creditLeftRatio);
+      var r = (used !== null && used >= 0 && used <= 1) ? used : ((left !== null && left >= 0 && left <= 1) ? Math.max(0, Math.min(1, 1 - left)) : null);
+      if (r !== null) {
+        m = { ratio: r };
+        var rootReset = pickReset(root);
+        if (rootReset !== "") m.resetAt = rootReset;
+      }
+    }
     if (m) out.monthly = m;
-    var d7 = readEntry(root.sevenDay || root.ratelimit7d || root.limit_7d);
+    var mc = readEntry(stats.monthCode || root.monthCode || root.limit_month_code);
+    if (!mc) {
+      var sb = root.subscriptionBalance || root.subscription_balance;
+      if (sb && typeof sb === "object") {
+        var cr = pickNum(sb.kimiCodeUsedRatio !== undefined ? sb.kimiCodeUsedRatio : sb.kimi_code_used_ratio);
+        if (cr !== null && cr >= 0 && cr <= 1) {
+          mc = { ratio: cr };
+          var sbReset = pickReset(sb) || (m && m.resetAt) || "";
+          if (sbReset !== "") mc.resetAt = sbReset;
+        }
+      }
+    }
+    if (mc) out.monthCode = mc;
+    var d7 = readEntry(stats.sevenDay || stats.ratelimit7d || root.sevenDay || root.ratelimit7d || root.limit_7d);
     if (d7) out.sevenDay = d7;
-    var h5 = readEntry(root.fiveHour || root.ratelimit5h || root.limit_5h);
+    var h5 = readEntry(stats.fiveHour || stats.ratelimit5h || root.fiveHour || root.ratelimit5h || root.limit_5h);
     if (h5) out.fiveHour = h5;
     return out;
   }, function(){ return {}; });

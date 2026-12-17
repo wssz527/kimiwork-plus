@@ -783,9 +783,15 @@ func (c *CodeUsage) Refresh(ctx context.Context, force bool) CodeUsageRefresh {
 
 	workQuotaFn := c.getWorkQuota()
 	var workWindows []CodeUsageWindow
-	wantWorkQuota := workQuotaFn != nil && (source == CodeSourceWork || (source == "" && selectedChoice == ""))
+	sameAsWork := false
+	if source != "" && source != CodeSourceWork && key != "" && c.workKey != nil {
+		if wk := strings.TrimSpace(c.workKey()); wk != "" && AccountTag(wk) == AccountTag(key) {
+			sameAsWork = true
+		}
+	}
+	wantWorkQuota := workQuotaFn != nil && (source == CodeSourceWork || sameAsWork || (source == "" && selectedChoice == ""))
 	if wantWorkQuota {
-		qCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		qCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		workWindows = workQuotaFn(qCtx)
 		cancel()
 	}
@@ -825,7 +831,7 @@ func (c *CodeUsage) Refresh(ctx context.Context, force bool) CodeUsageRefresh {
 				Status: status, ErrorReason: reason, Notes: parsed.Notes}
 		}
 	}
-	if len(workWindows) > 0 && source == CodeSourceWork {
+	if len(workWindows) > 0 && (source == CodeSourceWork || sameAsWork) {
 		st, reason := c.install(identity, CodeUsagePayload{Windows: workWindows, Notes: []string{}}, attemptedAt)
 		return CodeUsageRefresh{RefreshedAt: optISO(&attemptedAt), Source: optString(source),
 			Status: st, ErrorReason: reason, Notes: []string{}}
@@ -862,21 +868,26 @@ func mergeWorkQuotaWindows(primary, supplement []CodeUsageWindow) []CodeUsageWin
 	for _, w := range primary {
 		seen[w.Key] = true
 	}
-	var head []CodeUsageWindow
+	var monthHead []CodeUsageWindow
+	var codeHead []CodeUsageWindow
 	var tail []CodeUsageWindow
 	for _, w := range supplement {
 		if w.Key == "" || seen[w.Key] {
 			continue
 		}
 		seen[w.Key] = true
-		if w.Key == "limit_month_total" {
-			head = append(head, w)
-		} else {
+		switch w.Key {
+		case "limit_month_total":
+			monthHead = append(monthHead, w)
+		case "limit_month_code":
+			codeHead = append(codeHead, w)
+		default:
 			tail = append(tail, w)
 		}
 	}
-	out := make([]CodeUsageWindow, 0, len(head)+len(primary)+len(tail))
-	out = append(out, head...)
+	out := make([]CodeUsageWindow, 0, len(monthHead)+len(codeHead)+len(primary)+len(tail))
+	out = append(out, monthHead...)
+	out = append(out, codeHead...)
 	out = append(out, primary...)
 	out = append(out, tail...)
 	if len(out) > maxCodeWindows {

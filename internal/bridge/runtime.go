@@ -296,9 +296,9 @@ func (r *Runtime) StateWithDoc(d core.Document, rev string) core.Document {
 	}
 	applied := rev == activeRev
 	if !applied && d != nil && active != nil {
-		// Native-only saves update TOML independently of the running gateway.
+		// Native-only and extension-bridge saves update independently of the running gateway.
 		current := cloneDocument(d)
-		for _, key := range []string{"context", "kernelTuning"} {
+		for _, key := range []string{"context", "kernelTuning", "extBridge"} {
 			if value, exists := active[key]; exists {
 				current[key] = value
 			} else {

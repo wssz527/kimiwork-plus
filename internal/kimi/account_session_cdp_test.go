@@ -677,4 +677,21 @@ func TestCDPAccountQuotaStatusParsesMonthlyAndRateLimits(t *testing.T) {
 	if _, err := actions.accountQuotaStatus(ctx, page); err == nil {
 		t.Fatal("expected error for empty quota payload")
 	}
+
+	// Free account status with isFree + monthCode support
+	recorder.evaluated = map[string]any{
+		"isFree":    true,
+		"monthly":   map[string]any{"ratio": 0.25, "resetAt": "2026-12-31T00:00:00Z"},
+		"monthCode": map[string]any{"ratio": 0.05},
+	}
+	freeGot, err := actions.accountQuotaStatus(ctx, page)
+	if err != nil {
+		t.Fatalf("free accountQuotaStatus: %v", err)
+	}
+	if !freeGot.IsFree || freeGot.Monthly == nil || freeGot.Monthly.UsedRatio != 0.25 || freeGot.MonthCode == nil || freeGot.MonthCode.UsedRatio != 0.05 {
+		t.Fatalf("unexpected free quota: %+v", freeGot)
+	}
+	if !strings.Contains(expression, "usageStats") || !strings.Contains(expression, "creditLeftRatio") {
+		t.Fatalf("expected Kimi 3.2.33 usageStats and creditLeftRatio support in expression")
+	}
 }
