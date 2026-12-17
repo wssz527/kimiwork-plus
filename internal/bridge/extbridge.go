@@ -155,7 +155,10 @@ func (s *Service) extBridgeModels(d core.Document) []extbridge.GatewayModel {
 		if id == "" {
 			continue
 		}
-		name := core.String(m["name"])
+		name := strings.TrimSpace(core.String(m["name"]))
+		if name == "" {
+			name = strings.TrimSpace(core.String(m["upstreamModelId"]))
+		}
 		if name == "" {
 			name = id
 		}

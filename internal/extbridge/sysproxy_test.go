@@ -390,8 +390,30 @@ func TestBuildExtensionModelEntryCleanLabels(t *testing.T) {
 		ID:            "k3.1-pro",
 		DisplayName:   "K3.1 Pro",
 		ProviderLabel: "Kimi Code（国内）",
+		IsKimiCode:    true,
 	})
 	if e2["display_name"] != "K3.1 Pro" || e2["description"] != "Kimi Code（国内） · 本机网关" {
 		t.Fatalf("unexpected K3.1 Pro entry: %#v", e2)
+	}
+	// When the official extension model list already contains "K3.1 Pro", disambiguate
+	// the injected Kimi Code model so the collapsed selector distinguishes Code vs Work quota.
+	official := map[string]bool{"k3.1 pro": true, "k3": true}
+	e3 := buildExtensionModelEntryWithOfficial(GatewayModel{
+		ID:            "kimi-code-cn/kimi-k3.1-pro",
+		DisplayName:   "K3.1 Pro",
+		ProviderLabel: "Kimi Code（国内）",
+		IsKimiCode:    true,
+	}, official)
+	if e3["display_name"] != "K3.1 Pro (Code)" {
+		t.Fatalf("expected K3.1 Pro (Code) on official name collision, got %#v", e3["display_name"])
+	}
+	e4 := buildExtensionModelEntryWithOfficial(GatewayModel{
+		ID:            "relay/k3",
+		DisplayName:   "K3",
+		ProviderLabel: "中转站",
+		IsKimiCode:    false,
+	}, official)
+	if e4["display_name"] != "K3 (网关)" {
+		t.Fatalf("expected K3 (网关) on official non-code collision, got %#v", e4["display_name"])
 	}
 }

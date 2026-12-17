@@ -1132,6 +1132,18 @@ func (m *Manager) mergeInjectedModels(doc map[string]any, cfg core.ExtBridgeSett
 	if len(models) == 0 {
 		return
 	}
+	officialNames := make(map[string]bool)
+	if existing, ok := doc["data"].([]any); ok {
+		for _, raw := range existing {
+			obj, _ := raw.(map[string]any)
+			if obj == nil {
+				continue
+			}
+			if dn, _ := obj["display_name"].(string); strings.TrimSpace(dn) != "" {
+				officialNames[strings.ToLower(strings.TrimSpace(dn))] = true
+			}
+		}
+	}
 	ordered := orderGatewayModels(models, cfg.TargetModelID)
 	seen := make(map[string]struct{}, len(ordered))
 	merged := make([]any, 0, len(ordered)+4)
@@ -1148,7 +1160,7 @@ func (m *Manager) mergeInjectedModels(doc map[string]any, cfg core.ExtBridgeSett
 		if cfg.TargetModelID != "" && gm.ID == cfg.TargetModelID {
 			targetExists = true
 		}
-		merged = append(merged, buildExtensionModelEntry(gm))
+		merged = append(merged, buildExtensionModelEntryWithOfficial(gm, officialNames))
 	}
 	if existing, ok := doc["data"].([]any); ok {
 		for _, raw := range existing {
@@ -1220,7 +1232,20 @@ func CleanModelDisplayName(displayName, id, providerLabel string) string {
 }
 
 func buildExtensionModelEntry(gm GatewayModel) map[string]any {
+	return buildExtensionModelEntryWithOfficial(gm, nil)
+}
+
+func buildExtensionModelEntryWithOfficial(gm GatewayModel, officialNames map[string]bool) map[string]any {
 	name := CleanModelDisplayName(gm.DisplayName, gm.ID, gm.ProviderLabel)
+	if len(officialNames) > 0 && officialNames[strings.ToLower(strings.TrimSpace(name))] {
+		if gm.IsKimiCode {
+			if !strings.Contains(strings.ToLower(name), "code") {
+				name += " (Code)"
+			}
+		} else {
+			name += " (网关)"
+		}
+	}
 	desc := "KimiWork + 本机网关"
 	if provider := strings.TrimSpace(gm.ProviderLabel); provider != "" {
 		desc = provider + " · 本机网关"

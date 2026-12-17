@@ -335,3 +335,24 @@ func TestExtBridgeAPILifecycleAndRealGatewayForwarding(t *testing.T) {
 		t.Fatalf("restoring extBridge defaults must omit key from gateway.json, got %#v", doc[core.ExtBridgeSettingsKey])
 	}
 }
+
+func TestExtBridgeModelsPrefersUpstreamModelIDOverGatewayRoutingID(t *testing.T) {
+	svc := &Service{}
+	doc := core.Document{
+		"connections": []any{
+			core.Document{"id": "minimax-cn", "name": "MiniMax（国内）", "providerPresetId": "minimax-coding-cn"},
+		},
+		"models": []any{
+			core.Document{
+				"id":              "minimax-cn/kimi-DeepSeek-Flash",
+				"name":            "",
+				"upstreamModelId": "DeepSeek-Flash",
+				"connectionId":    "minimax-cn",
+			},
+		},
+	}
+	models := svc.extBridgeModels(doc)
+	if len(models) != 1 || models[0].DisplayName != "DeepSeek-Flash" {
+		t.Fatalf("expected blank display name to fall back to upstreamModelId DeepSeek-Flash, got %+v", models)
+	}
+}

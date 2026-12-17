@@ -1474,8 +1474,34 @@ input:disabled, select:disabled, textarea:disabled { opacity: 0.55; cursor: not-
 
 /* Subagents */
 .sa-status-strip { padding: 10px 14px; border: 1px solid var(--rule); border-radius: 10px; background: var(--sunk); }
-.sa-role-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-.sa-role-note { font-size: 12px; color: var(--ink-3); line-height: 1.5; }
+#sa-pool-fields:not([hidden]) { display: flex; flex-direction: column; gap: 10px; }
+#sa-role-grid.setting-group {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+@media (max-width: 820px) {
+  #sa-role-grid.setting-group { grid-template-columns: 1fr; }
+  #sa-role-grid.setting-group .setting-row:nth-child(even) { border-left: 0; }
+  #sa-role-grid.setting-group .setting-row + .setting-row { border-top: 1px solid var(--rule-soft); }
+}
+#sa-role-grid.setting-group .setting-row {
+  padding: 10px 14px;
+  gap: 10px;
+}
+#sa-role-grid.setting-group .setting-row + .setting-row {
+  border-top: 0;
+}
+#sa-role-grid.setting-group .setting-row:nth-child(even) {
+  border-left: 1px solid var(--rule-soft);
+}
+#sa-role-grid.setting-group .setting-row:nth-child(n+3) {
+  border-top: 1px solid var(--rule-soft);
+}
+#sa-role-grid.setting-group .setting-select {
+  min-width: 148px;
+  max-width: 175px;
+}
+.sa-role-note { font-size: 12px; color: var(--ink-3); line-height: 1.45; margin: 0; }
 .pool-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
 .pool-row, .pool__row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px; border: 1px solid var(--rule); border-radius: 10px; background: var(--surface-strong); }
 .pool__head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
@@ -2182,6 +2208,7 @@ input:disabled, select:disabled, textarea:disabled { opacity: 0.55; cursor: not-
 /* Segmented Radio Controls (Replaces Web-Form Radio Cards) */
 .choices--segmented {
   display: inline-flex;
+  flex-direction: row;
   align-items: stretch;
   gap: 4px;
   padding: 4px;
@@ -2192,9 +2219,14 @@ input:disabled, select:disabled, textarea:disabled { opacity: 0.55; cursor: not-
   max-width: 100%;
   flex-wrap: wrap;
 }
+.choices--three.choices--segmented {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  width: 100%;
+}
 .choices--segmented .choice {
   position: relative;
-  padding: 7px 14px;
+  padding: 8px 14px;
   border: 1px solid transparent;
   border-radius: 8px;
   background: transparent;
@@ -2218,6 +2250,7 @@ input:disabled, select:disabled, textarea:disabled { opacity: 0.55; cursor: not-
 
 .choices--segmented-compact {
   display: inline-flex;
+  flex-direction: row;
   align-items: center;
   gap: 3px;
   padding: 3px;
