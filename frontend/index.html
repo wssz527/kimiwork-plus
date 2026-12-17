@@ -728,13 +728,12 @@
             <div class="band__head">
               <div>
                 <h2 id="conversations-heading">本地会话资产中心</h2>
-                <p id="conv-guide-text">检索本机 Kimi Work 对话、一键复制给其他 Agent、搜正文、导出干净文档或更换模型。</p>
-                <p class="hint conv-asset-tip" id="conv-asset-tip">跨 Agent 交接省缓存：长任务做到一半想交给 Kimi Code、WorkBuddy（豆包工作）、ZCode 等其他 Agent 或新会话继续干？点下方「复制给 Agent」（或复制会话 ID / 在 Kimi 左侧栏右键）粘贴过去，对方可直接读取完整本地记录，省掉从头复述上下文和重烧重复缓存。</p>
+                <p id="conv-guide-text">点「复制给 Agent」可交接给 Kimi Code、WorkBuddy（豆包工作）、ZCode 等继续执行并省重复缓存；也支持搜正文、导出与换模型。</p>
               </div>
-              <div class="action-line action-line--start"><button class="btn btn--outline btn--sm" id="conv-refresh" type="button"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>刷新会话</button></div>
+              <div class="action-line"><button class="btn btn--outline btn--sm" id="conv-refresh" type="button"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg>刷新会话</button></div>
             </div>
             <p class="note note--warn conv-migration" id="conv-migration-tip" hidden><span id="conv-migration-text">发现旧版本创建的会话记录，点击即可一键升级为当前模型，原有聊天内容不受影响。</span><button class="btn btn--outline btn--sm" id="conv-migrate-all" type="button">一键升级旧会话</button></p>
-            <p class="note" id="conv-status" role="status" aria-live="polite">正在读取 Kimi Work 会话…</p>
+            <p class="note conv-status" id="conv-status" role="status" aria-live="polite">正在读取 Kimi Work 会话…</p>
             <p class="note" id="conv-result" role="status" aria-live="polite" hidden></p>
             <div class="inline-confirm" id="conv-confirm" role="region" aria-label="确认批量切换会话模型" hidden>
               <p class="inline-confirm__text" id="conv-confirm-text"></p>

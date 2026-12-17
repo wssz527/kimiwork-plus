@@ -234,11 +234,14 @@
         const legend = node('div', 'quota-legend');
         const items = node('div', 'quota-legend__items');
         const agentItem = node('span', 'quota-legend__item');
+        const monthTitle = textOf(monthTotal.label) || '月总额度';
         agentItem.append(
           node('span', 'quota-swatch quota-swatch--agent'),
           node('span', null, hasCode
             ? 'Agent 额度 ' + Math.round(agentUsed) + '%'
-            : '月度总额（含 Work / Agent） ' + (totalText || Math.round(totalUsed) + '%')),
+            : (monthTitle === '免费额度'
+              ? '免费额度已用 ' + (totalText || Math.round(totalUsed) + '%')
+              : '月度总额（含 Work / Agent） ' + (totalText || Math.round(totalUsed) + '%'))),
         );
         items.append(agentItem);
         if (hasCode) {
@@ -746,7 +749,7 @@
   }
   let openAccounts = () => {};
 
-  const ACCOUNT_QUOTA_TTL_MS = 5 * 60 * 1000;
+  const ACCOUNT_QUOTA_TTL_MS = 45 * 1000;
 
   async function loadAccountQuotas({ force = false } = {}) {
     if (accountQuotas.loading) return;
@@ -800,6 +803,13 @@
     }
     if (status === 'credentials_unavailable') {
       return node('div', 'acct-quota acct-quota--muted', '暂无法读取本地加密登录状态');
+    }
+    if (status === 'pending') {
+      const errCode = textOf(entry.errorReason);
+      return node('div', 'acct-quota acct-quota--muted',
+        errCode === 'access_token_stale'
+          ? '登录有效，打开 Kimi 登录此账号后自动同步额度'
+          : '额度待同步，打开 Kimi 后自动更新');
     }
     if (status !== 'ok') {
       const errCode = textOf(entry.errorReason);
@@ -857,8 +867,18 @@
       box.append(row);
     };
 
-    if (monthTotal) appendMiniBar(textOf(monthTotal.label) || '月总额度', monthTotal, monthCode);
-    else if (monthCode) appendMiniBar('月度 Code 额度', monthCode);
+    if (monthTotal) {
+      let monthTitle = textOf(monthTotal.label) || '月总额度';
+      if (entry.monthlyCached && entry.monthlyObservedAt) {
+        const obs = time(entry.monthlyObservedAt);
+        if (obs) monthTitle += '（上次同步 ' + obs + '）';
+      }
+      appendMiniBar(monthTitle, monthTotal, monthCode);
+    } else if (monthCode) {
+      appendMiniBar('月度 Code 额度', monthCode);
+    } else if (entry.monthlyPending) {
+      box.append(node('div', 'acct-quota__note', '月总额度将在打开 Kimi 登录此账号后自动同步'));
+    }
     if (week) appendMiniBar(textOf(week.label) || '每周窗口', week);
     if (fiveHour) appendMiniBar(textOf(fiveHour.label) || '5 小时窗口', fiveHour);
     return box;
@@ -1053,7 +1073,23 @@
     try {
       const result = await request('/api/actions', { method: 'POST', body: { action, ...extra } });
       const operation = result && result.operation ? result.operation : null;
-      if (operation && operation.id) return await followAccountOperation(operation.id, action);
+      if (operation && operation.id) {
+        if (!['running', 'pending'].includes(textOf(operation.state))) {
+          if (result && result.state) {
+            stateSet(result.state, { external: true });
+          } else {
+            try {
+              const fresh = await request('/api/state');
+              if (fresh) stateSet(fresh, { external: true });
+            } catch { /* 状态读取失败不阻断结果提示 */ }
+          }
+          account.busy = null;
+          reportAccountResult(action, operation);
+          renderAccountsAll();
+          return operation;
+        }
+        return await followAccountOperation(operation.id, action);
+      }
       if (operation && !['running', 'pending'].includes(textOf(operation.state))) {
         reportAccountResult(action, operation);
       }
@@ -1094,6 +1130,7 @@
 
   async function followAccountOperation(id, action) {
     const deadline = Date.now() + 100000;
+    let supersededPolls = 0;
     try {
       while (Date.now() < deadline) {
         let data = await waitAccountTick(id, 900);
@@ -1104,7 +1141,18 @@
           if (data) stateSet(data, { external: true });
         }
         const op = data && data.operation;
-        if (!op || op.id !== id) continue;
+        if (!op || !op.id) continue;
+        if (op.id !== id) {
+          // Another operation already superseded ours (e.g. instant offline switch followed by restart/sync).
+          supersededPolls += 1;
+          if (supersededPolls >= 2) {
+            account.busy = null;
+            renderAccountsAll();
+            return null;
+          }
+          continue;
+        }
+        supersededPolls = 0;
         if (op.state === 'running' || op.state === 'pending') continue;
         account.busy = null;
         reportAccountResult(action, op);

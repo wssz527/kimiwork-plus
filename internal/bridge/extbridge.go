@@ -195,7 +195,7 @@ func (s *Service) extBridgeModels(d core.Document) []extbridge.GatewayModel {
 		}
 		out = append(out, extbridge.GatewayModel{
 			ID:               id,
-			DisplayName:      name,
+			DisplayName:      extbridge.CleanModelDisplayName(name, id, providerLabel),
 			ProviderLabel:    providerLabel,
 			ContextWindow:    ctxWin,
 			SupportedEfforts: efforts,

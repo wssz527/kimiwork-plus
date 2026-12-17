@@ -113,8 +113,8 @@ function conversationListStatus(list) {
   if (!list.conversations.length) return '当前还没有可切换的 Kimi Work 会话。';
   if (!list.models.length) return '当前还没有可切换的模型，请先到「模型」页启用第三方模型。';
   return list.kimiRunning
-    ? 'Kimi 正在运行：切换模型会先请您确认，随后自动关闭并重开 Kimi（约 2–3 秒）保存修改。'
-    : 'Kimi 当前未运行：切换会直接保存，稍后打开 Kimi 即可接着原对话继续。';
+    ? 'Kimi 正在运行：更换模型前会先请您确认，并自动重启（约 2–3 秒）保存。'
+    : 'Kimi 当前未运行：更换模型会直接保存，下次打开自动生效。';
 }
 
 function defaultEffortFor(model, ordered) {
@@ -512,8 +512,8 @@ function mountConversationsPage() {
     const direct = savedIntegrationMode(state.data) === 'direct';
     if (ui.guide) ui.guide.dataset.mode = direct ? 'direct' : 'gateway';
     setText(ui.guideText, direct
-      ? '当前为直连模式：在 Kimi 聊天窗口里跨服务商换模型会自动新开对话。如果想保留原对话上下文，直接在这里选好新模型即可（切换时会自动关闭并重开 Kimi，约 2–3 秒）。'
-      : '当前为本机网关模式：K3、K3.1 Pro 与已启用的第三方模型都可以直接在 Kimi 聊天窗口的模型菜单里随时切换，无需来这里。此页主要用于给最初用 K2.8 Preview 创建的对话一步换模型，或一键升级旧版历史会话。');
+      ? '直连模式下跨服务商换模型会新开对话，可在此换模型保留上下文，或点「复制给 Agent」交接给 Kimi Code、WorkBuddy（豆包工作）、ZCode 等继续执行。'
+      : '本机网关模式下 K3、K3.1 Pro 与第三方模型可在 Kimi 聊天窗口的模型菜单里随时切换（无需来这里）；点「复制给 Agent」可交接给 Kimi Code、WorkBuddy（豆包工作）、ZCode 等省重复缓存。');
     const migration = migrationMatches();
     setHidden(ui.migration, migration.count === 0);
     if (migration.count) setText(ui.migrationText, '发现 ' + migration.count + ' 条使用旧版模型记录的历史会话，可一键升级到当前模型。');

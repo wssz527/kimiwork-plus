@@ -1723,3 +1723,97 @@ test('closing the budget dialog discards unsaved limits before a switch change a
     assert.equal(input('checkbox').checked, false);
   } finally { env.restore(); }
 });
+
+test('synchronous offline account switch clears busy immediately without hanging and renders stale-token & monthly-pending calmly', async () => {
+  const env = makePlus({
+    data: {
+      kimiProcess: { running: false, state: 'stopped' },
+      accounts: {
+        state: 'ready',
+        currentId: 'acct-a',
+        accounts: [
+          { id: 'acct-a', name: '付费主号' },
+          { id: 'acct-b', name: '免费副号' },
+        ],
+      },
+    },
+    routes: {
+      '/api/actions': () => ({ operation: { id: 'op-sync-1', action: 'account-switch', state: 'done' } }),
+      '/api/state': () => ({
+        kimiProcess: { running: false, state: 'stopped' },
+        accounts: {
+          state: 'ready',
+          currentId: 'acct-b',
+          pendingAccountId: 'acct-b',
+          activation: { state: 'offline', accountId: 'acct-b', verified: true },
+          accounts: [
+            { id: 'acct-a', name: '付费主号' },
+            { id: 'acct-b', name: '免费副号' },
+          ],
+        },
+      }),
+      '/api/accounts/quotas': () => ({
+        available: true,
+        accounts: [
+          {
+            accountId: 'acct-a',
+            name: '付费主号',
+            status: 'ok',
+            monthlyPending: true,
+            windows: [{ key: 'limit_5h', label: '5 小时窗口', usedPercent: 0, remainingPercent: 100 }],
+          },
+          {
+            accountId: 'acct-b',
+            name: '免费副号',
+            status: 'pending',
+            errorReason: 'access_token_stale',
+            windows: [],
+          },
+        ],
+      }),
+      '/api/accounts/quotas/refresh': () => ({
+        available: true,
+        accounts: [
+          {
+            accountId: 'acct-a',
+            name: '付费主号',
+            status: 'ok',
+            monthlyPending: true,
+            windows: [{ key: 'limit_5h', label: '5 小时窗口', usedPercent: 0, remainingPercent: 100 }],
+          },
+          {
+            accountId: 'acct-b',
+            name: '免费副号',
+            status: 'pending',
+            errorReason: 'access_token_stale',
+            windows: [],
+          },
+        ],
+      }),
+      '/api/quota/code': () => ({ state: { status: 'not_read', windows: [] } }),
+      '/api/quota/magpie': () => ({ state: { status: 'not_read', notes: [], snapshot: null } }),
+      '/api/budget': () => ({ budget: { configured: null, status: {} } }),
+    },
+  });
+  try {
+    env.panel.render(env.getState());
+    const bar = env.byId('plus-account-bar');
+    const select = controlsOf(bar, 'SELECT')[0];
+    select.value = 'acct-b';
+    select.listeners.change[0]();
+    // Synchronous done operation must settle well under 200ms (never hang on followAccountOperation).
+    await new Promise(resolve => setTimeout(resolve, 60));
+    const barText = textOf(env.byId('plus-account-bar'));
+    assert.doesNotMatch(barText, /正在切换/);
+    assert.equal(controlsOf(env.byId('plus-account-bar'), 'SELECT')[0].disabled, false);
+
+    const refreshBtn = findButton(env.byId('plus-accounts-body'), '刷新余量') || findButton(env.byId('plus-accounts-host'), '刷新余量') || env.byId('plus-accounts-quota-refresh');
+    assert.ok(refreshBtn);
+    await refreshBtn.listeners.click[0]();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    const mgmtText = textOf(env.byId('plus-accounts-body'));
+    assert.match(mgmtText, /月总额度将在打开 Kimi 登录此账号后自动同步/);
+    assert.match(mgmtText, /登录有效，打开 Kimi 登录此账号后自动同步额度/);
+    assert.doesNotMatch(mgmtText, /该账号登录状态已失效/);
+  } finally { env.restore(); }
+});

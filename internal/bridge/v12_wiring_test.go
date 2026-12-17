@@ -549,6 +549,107 @@ func TestV12AccountQuotaFreeAccountMembershipFallback(t *testing.T) {
 	}
 }
 
+func makeFakeJWTWithExp(exp int64) string {
+	// header {"alg":"none"} = eyJhbGciOiJub25lIn0
+	payload, _ := json.Marshal(map[string]any{"exp": exp})
+	enc := base64.RawURLEncoding.EncodeToString(payload)
+	return "eyJhbGciOiJub25lIn0." + enc + ".sig"
+}
+
+func TestV12AccountQuotaPersistedMonthlySnapshotAndStaleAccessToken(t *testing.T) {
+	dir := t.TempDir()
+	vault := newAccountVault(dir, newV12MemKeys())
+	now := time.Date(2026, 12, 17, 11, 3, 0, 0, time.UTC)
+	expiredAccess := makeFakeJWTWithExp(now.Add(-60 * time.Minute).Unix())
+	validRefresh := makeFakeJWTWithExp(now.Add(60 * 24 * time.Hour).Unix())
+
+	paidSess, _ := json.Marshal(kimi.AccountSession{
+		SchemaVersion: kimi.AccountSessionSchema,
+		UserID:        "user-paid-stale",
+		Name:          "付费旧令牌号",
+		KimiCode:      map[string]any{"apiKey": "sk-kimi-paid-valid"},
+		KimiWeb:       map[string]any{"accessToken": expiredAccess, "refreshToken": validRefresh},
+	})
+	paidAcc, err := vault.capture(accountCapture{UserID: "user-paid-stale", Name: "付费旧令牌号", Session: paidSess})
+	if err != nil {
+		t.Fatal(err)
+	}
+	freeSess, _ := json.Marshal(kimi.AccountSession{
+		SchemaVersion: kimi.AccountSessionSchema,
+		UserID:        "user-free-stale",
+		Name:          "免费旧令牌号",
+		KimiWeb:       map[string]any{"accessToken": expiredAccess, "refreshToken": validRefresh},
+	})
+	freeAcc, err := vault.capture(accountCapture{UserID: "user-free-stale", Name: "免费旧令牌号", Session: freeSess})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unauth := http.StatusUnauthorized
+	resetFuture := now.Add(20 * 24 * time.Hour).UTC().Format(time.RFC3339)
+
+	// Phase 1: Paid account gets fresh disk token -> live monthly observed and persisted to disk.
+	cache1 := newAccountQuotaCacheWithStore(dir)
+	cache1.now = func() time.Time { return now }
+	cache1.diskTokensForAccount = func(id string) []string {
+		if id == paidAcc.ID {
+			return []string{"fresh-disk-access-tok"}
+		}
+		return nil
+	}
+	cache1.fetch = func(ctx context.Context, apiKey string) (quota.CodeUsagePayload, string, *int) {
+		return quota.CodeUsagePayload{
+			Windows: []quota.CodeUsageWindow{{Key: "limit_5h", Label: "5 小时窗口", UsedPercent: 0, RemainingPercent: 100}},
+		}, "", nil
+	}
+	cache1.fetchMembership = func(ctx context.Context, tokens []string) ([]quota.CodeUsageWindow, string, *int) {
+		if len(tokens) > 0 && tokens[0] == "fresh-disk-access-tok" {
+			return []quota.CodeUsageWindow{
+				{Key: "limit_month_total", Label: "月总额度", UsedPercent: 28, RemainingPercent: 72, ResetAt: &resetFuture},
+				{Key: "limit_month_code", Label: "月度（Kimi Code 部分）", UsedPercent: 10, RemainingPercent: 90, ResetAt: &resetFuture},
+			}, "", nil
+		}
+		return nil, "unauthorized", &unauth
+	}
+
+	n1 := &Native{accounts: &accountManager{vault: vault}, accountQuotas: cache1}
+	out1, err := n1.readAccountQuotas(context.Background(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID1 := map[string]accountQuotaEntry{}
+	for _, r := range out1["accounts"].([]accountQuotaEntry) {
+		byID1[r.AccountID] = r
+	}
+	if !containsQuotaWindowKey(byID1[paidAcc.ID].Windows, "limit_month_total") || byID1[paidAcc.ID].MonthlyCached {
+		t.Fatalf("expected live monthly via disk token for paid account, got %#v", byID1[paidAcc.ID])
+	}
+	if byID1[freeAcc.ID].Status != "pending" || byID1[freeAcc.ID].ErrorReason != "access_token_stale" {
+		t.Fatalf("expected pending/access_token_stale (NOT expired) when refreshToken is alive, got %#v", byID1[freeAcc.ID])
+	}
+
+	// Phase 2: Simulate restart offline (new cache loading persisted snapshot, no disk token).
+	cache2 := newAccountQuotaCacheWithStore(dir)
+	cache2.now = func() time.Time { return now.Add(30 * time.Minute) }
+	cache2.fetch = cache1.fetch
+	cache2.fetchMembership = func(ctx context.Context, tokens []string) ([]quota.CodeUsageWindow, string, *int) {
+		return nil, "unauthorized", &unauth
+	}
+	n2 := &Native{accounts: &accountManager{vault: vault}, accountQuotas: cache2}
+	out2, err := n2.readAccountQuotas(context.Background(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID2 := map[string]accountQuotaEntry{}
+	for _, r := range out2["accounts"].([]accountQuotaEntry) {
+		byID2[r.AccountID] = r
+	}
+	gotPaidCached := byID2[paidAcc.ID]
+	if !containsQuotaWindowKey(gotPaidCached.Windows, "limit_month_total") || !gotPaidCached.MonthlyCached || gotPaidCached.MonthlyObservedAt == "" {
+		t.Fatalf("expected persisted monthly snapshot to survive offline restart, got %#v", gotPaidCached)
+	}
+}
+
 func TestV12AlertStoreRateLimitAndRingBuffer(t *testing.T) {
 	store := newAlertStore()
 	now := time.Date(2026, 12, 15, 10, 0, 0, 0, time.UTC)

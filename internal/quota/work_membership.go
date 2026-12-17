@@ -3,6 +3,7 @@ package quota
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -61,12 +62,17 @@ func FetchWorkMembershipQuota(ctx context.Context, client *http.Client, tokens [
 			return nil, code, status
 		}
 		windows := ParseWorkSubscriptionStatsReply(statsDoc)
-		if !hasQuotaWindowKey(windows, "limit_month_total") {
-			subDoc, subCode, _ := postKimiConnectJSON(ctx, client, workMembershipSubURL, tok, `{}`)
-			if subCode == "" && subDoc != nil {
-				subWindows := ParseWorkSubscriptionReply(subDoc)
-				if len(subWindows) > 0 {
-					windows = mergeWorkQuotaWindows(windows, subWindows)
+		subDoc, subCode, _ := postKimiConnectJSON(ctx, client, workMembershipSubURL, tok, `{}`)
+		if !hasQuotaWindowKey(windows, "limit_month_total") && subCode == "" && subDoc != nil {
+			subWindows := ParseWorkSubscriptionReply(subDoc)
+			if len(subWindows) > 0 {
+				windows = mergeWorkQuotaWindows(windows, subWindows)
+			}
+		}
+		if isFree, known := classifyMembershipFree(subDoc, tok); known && isFree {
+			for i := range windows {
+				if windows[i].Key == "limit_month_total" {
+					windows[i].Label = "免费额度"
 				}
 			}
 		}
@@ -152,13 +158,96 @@ func ParseWorkSubscriptionStatsReply(root map[string]any) []CodeUsageWindow {
 		if w, ok := parseMembershipRateLimitWindow("limit_7d", "每周窗口", rl7d); ok {
 			out = append(out, w)
 		}
+	} else if rl7d := mapField(root, "ratelimitCode7d", "ratelimit_code_7d"); rl7d != nil {
+		if w, ok := parseMembershipRateLimitWindow("limit_7d", "每周窗口", rl7d); ok {
+			out = append(out, w)
+		}
 	}
 	if rl5h := mapField(root, "ratelimit5h", "ratelimit_5h"); rl5h != nil {
 		if w, ok := parseMembershipRateLimitWindow("limit_5h", "5 小时窗口", rl5h); ok {
 			out = append(out, w)
 		}
+	} else if rl5h := mapField(root, "ratelimitCode5h", "ratelimit_code_5h"); rl5h != nil {
+		if w, ok := parseMembershipRateLimitWindow("limit_5h", "5 小时窗口", rl5h); ok {
+			out = append(out, w)
+		}
 	}
 	return out
+}
+
+func classifyMembershipFree(subDoc map[string]any, token string) (isFree bool, known bool) {
+	if subDoc != nil {
+		if subscribed, ok := subDoc["subscribed"].(bool); ok && subscribed {
+			return false, true
+		}
+		if sub := mapField(subDoc, "subscription"); sub != nil {
+			var level any
+			if goods := mapField(sub, "goods"); goods != nil {
+				if v, ok := goods["membershipLevel"]; ok && v != nil {
+					level = v
+				} else if v, ok := goods["membership_level"]; ok && v != nil {
+					level = v
+				}
+			}
+			if level == nil {
+				if v, ok := sub["level"]; ok && v != nil {
+					level = v
+				}
+			}
+			if level != nil {
+				if isPaidMembershipLevel(level) {
+					return false, true
+				}
+				return true, true
+			}
+		}
+		if subscribed, ok := subDoc["subscribed"].(bool); ok && !subscribed {
+			return true, true
+		}
+		if len(sliceField(subDoc, "balances")) > 0 {
+			return true, true
+		}
+	}
+	return jwtMembershipIsFree(token)
+}
+
+func isPaidMembershipLevel(raw any) bool {
+	if n := ToAmount(raw); n != nil {
+		return *n > 0
+	}
+	s := strings.ToUpper(strings.TrimSpace(stringValue(raw)))
+	switch s {
+	case "", "0", "FREE", "MEMBERSHIP_LEVEL_FREE", "UNSPECIFIED", "MEMBERSHIP_LEVEL_UNSPECIFIED":
+		return false
+	default:
+		return true
+	}
+}
+
+func jwtMembershipIsFree(token string) (bool, bool) {
+	parts := strings.Split(strings.TrimSpace(token), ".")
+	if len(parts) != 3 {
+		return false, false
+	}
+	payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return false, false
+	}
+	var claims map[string]any
+	if json.Unmarshal(payloadBytes, &claims) != nil || claims == nil {
+		return false, false
+	}
+	if cm := mapField(claims, "code_membership", "codeMembership"); cm != nil {
+		if lvl := ToAmount(cm["level"]); lvl != nil && *lvl > 0 {
+			return false, true
+		}
+	}
+	if m := mapField(claims, "membership"); m != nil {
+		if lvl := ToAmount(m["level"]); lvl != nil {
+			return *lvl <= 0, true
+		}
+	}
+	return false, false
 }
 
 // ParseWorkSubscriptionReply extracts the primary credit balance window from
@@ -273,7 +362,26 @@ func extractBalanceUsedRatio(bal map[string]any) (float64, bool) {
 		}
 		return used, true
 	}
+	// Protobuf3 omits scalar 0 fields in JSON; Kimi 3.2.33 treats a populated
+	// balance object with omitted amountUsedRatio as 0% used (100% remaining).
+	if hasBalanceIdentityMetadata(bal) {
+		return 0, true
+	}
 	return 0, false
+}
+
+func hasBalanceIdentityMetadata(bal map[string]any) bool {
+	if bal == nil {
+		return false
+	}
+	for _, key := range []string{"expireTime", "expire_time", "resetTime", "reset_time", "uuidv8", "unit", "feature", "type"} {
+		if v, ok := bal[key]; ok && v != nil {
+			if s, isStr := v.(string); !isStr || strings.TrimSpace(s) != "" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func firstValidRatio(values ...any) *float64 {

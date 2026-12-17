@@ -127,6 +127,8 @@ func (q *nativeQuota) configureWorkHooks(
 	cdpFetch func(context.Context) (kimi.WorkQuotaStatus, error),
 	webTokens func() []string,
 	label func() string,
+	onObserved func([]quota.CodeUsageWindow),
+	cachedFallback func() []quota.CodeUsageWindow,
 ) {
 	if q == nil || q.code == nil {
 		return
@@ -153,6 +155,14 @@ func (q *nativeQuota) configureWorkHooks(
 				if status, err := cdpFetch(ctx); err == nil && !status.Empty() {
 					cdpWindows := convertWorkQuotaWindows(status)
 					windows = mergeBridgeQuotaWindows(windows, cdpWindows)
+				}
+			}
+			if len(windows) > 0 && onObserved != nil && containsQuotaWindowKey(windows, "limit_month_total") {
+				onObserved(windows)
+			}
+			if !containsQuotaWindowKey(windows, "limit_month_total") && cachedFallback != nil {
+				if snap := cachedFallback(); len(snap) > 0 {
+					windows = mergeBridgeQuotaWindows(windows, snap)
 				}
 			}
 			return windows

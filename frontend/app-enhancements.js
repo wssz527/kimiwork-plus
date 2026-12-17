@@ -230,13 +230,32 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     }
   }
 
+  function cleanExtModelDisplayName(rawName, providerLabel) {
+    let name = String(rawName || '').trim();
+    const slash = name.indexOf('/');
+    if (slash > 0 && slash < name.length - 1 && !/\s/.test(name.slice(0, slash))) {
+      name = name.slice(slash + 1).trim();
+    }
+    const prov = String(providerLabel || '').trim();
+    if (prov) {
+      for (const sep of [' · ', '·', ' - ']) {
+        if (name.endsWith(sep + prov)) {
+          const trimmed = name.slice(0, -(sep.length + prov.length)).trim();
+          if (trimmed) name = trimmed;
+          break;
+        }
+      }
+    }
+    return name;
+  }
+
   function resolveExtBridgeTarget(eb) {
     const targetId = String(eb?.targetModelId || '').trim();
     if (!targetId) return null;
     if (eb?.activeTargetModel && typeof eb.activeTargetModel === 'object') {
       const a = eb.activeTargetModel;
-      const displayName = String(a.displayName || a.id || targetId);
       const providerLabel = String(a.providerLabel || '');
+      const displayName = cleanExtModelDisplayName(a.displayName || a.id || targetId, providerLabel);
       return {
         id: String(a.id || targetId),
         displayName,
@@ -249,8 +268,8 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     const models = Array.isArray(eb?.models) ? eb.models : [];
     const hit = models.find((m) => m.id === targetId);
     if (hit) {
-      const displayName = String(hit.displayName || hit.id || targetId);
       const providerLabel = String(hit.providerLabel || '');
+      const displayName = cleanExtModelDisplayName(hit.displayName || hit.id || targetId, providerLabel);
       return {
         id: String(hit.id || targetId),
         displayName,
@@ -260,11 +279,12 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
         available: true,
       };
     }
+    const cleanId = cleanExtModelDisplayName(targetId, '');
     return {
       id: targetId,
-      displayName: targetId,
+      displayName: cleanId,
       providerLabel: '',
-      label: targetId,
+      label: cleanId,
       isKimiCode: false,
       available: false,
     };
@@ -1072,13 +1092,15 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
   function render(data) {
     if (!data) return;
 
+    const kimiStopped = data?.kimiProcess?.running === false || data?.kimi?.running === false;
+
     // 1. Thinking translation row summary
     const trEnabled = data?.translation?.configured?.enabled === true;
     const trToggle = $('enh-tr-toggle');
     if (trToggle) trToggle.checked = trEnabled;
     const trRuntime = data?.translation?.runtime || {};
     const trState = trRuntime.state || (trEnabled ? 'inactive' : 'disabled');
-    const trNeedsRestart = trEnabled && trRuntime.reason === 'no_managed_child';
+    const trNeedsRestart = trEnabled && !kimiStopped && trRuntime.reason === 'no_managed_child';
     const trBadge = $('enh-tr-badge');
     if (trBadge) {
       setText(trBadge, !trEnabled ? '已关闭'
@@ -1105,7 +1127,7 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     if (sbToggle) sbToggle.checked = sbEnabled;
     const sbRuntime = data?.sidebarMenu?.runtime || {};
     const sbState = sbRuntime.state || (sbEnabled ? 'inactive' : 'disabled');
-    const sbNeedsRestart = sbEnabled && sbRuntime.reason === 'no_managed_child';
+    const sbNeedsRestart = sbEnabled && !kimiStopped && sbRuntime.reason === 'no_managed_child';
     const sbBadge = $('enh-sidebar-badge');
     if (sbBadge) {
       setText(sbBadge, !sbEnabled ? '已关闭'
@@ -1185,12 +1207,15 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     const ebModelsCount = Array.isArray(eb.models) ? eb.models.length : 0;
     if (ebModelTag) {
       if (ebEnabled && ebOverrideQuick && ebTarget) {
-        setText(ebModelTag, ebTarget.available ? `划词模型：${ebTarget.label}` : `划词模型已停用：${ebTarget.id}`);
+        setText(ebModelTag, ebTarget.available ? `划词模型：${ebTarget.displayName}` : `划词模型已停用：${ebTarget.displayName}`);
+        ebModelTag.title = ebTarget.label || ebTarget.id;
         setHidden(ebModelTag, false);
       } else if (ebEnabled) {
         setText(ebModelTag, `已注入 ${ebModelsCount} 个模型 · 官方直通`);
+        ebModelTag.title = '';
         setHidden(ebModelTag, false);
       } else {
+        ebModelTag.title = '';
         setHidden(ebModelTag, true);
       }
     }

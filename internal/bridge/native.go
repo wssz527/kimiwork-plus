@@ -138,7 +138,8 @@ func AttachNative(ctx context.Context, s *Service, gateway *Runtime) (*Native, e
 	}
 	capabilities := kimi.ProbeWorkCapabilities(install)
 	policies.capabilities = capabilities.Subagents
-	n := &Native{service: s, gateway: gateway, controller: controller, policies: policies, process: core.Document{"running": nil, "state": "unknown"}, compatibility: initialCompatibilityReport(), jobs: make(chan struct{}, 2), workCapabilities: capabilities, accountQuotas: newAccountQuotaCache(), watchWake: make(chan struct{}, 1)}
+	n := &Native{service: s, gateway: gateway, controller: controller, policies: policies, process: core.Document{"running": nil, "state": "unknown"}, compatibility: initialCompatibilityReport(), jobs: make(chan struct{}, 2), workCapabilities: capabilities, accountQuotas: newAccountQuotaCacheWithStore(s.StateDir), watchWake: make(chan struct{}, 1)}
+	n.accountQuotas.diskTokensForAccount = n.diskWorkWebTokensForAccount
 	n.autoLaunch = n.startManagedOfficial
 	n.autoOpenWork = controller.OpenWork
 	n.diagnostics = newDiagnosticsLog(s.StateDir)
@@ -148,7 +149,7 @@ func AttachNative(ctx context.Context, s *Service, gateway *Runtime) (*Native, e
 	if err := n.initAccounts(gateway); err != nil {
 		n.accountReason = core.ErrorCode(err)
 	}
-	n.quota.configureWorkHooks(controller.AccountQuotaStatus, n.currentWorkWebTokens, n.currentAccountDisplayName)
+	n.quota.configureWorkHooks(controller.AccountQuotaStatus, n.currentWorkWebTokens, n.currentAccountDisplayName, n.recordCurrentWorkMonthlyWindows, n.cachedCurrentWorkMonthlyWindows)
 	n.initBYOK()
 	n.autoSync = newAutoSyncCoordinator(n.backgroundContext(ctx), n)
 	n.gatewayActiveRequests = gateway.ActiveRequests
@@ -942,7 +943,18 @@ func (n *Native) Action(ctx context.Context, in core.Document) (any, error) {
 				if cache != nil {
 					cache.invalidate("")
 				}
-				n.refreshAccountQuota(deadline)
+				if offline {
+					// Offline switch already persisted the next-launch account cleanly; refresh
+					// quota in background so POST /api/actions returns immediately instead of
+					// stalling the account switcher on network round-trips.
+					go func() {
+						bgCtx, bgCancel := context.WithTimeout(n.backgroundContext(context.Background()), 15*time.Second)
+						defer bgCancel()
+						n.refreshAccountQuota(bgCtx)
+					}()
+				} else {
+					n.refreshAccountQuota(deadline)
+				}
 			}
 		case "launch-kimi":
 			if profileMode == kimi.ProfileModeExistingAuthorized {

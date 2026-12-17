@@ -526,6 +526,18 @@ test('enhancements page surfaces inline restart button when translation needs ma
 
   h.panel.render({
     ...baseStateData(),
+    kimiProcess: { running: false, state: 'stopped' },
+    translation: { configured: { enabled: true }, runtime: { state: 'inactive', reason: 'no_managed_child' } },
+    sidebarMenu: { enabled: true, runtime: { state: 'inactive', reason: 'no_managed_child' } },
+  });
+  assert.equal(els['enh-tr-badge'].textContent, '打开 Kimi 后生效');
+  assert.equal(els['enh-tr-restart'].hidden, true);
+  assert.equal(els['enh-sidebar-badge'].textContent, '打开 Kimi 后生效');
+  assert.equal(els['enh-sidebar-restart'].hidden, true);
+
+  h.panel.render({
+    ...baseStateData(),
+    kimiProcess: { running: true, state: 'running' },
     translation: { configured: { enabled: true }, runtime: { state: 'active' } },
   });
   assert.equal(els['enh-tr-badge'].textContent, '运行中');

@@ -1190,18 +1190,37 @@ func orderGatewayModels(models []GatewayModel, targetID string) []GatewayModel {
 	return out
 }
 
-func buildExtensionModelEntry(gm GatewayModel) map[string]any {
-	name := strings.TrimSpace(gm.DisplayName)
+// CleanModelDisplayName strips raw provider-slug prefixes (like "minimax-cn/")
+// and duplicate trailing " · <provider>" suffixes so both the extension dropdown
+// and KimiWork + badges render concise, readable model names.
+func CleanModelDisplayName(displayName, id, providerLabel string) string {
+	name := strings.TrimSpace(displayName)
 	if name == "" {
-		name = strings.TrimSpace(gm.ID)
+		name = strings.TrimSpace(id)
 	}
 	if slash := strings.Index(name, "/"); slash > 0 && slash < len(name)-1 {
 		prefix := name[:slash]
-		// Strip raw provider-slug prefixes like "minimax-cn/" while keeping clean model names.
 		if !strings.ContainsAny(prefix, " \t") {
 			name = strings.TrimSpace(name[slash+1:])
 		}
 	}
+	if provider := strings.TrimSpace(providerLabel); provider != "" {
+		for _, sep := range []string{" · ", "·", " - "} {
+			suffix := sep + provider
+			if strings.HasSuffix(name, suffix) {
+				trimmed := strings.TrimSpace(strings.TrimSuffix(name, suffix))
+				if trimmed != "" {
+					name = trimmed
+				}
+				break
+			}
+		}
+	}
+	return name
+}
+
+func buildExtensionModelEntry(gm GatewayModel) map[string]any {
+	name := CleanModelDisplayName(gm.DisplayName, gm.ID, gm.ProviderLabel)
 	desc := "KimiWork + 本机网关"
 	if provider := strings.TrimSpace(gm.ProviderLabel); provider != "" {
 		desc = provider + " · 本机网关"

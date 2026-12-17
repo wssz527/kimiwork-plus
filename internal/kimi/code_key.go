@@ -40,18 +40,30 @@ func (c *Controller) KimiCodeKey() string {
 // KimiWebTokens returns candidate read-only Kimi Web access tokens from the
 // official Work config.json. Callers must never log or persist returned values.
 func (c *Controller) KimiWebTokens() []string {
+	_, tokens := c.KimiWebSessionTokens()
+	return tokens
+}
+
+// KimiWebSessionTokens returns the userId and candidate read-only Kimi Web
+// access tokens from the official Work config.json so callers can match tokens
+// strictly to their owning account without cross-account mixing.
+func (c *Controller) KimiWebSessionTokens() (string, []string) {
 	home, err := c.WorkHome()
 	if err != nil {
-		return nil
+		return "", nil
 	}
 	config, reason := readJSONFile(filepath.Join(home, NativeWorkConfig), maxConfigBytes)
 	if reason != "" {
-		return nil
+		return "", nil
 	}
 	credentials, _ := config["credentials"].(map[string]any)
 	web, _ := credentials["kimiWeb"].(map[string]any)
 	if web == nil {
-		return nil
+		return "", nil
+	}
+	userID := stringField(web, "userId")
+	if userID == "" {
+		userID = stringField(web, "user_id")
 	}
 	out := make([]string, 0, 2)
 	for _, field := range []string{"accessToken", "access_token"} {
@@ -68,7 +80,7 @@ func (c *Controller) KimiWebTokens() []string {
 			}
 		}
 	}
-	return out
+	return userID, out
 }
 
 func LocalKimiCodeKey() string {

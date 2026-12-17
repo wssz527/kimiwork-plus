@@ -832,6 +832,7 @@ input:disabled, select:disabled, textarea:disabled { opacity: 0.55; cursor: not-
 }
 .band__head { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
 .band__head > div { flex: 1 1 320px; min-width: 0; }
+.band__head > .action-line { flex: 0 0 auto; justify-content: flex-end; }
 .band__head h2 { font-size: 15px; font-weight: 650; letter-spacing: -0.01em; color: var(--ink); }
 .band__head h3 { font-size: 14px; font-weight: 600; color: var(--ink); }
 .band__head p { margin-top: 3px; font-size: 12.5px; color: var(--ink-3); line-height: 1.55; }
@@ -1484,7 +1485,8 @@ input:disabled, select:disabled, textarea:disabled { opacity: 0.55; cursor: not-
 .pool__remove { flex: none; }
 
 /* Conversations — Rock-solid 3-column grid so long hints NEVER drop actions under checkbox */
-.conv-hero { padding: 18px 20px; }
+.conv-hero { display: flex; flex-direction: column; gap: 8px; padding: 0; }
+.conv-status { padding: 6px 10px; font-size: 12px; }
 .conv-migration { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px 14px; padding: 12px 14px; border: 1px solid var(--rule); border-radius: 10px; background: var(--sunk); }
 .conv-toolbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .conv-list { display: flex; flex-direction: column; gap: 10px; padding-bottom: 16px; }
@@ -2395,6 +2397,7 @@ input:disabled, select:disabled, textarea:disabled { opacity: 0.55; cursor: not-
 .acct-quota--muted { font-size: 12px; color: var(--ink-3); padding: 6px 10px; }
 .acct-quota--warn { font-size: 12px; color: var(--warn); background: var(--warn-soft); border-color: rgba(217, 119, 6, 0.22); padding: 6px 10px; }
 .acct-quota__row { display: flex; flex-direction: column; gap: 4px; }
+.acct-quota__note { font-size: 11.5px; color: var(--ink-3); line-height: 1.4; }
 .acct-quota__head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 11.5px; }
 .acct-quota__label { color: var(--ink-2); font-weight: 550; }
 .acct-quota__val { color: var(--ink-3); font-variant-numeric: tabular-nums; }

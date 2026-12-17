@@ -245,7 +245,10 @@ function renderKimiQuota(codeResp, accountName) {
       const aSw = document.createElement('span');
       aSw.className = 'quota-swatch quota-swatch--agent';
       const aTxt = document.createElement('span');
-      aTxt.textContent = hasCode ? `Agent ${Math.round(agentUsed)}%` : `月度 ${Math.round(clampedTotal)}%`;
+      const monthLbl = monthTotal.label || '月总额度';
+      aTxt.textContent = hasCode
+        ? `Agent ${Math.round(agentUsed)}%`
+        : (monthLbl === '免费额度' ? `免费已用 ${Math.round(clampedTotal)}%` : `月度 ${Math.round(clampedTotal)}%`);
       aPair.append(aSw, aTxt);
       legend.append(aPair);
       if (hasCode) {
