@@ -47,7 +47,7 @@ type autoTakeoverCoordinator struct {
 
 func newAutoTakeoverCoordinator(n *Native) *autoTakeoverCoordinator {
 	return &autoTakeoverCoordinator{
-		native: n, now: time.Now, graceWindow: 6 * time.Second, cooldown: 30 * time.Second,
+		native: n, now: time.Now, graceWindow: 2500 * time.Millisecond, cooldown: 30 * time.Second,
 		managedPID:        func(ctx context.Context) int { return n.controller.Status(ctx).ManagedPID },
 		integrationStatus: func(ctx context.Context) *kimi.IntegrationResult { return n.controller.Status(ctx).Integration },
 		restartFn:         n.controller.RestartOfficial,

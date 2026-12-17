@@ -137,6 +137,7 @@ import {
   renderActions,
   renderAutoTakeover,
   renderContextPolicy,
+  renderDesktopLauncher,
   renderHotpatch,
   renderIntegrationMode,
   renderOperation,
@@ -846,6 +847,56 @@ async function saveAutoTakeover(enabled) {
   }
 }
 
+async function saveDesktopLauncher(enabled) {
+  const nextEnabled = Boolean(enabled);
+  const data = state.data;
+  if (!data || state.desktopLauncherSaving) {
+    if (dom.desktopLauncherEnabled) dom.desktopLauncherEnabled.checked = data?.desktopLauncher?.enabled === true;
+    return false;
+  }
+  const previous = data?.desktopLauncher?.enabled === true;
+  const reqKey = state.key;
+  state.desktopLauncherSaving = true;
+  renderDesktopLauncher(state.data);
+  try {
+    const result = await request(API.desktopLauncher, {
+      method: 'POST',
+      body: { enabled: nextEnabled },
+    });
+    if (state.key !== reqKey) return false;
+    state.desktopLauncherSaving = false;
+    if (result?.state) {
+      adoptState(result.state, { external: true });
+      renderAll();
+    } else {
+      renderDesktopLauncher(state.data);
+    }
+    const isWin = (result?.desktopLauncher?.kind || data?.desktopLauncher?.kind) === 'windows_shortcut';
+    showToast(
+      nextEnabled
+        ? (isWin ? '已将桌面 Kimi 图标设为直连启动' : '已生成「Kimi（直连）.app」，可拖入程序坞使用')
+        : (isWin ? '已还原桌面原版 Kimi 图标' : '已移除「Kimi（直连）.app」'),
+      'ok',
+    );
+    return true;
+  } catch (error) {
+    if (state.key !== reqKey) return false;
+    state.desktopLauncherSaving = false;
+    if (dom.desktopLauncherEnabled) dom.desktopLauncherEnabled.checked = previous;
+    renderDesktopLauncher(state.data);
+    await handleSaveFailure(error, 'desktop-launcher');
+    return false;
+  }
+}
+
+async function revealDesktopLauncher() {
+  try {
+    await request(API.desktopLauncherReveal, { method: 'POST', body: {} });
+  } catch (error) {
+    showToast(error?.message || '无法打开图标所在位置。', 'error');
+  }
+}
+
 /* ---------- 统一断开确认（使用 ui-primitives InlineConfirm） ---------- */
 
 function clearDisconnectConfirm() {
@@ -1309,6 +1360,8 @@ function bindEvents() {
     applyOnboardBatchContext();
   });
   dom.autoTakeoverEnabled?.addEventListener('change', () => { void saveAutoTakeover(dom.autoTakeoverEnabled.checked); });
+  dom.desktopLauncherEnabled?.addEventListener('change', () => { void saveDesktopLauncher(dom.desktopLauncherEnabled.checked); });
+  dom.desktopLauncherReveal?.addEventListener('click', () => { void revealDesktopLauncher(); });
 
   const onIntegrationModeSaved = (next) => {
     adoptState(next, { external: true });
@@ -1944,6 +1997,7 @@ function adoptLocationKey() {
   state.applyUnsupported = false;
   state.applyRefusal = null;
   state.autoTakeoverSaving = false;
+  state.desktopLauncherSaving = false;
   state.diagnosticsExporting = false;
   state.diagnosticsExportError = '';
   state.diagnosticsExportPath = '';

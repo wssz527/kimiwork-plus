@@ -818,6 +818,17 @@
                 </div>
               </div>
 
+              <div class="setting-row" id="desktop-launcher-row" hidden>
+                <div class="setting-row__info">
+                  <strong class="setting-row__title" id="desktop-launcher-title">桌面 Kimi 图标直连启动</strong>
+                  <p class="setting-row__desc" id="desktop-launcher-desc">让桌面或程序坞图标一键带连接打开 Kimi，不改官方安装包，随时可还原。</p>
+                </div>
+                <div class="setting-row__controls">
+                  <button class="btn btn--quiet btn--sm" id="desktop-launcher-reveal" type="button" hidden>显示位置</button>
+                  <label class="kwp-switch" for="desktop-launcher-enabled" id="desktop-launcher-choice" aria-label="桌面图标直连启动"><input type="checkbox" id="desktop-launcher-enabled"><span class="kwp-switch__track"></span></label>
+                </div>
+              </div>
+
               <div class="setting-row setting-row--stack" id="native-troubleshoot" hidden>
                 <div class="setting-row__top">
                   <div class="setting-row__info">
@@ -1314,7 +1325,7 @@
                   <button class="btn btn--outline btn--xs" id="extbridge-copy-pac" type="button">复制 PAC 地址</button>
                 </div>
                 <p class="hint">若需手动在系统网络设置中填入自动代理地址，复制下方链接即可：</p>
-                <code class="extbridge-rule-inline mono" id="extbridge-pac-snippet">http://127.0.0.1:28766/extbridge.pac</code>
+                <code class="extbridge-rule-inline mono" id="extbridge-pac-snippet">http://127.0.0.1:28766/kwp-extbridge.pac</code>
               </div>
             </div>
           </div>

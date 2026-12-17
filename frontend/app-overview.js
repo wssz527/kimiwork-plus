@@ -312,6 +312,64 @@ function renderAutoTakeover(data) {
   if (note.classList) note.classList.toggle('note--warn', Boolean(text && (info.state === 'failed' || info.state === 'waiting_idle')));
 }
 
+function renderDesktopLauncher(data) {
+  const row = dom.desktopLauncherRow;
+  if (!row) return;
+  const info = data?.desktopLauncher;
+  if (!info || info.supported !== true) {
+    setHidden(row, true);
+    return;
+  }
+  setHidden(row, false);
+  const isWin = info.kind === 'windows_shortcut' || info.platform === 'windows';
+  const enabled = info.enabled === true;
+  const saving = state.desktopLauncherSaving === true;
+
+  if (dom.desktopLauncherTitle) {
+    setText(dom.desktopLauncherTitle, isWin ? '桌面 Kimi 图标直连启动' : '生成 Kimi 直连启动图标');
+  }
+  if (dom.desktopLauncherDesc) {
+    let desc = '';
+    if (isWin) {
+      if (enabled) {
+        desc = '已启用：双击桌面 Kimi 图标会直接带连接打开（保持原图标不变，关闭或卸载自动还原）。';
+      } else if (info.state === 'available' && info.detail === 'overwritten_by_official') {
+        desc = '检测到 Kimi 更新后恢复了原桌面快捷方式，重新打开开关即可恢复直连启动。';
+      } else if (info.state === 'available') {
+        desc = '将桌面 Kimi 快捷方式改为直连启动，保持原图标不变，关闭或卸载自动还原。';
+      } else if (info.state === 'absent') {
+        desc = '未在桌面找到 Kimi 快捷方式；如桌面已有该图标，刷新后即可开启。';
+      } else if (info.state === 'ambiguous') {
+        desc = '桌面存在多个 Kimi 快捷方式，为免误改未自动处理。';
+      } else if (info.state === 'conflict') {
+        desc = '桌面 Kimi 快捷方式已被手动修改，为保安全已保持原样。';
+      } else if (info.state === 'foreign') {
+        desc = '桌面 Kimi 快捷方式指向的不是官方 Kimi，已保持原样。';
+      } else {
+        desc = '当前无法读取桌面目录，请检查系统文件夹权限后重试。';
+      }
+    } else if (enabled) {
+      desc = '已在个人「应用程序」目录生成「Kimi（直连）.app」，可拖入程序坞或用聚焦搜索直接打开（不改官方安装包）。';
+    } else if (info.state === 'conflict') {
+      desc = '个人「应用程序」目录已有同名应用，为免覆盖已保持原样。';
+    } else {
+      desc = '在个人「应用程序」目录生成「Kimi（直连）.app」，方便拖入程序坞一键带连接打开，不改官方安装包。';
+    }
+    setText(dom.desktopLauncherDesc, desc);
+  }
+  if (dom.desktopLauncherEnabled) {
+    if (!saving) dom.desktopLauncherEnabled.checked = enabled;
+    const toggleable = enabled ? info.canRestore === true : info.canEnable === true;
+    dom.desktopLauncherEnabled.disabled = saving || !toggleable;
+  }
+  if (dom.desktopLauncherReveal) {
+    const showReveal = enabled && Boolean(info.targetPath);
+    setHidden(dom.desktopLauncherReveal, !showReveal);
+    dom.desktopLauncherReveal.disabled = saving;
+    setText(dom.desktopLauncherReveal, isWin ? '定位图标' : '在访达中显示');
+  }
+}
+
 function renderOverview(data, { view } = {}) {
   const showOverview = !view || view === 'overview';
   const showMaintenance = !view || view === 'maintenance';
@@ -322,6 +380,7 @@ function renderOverview(data, { view } = {}) {
   if (showMaintenance) {
     setText($('native-state'), nativeConnectionText(data));
     renderAutoTakeover(data);
+    renderDesktopLauncher(data);
     const scope = desktopScopeInfo(data);
     setHidden(dom.nativeRemote, !scope);
     if (scope) {
@@ -2406,6 +2465,7 @@ export {
   renderActions,
   renderAutoTakeover,
   renderContextPolicy,
+  renderDesktopLauncher,
   renderHotpatch,
   renderIntegrationMode,
   renderOperation,

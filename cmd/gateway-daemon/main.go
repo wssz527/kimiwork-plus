@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -167,6 +168,12 @@ func run() error {
 		return e
 	}
 	service := &bridge.Service{Store: store, StateDir: *dir, Keys: keys, Migration: migration, Updates: updates, Gateway: gateway, OnConfig: gateway.Apply, Extra: gateway.Action}
+	service.AttachDesktopLauncher(exePath, func() string {
+		if installs := kimi.Detect(runtime.GOOS, nil); len(installs) > 0 {
+			return installs[0].Application
+		}
+		return ""
+	})
 	service.AttachExtBridge()
 	if doc, _, docErr := store.Read(); docErr == nil {
 		if syncErr := service.SyncExtBridge(doc); syncErr != nil {

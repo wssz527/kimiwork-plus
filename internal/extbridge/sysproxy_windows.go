@@ -57,7 +57,7 @@ func detectSystemProxyChain(_ context.Context, selfPort int) SystemProxyChain {
 	return chain
 }
 
-func inspectSystemProxy(_ context.Context, port int) SystemProxyStatus {
+func inspectSystemProxy(ctx context.Context, port int) SystemProxyStatus {
 	st := SystemProxyStatus{
 		Supported: true,
 		Services:  []string{"Windows"},
@@ -68,9 +68,16 @@ func inspectSystemProxy(_ context.Context, port int) SystemProxyStatus {
 	}
 	if hasAuto {
 		st.ConfiguredURL = autoURL
-		if IsOurPACURL(autoURL, port) {
-			st.Active = true
-		} else if !IsOurPACURL(autoURL, 0) {
+		lease, _ := ReadSharedLease(DefaultSharedLeasePath())
+		cls := ClassifyPACURL(autoURL, port, &lease)
+		switch cls.Kind {
+		case PACOwnerSelf:
+			st.Active = cls.MatchesOwnPort
+		case PACOwnerSibling:
+			sib := *cls.Sibling
+			sib.Alive = ProbeSiblingAlive(ctx, sib.PACURL, sib.Port)
+			st.SiblingOwner = &sib
+		case PACOwnerThirdParty:
 			st.ConflictPAC = true
 			st.ConflictPACURL = autoURL
 		}
@@ -79,18 +86,26 @@ func inspectSystemProxy(_ context.Context, port int) SystemProxyStatus {
 }
 
 // applySystemProxy writes HKCU AutoConfigURL (no UAC needed) and broadcasts a
-// WinINET refresh so Chrome and Edge adopt extbridge.pac immediately.
+// WinINET refresh so Chrome and Edge adopt /kwp-extbridge.pac immediately.
+// Genuine third-party PAC scripts are never overwritten; a sibling Kimi Plus
+// app's PAC may be handed over peacefully while preserving originalProxy.
 func applySystemProxy(_ context.Context, stateDir, pacURL string) error {
+	leasePath := DefaultSharedLeasePath()
+	lease, _ := ReadSharedLease(leasePath)
 	curURL, hasAuto, _ := readWindowsInternetSettings(0)
-	if hasAuto && !IsOurPACURL(curURL, 0) {
+	cls := ClassifyPACURL(curURL, 0, &lease)
+	if hasAuto && cls.Kind == PACOwnerThirdParty {
 		return errors.New("sysproxy_conflict_pac")
 	}
 	backup := readSysProxyBackup(stateDir)
-	if !hasAuto && !backup.WinHadURL && backup.WinPreviousURL == "" {
-		_ = writeSysProxyBackup(stateDir, sysProxyBackup{
-			WinHadURL:      false,
-			WinPreviousURL: "",
-		})
+	if !hasAuto {
+		if !backup.WinHadURL && backup.WinPreviousURL == "" {
+			_ = writeSysProxyBackup(stateDir, sysProxyBackup{
+				WinHadURL:      false,
+				WinPreviousURL: "",
+			})
+		}
+		ensureSharedOriginalWinBackup(leasePath, false, "")
 	}
 	key, err := registry.OpenKey(registry.CURRENT_USER, winInternetSettingsKey, registry.SET_VALUE)
 	if err != nil {
@@ -101,25 +116,41 @@ func applySystemProxy(_ context.Context, stateDir, pacURL string) error {
 		return errors.New("sysproxy_apply_failed: " + err.Error())
 	}
 	notifyWindowsProxyChanged()
+	_, port, _ := parseLoopbackPACURL(pacURL)
+	claimSharedLeaseOwnership(leasePath, port, pacURL)
 	return nil
 }
 
 // restoreSystemProxy removes KimiWork +'s HKCU AutoConfigURL (never touching a
-// third-party PAC URL) and broadcasts a WinINET refresh.
+// sibling app's or third-party PAC URL) and broadcasts a WinINET refresh.
 func restoreSystemProxy(_ context.Context, stateDir string, _ int) error {
+	leasePath := DefaultSharedLeasePath()
+	lease, _ := ReadSharedLease(leasePath)
 	curURL, hasAuto, _ := readWindowsInternetSettings(0)
-	if !hasAuto || !IsOurPACURL(curURL, 0) {
+	cls := ClassifyPACURL(curURL, 0, &lease)
+	if !hasAuto || cls.Kind != PACOwnerSelf {
 		removeSysProxyBackup(stateDir)
+		if cls.Kind != PACOwnerSibling {
+			releaseSharedLeaseOwnership(leasePath, false)
+		}
 		return nil
 	}
 	backup := readSysProxyBackup(stateDir)
+	hadOrig := backup.WinHadURL
+	origURL := backup.WinPreviousURL
+	if lease.OriginalProxy != nil {
+		hadOrig = lease.OriginalProxy.WinHadURL
+		origURL = lease.OriginalProxy.WinPreviousURL
+	}
+	origCls := ClassifyPACURL(origURL, 0, &lease)
+
 	key, err := registry.OpenKey(registry.CURRENT_USER, winInternetSettingsKey, registry.SET_VALUE)
 	if err != nil {
 		return errors.New("sysproxy_restore_failed: " + err.Error())
 	}
 	defer key.Close()
-	if backup.WinHadURL && backup.WinPreviousURL != "" && !IsOurPACURL(backup.WinPreviousURL, 0) {
-		if err := key.SetStringValue("AutoConfigURL", backup.WinPreviousURL); err != nil {
+	if hadOrig && origURL != "" && origCls.Kind == PACOwnerThirdParty {
+		if err := key.SetStringValue("AutoConfigURL", origURL); err != nil {
 			return errors.New("sysproxy_restore_failed: " + err.Error())
 		}
 	} else {
@@ -129,6 +160,7 @@ func restoreSystemProxy(_ context.Context, stateDir string, _ int) error {
 	}
 	notifyWindowsProxyChanged()
 	removeSysProxyBackup(stateDir)
+	releaseSharedLeaseOwnership(leasePath, true)
 	return nil
 }
 

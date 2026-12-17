@@ -588,7 +588,7 @@ test('browser extension bridge one-click takeover, active model callout, chained
             port: 28766,
             listenAddr: enabled ? '127.0.0.1:28766' : '',
             cert: { exists: true, trusted: true, fingerprintSha256: 'ABCDEF0123456789' },
-            systemProxy: { supported: true, active: enabled, configuredUrl: enabled ? 'http://127.0.0.1:28766/extbridge.pac' : '', chainedProxy: '127.0.0.1:7890' },
+            systemProxy: { supported: true, active: enabled, configuredUrl: enabled ? 'http://127.0.0.1:28766/kwp-extbridge.pac' : '', chainedProxy: '127.0.0.1:7890' },
           },
         },
       };
@@ -614,7 +614,7 @@ test('browser extension bridge one-click takeover, active model callout, chained
           ...core.state.data.extBridge,
           runtime: {
             ...core.state.data.extBridge.runtime,
-            systemProxy: { supported: true, active: true, configuredUrl: 'http://127.0.0.1:28766/extbridge.pac', chainedProxy: '127.0.0.1:7890' },
+            systemProxy: { supported: true, active: true, configuredUrl: 'http://127.0.0.1:28766/kwp-extbridge.pac', chainedProxy: '127.0.0.1:7890' },
           },
         },
       };
@@ -662,7 +662,7 @@ test('browser extension bridge one-click takeover, active model callout, chained
   assert.equal(els['extbridge-model-select'].children.length, 2, 'official default option + 1 Kimi Code model');
   assert.equal(els['extbridge-model-select'].children[0].textContent, '官方默认（调用官方 K2.8 模型）');
   assert.match(els['extbridge-clash-snippet'].textContent, /DOMAIN,agent-gw\.kimi\.com,KimiWorkExt/);
-  assert.equal(els['extbridge-pac-snippet'].textContent, 'http://127.0.0.1:28766/extbridge.pac');
+  assert.equal(els['extbridge-pac-snippet'].textContent, 'http://127.0.0.1:28766/kwp-extbridge.pac');
 
   // Selecting a model in the quick-action dropdown sets overrideQuickActions=true & overrideOfficial=false
   els['extbridge-model-select'].value = 'kimi-for-coding';
@@ -791,4 +791,85 @@ test('tray.js: never coerces null cost/balance/quota to 0 and queries { range: "
   const trayHtml = readFileSync(new URL('./tray.html', import.meta.url), 'utf8');
   assert.doesNotMatch(trayCss, /overflow(?:-y)?\s*:\s*(?:auto|scroll)/i, 'tray popover must never scroll vertically');
   assert.doesNotMatch(trayHtml, /tray-scroll/, 'tray popover must not use a scrollable card container');
+});
+
+test('extBridge sibling ownership renders peaceful handover UX without false conflict', async () => {
+  const h = await mountEnhancementsHarness();
+  const { core, els } = h;
+  const calls = [];
+  core.state.data = {
+    revision: 'rev-sib-1',
+    connections: { saved: [] },
+    extBridge: {
+      enabled: false,
+      port: 28766,
+      autoSystemProxy: true,
+      injectModels: true,
+      overrideQuickActions: false,
+      overrideOfficial: false,
+      models: [],
+      runtime: {
+        running: false,
+        port: 28766,
+        cert: { exists: true, trusted: true },
+        systemProxy: {
+          supported: true,
+          active: false,
+          configuredUrl: 'http://127.0.0.1:28767/kcp-extbridge.pac',
+          conflictPac: false,
+          siblingOwner: {
+            appId: 'kimicode-plus',
+            appName: 'KimiCode+',
+            port: 28767,
+            pacUrl: 'http://127.0.0.1:28767/kcp-extbridge.pac',
+            alive: true,
+          },
+        },
+      },
+    },
+  };
+  h.respondWith(async (path, options) => {
+    calls.push({ path, body: jsonBody(options) });
+    return h.okJson({
+      ok: true,
+      takeover: { ok: true, certTrusted: true, systemProxy: { supported: true, active: true, configuredUrl: 'http://127.0.0.1:28766/kwp-extbridge.pac' } },
+      state: {
+        ...core.state.data,
+        extBridge: {
+          ...core.state.data.extBridge,
+          enabled: true,
+          runtime: {
+            running: true,
+            port: 28766,
+            cert: { exists: true, trusted: true },
+            systemProxy: { supported: true, active: true, configuredUrl: 'http://127.0.0.1:28766/kwp-extbridge.pac' },
+          },
+        },
+      },
+    });
+  });
+
+  h.panel.render(core.state.data);
+  assert.equal(els['enh-extbridge-badge'].textContent, '当前由 KimiCode+ 代理');
+  assert.match(els['enh-extbridge-desc'].textContent, /KimiCode\+/);
+  assert.equal(els['enh-extbridge-model-tag'].hidden, true);
+
+  h.panel.openModal('extbridge');
+  assert.equal(els['extbridge-modal-status'].textContent, '当前由 KimiCode+ 代理');
+  assert.equal(els['extbridge-takeover-btn'].textContent, '切回本软件代理');
+  assert.equal(els['extbridge-sysproxy-restore-btn'].hidden, true, 'must never offer to restore sibling PAC');
+  assert.match(els['extbridge-sysproxy-line'].textContent, /KimiCode\+/);
+
+  await els['extbridge-takeover-btn'].fire('click');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(calls.some((c) => c.path === '/api/ext-bridge/takeover' && c.body?.enabled === true));
+  assert.equal(els['extbridge-modal-status'].textContent, '已一键接入');
+});
+
+test('index.html exposes compact desktop-launcher row in Settings connection pane', () => {
+  const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
+  assert.match(html, /id="desktop-launcher-row"/);
+  assert.match(html, /id="desktop-launcher-enabled"/);
+  assert.match(html, /id="desktop-launcher-reveal"/);
+  assert.match(html, /http:\/\/127\.0\.0\.1:28766\/kwp-extbridge\.pac/);
 });

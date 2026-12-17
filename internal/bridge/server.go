@@ -23,6 +23,7 @@ import (
 	"github.com/wssz527/kimiwork-plus/internal/core"
 	"github.com/wssz527/kimiwork-plus/internal/extbridge"
 	"github.com/wssz527/kimiwork-plus/internal/hotpatch"
+	"github.com/wssz527/kimiwork-plus/internal/launcher"
 	"github.com/wssz527/kimiwork-plus/internal/platform"
 	"github.com/wssz527/kimiwork-plus/internal/quota"
 	"github.com/wssz527/kimiwork-plus/internal/webtools"
@@ -45,9 +46,10 @@ type Service struct {
 	Keys        KeyStore
 	Migration   *MigrationCoordinator
 	Updates     *appupdate.Manager
-	Hotpatch    *hotpatch.Manager
-	ExtBridge   *extbridge.Manager
-	OpenURL     func(string) error
+	Hotpatch        *hotpatch.Manager
+	ExtBridge       *extbridge.Manager
+	DesktopLauncher *launcher.Manager
+	OpenURL         func(string) error
 	ExportDir   string
 	StateDir    string
 	Endpoint    Endpoint
@@ -77,6 +79,7 @@ type Service struct {
 	frontendCache      frontendCache
 	serviceCache       serviceStatusCache
 	serviceStatusTTL   time.Duration
+	launcherCache      desktopLauncherCache
 	connectionsMu      sync.Mutex
 	newConnections     map[net.Conn]struct{}
 	closingConnections bool
@@ -482,7 +485,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, errors.New("origin_refused"))
 		return
 	}
-	if (r.Method == "GET" || r.Method == "HEAD") && r.URL.Path == "/extbridge.pac" {
+	if (r.Method == "GET" || r.Method == "HEAD") && (r.URL.Path == "/extbridge.pac" || r.URL.Path == "/kwp-extbridge.pac") {
 		w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
@@ -743,6 +746,10 @@ func (s *Service) action(ctx context.Context, method, path string, in core.Docum
 			return s.extBridgeSysProxyAction(ctx, false)
 		case "/api/ext-bridge/test":
 			return s.extBridgeTestAction(ctx)
+		case "/api/desktop-launcher":
+			return s.desktopLauncherAction(in)
+		case "/api/desktop-launcher/reveal":
+			return s.desktopLauncherRevealAction()
 		case "/api/backup/export", "/api/backup/import":
 			return s.backupAction(ctx, path, in)
 		case "/api/gateway/credentials":
@@ -1219,6 +1226,7 @@ func (s *Service) stateWithDoc(d core.Document, rev string) (core.Document, erro
 		"proxy":               s.proxyState(d),
 		"resilience":          core.ReadResilienceSettings(d),
 		"extBridge":           s.extBridgeState(d),
+		"desktopLauncher":     s.desktopLauncherState(),
 		"recentAlerts":        []any{},
 		"kernelTuning": core.Document{
 			"policy":           core.Document{"imageMode": "inherit", "subagentMode": "inherit"},

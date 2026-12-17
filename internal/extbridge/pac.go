@@ -23,14 +23,15 @@ type SystemProxyChain struct {
 
 // SystemProxyStatus reports live read-only OS automatic proxy (PAC) state.
 type SystemProxyStatus struct {
-	Supported      bool     `json:"supported"`
-	Active         bool     `json:"active"`
-	ConfiguredURL  string   `json:"configuredUrl,omitempty"`
-	ConflictPAC    bool     `json:"conflictPac,omitempty"`
-	ConflictPACURL string   `json:"conflictPacUrl,omitempty"`
-	ChainedProxy   string   `json:"chainedProxy,omitempty"`
-	Services       []string `json:"services,omitempty"`
-	CheckError     string   `json:"checkError,omitempty"`
+	Supported      bool                `json:"supported"`
+	Active         bool                `json:"active"`
+	ConfiguredURL  string              `json:"configuredUrl,omitempty"`
+	ConflictPAC    bool                `json:"conflictPac,omitempty"`
+	ConflictPACURL string              `json:"conflictPacUrl,omitempty"`
+	SiblingOwner   *SiblingOwnerStatus `json:"siblingOwner,omitempty"`
+	ChainedProxy   string              `json:"chainedProxy,omitempty"`
+	Services       []string            `json:"services,omitempty"`
+	CheckError     string              `json:"checkError,omitempty"`
 }
 
 // TakeoverResult summarizes a one-click takeover or restore operation.
@@ -43,32 +44,15 @@ type TakeoverResult struct {
 	CombinedPrompted bool              `json:"combinedPrompted,omitempty"`
 }
 
-// IsOurPACURL reports whether raw points to KimiWork +'s loopback extbridge.pac
-// endpoint (optionally matching a specific port when expectedPort > 0).
+// IsOurPACURL reports whether raw points to KimiWork +'s loopback PAC endpoint
+// (/kwp-extbridge.pac or legacy /extbridge.pac), never matching sibling apps
+// such as KimiCode+ (/kcp-extbridge.pac).
 func IsOurPACURL(raw string, expectedPort int) bool {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	cls := ClassifyPACURL(raw, expectedPort, nil)
+	if cls.Kind != PACOwnerSelf {
 		return false
 	}
-	u, err := url.Parse(trimmed)
-	if err != nil || !strings.EqualFold(u.Scheme, "http") {
-		return false
-	}
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	if host != "127.0.0.1" && host != "localhost" {
-		return false
-	}
-	if u.Path != "/extbridge.pac" {
-		return false
-	}
-	portNum, err := strconv.Atoi(u.Port())
-	if err != nil || portNum < 1024 || portNum > 65535 {
-		return false
-	}
-	if expectedPort > 0 && portNum != expectedPort {
-		return false
-	}
-	return true
+	return expectedPort <= 0 || cls.MatchesOwnPort
 }
 
 // PACScript generates a Proxy Auto-Config script that routes only TargetHost

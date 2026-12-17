@@ -14,6 +14,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/wssz527/kimiwork-plus/internal/launcher"
 	"github.com/wssz527/kimiwork-plus/internal/platform"
 )
 
@@ -261,6 +262,9 @@ func runInstall(opt options) error {
 			}
 			cancel()
 		}
+		if !launcher.IsWindowsShortcutOptedOut(stateDir) {
+			_, _ = launcher.EnableWindowsShortcut(stateDir, desktopPath)
+		}
 	}
 
 	shouldLaunch := false
@@ -309,6 +313,7 @@ func runUninstall(opt options) error {
 	stateDir, _ := platform.DefaultStateDir()
 	daemonPath := filepath.Join(installDir, "gateway-daemon.exe")
 	if stateDir != "" {
+		_, _ = launcher.RestoreWindowsShortcutForUninstall(stateDir)
 		if mgr, mErr := platform.OpenManager(platform.ManagerOptions{
 			Binary:   daemonPath,
 			StateDir: stateDir,

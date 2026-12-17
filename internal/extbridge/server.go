@@ -68,6 +68,10 @@ type Options struct {
 	InstallAndApply     func(ctx context.Context, caCertPath, stateDir, pacURL string) (bool, error)
 	RestoreAndUninstall func(ctx context.Context, caCertPath, sha1Hex, stateDir string, port int) error
 	SilentSysProxy      *bool
+	// SharedLeasePath overrides the cross-app lease file path in unit tests.
+	SharedLeasePath string
+	// ProbeSiblingAlive overrides the loopback sibling liveness check in unit tests.
+	ProbeSiblingAlive func(ctx context.Context, pacURL string, port int) bool
 }
 
 // Status reports the live runtime, certificate, and OS proxy state of the extension relay.
@@ -275,7 +279,10 @@ func (m *Manager) Close() error {
 	m.mu.Unlock()
 	if m.isSilentSysProxy() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = m.runRestoreSysProxy(ctx, port)
+		curSys := m.sysProxyInfo(ctx, port, true)
+		if curSys.SiblingOwner == nil && (curSys.Active || m.isOwnConfiguredPAC(curSys.ConfiguredURL)) {
+			_ = m.runRestoreSysProxy(ctx, port)
+		}
 		cancel()
 	}
 	m.shutdownServer(srv, ln)
@@ -341,7 +348,7 @@ func (m *Manager) Status(ctx context.Context) Status {
 
 	pacURL := ""
 	if running && addr != "" {
-		pacURL = "http://" + addr + "/extbridge.pac"
+		pacURL = "http://" + addr + CanonicalPACPath
 	}
 	return Status{
 		Running:             running,
@@ -372,15 +379,28 @@ func (m *Manager) SyncSilentSystemProxy(ctx context.Context) {
 	running, addr, port := m.currentListen()
 	cfg := m.currentConfig()
 	if !running || !cfg.Enabled || !cfg.AutoSystemProxy {
-		_ = m.runRestoreSysProxy(ctx, port)
-		m.invalidateSysProxyCache()
+		curSys := m.sysProxyInfo(ctx, port, true)
+		if curSys.SiblingOwner != nil {
+			// A sibling app (e.g. KimiCode+) currently owns the OS PAC slot: never disturb it.
+			return
+		}
+		if curSys.Active || m.isOwnConfiguredPAC(curSys.ConfiguredURL) {
+			_ = m.runRestoreSysProxy(ctx, port)
+			m.invalidateSysProxyCache()
+		}
+		return
+	}
+	curSys := m.sysProxyInfo(ctx, port, true)
+	if curSys.SiblingOwner != nil {
+		// Yield peacefully to an active sibling during silent background sync;
+		// only an explicit user handover click should switch ownership.
 		return
 	}
 	cert := m.certInfo(ctx, true)
 	if !cert.Trusted {
 		return
 	}
-	pacURL := "http://" + addr + "/extbridge.pac"
+	pacURL := "http://" + addr + CanonicalPACPath
 	if err := m.runApplySysProxy(ctx, pacURL); err == nil {
 		m.invalidateSysProxyCache()
 	}
@@ -397,7 +417,7 @@ func (m *Manager) ApplySystemProxy(ctx context.Context) (SystemProxyStatus, erro
 	if !cert.Trusted {
 		return m.sysProxyInfo(ctx, port, true), errors.New("cert_not_trusted")
 	}
-	pacURL := "http://" + addr + "/extbridge.pac"
+	pacURL := "http://" + addr + CanonicalPACPath
 	if err := m.runApplySysProxy(ctx, pacURL); err != nil {
 		m.invalidateSysProxyCache()
 		return m.sysProxyInfo(ctx, port, true), err
@@ -441,7 +461,7 @@ func (m *Manager) OneClickTakeover(ctx context.Context, cfg core.ExtBridgeSettin
 		}
 		var warning string
 		curSys := m.sysProxyInfo(ctx, port, true)
-		if curSys.Active || IsOurPACURL(curSys.ConfiguredURL, 0) {
+		if curSys.SiblingOwner == nil && (curSys.Active || m.isOwnConfiguredPAC(curSys.ConfiguredURL)) {
 			if err := m.runRestoreSysProxy(ctx, port); err != nil {
 				warning = shortErrCode(err)
 			}
@@ -463,7 +483,7 @@ func (m *Manager) OneClickTakeover(ctx context.Context, cfg core.ExtBridgeSettin
 		return TakeoverResult{OK: false}, err
 	}
 	_, addr, port := m.currentListen()
-	pacURL := "http://" + addr + "/extbridge.pac"
+	pacURL := "http://" + addr + CanonicalPACPath
 
 	if _, _, _, err := m.ca.ensureCA(); err != nil {
 		return TakeoverResult{OK: false}, err
@@ -549,12 +569,31 @@ func shortErrCode(err error) string {
 	return code
 }
 
+func (m *Manager) sharedLeasePath() string {
+	if strings.TrimSpace(m.opts.SharedLeasePath) != "" {
+		return strings.TrimSpace(m.opts.SharedLeasePath)
+	}
+	return DefaultSharedLeasePath()
+}
+
+func (m *Manager) isOwnConfiguredPAC(raw string) bool {
+	lease, _ := ReadSharedLease(m.sharedLeasePath())
+	return ClassifyPACURL(raw, 0, &lease).Kind == PACOwnerSelf
+}
+
 func (m *Manager) runApplySysProxy(ctx context.Context, pacURL string) error {
 	fn := m.opts.ApplySysProxy
 	if fn == nil {
 		fn = applySystemProxy
 	}
-	return fn(ctx, m.opts.StateDir, pacURL)
+	if err := fn(ctx, m.opts.StateDir, pacURL); err != nil {
+		return err
+	}
+	if m.opts.SharedLeasePath != "" {
+		_, port, _ := parseLoopbackPACURL(pacURL)
+		claimSharedLeaseOwnership(m.sharedLeasePath(), port, pacURL)
+	}
+	return nil
 }
 
 func (m *Manager) runRestoreSysProxy(ctx context.Context, port int) error {
@@ -562,7 +601,13 @@ func (m *Manager) runRestoreSysProxy(ctx context.Context, port int) error {
 	if fn == nil {
 		fn = restoreSystemProxy
 	}
-	return fn(ctx, m.opts.StateDir, port)
+	if err := fn(ctx, m.opts.StateDir, port); err != nil {
+		return err
+	}
+	if m.opts.SharedLeasePath != "" {
+		releaseSharedLeaseOwnership(m.sharedLeasePath(), true)
+	}
+	return nil
 }
 
 func (m *Manager) runInstallAndApply(ctx context.Context, caCertPath, pacURL string) (bool, error) {
@@ -570,7 +615,12 @@ func (m *Manager) runInstallAndApply(ctx context.Context, caCertPath, pacURL str
 	if fn == nil {
 		fn = installCATrustAndApplySystemProxy
 	}
-	return fn(ctx, caCertPath, m.opts.StateDir, pacURL)
+	conflict, err := fn(ctx, caCertPath, m.opts.StateDir, pacURL)
+	if err == nil && !conflict && m.opts.SharedLeasePath != "" {
+		_, port, _ := parseLoopbackPACURL(pacURL)
+		claimSharedLeaseOwnership(m.sharedLeasePath(), port, pacURL)
+	}
+	return conflict, err
 }
 
 func (m *Manager) runRestoreAndUninstall(ctx context.Context, caCertPath, sha1Hex string, port int) error {
@@ -664,6 +714,7 @@ func (m *Manager) sysProxyInfo(ctx context.Context, port int, forceRefresh bool)
 		inspector = inspectSystemProxy
 	}
 	st := inspector(checkCtx, port)
+	st = m.enrichSystemProxyWithLease(checkCtx, st, port)
 
 	m.mu.Lock()
 	m.sysProxyChecked = time.Now()
@@ -845,7 +896,7 @@ func (m *Manager) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		switch r.URL.Path {
-		case "/extbridge.pac":
+		case CanonicalPACPath, LegacyPACPath:
 			w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(http.StatusOK)
@@ -860,10 +911,14 @@ func (m *Manager) handleProxy(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			if r.Method != http.MethodHead {
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"ok":         running,
-					"targetHost": TargetHost,
-					"listenAddr": addr,
-					"port":       port,
+					"ok":          running,
+					"appId":       AppID,
+					"appName":     AppName,
+					"targetHost":  TargetHost,
+					"listenAddr":  addr,
+					"port":        port,
+					"pacPath":     CanonicalPACPath,
+					"modelPrefix": ModelPrefix,
 				})
 			}
 			return

@@ -480,6 +480,8 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     const rt = eb.runtime || {};
     const cert = rt.cert || {};
     const sp = rt.systemProxy || {};
+    const sib = sp.siblingOwner || null;
+    const sibName = sib ? String(sib.appName || sib.appId || '其他 Kimi 增强软件') : '';
     const port = Number(rt.port || eb.port || 28766);
     const enabled = eb.enabled === true;
     const autoSysProxy = eb.autoSystemProxy !== false;
@@ -495,7 +497,10 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
 
     const modalStatus = $('extbridge-modal-status');
     if (modalStatus) {
-      if (!enabled) {
+      if (sib) {
+        setText(modalStatus, `当前由 ${sibName} 代理`);
+        modalStatus.dataset.tone = 'warn';
+      } else if (!enabled) {
         setText(modalStatus, '未开启');
         modalStatus.dataset.tone = 'neutral';
       } else if (rt.running && cert.trusted && sp.active) {
@@ -516,8 +521,11 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     const takeoverBtn = $('extbridge-takeover-btn');
     if (takeoverBtn) {
       takeoverBtn.disabled = busyExtBridge || busyExtBridgeCert || busyExtBridgeSysProxy;
+      const needsSwitch = Boolean(sib);
       if (busyExtBridge) {
         setText(takeoverBtn, '正在处理…');
+      } else if (needsSwitch) {
+        setText(takeoverBtn, '切回本软件代理');
       } else if (!enabled) {
         setText(takeoverBtn, '一键开启接入');
       } else if (!cert.trusted) {
@@ -527,13 +535,14 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
       } else {
         setText(takeoverBtn, '关闭接入');
       }
-      takeoverBtn.classList?.toggle('btn--primary', !enabled || !cert.trusted || (autoSysProxy && !sp.active && !sp.conflictPac));
-      takeoverBtn.classList?.toggle('btn--outline', enabled && cert.trusted && (!autoSysProxy || sp.active || sp.conflictPac));
+      const primaryAction = needsSwitch || !enabled || !cert.trusted || (autoSysProxy && !sp.active && !sp.conflictPac);
+      takeoverBtn.classList?.toggle('btn--primary', primaryAction);
+      takeoverBtn.classList?.toggle('btn--outline', !primaryAction);
     }
 
     const sysApplyBtn = $('extbridge-sysproxy-apply-btn');
     if (sysApplyBtn) {
-      const showRecover = enabled && rt.running && cert.trusted && !sp.active && !sp.conflictPac && sp.supported !== false;
+      const showRecover = enabled && rt.running && cert.trusted && !sp.active && !sp.conflictPac && !sib && sp.supported !== false;
       setHidden(sysApplyBtn, !showRecover);
       sysApplyBtn.disabled = busyExtBridgeSysProxy || busyExtBridge;
       setText(sysApplyBtn, busyExtBridgeSysProxy ? '正在恢复…' : '恢复系统分流');
@@ -541,7 +550,9 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
 
     const sysRestoreBtn = $('extbridge-sysproxy-restore-btn');
     if (sysRestoreBtn) {
-      const canRestore = Boolean(sp.active || (sp.configuredUrl && String(sp.configuredUrl).includes('/extbridge.pac')));
+      const confUrl = String(sp.configuredUrl || '');
+      const isOwnUrl = confUrl.includes('/kwp-extbridge.pac') || confUrl.includes('/extbridge.pac');
+      const canRestore = Boolean(!sib && (sp.active || isOwnUrl));
       setHidden(sysRestoreBtn, !canRestore);
       sysRestoreBtn.disabled = busyExtBridgeSysProxy || busyExtBridge;
       setText(sysRestoreBtn, busyExtBridgeSysProxy ? '正在还原…' : '还原系统分流');
@@ -549,7 +560,9 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
 
     const sysProxyLine = $('extbridge-sysproxy-line');
     if (sysProxyLine) {
-      if (sp.conflictPac) {
+      if (sib) {
+        setText(sysProxyLine, `当前浏览器扩展分流正由 ${sibName} 负责，两款软件互不冲突；如需切回本软件，点击「切回本软件代理」即可平滑切换。`);
+      } else if (sp.conflictPac) {
         setText(sysProxyLine, `检测到系统正在使用其他自动代理脚本（${sp.conflictPacUrl || '已配置'}），为免覆盖原有规则未自动替换；请切到「高级与分流」页签查看手动分流规则。`);
       } else if (enabled && rt.running && cert.trusted && sp.active) {
         if (sp.chainedProxy) {
@@ -562,7 +575,7 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
           ? '系统自动分流当前未生效（可能被代理软件重设）；点右侧「恢复系统分流」即可一键重新挂回。'
           : `当前使用手动分流模式（本机中转 127.0.0.1:${port}），如需免手动配置可在「高级与分流」页签开启自动系统分流。`);
       } else if (enabled && !cert.trusted) {
-        setText(sysProxyLine, '尚未安装本机专用证书；点击「完成证书安装并接入」，确认一次系统提示后即可立即生效。');
+        setText(sysProxyLine, '尚未安装本机专用证书；点击「安装证书并生效」，确认一次系统提示后即可立即生效。');
       } else {
         const chainHint = sp.chainedProxy ? `（已探测到现有系统代理 ${sp.chainedProxy}，开启后会自动串联，不冲突）` : '（兼容无代理与 TUN 模式，关闭即自动还原）';
         setText(sysProxyLine, `开启时自动配置系统分流并安装专用证书${chainHint}。`);
@@ -691,7 +704,7 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
 
     setText($('extbridge-clash-snippet'), extBridgeClashRule(port));
     setText($('extbridge-omega-snippet'), `127.0.0.1:${port}`);
-    setText($('extbridge-pac-snippet'), `http://127.0.0.1:${port}/extbridge.pac`);
+    setText($('extbridge-pac-snippet'), `http://127.0.0.1:${port}/kwp-extbridge.pac`);
   }
 
   async function saveKernelTuning(policyPatch, { resetAll = false } = {}) {
@@ -1179,13 +1192,18 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     const ebRt = eb.runtime || {};
     const ebCert = ebRt.cert || {};
     const ebSp = ebRt.systemProxy || {};
+    const ebSib = ebSp.siblingOwner || null;
+    const ebSibName = ebSib ? String(ebSib.appName || ebSib.appId || '其他 Kimi 增强软件') : '';
     const ebPort = Number(ebRt.port || eb.port || 28766);
     const ebTarget = resolveExtBridgeTarget(eb);
     const ebToggle = $('enh-extbridge-toggle');
     if (ebToggle) ebToggle.checked = ebEnabled;
     const ebBadge = $('enh-extbridge-badge');
     if (ebBadge) {
-      if (!ebEnabled) {
+      if (ebSib) {
+        setText(ebBadge, `当前由 ${ebSibName} 代理`);
+        ebBadge.dataset.tone = 'warn';
+      } else if (!ebEnabled) {
         setText(ebBadge, '未开启');
         ebBadge.dataset.tone = 'neutral';
       } else if (ebRt.running && ebCert.trusted && ebSp.active) {
@@ -1206,7 +1224,10 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     const ebOverrideQuick = eb.overrideQuickActions === true;
     const ebModelsCount = Array.isArray(eb.models) ? eb.models.length : 0;
     if (ebModelTag) {
-      if (ebEnabled && ebOverrideQuick && ebTarget) {
+      if (ebSib) {
+        ebModelTag.title = '';
+        setHidden(ebModelTag, true);
+      } else if (ebEnabled && ebOverrideQuick && ebTarget) {
         setText(ebModelTag, ebTarget.available ? `划词模型：${ebTarget.displayName}` : `划词模型已停用：${ebTarget.displayName}`);
         ebModelTag.title = ebTarget.label || ebTarget.id;
         setHidden(ebModelTag, false);
@@ -1222,7 +1243,9 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     const ebDesc = $('enh-extbridge-desc');
     if (ebDesc) {
       const countNote = Number(ebRt.interceptedRequests || 0) > 0 ? `（已转发 ${Number(ebRt.interceptedRequests)} 次）` : '';
-      if (ebEnabled && ebOverrideQuick && ebTarget && ebTarget.available) {
+      if (ebSib) {
+        setText(ebDesc, `当前浏览器扩展分流正由 ${ebSibName} 负责，两款软件互不冲突；点「配置」可随时切回 KimiWork +。`);
+      } else if (ebEnabled && ebOverrideQuick && ebTarget && ebTarget.available) {
         setText(ebDesc, `已接入浏览器扩展：浏览器扩展侧边栏下拉框自由选官方或本机模型，网页划词翻译/解释已指定由「${ebTarget.label}」服务${countNote}。`);
       } else if (ebEnabled) {
         setText(ebDesc, `已接入浏览器扩展：浏览器扩展侧边栏已加入 ${ebModelsCount} 个本机模型（选官方走官方、选本机走本机）；划词为官方默认（官方 K2.8）${countNote}。`);
@@ -1387,7 +1410,7 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
       const sp = rt.systemProxy || {};
       const enabled = eb.enabled === true;
       const autoSys = eb.autoSystemProxy !== false;
-      const needsEnableOrFinish = !enabled || !cert.trusted || (autoSys && !sp.active && !sp.conflictPac);
+      const needsEnableOrFinish = Boolean(sp.siblingOwner) || !enabled || !cert.trusted || (autoSys && !sp.active && !sp.conflictPac);
       void runExtBridgeTakeover(needsEnableOrFinish);
     });
     $('extbridge-sysproxy-apply-btn')?.addEventListener('click', () => { void runExtBridgeSysProxy(true); });
@@ -1431,7 +1454,7 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     });
     $('extbridge-copy-pac')?.addEventListener('click', () => {
       const port = Number(state.data?.extBridge?.runtime?.port || state.data?.extBridge?.port || 28766);
-      void copyText(`http://127.0.0.1:${port}/extbridge.pac`, '已复制系统自动代理 PAC 地址');
+      void copyText(`http://127.0.0.1:${port}/kwp-extbridge.pac`, '已复制系统自动代理 PAC 地址');
     });
 
     // Kernel reset all

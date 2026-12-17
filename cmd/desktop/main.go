@@ -229,7 +229,17 @@ func main() {
 	dir := flag.String("state-dir", defaultDir, "application state directory")
 	width := flag.Int("width", 1180, "window width")
 	height := flag.Int("height", 820, "window height")
+	launchKimi := flag.Bool("launch-kimi", false, "launch or focus managed Kimi without opening the panel")
+	fallbackKimi := flag.String("fallback-kimi", "", "verified official Kimi executable fallback")
 	flag.Parse()
+	if *launchKimi {
+		exe, _ := os.Executable()
+		if err := runLaunchKimiWithDeps(*dir, exe, *fallbackKimi, defaultLaunchKimiDeps()); err != nil {
+			log.Printf("launch_kimi_failed: %v", err)
+			os.Exit(1)
+		}
+		return
+	}
 	var ep bridge.Endpoint
 	var executable string
 	if startupErr == nil {
