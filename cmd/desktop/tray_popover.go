@@ -14,13 +14,13 @@ import (
 )
 
 const (
-	trayPopoverWidth    = 316
-	trayPopoverHeight   = 350
-	trayPopoverMinH     = 260
-	trayPopoverMaxH     = 480
-	trayPopoverStepH    = 20
-	trayPopoverOffset   = 8
-	trayBlurDebounceMS  = 280
+	trayPopoverWidth   = 268
+	trayPopoverHeight  = 212
+	trayPopoverMinH    = 160
+	trayPopoverMaxH    = 256
+	trayPopoverStepH   = 12
+	trayPopoverOffset  = 8
+	trayBlurDebounceMS = 280
 )
 
 type trayPopoverController struct {

@@ -786,4 +786,9 @@ test('tray.js: never coerces null cost/balance/quota to 0 and queries { range: "
   assert.equal(els['tray-balance-list'].children[0].children[1].textContent, '待刷新', 'null third-party balance must never become 0.00');
   assert.equal(els['tray-balance-list'].children[1].children[1].textContent, '余 82.5%');
   assert.match(els['tray-kimi-quota-bars'].children[0].textContent, /暂无数值/, 'null usedPercent must never draw a fake 0% bar');
+
+  const trayCss = readFileSync(new URL('./tray.css', import.meta.url), 'utf8');
+  const trayHtml = readFileSync(new URL('./tray.html', import.meta.url), 'utf8');
+  assert.doesNotMatch(trayCss, /overflow(?:-y)?\s*:\s*(?:auto|scroll)/i, 'tray popover must never scroll vertically');
+  assert.doesNotMatch(trayHtml, /tray-scroll/, 'tray popover must not use a scrollable card container');
 });
