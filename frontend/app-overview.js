@@ -44,6 +44,7 @@ import {
   integrationModeLabel,
   integrationModeSyncText,
   integrationModeTransition,
+  isInFlight,
   modelTakeoverRemoved,
   nativeAccountSyncPending,
   nativeConnectionText,
@@ -1102,12 +1103,6 @@ function usageText(usage) {
     : Number.isFinite(usage.completion_tokens) ? usage.completion_tokens : null;
   if (input === null && output === null) return '未提供';
   return (input === null ? '?' : fmtCount(input)) + ' / ' + (output === null ? '?' : fmtCount(output));
-}
-
-/* ---------- 进行中操作条与按钮联动 ---------- */
-
-function isInFlight(op) {
-  return Boolean(op && op.state === 'running');
 }
 
 function operationNote(op) {

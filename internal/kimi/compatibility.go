@@ -90,19 +90,6 @@ func SetCompatRulesOverride(rules *CompatRulesOverride) {
 	}
 }
 
-func IsVerifiedOfficialVersion(version string) bool {
-	trimmed := strings.TrimSpace(version)
-	if trimmed == "" {
-		return false
-	}
-	for _, known := range VerifiedOfficialVersions {
-		if trimmed == known {
-			return true
-		}
-	}
-	return false
-}
-
 type CompatibilityReport struct {
 	Status                string              `json:"status"`
 	Summary               string              `json:"summary"`

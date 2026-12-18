@@ -398,37 +398,6 @@ function openConfirm(options = {}) {
   return entry;
 }
 
-if (typeof globalThis !== 'undefined') {
-  globalThis.KimiWorkUI = Object.freeze({
-    $,
-    setText,
-    setHidden,
-    setDot,
-    el,
-    iconUse,
-    isInputActive,
-    isComposingEnter,
-    syncSelectOptions,
-    renderErrorList,
-    fmtCount,
-    fmtK,
-    fmtSpeed,
-    fmtTokens,
-    fmtMs,
-    fmtDuration,
-    fmtBytes,
-    fmtTime,
-    truncate,
-    safeHttpUrl,
-    openExternalUrl,
-    sectionChanged,
-    resetSectionSignatures,
-    openConfirm,
-    closeConfirm,
-    getActiveConfirm,
-  });
-}
-
 export {
   $,
   closeConfirm,

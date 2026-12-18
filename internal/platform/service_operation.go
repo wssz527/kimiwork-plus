@@ -538,14 +538,8 @@ func requestDuration(milliseconds int64, fallback time.Duration) time.Duration {
 	return time.Duration(milliseconds) * time.Millisecond
 }
 
-func (r OperationRequest) drainTimeout() time.Duration {
-	return requestDuration(r.DrainTimeoutMS, 15*time.Second)
-}
 func (r OperationRequest) stepTimeout() time.Duration {
 	return requestDuration(r.StepTimeoutMS, 20*time.Second)
-}
-func (r OperationRequest) deadline() time.Duration {
-	return requestDuration(r.DeadlineMS, 90*time.Second)
 }
 func (r OperationRequest) startDelay() time.Duration {
 	return requestDuration(r.StartDelayMS, 250*time.Millisecond)

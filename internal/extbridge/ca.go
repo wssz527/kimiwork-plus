@@ -21,19 +21,13 @@ import (
 )
 
 const (
-	// TargetHost is the sole domain this local CA is cryptographically permitted
-	// to issue certificates for. X.509 NameConstraints enforce this at the browser
-	// and OS verifier level so the CA can never sign valid certs for other sites.
-	TargetHost = "agent-gw.kimi.com"
-
 	caDirName      = "extbridge-ca"
 	caCertFileName = "ca.crt"
 	caKeyFileName  = "ca.key"
-	caCommonName   = "KimiWork+ Local Extension CA"
 
-	caValidityYears   = 10
-	leafValidityDays  = 365
-	leafRenewMargin   = 30 * 24 * time.Hour
+	caValidityYears  = 10
+	leafValidityDays = 365
+	leafRenewMargin  = 30 * 24 * time.Hour
 )
 
 // CertInfo describes the local CA state without ever exposing key material.
@@ -50,6 +44,7 @@ type CertInfo struct {
 type caStore struct {
 	mu       sync.Mutex
 	stateDir string
+	profile  Profile
 	caCert   *x509.Certificate
 	caKey    *ecdsa.PrivateKey
 	caPEM    []byte
@@ -58,8 +53,11 @@ type caStore struct {
 	leafExp  time.Time
 }
 
-func newCAStore(stateDir string) *caStore {
-	return &caStore{stateDir: stateDir}
+func newCAStore(stateDir string, profile Profile) *caStore {
+	return &caStore{
+		stateDir: stateDir,
+		profile:  profile.Normalize(),
+	}
 }
 
 func (c *caStore) dirPath() string {
@@ -185,8 +183,8 @@ func (c *caStore) ensureCA() (*x509.Certificate, *ecdsa.PrivateKey, []byte, erro
 	tmpl := &x509.Certificate{
 		SerialNumber: serial,
 		Subject: pkix.Name{
-			CommonName:   caCommonName,
-			Organization: []string{"KimiWork+ Local"},
+			CommonName:   c.profile.CACommonName,
+			Organization: []string{c.profile.CAOrganization},
 		},
 		NotBefore:                   now.Add(-1 * time.Hour),
 		NotAfter:                    now.AddDate(caValidityYears, 0, 0),
@@ -212,10 +210,10 @@ func (c *caStore) ensureCA() (*x509.Certificate, *ecdsa.PrivateKey, []byte, erro
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
 	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 
-	if err := writeFileAtomic(c.keyPath(), keyPEM, 0o600); err != nil {
+	if err := writeFileAtomic(c.keyPath(), keyPEM, 0o600, c.profile.TempPrefix); err != nil {
 		return nil, nil, nil, err
 	}
-	if err := writeFileAtomic(c.certPath(), certPEM, 0o644); err != nil {
+	if err := writeFileAtomic(c.certPath(), certPEM, 0o644, c.profile.TempPrefix); err != nil {
 		return nil, nil, nil, err
 	}
 	c.caCert = cert
@@ -253,7 +251,7 @@ func (c *caStore) targetLeaf() (*tls.Certificate, []byte, error) {
 		SerialNumber: serial,
 		Subject: pkix.Name{
 			CommonName:   TargetHost,
-			Organization: []string{"KimiWork+ Local"},
+			Organization: []string{c.profile.CAOrganization},
 		},
 		NotBefore:   now.Add(-1 * time.Hour),
 		NotAfter:    exp,
@@ -279,17 +277,6 @@ func (c *caStore) targetLeaf() (*tls.Certificate, []byte, error) {
 	c.leafPEM = leafPEM
 	c.leafExp = exp
 	return tlsCert, append([]byte(nil), leafPEM...), nil
-}
-
-func (c *caStore) resetCache() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.caCert = nil
-	c.caKey = nil
-	c.caPEM = nil
-	c.leafTLS = nil
-	c.leafPEM = nil
-	c.leafExp = time.Time{}
 }
 
 func (c *caStore) certPool() (*x509.CertPool, error) {
@@ -350,12 +337,16 @@ func ensureRegularFile(path string) error {
 	return nil
 }
 
-func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
+func writeFileAtomic(path string, data []byte, mode os.FileMode, tempPrefix ...string) error {
 	if err := ensureNotSymlink(path); err != nil {
 		return err
 	}
+	prefix := "extbridge-"
+	if len(tempPrefix) > 0 && strings.TrimSpace(tempPrefix[0]) != "" {
+		prefix = strings.TrimSpace(tempPrefix[0])
+	}
 	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, ".kwp-ca-*.tmp")
+	tmp, err := os.CreateTemp(dir, "."+prefix+"ca-*.tmp")
 	if err != nil {
 		return err
 	}

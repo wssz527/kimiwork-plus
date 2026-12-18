@@ -29,11 +29,12 @@ func darwinAdminScript(script string) string {
 // verifyCertTrusted checks read-only against the live macOS System/Login
 // keychains whether a leaf certificate signed by our CA for TargetHost is
 // trusted for SSL. Requires zero prompts.
-func verifyCertTrusted(ctx context.Context, _ string, leafPEM []byte, _ string) (bool, error) {
+func verifyCertTrusted(ctx context.Context, profile Profile, _ string, leafPEM []byte, _ string) (bool, error) {
 	if len(leafPEM) == 0 {
 		return false, nil
 	}
-	tmp, err := os.CreateTemp("", "kwp-extbridge-leaf-*.crt")
+	prefix := strings.TrimSpace(profile.Normalize().TempPrefix)
+	tmp, err := os.CreateTemp("", prefix+"extbridge-leaf-*.crt")
 	if err != nil {
 		return false, err
 	}

@@ -371,10 +371,20 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
         } else {
           showToast('浏览器扩展中转已启动。', 'ok');
         }
-      } else if (tk.warning === 'sysproxy_restore_cancelled') {
-        showToast('已关闭扩展接入；系统分流还原被取消，可稍后在高级设置中点击「还原系统分流」。', 'warn');
       } else {
-        showToast('已关闭浏览器扩展接入，并还原系统分流设置。', 'ok');
+        const warning = tk.warning;
+        const hasWarning = typeof warning === 'string' ? warning.length > 0 : Boolean(warning);
+        if (hasWarning) {
+          setSubtab('extbridge', 'advanced', { persist: false });
+          const fold = $('extbridge-advanced-fold');
+          if (fold) fold.open = true;
+          const reason = String(warning).trim() === 'sysproxy_restore_cancelled'
+            ? '系统分流还原被取消'
+            : '系统分流还原未完成';
+          showToast(`已关闭扩展接入；${reason}，请在「高级与分流」点击「还原系统分流」。`, 'warn');
+        } else {
+          showToast('已关闭浏览器扩展接入，并还原系统分流设置。', 'ok');
+        }
       }
       return true;
     } catch (error) {
@@ -398,7 +408,9 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
       });
       applyUpdatedState(res?.state);
       const sp = res?.systemProxy || res?.state?.extBridge?.runtime?.systemProxy || {};
-      if (apply) {
+      if (sp.siblingOwner || (apply && !sp.active)) {
+        showToast('系统分流归属已改变，已保留当前配置。', 'warn');
+      } else if (apply) {
         const chainNote = sp.chainedProxy ? `（已串联现有代理 ${sp.chainedProxy}）` : '';
         showToast(`系统自动分流已生效${chainNote}。`, 'ok');
       } else {
@@ -482,6 +494,9 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     const sp = rt.systemProxy || {};
     const sib = sp.siblingOwner || null;
     const sibName = sib ? String(sib.appName || sib.appId || '其他 Kimi 增强软件') : '';
+    const confUrl = String(sp.configuredUrl || '');
+    const isOwnUrl = /^http:\/\/(?:127\.0\.0\.1|localhost):\d+\/(?:kwp-)?extbridge\.pac$/i.test(confUrl);
+    const canRestoreOwnProxy = Boolean(sp.ownService || (!sib && !sp.conflictPac && (sp.active || isOwnUrl)));
     const port = Number(rt.port || eb.port || 28766);
     const enabled = eb.enabled === true;
     const autoSysProxy = eb.autoSystemProxy !== false;
@@ -501,8 +516,8 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
         setText(modalStatus, `当前由 ${sibName} 代理`);
         modalStatus.dataset.tone = 'warn';
       } else if (!enabled) {
-        setText(modalStatus, '未开启');
-        modalStatus.dataset.tone = 'neutral';
+        setText(modalStatus, canRestoreOwnProxy ? '未开启 · 待还原系统分流' : '未开启');
+        modalStatus.dataset.tone = canRestoreOwnProxy ? 'warn' : 'neutral';
       } else if (rt.running && cert.trusted && sp.active) {
         setText(modalStatus, '已一键接入');
         modalStatus.dataset.tone = 'ok';
@@ -550,10 +565,7 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
 
     const sysRestoreBtn = $('extbridge-sysproxy-restore-btn');
     if (sysRestoreBtn) {
-      const confUrl = String(sp.configuredUrl || '');
-      const isOwnUrl = confUrl.includes('/kwp-extbridge.pac') || confUrl.includes('/extbridge.pac');
-      const canRestore = Boolean(!sib && (sp.active || isOwnUrl));
-      setHidden(sysRestoreBtn, !canRestore);
+      setHidden(sysRestoreBtn, !canRestoreOwnProxy);
       sysRestoreBtn.disabled = busyExtBridgeSysProxy || busyExtBridge;
       setText(sysRestoreBtn, busyExtBridgeSysProxy ? '正在还原…' : '还原系统分流');
     }
@@ -561,7 +573,7 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     const sysProxyLine = $('extbridge-sysproxy-line');
     if (sysProxyLine) {
       if (sib) {
-        setText(sysProxyLine, `当前浏览器扩展分流正由 ${sibName} 负责，两款软件互不冲突；如需切回本软件，点击「切回本软件代理」即可平滑切换。`);
+        setText(sysProxyLine, sp.ownService ? "还原仅清理 KimiWork + 负责的接口。切回会接替另一款应用的分流。" : `当前浏览器扩展分流正由 ${sibName} 负责，两款软件互不冲突；如需切回本软件，点击「切回本软件代理」即可平滑切换。`);
       } else if (sp.conflictPac) {
         setText(sysProxyLine, `检测到系统正在使用其他自动代理脚本（${sp.conflictPacUrl || '已配置'}），为免覆盖原有规则未自动替换；请切到「高级与分流」页签查看手动分流规则。`);
       } else if (enabled && rt.running && cert.trusted && sp.active) {
@@ -576,6 +588,8 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
           : `当前使用手动分流模式（本机中转 127.0.0.1:${port}），如需免手动配置可在「高级与分流」页签开启自动系统分流。`);
       } else if (enabled && !cert.trusted) {
         setText(sysProxyLine, '尚未安装本机专用证书；点击「安装证书并生效」，确认一次系统提示后即可立即生效。');
+      } else if (canRestoreOwnProxy) {
+        setText(sysProxyLine, '浏览器扩展接入已关闭，但 KimiWork + 的系统分流仍在系统中；请切到「高级与分流」点击「还原系统分流」恢复原有代理设置。');
       } else {
         const chainHint = sp.chainedProxy ? `（已探测到现有系统代理 ${sp.chainedProxy}，开启后会自动串联，不冲突）` : '（兼容无代理与 TUN 模式，关闭即自动还原）';
         setText(sysProxyLine, `开启时自动配置系统分流并安装专用证书${chainHint}。`);
@@ -1411,7 +1425,7 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
       const enabled = eb.enabled === true;
       const autoSys = eb.autoSystemProxy !== false;
       const needsEnableOrFinish = Boolean(sp.siblingOwner) || !enabled || !cert.trusted || (autoSys && !sp.active && !sp.conflictPac);
-      void runExtBridgeTakeover(needsEnableOrFinish);
+      void runExtBridgeTakeover(needsEnableOrFinish, sp.siblingOwner ? { autoSystemProxy: true, allowHandover: true } : {});
     });
     $('extbridge-sysproxy-apply-btn')?.addEventListener('click', () => { void runExtBridgeSysProxy(true); });
     $('extbridge-sysproxy-restore-btn')?.addEventListener('click', () => { void runExtBridgeSysProxy(false); });

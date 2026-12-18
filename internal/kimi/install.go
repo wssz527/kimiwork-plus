@@ -2,7 +2,6 @@ package kimi
 
 import (
 	"errors"
-	"fmt"
 	"net/url"
 	"os"
 	"path"
@@ -260,13 +259,6 @@ func SanitizeTargetURL(raw string) string {
 	parsed.RawQuery = ""
 	parsed.Fragment = ""
 	return parsed.String()
-}
-
-func describeInstallation(installations []Installation) string {
-	if len(installations) == 0 {
-		return "not_installed"
-	}
-	return fmt.Sprintf("%s", installations[0].Archive)
 }
 
 // parseURL is the single place a native URL is parsed, so the integration and

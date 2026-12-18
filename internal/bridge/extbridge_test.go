@@ -62,10 +62,13 @@ func TestExtBridgeAPILifecycleAndRealGatewayForwarding(t *testing.T) {
 	var trusted atomic.Bool
 	var pacActive atomic.Bool
 	mgr := extbridge.NewManager(extbridge.Options{
-		StateDir:   dir,
-		Gateway:    func() http.Handler { return svc.Gateway },
-		GatewayKey: func() string { return rt.Token() },
-		ListModels: func() []extbridge.GatewayModel {
+		Profile:  kimiWorkExtBridgeProfile(),
+		StateDir: dir,
+		ChatHandler: func(w http.ResponseWriter, r *http.Request, _ string) {
+			r.Header.Set("Authorization", "Bearer "+rt.Token())
+			svc.Gateway.ServeHTTP(w, r)
+		},
+		ListModels: func(context.Context) []extbridge.GatewayModel {
 			d, _, err := svc.Store.Read()
 			if err != nil {
 				return nil

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -316,6 +317,35 @@ func newConfigPaths(kimiHome string) (configPaths, error) {
 	return configPaths{homeDir: home, configPath: joinPath(home, "config.toml")}, nil
 }
 
+func newTOMLConfig(stateDir, kimiHome, receiptName string) (configPaths, string, string, error) {
+	if stateDir == "" || !isAbsPath(stateDir) {
+		return configPaths{}, "", "", errors.New("state_dir_required")
+	}
+	paths, err := newConfigPaths(kimiHome)
+	if err != nil {
+		return configPaths{}, "", "", err
+	}
+	owner, err := randomUUID()
+	if err != nil {
+		return configPaths{}, "", "", err
+	}
+	return paths, filepath.Join(stateDir, receiptName), owner, nil
+}
+
+func loadConfigRaw(paths configPaths) (string, string) {
+	if issue := paths.guardConfig(); issue != "" {
+		return "", issue
+	}
+	raw, err := os.ReadFile(paths.configPath)
+	if err != nil {
+		if isNotExist(err) {
+			return "", "config_missing"
+		}
+		return "", "config_unavailable"
+	}
+	return string(raw), ""
+}
+
 // guardConfig checks the composed directories and the config file itself. Only
 // the directories this package composes are inspected, so an unrelated symlink
 // far above the user's home cannot veto the whole feature.
@@ -430,6 +460,155 @@ func commitTOML(path, previous, next string, skipUnchanged bool) string {
 		return "write_failed"
 	}
 	return ""
+}
+
+func commitConfig(paths configPaths, previous, next string) string {
+	return commitTOML(paths.configPath, previous, next, false)
+}
+
+func scanManagedBlock(lines []tomlLine, beginMarker, endMarker, marker string, accept func([]string) bool) (*subagentBlock, string) {
+	var begins, ends []int
+	for i, line := range lines {
+		switch strings.TrimSpace(line.text) {
+		case beginMarker:
+			begins = append(begins, i)
+		case endMarker:
+			ends = append(ends, i)
+		}
+	}
+	if len(begins) > 1 || len(ends) > 1 {
+		return nil, "duplicate_block"
+	}
+	if len(begins) != len(ends) || (len(begins) == 1 && ends[0] < begins[0]) {
+		return nil, "unterminated_block"
+	}
+	start, stop := -1, -1
+	if len(begins) == 1 {
+		start, stop = begins[0], ends[0]
+	}
+	for i, line := range lines {
+		if start >= 0 && i >= start && i <= stop {
+			continue
+		}
+		if strings.Contains(line.text, marker) {
+			return nil, "suspicious_marker"
+		}
+	}
+	if start < 0 {
+		return nil, ""
+	}
+	if start+1 >= len(lines) {
+		return nil, "block_modified"
+	}
+	owner := subagentOwnerLine.FindStringSubmatch(lines[start+1].text)
+	if owner == nil {
+		return nil, "block_modified"
+	}
+	body := make([]string, 0, stop-start)
+	for _, line := range lines[start+2 : stop] {
+		body = append(body, line.text)
+	}
+	if (accept != nil && !accept(body)) || tomlDigest(body) != owner[2] {
+		return nil, "block_modified"
+	}
+	return &subagentBlock{
+		begin: start, end: stop, ownerID: owner[1], digest: owner[2], addedEOL: owner[3] == "1",
+	}, ""
+}
+
+type tomlScanValue struct {
+	line  int
+	value string
+}
+
+type tomlScanField struct {
+	table    string
+	key      string
+	name     string
+	floating bool
+}
+
+func scanTOMLTables(lines []tomlLine, block *subagentBlock, tables map[string]bool, fields []tomlScanField) (map[string]tomlScanValue, map[string]int, string) {
+	entries := map[string]tomlScanValue{}
+	headers := map[string]int{}
+	seen := map[string]int{}
+	table := ""
+	for i, line := range lines {
+		if block != nil && i >= block.begin && i <= block.end {
+			continue
+		}
+		trimmed := strings.TrimSpace(line.text)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		code, issue := tomlCode(line.text)
+		if issue != "" {
+			return entries, headers, issue
+		}
+		lead := strings.IndexFunc(line.text, func(r rune) bool { return r != ' ' && r != '\t' })
+		if lead < 0 {
+			continue
+		}
+		if line.text[lead] == '[' {
+			array := strings.HasPrefix(line.text[lead:], "[[")
+			close := strings.LastIndexByte(line.text, ']')
+			if close < 0 {
+				table = ""
+				continue
+			}
+			inner := lead + 1
+			if array {
+				inner++
+				close--
+			}
+			segments := tomlKeySegments(line.text, inner, close)
+			if len(segments) == 0 || !tables[segments[0]] {
+				table = ""
+				continue
+			}
+			if array || len(segments) > 1 {
+				return entries, headers, "unsupported_layout"
+			}
+			seen[segments[0]]++
+			if seen[segments[0]] > 1 {
+				return entries, headers, "duplicate_table"
+			}
+			table = segments[0]
+			headers[table] = i
+			continue
+		}
+		eq := strings.IndexByte(code, '=')
+		if eq < 0 {
+			continue
+		}
+		key := tomlKeySegments(line.text, lead, eq)
+		if table == "" && len(key) > 0 && tables[key[0]] {
+			return entries, headers, "unsupported_layout"
+		}
+		if !tables[table] || len(key) != 1 {
+			continue
+		}
+		rawValue := strings.TrimSpace(code[eq+1:])
+		for _, field := range fields {
+			if field.table != table || field.key != key[0] {
+				continue
+			}
+			var err error
+			if field.floating {
+				_, err = strconv.ParseFloat(rawValue, 64)
+			} else {
+				_, err = strconv.ParseInt(rawValue, 10, 64)
+			}
+			if err != nil {
+				return entries, headers, "unreadable_value"
+			}
+			if _, duplicate := entries[field.name]; duplicate {
+				return entries, headers, "duplicate_key"
+			}
+			entries[field.name] = tomlScanValue{line: i, value: rawValue}
+		}
+	}
+	return entries, headers, ""
 }
 
 // Marker lines and receipt names for the native TOML writers. They are protocol

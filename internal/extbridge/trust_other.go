@@ -7,7 +7,7 @@ import (
 	"errors"
 )
 
-func verifyCertTrusted(context.Context, string, []byte, string) (bool, error) {
+func verifyCertTrusted(context.Context, Profile, string, []byte, string) (bool, error) {
 	return false, nil
 }
 

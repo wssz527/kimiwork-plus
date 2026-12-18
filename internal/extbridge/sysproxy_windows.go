@@ -8,13 +8,14 @@ import (
 	"strings"
 	"syscall"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 )
 
 const (
-	winInternetSettingsKey         = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
-	winInternetOptionRefresh       = 37
-	winInternetOptionSettingsChg   = 39
+	winInternetSettingsKey       = `Software\Microsoft\Windows\CurrentVersion\Internet Settings`
+	winInternetOptionRefresh     = 37
+	winInternetOptionSettingsChg = 39
 )
 
 var (
@@ -30,16 +31,17 @@ func notifyWindowsProxyChanged() {
 	_, _, _ = procInternetSetOption.Call(0, uintptr(winInternetOptionRefresh), 0, 0)
 }
 
-func readWindowsInternetSettings(selfPort int) (autoURL string, hasAutoURL bool, chain SystemProxyChain) {
+func readWindowsInternetSettings(selfPort int) (autoURL string, chain SystemProxyChain, readErr error) {
 	key, err := registry.OpenKey(registry.CURRENT_USER, winInternetSettingsKey, registry.QUERY_VALUE)
 	if err != nil {
-		return "", false, SystemProxyChain{}
+		return "", SystemProxyChain{}, err
 	}
 	defer key.Close()
 
 	if u, _, err := key.GetStringValue("AutoConfigURL"); err == nil {
 		autoURL = strings.TrimSpace(u)
-		hasAutoURL = autoURL != ""
+	} else if !errors.Is(err, registry.ErrNotExist) {
+		return "", SystemProxyChain{}, err
 	}
 	enabled, kind, err := key.GetIntegerValue("ProxyEnable")
 	if err == nil && kind == registry.DWORD && enabled == 1 {
@@ -49,63 +51,55 @@ func readWindowsInternetSettings(selfPort int) (autoURL string, hasAutoURL bool,
 			chain = ParseWindowsSystemProxy(enabled, server, override, selfPort)
 		}
 	}
-	return autoURL, hasAutoURL, chain
+	return autoURL, chain, nil
 }
 
 func detectSystemProxyChain(_ context.Context, selfPort int) SystemProxyChain {
-	_, _, chain := readWindowsInternetSettings(selfPort)
+	_, chain, _ := readWindowsInternetSettings(selfPort)
 	return chain
 }
 
-func inspectSystemProxy(ctx context.Context, port int) SystemProxyStatus {
+func inspectSystemProxy(ctx context.Context, profile Profile, port int) SystemProxyStatus {
 	st := SystemProxyStatus{
 		Supported: true,
 		Services:  []string{"Windows"},
 	}
-	autoURL, hasAuto, chain := readWindowsInternetSettings(port)
+	autoURL, chain, readErr := readWindowsInternetSettings(port)
+	if readErr != nil {
+		st.CheckError = "sysproxy_read_failed"
+		return st
+	}
 	if chain.Active {
 		st.ChainedProxy = chain.Summary
 	}
-	if hasAuto {
-		st.ConfiguredURL = autoURL
-		lease, _ := ReadSharedLease(DefaultSharedLeasePath())
-		cls := ClassifyPACURL(autoURL, port, &lease)
-		switch cls.Kind {
-		case PACOwnerSelf:
-			st.Active = cls.MatchesOwnPort
-		case PACOwnerSibling:
-			sib := *cls.Sibling
-			sib.Alive = ProbeSiblingAlive(ctx, sib.PACURL, sib.Port)
-			st.SiblingOwner = &sib
-		case PACOwnerThirdParty:
-			st.ConflictPAC = true
-			st.ConflictPACURL = autoURL
-		}
-	}
+	// The manager classifies the single WinINET URL against its shared lease.
+	st.ConfiguredURL = autoURL
 	return st
 }
 
 // applySystemProxy writes HKCU AutoConfigURL (no UAC needed) and broadcasts a
-// WinINET refresh so Chrome and Edge adopt /kwp-extbridge.pac immediately.
+// WinINET refresh so Chrome and Edge adopt the profile's PAC URL immediately.
 // Genuine third-party PAC scripts are never overwritten; a sibling Kimi Plus
 // app's PAC may be handed over peacefully while preserving originalProxy.
-func applySystemProxy(_ context.Context, stateDir, pacURL string) error {
+func applySystemProxy(ctx context.Context, profile Profile, stateDir, pacURL string) error {
 	leasePath := DefaultSharedLeasePath()
 	lease, _ := ReadSharedLease(leasePath)
-	curURL, hasAuto, _ := readWindowsInternetSettings(0)
-	cls := ClassifyPACURL(curURL, 0, &lease)
-	if hasAuto && cls.Kind == PACOwnerThirdParty {
+	curURL, _, readErr := readWindowsInternetSettings(0)
+	if readErr != nil {
+		return errors.New("sysproxy_read_failed: " + readErr.Error())
+	}
+	cls := ClassifyPACURLWithProfile(profile, curURL, 0, &lease)
+	if cls.Kind == PACOwnerSibling && !handoverAllowed(ctx) {
+		return errors.New("sysproxy_owner_changed")
+	}
+	if cls.Kind == PACOwnerThirdParty {
 		return errors.New("sysproxy_conflict_pac")
 	}
-	backup := readSysProxyBackup(stateDir)
-	if !hasAuto {
-		if !backup.WinHadURL && backup.WinPreviousURL == "" {
-			_ = writeSysProxyBackup(stateDir, sysProxyBackup{
-				WinHadURL:      false,
-				WinPreviousURL: "",
-			})
+	if curURL == "" {
+		// A user clearing the PAC supersedes any stale pre-takeover backup.
+		if writeSysProxyBackup(stateDir, sysProxyBackup{}) != nil || saveOriginalProxy(leasePath, profile, SharedOriginalProxy{}) != nil {
+			return errors.New("sysproxy_backup_failed")
 		}
-		ensureSharedOriginalWinBackup(leasePath, false, "")
 	}
 	key, err := registry.OpenKey(registry.CURRENT_USER, winInternetSettingsKey, registry.SET_VALUE)
 	if err != nil {
@@ -117,21 +111,24 @@ func applySystemProxy(_ context.Context, stateDir, pacURL string) error {
 	}
 	notifyWindowsProxyChanged()
 	_, port, _ := parseLoopbackPACURL(pacURL)
-	claimSharedLeaseOwnership(leasePath, port, pacURL)
+	claimSharedLeaseOwnership(leasePath, profile, port, pacURL)
 	return nil
 }
 
-// restoreSystemProxy removes KimiWork +'s HKCU AutoConfigURL (never touching a
+// restoreSystemProxy removes this app's HKCU AutoConfigURL (never touching a
 // sibling app's or third-party PAC URL) and broadcasts a WinINET refresh.
-func restoreSystemProxy(_ context.Context, stateDir string, _ int) error {
+func restoreSystemProxy(_ context.Context, profile Profile, stateDir string, _ int) error {
 	leasePath := DefaultSharedLeasePath()
 	lease, _ := ReadSharedLease(leasePath)
-	curURL, hasAuto, _ := readWindowsInternetSettings(0)
-	cls := ClassifyPACURL(curURL, 0, &lease)
-	if !hasAuto || cls.Kind != PACOwnerSelf {
+	curURL, _, readErr := readWindowsInternetSettings(0)
+	if readErr != nil {
+		return errors.New("sysproxy_read_failed: " + readErr.Error())
+	}
+	cls := ClassifyPACURLWithProfile(profile, curURL, 0, &lease)
+	if cls.Kind != PACOwnerSelf {
 		removeSysProxyBackup(stateDir)
 		if cls.Kind != PACOwnerSibling {
-			releaseSharedLeaseOwnership(leasePath, false)
+			releaseSharedLeaseOwnership(leasePath, profile, false)
 		}
 		return nil
 	}
@@ -142,7 +139,7 @@ func restoreSystemProxy(_ context.Context, stateDir string, _ int) error {
 		hadOrig = lease.OriginalProxy.WinHadURL
 		origURL = lease.OriginalProxy.WinPreviousURL
 	}
-	origCls := ClassifyPACURL(origURL, 0, &lease)
+	origCls := ClassifyPACURLWithProfile(profile, origURL, 0, &lease)
 
 	key, err := registry.OpenKey(registry.CURRENT_USER, winInternetSettingsKey, registry.SET_VALUE)
 	if err != nil {
@@ -160,15 +157,15 @@ func restoreSystemProxy(_ context.Context, stateDir string, _ int) error {
 	}
 	notifyWindowsProxyChanged()
 	removeSysProxyBackup(stateDir)
-	releaseSharedLeaseOwnership(leasePath, true)
+	releaseSharedLeaseOwnership(leasePath, profile, true)
 	return nil
 }
 
-func installCATrustAndApplySystemProxy(ctx context.Context, caCertPath, stateDir, pacURL string) (pacConflict bool, err error) {
+func installCATrustAndApplySystemProxy(ctx context.Context, profile Profile, caCertPath, stateDir, pacURL string) (pacConflict bool, err error) {
 	if err := installCATrust(ctx, caCertPath); err != nil {
 		return false, err
 	}
-	if err := applySystemProxy(ctx, stateDir, pacURL); err != nil {
+	if err := applySystemProxy(ctx, profile, stateDir, pacURL); err != nil {
 		if err.Error() == "sysproxy_conflict_pac" {
 			return true, nil
 		}
@@ -177,11 +174,17 @@ func installCATrustAndApplySystemProxy(ctx context.Context, caCertPath, stateDir
 	return false, nil
 }
 
-func restoreSystemProxyAndUninstallCATrust(ctx context.Context, caCertPath, sha1Hex, stateDir string, port int) error {
-	_ = restoreSystemProxy(ctx, stateDir, port)
+func restoreSystemProxyAndUninstallCATrust(ctx context.Context, profile Profile, caCertPath, sha1Hex, stateDir string, port int) error {
+	if err := restoreSystemProxy(ctx, profile, stateDir, port); err != nil {
+		return err
+	}
 	return uninstallCATrust(ctx, caCertPath, sha1Hex)
 }
 
 func systemProxySilentLifecycle() bool {
 	return true
+}
+
+func tryLockPAC(fd uintptr) error {
+	return windows.LockFileEx(windows.Handle(fd), windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &windows.Overlapped{})
 }

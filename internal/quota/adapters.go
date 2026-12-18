@@ -133,77 +133,52 @@ func ParseMiniMaxCodingQuota(document any, nowMS int64) (Parsed, string) {
 	records := []Record{}
 	parts := []Part{}
 
-	// 5-hour / interval window.
-	if usedPct := parsePercentValue(primary["current_interval_used_percent"]); usedPct != nil {
-		used := clampPercent(*usedPct)
-		limit := 100.0
-		rem := round6(100.0 - used)
-		records = append(records, Record{
-			Kind:        "coding_plan",
-			Unit:        str("%"),
-			WindowLabel: str("5 小时窗口"),
-			Limit:       &limit,
-			Used:        &used,
-			Remaining:   &rem,
-			ResetAt:     resolveResetTime(primary["end_time"], primary["remains_time"], nowMS),
-		})
-	} else if total := ToAmount(primary["current_interval_total_count"]); total != nil && *total > 0 {
-		if remainingCount := ToAmount(primary["current_interval_usage_count"]); remainingCount != nil && *remainingCount >= 0 {
-			remCnt := math.Min(*total, *remainingCount)
-			remPct := clampPercent(remCnt / *total * 100.0)
-			usedPct := round6(100.0 - remPct)
+	addWindow := func(label, partPrefix string, usedValue, totalValue, countValue, endValue, remainsValue any) {
+		if usedPct := parsePercentValue(usedValue); usedPct != nil {
+			used := clampPercent(*usedPct)
 			limit := 100.0
+			rem := round6(100.0 - used)
 			records = append(records, Record{
 				Kind:        "coding_plan",
 				Unit:        str("%"),
-				WindowLabel: str("5 小时窗口"),
+				WindowLabel: str(label),
 				Limit:       &limit,
-				Used:        &usedPct,
-				Remaining:   &remPct,
-				ResetAt:     resolveResetTime(primary["end_time"], primary["remains_time"], nowMS),
+				Used:        &used,
+				Remaining:   &rem,
+				ResetAt:     resolveResetTime(endValue, remainsValue, nowMS),
 			})
-			parts = append(parts,
-				Part{Label: "5 小时剩余", Amount: round6(remCnt), Unit: str("次")},
-				Part{Label: "5 小时总额", Amount: round6(*total), Unit: str("次")},
-			)
+			return
 		}
+		total := ToAmount(totalValue)
+		remainingCount := ToAmount(countValue)
+		if total == nil || *total <= 0 || remainingCount == nil || *remainingCount < 0 {
+			return
+		}
+		remCnt := math.Min(*total, *remainingCount)
+		remPct := clampPercent(remCnt / *total * 100.0)
+		usedPct := round6(100.0 - remPct)
+		limit := 100.0
+		records = append(records, Record{
+			Kind:        "coding_plan",
+			Unit:        str("%"),
+			WindowLabel: str(label),
+			Limit:       &limit,
+			Used:        &usedPct,
+			Remaining:   &remPct,
+			ResetAt:     resolveResetTime(endValue, remainsValue, nowMS),
+		})
+		parts = append(parts,
+			Part{Label: partPrefix + "剩余", Amount: round6(remCnt), Unit: str("次")},
+			Part{Label: partPrefix + "总额", Amount: round6(*total), Unit: str("次")},
+		)
 	}
 
-	// Weekly window.
-	if weeklyUsedPct := parsePercentValue(primary["current_weekly_used_percent"]); weeklyUsedPct != nil {
-		used := clampPercent(*weeklyUsedPct)
-		limit := 100.0
-		rem := round6(100.0 - used)
-		records = append(records, Record{
-			Kind:        "coding_plan",
-			Unit:        str("%"),
-			WindowLabel: str("每周窗口"),
-			Limit:       &limit,
-			Used:        &used,
-			Remaining:   &rem,
-			ResetAt:     resolveResetTime(primary["weekly_end_time"], primary["weekly_remains_time"], nowMS),
-		})
-	} else if total := ToAmount(primary["current_weekly_total_count"]); total != nil && *total > 0 {
-		if remainingCount := ToAmount(primary["current_weekly_usage_count"]); remainingCount != nil && *remainingCount >= 0 {
-			remCnt := math.Min(*total, *remainingCount)
-			remPct := clampPercent(remCnt / *total * 100.0)
-			usedPct := round6(100.0 - remPct)
-			limit := 100.0
-			records = append(records, Record{
-				Kind:        "coding_plan",
-				Unit:        str("%"),
-				WindowLabel: str("每周窗口"),
-				Limit:       &limit,
-				Used:        &usedPct,
-				Remaining:   &remPct,
-				ResetAt:     resolveResetTime(primary["weekly_end_time"], primary["weekly_remains_time"], nowMS),
-			})
-			parts = append(parts,
-				Part{Label: "每周剩余", Amount: round6(remCnt), Unit: str("次")},
-				Part{Label: "每周总额", Amount: round6(*total), Unit: str("次")},
-			)
-		}
-	}
+	addWindow("5 小时窗口", "5 小时",
+		primary["current_interval_used_percent"], primary["current_interval_total_count"],
+		primary["current_interval_usage_count"], primary["end_time"], primary["remains_time"])
+	addWindow("每周窗口", "每周",
+		primary["current_weekly_used_percent"], primary["current_weekly_total_count"],
+		primary["current_weekly_usage_count"], primary["weekly_end_time"], primary["weekly_remains_time"])
 
 	if len(records) == 0 {
 		return Parsed{}, "invalid_response"

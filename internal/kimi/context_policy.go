@@ -1,9 +1,6 @@
 package kimi
 
 import (
-	"errors"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -39,7 +36,12 @@ var (
 	contextFieldNames = []string{"triggerRatio", "reservedTokens"}
 	contextKeyOf      = map[string]string{"triggerRatio": "compaction_trigger_ratio",
 		"reservedTokens": "reserved_context_size"}
-	contextTable = "loop_control"
+	contextTable      = "loop_control"
+	contextTables     = map[string]bool{contextTable: true}
+	contextScanFields = []tomlScanField{
+		{table: contextTable, key: contextKeyOf["triggerRatio"], name: "triggerRatio", floating: true},
+		{table: contextTable, key: contextKeyOf["reservedTokens"], name: "reservedTokens"},
+	}
 )
 
 // ContextPolicy is the requested configuration. `TriggerRatio` is always the
@@ -70,19 +72,12 @@ type ContextPolicyConfig struct {
 
 // NewContextPolicyConfig prepares a writer for an explicit Kimi home.
 func NewContextPolicyConfig(stateDir, kimiHome string) (*ContextPolicyConfig, error) {
-	if stateDir == "" || !isAbsPath(stateDir) {
-		return nil, errors.New("state_dir_required")
-	}
-	paths, err := newConfigPaths(kimiHome)
-	if err != nil {
-		return nil, err
-	}
-	owner, err := randomUUID()
+	paths, receipt, owner, err := newTOMLConfig(stateDir, kimiHome, contextReceipt)
 	if err != nil {
 		return nil, err
 	}
 	return &ContextPolicyConfig{stateDir: stateDir, paths: paths,
-		receipt: filepath.Join(stateDir, contextReceipt), ownerID: owner}, nil
+		receipt: receipt, ownerID: owner}, nil
 }
 
 // HomeDir is the Kimi home this writer targets.
@@ -183,16 +178,11 @@ func (c *ContextPolicyConfig) removeReceipt() { removeFile(c.receipt) }
 // ---------------------------------------------------------------------------
 // scan
 
-type contextEntry struct {
-	line  int
-	value string
-}
-
 type contextScan struct {
 	raw      string
 	lines    []tomlLine
 	block    *subagentBlock
-	entries  map[string]contextEntry
+	entries  map[string]tomlScanValue
 	headerAt int
 	issue    string
 }
@@ -200,147 +190,21 @@ type contextScan struct {
 // scanContext reads the compaction keys and the managed block, if any.
 func scanContext(raw string) contextScan {
 	lines := splitTOML(raw)
-	scan := contextScan{raw: raw, lines: lines, entries: map[string]contextEntry{}, headerAt: -1}
-	var begins, ends []int
-	for i, line := range lines {
-		switch strings.TrimSpace(line.text) {
-		case contextBlockBegin:
-			begins = append(begins, i)
-		case contextBlockEnd:
-			ends = append(ends, i)
-		}
-	}
-	if len(begins) > 1 || len(ends) > 1 {
-		scan.issue = "duplicate_block"
+	scan := contextScan{raw: raw, lines: lines, headerAt: -1}
+	block, issue := scanManagedBlock(lines, contextBlockBegin, contextBlockEnd, "KIMI WORK GATEWAY CONTEXT POLICY", nil)
+	if issue != "" {
+		scan.issue = issue
 		return scan
 	}
-	if len(begins) != len(ends) || (len(begins) == 1 && ends[0] < begins[0]) {
-		scan.issue = "unterminated_block"
+	scan.block = block
+	entries, headers, tableIssue := scanTOMLTables(lines, scan.block, contextTables, contextScanFields)
+	scan.entries = entries
+	if tableIssue != "" {
+		scan.issue = tableIssue
 		return scan
 	}
-	var start, stop = -1, -1
-	if len(begins) == 1 {
-		start, stop = begins[0], ends[0]
-	}
-	for i, line := range lines {
-		if start >= 0 && i >= start && i <= stop {
-			continue
-		}
-		if strings.Contains(line.text, "KIMI WORK GATEWAY CONTEXT POLICY") {
-			scan.issue = "suspicious_marker"
-			return scan
-		}
-	}
-	if start >= 0 {
-		if start+1 >= len(lines) {
-			scan.issue = "block_modified"
-			return scan
-		}
-		owner := subagentOwnerLine.FindStringSubmatch(lines[start+1].text)
-		if owner == nil {
-			scan.issue = "block_modified"
-			return scan
-		}
-		body := make([]string, 0, stop-start)
-		for _, line := range lines[start+2 : stop] {
-			body = append(body, line.text)
-		}
-		if tomlDigest(body) != owner[2] {
-			scan.issue = "block_modified"
-			return scan
-		}
-		scan.block = &subagentBlock{begin: start, end: stop, ownerID: owner[1], digest: owner[2],
-			addedEOL: owner[3] == "1"}
-	}
-	table := ""
-	seenHeader := 0
-	for i, line := range lines {
-		if scan.block != nil && i >= scan.block.begin && i <= scan.block.end {
-			continue
-		}
-		trimmed := strings.TrimSpace(line.text)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		code, issue := tomlCode(line.text)
-		if issue != "" {
-			scan.issue = issue
-			return scan
-		}
-		lead := strings.IndexFunc(line.text, func(r rune) bool { return r != ' ' && r != '\t' })
-		if lead < 0 {
-			continue
-		}
-		if line.text[lead] == '[' {
-			// An array of tables or a sub-table of the same name defines the
-			// table in a shape whose merge rules differ. Appending a plain
-			// `[loop_control]` beside either produces a file the kernel cannot
-			// parse, so the layout is refused rather than guessed.
-			array := strings.HasPrefix(line.text[lead:], "[[")
-			close := strings.LastIndexByte(line.text, ']')
-			if close < 0 {
-				table = ""
-				continue
-			}
-			inner := lead + 1
-			if array {
-				inner++
-				close--
-			}
-			segments := tomlKeySegments(line.text, inner, close)
-			if len(segments) > 0 && segments[0] == contextTable {
-				if array || len(segments) > 1 {
-					scan.issue = "unsupported_layout"
-					return scan
-				}
-				seenHeader++
-				if seenHeader > 1 {
-					scan.issue = "duplicate_table"
-					return scan
-				}
-				table = contextTable
-				if scan.headerAt < 0 {
-					scan.headerAt = i
-				}
-				continue
-			}
-			table = ""
-			continue
-		}
-		eq := strings.IndexByte(code, '=')
-		if eq < 0 {
-			continue
-		}
-		key := tomlKeySegments(line.text, lead, eq)
-		if table == "" && len(key) > 0 && key[0] == contextTable {
-			// A root `loop_control.x = …` or `loop_control = { … }` defines the
-			// same table outside a header, so it is not ours to extend.
-			scan.issue = "unsupported_layout"
-			return scan
-		}
-		if table != contextTable || len(key) != 1 {
-			continue
-		}
-		rawValue := strings.TrimSpace(line.text[eq+1:])
-		for field, tomlKey := range contextKeyOf {
-			if key[0] != tomlKey {
-				continue
-			}
-			if field == "triggerRatio" {
-				if _, err := strconv.ParseFloat(rawValue, 64); err != nil {
-					scan.issue = "unreadable_value"
-					return scan
-				}
-			} else if _, err := strconv.ParseInt(rawValue, 10, 64); err != nil {
-				scan.issue = "unreadable_value"
-				return scan
-			}
-			if _, duplicate := scan.entries[field]; duplicate {
-				scan.issue = "duplicate_key"
-				return scan
-			}
-			scan.entries[field] = contextEntry{line: i, value: rawValue}
-		}
+	if headerAt, ok := headers[contextTable]; ok {
+		scan.headerAt = headerAt
 	}
 	return scan
 }
@@ -736,17 +600,11 @@ func (c *ContextPolicyConfig) releaseOwnedReceipt() {
 }
 
 func (c *ContextPolicyConfig) snapshot() (contextScan, string) {
-	if issue := c.paths.guardConfig(); issue != "" {
+	raw, issue := loadConfigRaw(c.paths)
+	if issue != "" {
 		return contextScan{}, issue
 	}
-	raw, err := os.ReadFile(c.paths.configPath)
-	if err != nil {
-		if isNotExist(err) {
-			return contextScan{}, "config_missing"
-		}
-		return contextScan{}, "config_unavailable"
-	}
-	scan := scanContext(string(raw))
+	scan := scanContext(raw)
 	if scan.issue != "" {
 		return scan, scan.issue
 	}
@@ -754,7 +612,7 @@ func (c *ContextPolicyConfig) snapshot() (contextScan, string) {
 }
 
 func (c *ContextPolicyConfig) commit(snapshot contextScan, next string) string {
-	return commitTOML(c.paths.configPath, snapshot.raw, next, false)
+	return commitConfig(c.paths, snapshot.raw, next)
 }
 
 func renderContextBlock(policy *ContextPolicy) []string {

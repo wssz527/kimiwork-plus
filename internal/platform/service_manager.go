@@ -275,14 +275,6 @@ func (m *serviceManager) uid() string {
 	return currentUID()
 }
 
-// target is the launchd service target, or the registry value name on Windows.
-func (m *serviceManager) target() string {
-	if m.goos == "darwin" {
-		return "gui/" + m.uid() + "/" + ServiceLabel
-	}
-	return ServiceLabel
-}
-
 // step is one side effect in a plan.
 type step struct {
 	// WriteFile, when set, writes Content to Path with Mode.
@@ -584,12 +576,6 @@ func (m *serviceManager) Stop(ctx context.Context) (ManagerState, error) {
 // drain is the shared graceful stop.
 func (m *serviceManager) drain(ctx context.Context) DrainResult {
 	return drain(ctx, m.transport(), m.options.StateDir, m.drainTimeout(), m.now, m.sleep)
-}
-
-// terminate is the forced platform stop. It is used only after a failed drain
-// and an explicit force.
-func (m *serviceManager) terminate(ctx context.Context) ([]string, error) {
-	return m.run(ctx, actionTerminate)
 }
 
 // Uninstall removes the definition. It drains first so an in-flight request can

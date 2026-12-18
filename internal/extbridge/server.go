@@ -21,43 +21,37 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-
-	"github.com/wssz527/kimiwork-plus/internal/core"
-	"github.com/wssz527/kimiwork-plus/internal/protocol"
 )
 
 const (
-	// ModelPrefix namespaces KimiWork+ models inside the official Kimi browser
-	// extension dropdown so they never collide with official model IDs.
-	ModelPrefix = "kwp/"
-
-	selfTestHeader     = "X-KimiWork-ExtBridge-SelfTest"
 	trustCacheTTL      = 15 * time.Second
 	sysProxyCacheTTL   = 5 * time.Second
 	maxModelsBodyBytes = 4 << 20
 )
 
-// GatewayModel describes a locally enabled KimiWork+ model exposed to the Kimi
-// browser extension.
+// GatewayModel describes a configured Kimi Code model exposed to the official
+// Kimi Chrome/Edge browser extension under the kcp/ prefix.
 type GatewayModel struct {
 	ID               string   `json:"id"`
 	DisplayName      string   `json:"displayName"`
 	ProviderLabel    string   `json:"providerLabel,omitempty"`
+	Protocol         string   `json:"protocol,omitempty"`
 	ContextWindow    int      `json:"contextWindow,omitempty"`
 	SupportedEfforts []string `json:"supportedEfforts,omitempty"`
 	DefaultEffort    string   `json:"defaultEffort,omitempty"`
+	Reasoning        bool     `json:"reasoning,omitempty"`
 	IsKimiCode       bool     `json:"isKimiCode,omitempty"`
 }
 
 // Options configures a Manager instance.
 type Options struct {
+	Profile           Profile
 	StateDir          string
-	Gateway           func() http.Handler
-	GatewayKey        func() string
-	ListModels        func() []GatewayModel
+	ChatHandler       func(w http.ResponseWriter, r *http.Request, modelID string)
+	ListModels        func(ctx context.Context) []GatewayModel
 	UpstreamTransport func() *http.Transport
 	// TargetOrigin overrides "https://agent-gw.kimi.com" in unit tests.
-	TargetOrigin   string
+	TargetOrigin        string
 	VerifyTrust         func(ctx context.Context, caCertPath string, leafPEM []byte, sha1Hex string) (bool, error)
 	InstallTrust        func(ctx context.Context, caCertPath string) error
 	UninstallTrust      func(ctx context.Context, caCertPath, sha1Hex string) error
@@ -74,7 +68,7 @@ type Options struct {
 	ProbeSiblingAlive func(ctx context.Context, pacURL string, port int) bool
 }
 
-// Status reports the live runtime, certificate, and OS proxy state of the extension relay.
+// Status reports the live runtime, certificate, and OS proxy state of the relay.
 type Status struct {
 	Running             bool              `json:"running"`
 	ListenAddr          string            `json:"listenAddr,omitempty"`
@@ -108,6 +102,7 @@ type SelfTestResult struct {
 // browser extension. Only TargetHost (agent-gw.kimi.com) is TLS-terminated;
 // all other domains pass through blindly as TCP tunnels.
 type Manager struct {
+	profile       Profile
 	opts          Options
 	ca            *caStore
 	targetOrigin  string
@@ -115,7 +110,7 @@ type Manager struct {
 	defaultTrans  *http.Transport
 
 	mu            sync.Mutex
-	cfg           core.ExtBridgeSettings
+	cfg           Config
 	running       bool
 	listenAddr    string
 	listenPort    int
@@ -144,6 +139,7 @@ type Manager struct {
 
 // NewManager creates an idle extension bridge Manager. Call Configure to start.
 func NewManager(opts Options) *Manager {
+	profile := opts.Profile.Normalize()
 	origin := strings.TrimRight(strings.TrimSpace(opts.TargetOrigin), "/")
 	if origin == "" {
 		origin = "https://" + TargetHost
@@ -151,11 +147,12 @@ func NewManager(opts Options) *Manager {
 	nonceBytes := make([]byte, 16)
 	_, _ = rand.Read(nonceBytes)
 	m := &Manager{
+		profile:       profile,
 		opts:          opts,
-		ca:            newCAStore(opts.StateDir),
+		ca:            newCAStore(opts.StateDir, profile),
 		targetOrigin:  origin,
 		selfTestNonce: hex.EncodeToString(nonceBytes),
-		cfg:           core.DefaultExtBridgeSettings(),
+		cfg:           profile.DefaultConfig(),
 		conns:         make(map[net.Conn]struct{}),
 	}
 	// Direct dial (Proxy: nil) prevents both self-loops and indirect
@@ -175,6 +172,11 @@ func NewManager(opts Options) *Manager {
 	return m
 }
 
+// Profile returns the normalized app profile bound to this Manager.
+func (m *Manager) Profile() Profile {
+	return m.profile
+}
+
 // PACScript returns the live Proxy Auto-Config script for the relay, chaining
 // any active OS manual proxy (and bypass rules) for non-target hosts.
 func (m *Manager) PACScript(ctx context.Context) string {
@@ -183,7 +185,7 @@ func (m *Manager) PACScript(ctx context.Context) string {
 		port = m.currentConfig().Port
 	}
 	if port == 0 {
-		port = core.DefaultExtBridgePort
+		port = m.profile.DefaultPort
 	}
 	chain := m.detectChain(ctx, port)
 	return PACScriptWithChain(port, running, chain)
@@ -206,11 +208,11 @@ func (m *Manager) isSilentSysProxy() bool {
 	return systemProxySilentLifecycle()
 }
 
-// Configure applies updated ExtBridgeSettings. When enabled on the same port,
-// routing options update live without restarting the listener.
-func (m *Manager) Configure(cfg core.ExtBridgeSettings) error {
+// Configure applies updated Config. When enabled on the same port, routing
+// options update live without restarting the listener.
+func (m *Manager) Configure(cfg Config) error {
 	if cfg.Port == 0 {
-		cfg.Port = core.DefaultExtBridgePort
+		cfg.Port = m.profile.DefaultPort
 	}
 	if cfg.Port < 1024 || cfg.Port > 65535 {
 		return errors.New("invalid_ext_bridge_port")
@@ -268,28 +270,30 @@ func (m *Manager) Configure(cfg core.ExtBridgeSettings) error {
 
 // Close shuts down the listener and any active hijacked tunnels. On platforms
 // that support silent per-user PAC cleanup (Windows HKCU), it also restores
-// AutoConfigURL so browsers revert immediately on exit.
+// AutoConfigURL when live OS PAC belongs to KimiCode+ (never touching a sibling).
 func (m *Manager) Close() error {
-	m.mu.Lock()
-	port := m.listenPort
-	if port == 0 {
-		port = m.cfg.Port
-	}
-	srv, ln := m.detachLocked()
-	m.mu.Unlock()
-	if m.isSilentSysProxy() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		curSys := m.sysProxyInfo(ctx, port, true)
-		if curSys.SiblingOwner == nil && (curSys.Active || m.isOwnConfiguredPAC(curSys.ConfiguredURL)) {
-			_ = m.runRestoreSysProxy(ctx, port)
-		}
-		cancel()
-	}
-	m.shutdownServer(srv, ln)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err := m.StopAndRestoreIfSelf(ctx, true)
 	if m.defaultTrans != nil {
 		m.defaultTrans.CloseIdleConnections()
 	}
-	return nil
+	return err
+}
+
+// StopAndRestoreIfSelf never prompts during background pauses. An explicit
+// disable still stops the listener if the user cancels system cleanup.
+func (m *Manager) StopAndRestoreIfSelf(ctx context.Context, silentOnly bool) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var err error
+	if !silentOnly || m.isSilentSysProxy() {
+		_, err = m.RestoreSystemProxy(ctx)
+	}
+	cfg := m.currentConfig()
+	cfg.Enabled = false
+	return errors.Join(err, m.Configure(cfg))
 }
 
 func (m *Manager) detachLocked() (*http.Server, net.Listener) {
@@ -315,7 +319,7 @@ func (m *Manager) shutdownServer(srv *http.Server, ln net.Listener) {
 	m.closeAllConns()
 }
 
-func (m *Manager) currentConfig() core.ExtBridgeSettings {
+func (m *Manager) currentConfig() Config {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.cfg
@@ -327,6 +331,16 @@ func (m *Manager) currentListen() (bool, string, int) {
 	return m.running, m.listenAddr, m.listenPort
 }
 
+// ListenPort returns the active listener port without probing OS trust or
+// system proxy state. Returns 0 when the relay is not currently listening.
+func (m *Manager) ListenPort() int {
+	running, _, port := m.currentListen()
+	if !running {
+		return 0
+	}
+	return port
+}
+
 // Status returns runtime, certificate, and telemetry state. Trust checks are
 // cached briefly so frequent UI state polls do not spawn OS tools every second.
 func (m *Manager) Status(ctx context.Context) Status {
@@ -336,7 +350,7 @@ func (m *Manager) Status(ctx context.Context) Status {
 		port = cfg.Port
 	}
 	if port == 0 {
-		port = core.DefaultExtBridgePort
+		port = m.profile.DefaultPort
 	}
 	cert := m.certInfo(ctx, false)
 	sysProxy := m.sysProxyInfo(ctx, port, false)
@@ -348,7 +362,7 @@ func (m *Manager) Status(ctx context.Context) Status {
 
 	pacURL := ""
 	if running && addr != "" {
-		pacURL = "http://" + addr + CanonicalPACPath
+		pacURL = "http://" + addr + m.profile.CanonicalPACPath
 	}
 	return Status{
 		Running:             running,
@@ -376,48 +390,161 @@ func (m *Manager) SyncSilentSystemProxy(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	unlock, err := m.lockPAC()
+	if err != nil {
+		return
+	}
+	defer unlock()
+	_ = m.syncProxy(ctx)
+}
+
+func (m *Manager) ownsProxy(st SystemProxyStatus) bool {
+	return st.OwnService || st.SiblingOwner == nil && !st.ConflictPAC && (st.Active || m.isOwnConfiguredPAC(st.ConfiguredURL))
+}
+
+// Ordinary edits and startup yield to other apps. Only takeover may switch owners.
+func (m *Manager) syncProxy(ctx context.Context) error {
 	running, addr, port := m.currentListen()
 	cfg := m.currentConfig()
+	if port == 0 {
+		port = cfg.Port
+	}
+	st := m.sysProxyInfo(ctx, port, true)
+	if st.CheckError != "" {
+		return errors.New(st.CheckError)
+	}
 	if !running || !cfg.Enabled || !cfg.AutoSystemProxy {
-		curSys := m.sysProxyInfo(ctx, port, true)
-		if curSys.SiblingOwner != nil {
-			// A sibling app (e.g. KimiCode+) currently owns the OS PAC slot: never disturb it.
-			return
+		if !m.ownsProxy(st) {
+			return nil
 		}
-		if curSys.Active || m.isOwnConfiguredPAC(curSys.ConfiguredURL) {
-			_ = m.runRestoreSysProxy(ctx, port)
-			m.invalidateSysProxyCache()
+		defer m.invalidateSysProxyCache()
+		return m.runRestoreSysProxy(ctx, port)
+	}
+	if st.Active || st.SiblingOwner != nil || st.ConflictPAC {
+		return nil
+	}
+	if !m.certInfo(ctx, true).Trusted {
+		if m.ownsProxy(st) {
+			return errors.New("cert_not_trusted")
 		}
-		return
+		return nil
 	}
-	curSys := m.sysProxyInfo(ctx, port, true)
-	if curSys.SiblingOwner != nil {
-		// Yield peacefully to an active sibling during silent background sync;
-		// only an explicit user handover click should switch ownership.
-		return
+	defer m.invalidateSysProxyCache()
+	return m.runApplySysProxy(ctx, "http://"+addr+m.profile.CanonicalPACPath)
+}
+
+// EditMode separates ordinary saves and activation from an explicit switch
+// away from a sibling app. Only the switch action can replace its PAC.
+type EditMode uint8
+
+const (
+	SaveSettings EditMode = iota
+	EnableOrDisable
+	SwitchOwner
+)
+
+// Only an explicit switch can replace a sibling detected again at write time.
+type handoverKey struct{}
+
+func handoverAllowed(ctx context.Context) bool {
+	allowed, _ := ctx.Value(handoverKey{}).(bool)
+	return allowed
+}
+
+// CommitSettings checks the listener before persisting, and only changes the
+// system PAC after the store accepts the edit. The undo callback must restore
+// the old revision without overwriting a concurrent edit.
+func (m *Manager) CommitSettings(ctx context.Context, cfg Config, mode EditMode, persist func() (undo func() error, err error)) (TakeoverResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	cert := m.certInfo(ctx, true)
-	if !cert.Trusted {
-		return
+	prev := m.currentConfig()
+	takeover := mode != SaveSettings
+	changeProxy := takeover || prev.Port != cfg.Port || prev.Enabled != cfg.Enabled || prev.AutoSystemProxy != cfg.AutoSystemProxy
+	if changeProxy {
+		unlock, err := m.lockPAC()
+		if err != nil {
+			return TakeoverResult{}, err
+		}
+		defer unlock()
 	}
-	pacURL := "http://" + addr + CanonicalPACPath
-	if err := m.runApplySysProxy(ctx, pacURL); err == nil {
-		m.invalidateSysProxyCache()
+	// Changing the listener while another service prevents PAC updates
+	// would leave our own service pointing at the old port.
+	if prev.Enabled && cfg.Enabled && cfg.AutoSystemProxy && prev.Port != cfg.Port {
+		st := m.sysProxyInfo(ctx, prev.Port, true)
+		if st.CheckError != "" {
+			return TakeoverResult{}, errors.New(st.CheckError)
+		}
+		if m.ownsProxy(st) {
+			if st.ConflictPAC {
+				return TakeoverResult{}, errors.New("sysproxy_conflict_pac")
+			}
+			if st.SiblingOwner != nil && mode != SwitchOwner {
+				return TakeoverResult{}, errors.New("sysproxy_owner_changed")
+			}
+		}
 	}
+	if mode == SwitchOwner {
+		ctx = context.WithValue(ctx, handoverKey{}, true)
+	} else if takeover && cfg.Enabled && cfg.AutoSystemProxy {
+		if st := m.sysProxyInfo(ctx, prev.Port, true); st.SiblingOwner != nil {
+			return TakeoverResult{}, errors.New("sysproxy_owner_changed")
+		}
+	}
+	if err := m.Configure(cfg); err != nil {
+		return TakeoverResult{}, err
+	}
+	undo, err := persist()
+	res := TakeoverResult{}
+	if err == nil {
+		if takeover {
+			res, err = m.takeover(ctx, cfg)
+			if err == nil && !res.OK {
+				err = errors.New("cert_not_trusted")
+			}
+		} else if changeProxy {
+			err = m.syncProxy(ctx)
+		}
+	}
+	if err != nil {
+		rollbackErr := m.Configure(prev)
+		if undo != nil {
+			rollbackErr = errors.Join(rollbackErr, undo())
+		}
+		if rollbackErr != nil {
+			return res, fmt.Errorf("ext_bridge_rollback_failed: %w", errors.Join(err, rollbackErr))
+		}
+	}
+	return res, err
 }
 
 // ApplySystemProxy configures the OS automatic proxy (PAC) to point at the
 // running relay. Refuses to enable OS PAC unless our local CA is trusted.
 func (m *Manager) ApplySystemProxy(ctx context.Context) (SystemProxyStatus, error) {
+	unlock, lockErr := m.lockPAC()
+	if lockErr != nil {
+		return SystemProxyStatus{}, lockErr
+	}
+	defer unlock()
 	running, addr, port := m.currentListen()
 	if !running || addr == "" {
 		return m.sysProxyInfo(ctx, port, true), errors.New("ext_bridge_not_running")
 	}
+	st := m.sysProxyInfo(ctx, port, true)
+	if st.CheckError != "" {
+		return st, errors.New(st.CheckError)
+	}
+	if st.SiblingOwner != nil {
+		return st, errors.New("sysproxy_owner_changed")
+	}
+	if st.ConflictPAC {
+		return st, errors.New("sysproxy_conflict_pac")
+	}
 	cert := m.certInfo(ctx, true)
 	if !cert.Trusted {
-		return m.sysProxyInfo(ctx, port, true), errors.New("cert_not_trusted")
+		return st, errors.New("cert_not_trusted")
 	}
-	pacURL := "http://" + addr + CanonicalPACPath
+	pacURL := "http://" + addr + m.profile.CanonicalPACPath
 	if err := m.runApplySysProxy(ctx, pacURL); err != nil {
 		m.invalidateSysProxyCache()
 		return m.sysProxyInfo(ctx, port, true), err
@@ -426,12 +553,24 @@ func (m *Manager) ApplySystemProxy(ctx context.Context) (SystemProxyStatus, erro
 	return m.sysProxyInfo(ctx, port, true), nil
 }
 
-// RestoreSystemProxy removes KimiWork +'s OS automatic proxy (PAC) entry if
-// currently active, restoring any backed-up user setting.
+// RestoreSystemProxy removes KimiCode+'s OS automatic proxy (PAC) entry if
+// currently active (never touching a sibling), restoring any backed-up user setting.
 func (m *Manager) RestoreSystemProxy(ctx context.Context) (SystemProxyStatus, error) {
+	unlock, lockErr := m.lockPAC()
+	if lockErr != nil {
+		return SystemProxyStatus{}, lockErr
+	}
+	defer unlock()
 	_, _, port := m.currentListen()
 	if port == 0 {
 		port = m.currentConfig().Port
+	}
+	curSys := m.sysProxyInfo(ctx, port, true)
+	if curSys.CheckError != "" {
+		return curSys, errors.New(curSys.CheckError)
+	}
+	if !m.ownsProxy(curSys) {
+		return curSys, nil
 	}
 	if err := m.runRestoreSysProxy(ctx, port); err != nil {
 		m.invalidateSysProxyCache()
@@ -445,49 +584,44 @@ func (m *Manager) RestoreSystemProxy(ctx context.Context) (SystemProxyStatus, er
 //   - When enabling: starts the relay, ensures CA exists, installs CA + applies
 //     OS PAC (combining both into one single macOS authorization dialog when
 //     needed), and returns live cert & OS proxy status.
-//   - When disabling: restores OS PAC if currently ours (never trapping disable
-//     if macOS prompt is cancelled) and stops the relay.
-func (m *Manager) OneClickTakeover(ctx context.Context, cfg core.ExtBridgeSettings) (TakeoverResult, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
+//   - When disabling: restores OS PAC if currently ours (never touching a
+//     sibling and never trapping disable if macOS prompt is cancelled) and
+//     stops the relay.
+func (m *Manager) OneClickTakeover(ctx context.Context, cfg Config) (TakeoverResult, error) {
+	return m.CommitSettings(ctx, cfg, SwitchOwner, func() (func() error, error) { return nil, nil })
+}
+
+func (m *Manager) takeover(ctx context.Context, cfg Config) (TakeoverResult, error) {
 	if !cfg.Enabled {
 		_, _, port := m.currentListen()
 		if port == 0 {
 			port = cfg.Port
 		}
 		if port == 0 {
-			port = core.DefaultExtBridgePort
+			port = m.profile.DefaultPort
 		}
-		var warning string
 		curSys := m.sysProxyInfo(ctx, port, true)
-		if curSys.SiblingOwner == nil && (curSys.Active || m.isOwnConfiguredPAC(curSys.ConfiguredURL)) {
+		if curSys.CheckError != "" {
+			return TakeoverResult{}, errors.New(curSys.CheckError)
+		}
+		if m.ownsProxy(curSys) {
 			if err := m.runRestoreSysProxy(ctx, port); err != nil {
-				warning = shortErrCode(err)
+				m.invalidateSysProxyCache()
+				return TakeoverResult{}, err
 			}
 			m.invalidateSysProxyCache()
-		}
-		if err := m.Configure(cfg); err != nil {
-			return TakeoverResult{OK: false}, err
 		}
 		cert := m.certInfo(ctx, false)
 		return TakeoverResult{
 			OK:          true,
 			CertTrusted: cert.Trusted,
 			SystemProxy: m.sysProxyInfo(ctx, port, true),
-			Warning:     warning,
 		}, nil
 	}
 
-	if err := m.Configure(cfg); err != nil {
-		return TakeoverResult{OK: false}, err
-	}
 	_, addr, port := m.currentListen()
-	pacURL := "http://" + addr + CanonicalPACPath
+	pacURL := "http://" + addr + m.profile.CanonicalPACPath
 
-	if _, _, _, err := m.ca.ensureCA(); err != nil {
-		return TakeoverResult{OK: false}, err
-	}
 	cert := m.certInfo(ctx, true)
 	sysProxy := m.sysProxyInfo(ctx, port, true)
 	res := TakeoverResult{
@@ -495,6 +629,17 @@ func (m *Manager) OneClickTakeover(ctx context.Context, cfg core.ExtBridgeSettin
 		SystemProxy: sysProxy,
 	}
 
+	if sysProxy.CheckError != "" {
+		return res, errors.New(sysProxy.CheckError)
+	}
+	if !cfg.AutoSystemProxy && m.ownsProxy(sysProxy) {
+		err := m.runRestoreSysProxy(ctx, port)
+		m.invalidateSysProxyCache()
+		res.SystemProxy = m.sysProxyInfo(ctx, port, true)
+		if err != nil {
+			return res, err
+		}
+	}
 	switch {
 	case !cert.Trusted && cfg.AutoSystemProxy:
 		pacConflict, err := m.runInstallAndApply(ctx, m.ca.certPath(), pacURL)
@@ -526,7 +671,7 @@ func (m *Manager) OneClickTakeover(ctx context.Context, cfg core.ExtBridgeSettin
 		res.OK = cert.Trusted
 		return res, nil
 
-	case cert.Trusted && cfg.AutoSystemProxy && !sysProxy.Active:
+	case cert.Trusted && cfg.AutoSystemProxy && (!sysProxy.Active || sysProxy.SiblingOwner != nil || sysProxy.ConflictPAC):
 		if sysProxy.ConflictPAC {
 			res.Warning = "sysproxy_conflict_pac"
 			res.OK = true
@@ -535,7 +680,7 @@ func (m *Manager) OneClickTakeover(ctx context.Context, cfg core.ExtBridgeSettin
 		if err := m.runApplySysProxy(ctx, pacURL); err != nil {
 			m.invalidateSysProxyCache()
 			res.SystemProxy = m.sysProxyInfo(ctx, port, true)
-			if shortErrCode(err) == "sysproxy_conflict_pac" {
+			if ShortErrCode(err) == "sysproxy_conflict_pac" {
 				res.Warning = "sysproxy_conflict_pac"
 				res.OK = true
 				return res, nil
@@ -548,25 +693,40 @@ func (m *Manager) OneClickTakeover(ctx context.Context, cfg core.ExtBridgeSettin
 		return res, nil
 
 	default:
-		if !cfg.AutoSystemProxy && sysProxy.Active && m.isSilentSysProxy() {
-			_ = m.runRestoreSysProxy(ctx, port)
-			m.invalidateSysProxyCache()
-			res.SystemProxy = m.sysProxyInfo(ctx, port, true)
-		}
 		res.OK = true
 		return res, nil
 	}
 }
 
-func shortErrCode(err error) string {
+func isMachineErrCode(s string) bool {
+	if s == "" || !strings.Contains(s, "_") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// ShortErrCode extracts a leading snake_case machine error code (such as
+// "cert_install_failed: ...") while preserving arbitrary error strings that
+// merely contain colons (such as "listen tcp 127.0.0.1:18080: bind: ...").
+func ShortErrCode(err error) string {
 	if err == nil {
 		return ""
 	}
-	code := err.Error()
-	if idx := strings.Index(code, ":"); idx > 0 {
-		code = strings.TrimSpace(code[:idx])
+	raw := strings.TrimSpace(err.Error())
+	if idx := strings.Index(raw, ": "); idx > 0 {
+		prefix := strings.TrimSpace(raw[:idx])
+		if isMachineErrCode(prefix) {
+			return prefix
+		}
 	}
-	return code
+	return raw
 }
 
 func (m *Manager) sharedLeasePath() string {
@@ -578,20 +738,22 @@ func (m *Manager) sharedLeasePath() string {
 
 func (m *Manager) isOwnConfiguredPAC(raw string) bool {
 	lease, _ := ReadSharedLease(m.sharedLeasePath())
-	return ClassifyPACURL(raw, 0, &lease).Kind == PACOwnerSelf
+	return ClassifyPACURLWithProfile(m.profile, raw, 0, &lease).Kind == PACOwnerSelf
 }
 
 func (m *Manager) runApplySysProxy(ctx context.Context, pacURL string) error {
 	fn := m.opts.ApplySysProxy
 	if fn == nil {
-		fn = applySystemProxy
+		fn = func(ctx context.Context, stateDir, pacURL string) error {
+			return applySystemProxy(ctx, m.profile, stateDir, pacURL)
+		}
 	}
 	if err := fn(ctx, m.opts.StateDir, pacURL); err != nil {
 		return err
 	}
 	if m.opts.SharedLeasePath != "" {
 		_, port, _ := parseLoopbackPACURL(pacURL)
-		claimSharedLeaseOwnership(m.sharedLeasePath(), port, pacURL)
+		claimSharedLeaseOwnership(m.sharedLeasePath(), m.profile, port, pacURL)
 	}
 	return nil
 }
@@ -599,13 +761,15 @@ func (m *Manager) runApplySysProxy(ctx context.Context, pacURL string) error {
 func (m *Manager) runRestoreSysProxy(ctx context.Context, port int) error {
 	fn := m.opts.RestoreSysProxy
 	if fn == nil {
-		fn = restoreSystemProxy
+		fn = func(ctx context.Context, stateDir string, port int) error {
+			return restoreSystemProxy(ctx, m.profile, stateDir, port)
+		}
 	}
 	if err := fn(ctx, m.opts.StateDir, port); err != nil {
 		return err
 	}
 	if m.opts.SharedLeasePath != "" {
-		releaseSharedLeaseOwnership(m.sharedLeasePath(), true)
+		releaseSharedLeaseOwnership(m.sharedLeasePath(), m.profile, true)
 	}
 	return nil
 }
@@ -613,12 +777,14 @@ func (m *Manager) runRestoreSysProxy(ctx context.Context, port int) error {
 func (m *Manager) runInstallAndApply(ctx context.Context, caCertPath, pacURL string) (bool, error) {
 	fn := m.opts.InstallAndApply
 	if fn == nil {
-		fn = installCATrustAndApplySystemProxy
+		fn = func(ctx context.Context, caCertPath, stateDir, pacURL string) (bool, error) {
+			return installCATrustAndApplySystemProxy(ctx, m.profile, caCertPath, stateDir, pacURL)
+		}
 	}
 	conflict, err := fn(ctx, caCertPath, m.opts.StateDir, pacURL)
 	if err == nil && !conflict && m.opts.SharedLeasePath != "" {
 		_, port, _ := parseLoopbackPACURL(pacURL)
-		claimSharedLeaseOwnership(m.sharedLeasePath(), port, pacURL)
+		claimSharedLeaseOwnership(m.sharedLeasePath(), m.profile, port, pacURL)
 	}
 	return conflict, err
 }
@@ -628,10 +794,15 @@ func (m *Manager) runRestoreAndUninstall(ctx context.Context, caCertPath, sha1He
 		return m.opts.RestoreAndUninstall(ctx, caCertPath, sha1Hex, m.opts.StateDir, port)
 	}
 	if m.opts.UninstallTrust != nil {
-		_ = m.runRestoreSysProxy(ctx, port)
+		curSys := m.sysProxyInfo(ctx, port, true)
+		if m.ownsProxy(curSys) {
+			if err := m.runRestoreSysProxy(ctx, port); err != nil {
+				return err
+			}
+		}
 		return m.opts.UninstallTrust(ctx, caCertPath, sha1Hex)
 	}
-	return restoreSystemProxyAndUninstallCATrust(ctx, caCertPath, sha1Hex, m.opts.StateDir, port)
+	return restoreSystemProxyAndUninstallCATrust(ctx, m.profile, caCertPath, sha1Hex, m.opts.StateDir, port)
 }
 
 // InstallCA ensures the scoped CA exists and installs it in the OS trust store.
@@ -651,9 +822,14 @@ func (m *Manager) InstallCA(ctx context.Context) (CertInfo, error) {
 	return m.certInfo(ctx, true), nil
 }
 
-// UninstallCA restores any active KimiWork+ OS PAC first and removes our local
-// CA from the OS trust store (combined into one admin dialog on macOS).
+// UninstallCA restores any active KimiCode+ OS PAC first (never touching a
+// sibling's PAC) and removes our local CA from the OS trust store.
 func (m *Manager) UninstallCA(ctx context.Context) (CertInfo, error) {
+	unlock, lockErr := m.lockPAC()
+	if lockErr != nil {
+		return CertInfo{}, lockErr
+	}
+	defer unlock()
 	_, _, port := m.currentListen()
 	if port == 0 {
 		port = m.currentConfig().Port
@@ -694,7 +870,7 @@ func (m *Manager) invalidateSysProxyCache() {
 
 func (m *Manager) sysProxyInfo(ctx context.Context, port int, forceRefresh bool) SystemProxyStatus {
 	if port == 0 {
-		port = core.DefaultExtBridgePort
+		port = m.profile.DefaultPort
 	}
 	m.mu.Lock()
 	if !forceRefresh && m.sysProxyPort == port && !m.sysProxyChecked.IsZero() && time.Since(m.sysProxyChecked) < sysProxyCacheTTL {
@@ -711,7 +887,9 @@ func (m *Manager) sysProxyInfo(ctx context.Context, port int, forceRefresh bool)
 	defer cancel()
 	inspector := m.opts.InspectSysProxy
 	if inspector == nil {
-		inspector = inspectSystemProxy
+		inspector = func(ctx context.Context, port int) SystemProxyStatus {
+			return inspectSystemProxy(ctx, m.profile, port)
+		}
 	}
 	st := inspector(checkCtx, port)
 	st = m.enrichSystemProxyWithLease(checkCtx, st, port)
@@ -754,7 +932,9 @@ func (m *Manager) certInfo(ctx context.Context, forceRefresh bool) CertInfo {
 	}
 	verifier := m.opts.VerifyTrust
 	if verifier == nil {
-		verifier = verifyCertTrusted
+		verifier = func(ctx context.Context, caCertPath string, leafPEM []byte, sha1Hex string) (bool, error) {
+			return verifyCertTrusted(ctx, m.profile, caCertPath, leafPEM, sha1Hex)
+		}
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -841,10 +1021,10 @@ func (m *Manager) SelfTest(ctx context.Context) SelfTestResult {
 	httpReq := fmt.Sprintf(
 		"GET /coding/v1/models HTTP/1.1\r\n"+
 			"Host: %s\r\n"+
-			"Origin: chrome-extension://kimiwork-self-test\r\n"+
+			"Origin: %s\r\n"+
 			"%s: %s\r\n"+
 			"Connection: close\r\n\r\n",
-		TargetHost, selfTestHeader, m.selfTestNonce,
+		TargetHost, m.profile.SelfTestOrigin, m.profile.SelfTestHeader, m.selfTestNonce,
 	)
 	if _, err := io.WriteString(tlsConn, httpReq); err != nil {
 		res.Error = "models_write_failed: " + err.Error()
@@ -876,7 +1056,7 @@ func (m *Manager) SelfTest(ctx context.Context) SelfTestResult {
 	}
 	injected := 0
 	for _, item := range doc.Data {
-		if strings.HasPrefix(item.ID, ModelPrefix) {
+		if strings.HasPrefix(item.ID, m.profile.ModelPrefix) {
 			injected++
 		}
 	}
@@ -895,8 +1075,7 @@ func (m *Manager) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
-		switch r.URL.Path {
-		case CanonicalPACPath, LegacyPACPath:
+		if m.profile.MatchesPACPath(r.URL.Path) {
 			w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
 			w.WriteHeader(http.StatusOK)
@@ -904,7 +1083,8 @@ func (m *Manager) handleProxy(w http.ResponseWriter, r *http.Request) {
 				_, _ = io.WriteString(w, m.PACScript(r.Context()))
 			}
 			return
-		case "/health":
+		}
+		if r.URL.Path == "/health" {
 			running, addr, port := m.currentListen()
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
@@ -912,13 +1092,13 @@ func (m *Manager) handleProxy(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodHead {
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"ok":          running,
-					"appId":       AppID,
-					"appName":     AppName,
+					"appId":       m.profile.AppID,
+					"appName":     m.profile.AppName,
 					"targetHost":  TargetHost,
 					"listenAddr":  addr,
 					"port":        port,
-					"pacPath":     CanonicalPACPath,
-					"modelPrefix": ModelPrefix,
+					"pacPath":     m.profile.CanonicalPACPath,
+					"modelPrefix": m.profile.ModelPrefix,
 				})
 			}
 			return
@@ -1060,7 +1240,7 @@ func (m *Manager) handleTargetHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Manager) isSelfTest(r *http.Request) bool {
-	got := r.Header.Get(selfTestHeader)
+	got := r.Header.Get(m.profile.SelfTestHeader)
 	if got == "" || m.selfTestNonce == "" {
 		return false
 	}
@@ -1108,7 +1288,7 @@ func writeCORSHeaders(w http.ResponseWriter, origin, reqHeaders string) {
 	h.Add("Vary", "Origin")
 }
 
-func (m *Manager) handleModels(w http.ResponseWriter, r *http.Request, cfg core.ExtBridgeSettings) {
+func (m *Manager) handleModels(w http.ResponseWriter, r *http.Request, cfg Config) {
 	origin := r.Header.Get("Origin")
 	if m.isSelfTest(r) {
 		base := map[string]any{
@@ -1117,7 +1297,7 @@ func (m *Manager) handleModels(w http.ResponseWriter, r *http.Request, cfg core.
 			"cache_ttl_seconds": 30,
 			"data":              []any{},
 		}
-		m.mergeInjectedModels(base, cfg)
+		m.mergeInjectedModels(r.Context(), base, cfg)
 		writeCORSHeaders(w, origin, "")
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
@@ -1129,13 +1309,13 @@ func (m *Manager) handleModels(w http.ResponseWriter, r *http.Request, cfg core.
 	upReq, err := m.buildUpstreamRequest(r, nil, true)
 	if err != nil {
 		m.recordError("models_request_failed")
-		writeOpenAIError(w, origin, http.StatusBadGateway, "upstream_error", "无法连接官方扩展服务，请检查网络后重试。")
+		m.writeOpenAIError(w, origin, http.StatusBadGateway, "upstream_error", "无法连接官方扩展服务，请检查网络后重试。")
 		return
 	}
 	resp, err := m.upstreamClient().Do(upReq)
 	if err != nil {
 		m.recordError("models_upstream_unreachable")
-		writeOpenAIError(w, origin, http.StatusBadGateway, "upstream_error", "无法连接官方扩展服务，请检查网络后重试。")
+		m.writeOpenAIError(w, origin, http.StatusBadGateway, "upstream_error", "无法连接官方扩展服务，请检查网络后重试。")
 		return
 	}
 	defer resp.Body.Close()
@@ -1143,7 +1323,7 @@ func (m *Manager) handleModels(w http.ResponseWriter, r *http.Request, cfg core.
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxModelsBodyBytes+1))
 	if readErr != nil || len(body) > maxModelsBodyBytes {
 		m.recordError("models_upstream_read_failed")
-		writeOpenAIError(w, origin, http.StatusBadGateway, "upstream_error", "读取扩展模型列表失败。")
+		m.writeOpenAIError(w, origin, http.StatusBadGateway, "upstream_error", "读取扩展模型列表失败。")
 		return
 	}
 
@@ -1164,7 +1344,7 @@ func (m *Manager) handleModels(w http.ResponseWriter, r *http.Request, cfg core.
 		return
 	}
 
-	m.mergeInjectedModels(doc, cfg)
+	m.mergeInjectedModels(r.Context(), doc, cfg)
 	out, err := json.Marshal(doc)
 	if err != nil {
 		copyResponseHeaders(w.Header(), resp.Header, false)
@@ -1182,8 +1362,8 @@ func (m *Manager) handleModels(w http.ResponseWriter, r *http.Request, cfg core.
 	_, _ = w.Write(out)
 }
 
-func (m *Manager) mergeInjectedModels(doc map[string]any, cfg core.ExtBridgeSettings) {
-	models := m.listModels()
+func (m *Manager) mergeInjectedModels(ctx context.Context, doc map[string]any, cfg Config) {
+	models := m.listModels(ctx)
 	if len(models) == 0 {
 		return
 	}
@@ -1207,7 +1387,7 @@ func (m *Manager) mergeInjectedModels(doc map[string]any, cfg core.ExtBridgeSett
 		if gm.ID == "" {
 			continue
 		}
-		extID := ModelPrefix + gm.ID
+		extID := m.profile.ModelPrefix + gm.ID
 		if _, dup := seen[extID]; dup {
 			continue
 		}
@@ -1215,7 +1395,7 @@ func (m *Manager) mergeInjectedModels(doc map[string]any, cfg core.ExtBridgeSett
 		if cfg.TargetModelID != "" && gm.ID == cfg.TargetModelID {
 			targetExists = true
 		}
-		merged = append(merged, buildExtensionModelEntryWithOfficial(gm, officialNames))
+		merged = append(merged, buildExtensionModelEntryWithOfficial(m.profile, gm, officialNames))
 	}
 	if existing, ok := doc["data"].([]any); ok {
 		for _, raw := range existing {
@@ -1234,7 +1414,7 @@ func (m *Manager) mergeInjectedModels(doc map[string]any, cfg core.ExtBridgeSett
 	doc["data"] = merged
 	doc["cache_ttl_seconds"] = 30
 	if cfg.OverrideOfficial && targetExists {
-		doc["default_model_id"] = ModelPrefix + cfg.TargetModelID
+		doc["default_model_id"] = m.profile.ModelPrefix + cfg.TargetModelID
 	}
 }
 
@@ -1257,9 +1437,8 @@ func orderGatewayModels(models []GatewayModel, targetID string) []GatewayModel {
 	return out
 }
 
-// CleanModelDisplayName strips raw provider-slug prefixes (like "minimax-cn/")
-// and duplicate trailing " · <provider>" suffixes so both the extension dropdown
-// and KimiWork + badges render concise, readable model names.
+// CleanModelDisplayName strips raw provider-slug prefixes and duplicate
+// trailing " · <provider>" suffixes so extension dropdown labels stay concise.
 func CleanModelDisplayName(displayName, id, providerLabel string) string {
 	name := strings.TrimSpace(displayName)
 	if name == "" {
@@ -1286,11 +1465,8 @@ func CleanModelDisplayName(displayName, id, providerLabel string) string {
 	return name
 }
 
-func buildExtensionModelEntry(gm GatewayModel) map[string]any {
-	return buildExtensionModelEntryWithOfficial(gm, nil)
-}
-
-func buildExtensionModelEntryWithOfficial(gm GatewayModel, officialNames map[string]bool) map[string]any {
+func buildExtensionModelEntryWithOfficial(profile Profile, gm GatewayModel, officialNames map[string]bool) map[string]any {
+	profile = profile.Normalize()
 	name := CleanModelDisplayName(gm.DisplayName, gm.ID, gm.ProviderLabel)
 	if len(officialNames) > 0 && officialNames[strings.ToLower(strings.TrimSpace(name))] {
 		if gm.IsKimiCode {
@@ -1298,19 +1474,19 @@ func buildExtensionModelEntryWithOfficial(gm GatewayModel, officialNames map[str
 				name += " (Code)"
 			}
 		} else {
-			name += " (网关)"
+			name += profile.ModelCollisionTag
 		}
 	}
-	desc := "KimiWork + 本机网关"
+	desc := profile.ModelDefaultDesc
 	if provider := strings.TrimSpace(gm.ProviderLabel); provider != "" {
-		desc = provider + " · 本机网关"
+		desc = provider + profile.ModelProviderSuffix
 	}
 	ctxWin := gm.ContextWindow
 	if ctxWin <= 0 {
 		ctxWin = 131072
 	}
 	entry := map[string]any{
-		"id":                 ModelPrefix + gm.ID,
+		"id":                 profile.ModelPrefix + gm.ID,
 		"object":             "model",
 		"display_name":       name,
 		"description":        desc,
@@ -1361,14 +1537,18 @@ func effortDisplayName(effort string) string {
 
 func (m *Manager) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	origin := r.Header.Get("Origin")
-	limited := io.LimitReader(r.Body, protocol.BodyLimit+1)
+	maxBytes := m.profile.MaxChatBodyBytes
+	if maxBytes <= 0 {
+		maxBytes = MaxChatBodyBytes
+	}
+	limited := io.LimitReader(r.Body, maxBytes+1)
 	body, err := io.ReadAll(limited)
 	if err != nil {
-		writeOpenAIError(w, origin, http.StatusBadRequest, "invalid_request_error", "读取请求内容失败。")
+		m.writeOpenAIError(w, origin, http.StatusBadRequest, "invalid_request_error", "读取请求内容失败。")
 		return
 	}
-	if len(body) > protocol.BodyLimit {
-		writeOpenAIError(w, origin, http.StatusRequestEntityTooLarge, "request_too_large", "请求体超过本机网关大小限制。")
+	if int64(len(body)) > maxBytes {
+		m.writeOpenAIError(w, origin, http.StatusRequestEntityTooLarge, "request_too_large", "请求体超过本机桥接大小限制。")
 		return
 	}
 
@@ -1386,7 +1566,7 @@ func (m *Manager) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 
 	targetModelID := ""
 	intercept := false
-	if stripped, ok := strings.CutPrefix(rawModel, ModelPrefix); ok && strings.TrimSpace(stripped) != "" {
+	if stripped, ok := strings.CutPrefix(rawModel, m.profile.ModelPrefix); ok && strings.TrimSpace(stripped) != "" {
 		targetModelID = strings.TrimSpace(stripped)
 		intercept = true
 	} else if strings.TrimSpace(cfg.TargetModelID) != "" {
@@ -1405,19 +1585,17 @@ func (m *Manager) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	if m.opts.ListModels != nil && !m.hasModel(targetModelID) {
-		msg := "KimiWork + 浏览器扩展目标模型不可用（" + targetModelID + "），请在 KimiWork + 增强页重新选择已启用的模型。"
+	if m.opts.ListModels != nil && !m.hasModel(r.Context(), targetModelID) {
+		msg := m.profile.AppName + " 浏览器扩展目标模型不可用（" + targetModelID + "），请在 " + m.profile.AppName + " 浏览器扩展桥接设置里重新选择已配置的模型。"
 		m.recordError(msg)
-		writeOpenAIError(w, origin, http.StatusConflict, "ext_bridge_model_unavailable", msg)
+		m.writeOpenAIError(w, origin, http.StatusConflict, "ext_bridge_model_unavailable", msg)
 		return
 	}
 
-	gw := m.getGateway()
-	gwKey := m.getGatewayKey()
-	if gw == nil || gwKey == "" {
-		msg := "KimiWork + 本机网关暂未就绪，请打开 KimiWork + 检查状态。"
+	if m.opts.ChatHandler == nil {
+		msg := m.profile.AppName + " 模型转发服务暂未就绪，请检查 " + m.profile.AppName + " 运行状态。"
 		m.recordError(msg)
-		writeOpenAIError(w, origin, http.StatusServiceUnavailable, "gateway_unavailable", msg)
+		m.writeOpenAIError(w, origin, http.StatusServiceUnavailable, "ext_bridge_handler_unavailable", msg)
 		return
 	}
 
@@ -1425,19 +1603,18 @@ func (m *Manager) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	rewritten, err := json.Marshal(payload)
 	if err != nil {
 		m.recordError("rewrite_request_failed")
-		writeOpenAIError(w, origin, http.StatusInternalServerError, "internal_error", "构造本机网关转发请求失败。")
+		m.writeOpenAIError(w, origin, http.StatusInternalServerError, "internal_error", "构造本机转发请求失败。")
 		return
 	}
 
 	internalReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, "http://127.0.0.1/v1/chat/completions", bytes.NewReader(rewritten))
 	if err != nil {
 		m.recordError("internal_request_failed")
-		writeOpenAIError(w, origin, http.StatusInternalServerError, "internal_error", "构造本机网关转发请求失败。")
+		m.writeOpenAIError(w, origin, http.StatusInternalServerError, "internal_error", "构造本机转发请求失败。")
 		return
 	}
 	internalReq.ContentLength = int64(len(rewritten))
 	internalReq.Header.Set("Content-Type", "application/json")
-	internalReq.Header.Set("Authorization", "Bearer "+gwKey)
 	if accept := r.Header.Get("Accept"); accept != "" {
 		internalReq.Header.Set("Accept", accept)
 	}
@@ -1450,13 +1627,9 @@ func (m *Manager) handleChatCompletions(w http.ResponseWriter, r *http.Request) 
 	}
 	m.intercepted.Add(1)
 	m.recordSuccess(targetModelID)
-	gw.ServeHTTP(w, internalReq)
+	m.opts.ChatHandler(w, internalReq, targetModelID)
 }
 
-// isQuickActionRequest distinguishes the Kimi browser extension's webpage
-// selection quick-explain / quick-translate popup requests (which hardcode
-// official k2d8* and carry no tools) from normal sidepanel chat turns where
-// the user explicitly chose an official model in the dropdown.
 func isQuickActionRequest(payload map[string]any, rawModel string) bool {
 	if rawTools, ok := payload["tools"].([]any); ok && len(rawTools) > 0 {
 		return false
@@ -1636,34 +1809,20 @@ func (m *Manager) isSelfHostPort(host, portStr string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func (m *Manager) listModels() []GatewayModel {
+func (m *Manager) listModels(ctx context.Context) []GatewayModel {
 	if m.opts.ListModels == nil {
 		return nil
 	}
-	return m.opts.ListModels()
+	return m.opts.ListModels(ctx)
 }
 
-func (m *Manager) hasModel(id string) bool {
-	for _, gm := range m.listModels() {
+func (m *Manager) hasModel(ctx context.Context, id string) bool {
+	for _, gm := range m.listModels(ctx) {
 		if gm.ID == id {
 			return true
 		}
 	}
 	return false
-}
-
-func (m *Manager) getGateway() http.Handler {
-	if m.opts.Gateway == nil {
-		return nil
-	}
-	return m.opts.Gateway()
-}
-
-func (m *Manager) getGatewayKey() string {
-	if m.opts.GatewayKey == nil {
-		return ""
-	}
-	return m.opts.GatewayKey()
 }
 
 func (m *Manager) recordSuccess(modelID string) {
@@ -1771,7 +1930,16 @@ func closeWrite(c net.Conn) {
 	}
 }
 
-func writeOpenAIError(w http.ResponseWriter, origin string, status int, code, msg string) {
+func (m *Manager) writeOpenAIError(w http.ResponseWriter, origin string, status int, code, msg string) {
+	WriteOpenAIError(w, origin, m.profile.ErrorType, status, code, msg)
+}
+
+// WriteOpenAIError writes an OpenAI-shaped JSON error response with extension
+// CORS headers when origin belongs to a Chrome/Edge extension.
+func WriteOpenAIError(w http.ResponseWriter, origin, errType string, status int, code, msg string) {
+	if strings.TrimSpace(errType) == "" {
+		errType = KimiCodeProfile().ErrorType
+	}
 	if isExtensionOrigin(origin) {
 		writeCORSHeaders(w, origin, "")
 	}
@@ -1781,7 +1949,7 @@ func writeOpenAIError(w http.ResponseWriter, origin string, status int, code, ms
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"error": map[string]any{
 			"message": msg,
-			"type":    "kimiwork_ext_bridge_error",
+			"type":    errType,
 			"code":    code,
 		},
 	})

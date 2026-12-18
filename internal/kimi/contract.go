@@ -3,7 +3,6 @@ package kimi
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"path"
 	"runtime"
@@ -263,34 +262,4 @@ func stringSlice(value any) []string {
 		}
 	}
 	return out
-}
-
-// Summarize renders the one-line verdict the panel shows.
-func Summarize(result ContractResult) string {
-	var out strings.Builder
-	fmt.Fprintf(&out, "kimi: %s", orUnknown(result.Version))
-	if result.SHA256 != "" {
-		fmt.Fprintf(&out, " (app.asar %s…)", result.SHA256[:min(12, len(result.SHA256))])
-	}
-	switch result.State {
-	case StateVerified:
-		fmt.Fprintf(&out, "\nparser: verified — %d models accepted, 0 skipped", len(result.Accepted))
-	case StateIncompatible:
-		fmt.Fprintf(&out, "\nparser: INCOMPATIBLE — %s", result.Reason)
-		if len(result.Skipped) > 0 {
-			fmt.Fprintf(&out, ", skipped: %s", strings.Join(result.Skipped, ", "))
-		}
-	case StateUnverified:
-		fmt.Fprintf(&out, "\nparser: unverified — %s (compatibility could not be determined)", result.Reason)
-	default:
-		fmt.Fprintf(&out, "\nparser: unavailable — %s", result.Reason)
-	}
-	return out.String()
-}
-
-func orUnknown(value string) string {
-	if value == "" {
-		return "unknown"
-	}
-	return value
 }

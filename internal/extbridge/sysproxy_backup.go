@@ -130,7 +130,6 @@ func ParseDarwinTargetServices(orderOutput, defaultIface string) []string {
 		out = append(out, name)
 	}
 
-	// 1. Always include the exact default-route service first if present.
 	if defaultIface != "" {
 		for _, item := range list {
 			if item.device == defaultIface {
@@ -138,8 +137,6 @@ func ParseDarwinTargetServices(orderOutput, defaultIface string) []string {
 			}
 		}
 	}
-	// 2. Include standard Wi-Fi / Ethernet services on en* interfaces so
-	// switching between docked Ethernet and Wi-Fi keeps extension routing active.
 	for _, item := range list {
 		if !isStandardDarwinService(item.name, item.hwPort, item.device) {
 			continue

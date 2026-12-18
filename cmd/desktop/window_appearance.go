@@ -143,12 +143,6 @@ func (c *windowAppearanceController) currentMode() string {
 	return c.mode
 }
 
-func (c *windowAppearanceController) currentSkin() string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.skin
-}
-
 func (c *windowAppearanceController) onSystemThemeChanged() {
 	if c.currentMode() == themeModeAuto {
 		c.apply()

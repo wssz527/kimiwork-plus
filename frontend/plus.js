@@ -7,6 +7,7 @@
   const number = value => typeof value === 'number' && Number.isFinite(value) ? value : null;
   const integer = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
   const textOf = value => typeof value === 'string' ? value : '';
+  const fillAttr = value => Math.max(0, Math.min(100, number(value) || 0)).toFixed(1).padStart(4, '0');
 
   function node(tag, className, text) {
     const element = doc().createElement(tag);
@@ -222,11 +223,11 @@
 
         const track = node('div', 'quota-track plus-progress');
         const agentSeg = node('span', 'quota-seg quota-seg--agent');
-        agentSeg.setAttribute('data-fill', (agentUsed).toFixed(1).padStart(4, '0'));
+        agentSeg.setAttribute('data-fill', fillAttr(agentUsed));
         track.append(agentSeg);
         if (hasCode) {
           const codeSeg = node('span', 'quota-seg quota-seg--code');
-          codeSeg.setAttribute('data-fill', (codeUsed).toFixed(1).padStart(4, '0'));
+          codeSeg.setAttribute('data-fill', fillAttr(codeUsed));
           track.append(codeSeg);
         }
         row.append(track);
@@ -295,7 +296,7 @@
     if (used !== null) {
       const bar = node('div', 'quota-track plus-progress');
       const fill = node('span', 'quota-seg quota-seg--code');
-      fill.setAttribute('data-fill', (Math.max(0, Math.min(100, number(window.usedPercent) || 0))).toFixed(1).padStart(4, '0'));
+      fill.setAttribute('data-fill', fillAttr(window.usedPercent));
       bar.append(fill);
       row.append(bar);
     }
@@ -629,7 +630,7 @@
       if (amount !== null && limit !== null && limit > 0) {
         const bar = node('div', 'plus-progress');
         const fill = node('span');
-        fill.setAttribute('data-fill', (Math.max(0, Math.min(100, (amount / limit) * 100))).toFixed(1).padStart(4, '0'));
+        fill.setAttribute('data-fill', fillAttr((amount / limit) * 100));
         bar.append(fill);
         row.append(bar);
       }
@@ -639,7 +640,7 @@
       if (used !== null) {
         const bar = node('div', 'plus-progress');
         const fill = node('span');
-        fill.setAttribute('data-fill', (Math.max(0, Math.min(100, used))).toFixed(1).padStart(4, '0'));
+        fill.setAttribute('data-fill', fillAttr(used));
         bar.append(fill);
         row.append(bar);
       }
@@ -853,13 +854,13 @@
           const codeUsed = Math.max(0, Math.min(clamped, number(stackedCodeWin.usedPercent)));
           const agentUsed = Math.max(0, clamped - codeUsed);
           const segA = node('span', 'quota-seg quota-seg--agent');
-          segA.setAttribute('data-fill', (agentUsed).toFixed(1).padStart(4, '0'));
+          segA.setAttribute('data-fill', fillAttr(agentUsed));
           const segC = node('span', 'quota-seg quota-seg--code');
-          segC.setAttribute('data-fill', (codeUsed).toFixed(1).padStart(4, '0'));
+          segC.setAttribute('data-fill', fillAttr(codeUsed));
           track.append(segA, segC);
         } else {
           const seg = node('span', 'quota-seg ' + (textOf(win.key) === 'limit_month_total' ? 'quota-seg--agent' : 'quota-seg--code'));
-          seg.setAttribute('data-fill', (clamped).toFixed(1).padStart(4, '0'));
+          seg.setAttribute('data-fill', fillAttr(clamped));
           track.append(seg);
         }
         row.append(track);

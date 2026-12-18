@@ -149,16 +149,6 @@ func (a *asarArchive) readEntryLimit(entryPath string, limit int64) (string, err
 	return string(body), nil
 }
 
-// ListAsarEntries lists regular file paths under a slash-separated prefix.
-func ListAsarEntries(file, dirPrefix string) ([]string, error) {
-	archive, err := openAsar(file)
-	if err != nil {
-		return nil, err
-	}
-	defer archive.file.Close()
-	return archive.ListEntries(dirPrefix)
-}
-
 func (a *asarArchive) ListEntries(dirPrefix string) ([]string, error) {
 	prefix := strings.Trim(dirPrefix, "/")
 	current := a.find(prefix)

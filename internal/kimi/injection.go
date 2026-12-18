@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 )
@@ -1947,14 +1946,3 @@ const SidebarReceiveName = "__kwgSidebarReceive"
 
 // SidebarEngineName is the namespace the sidebar-menu payload installs itself under.
 const SidebarEngineName = "__kwgSidebarMenu"
-
-// SourceHasContract reports whether a payload still declares the protocol this
-// host speaks. It is a cheap guard against shipping a mismatched asset.
-func SourceHasContract(payload string) bool {
-	for _, needle := range []string{EngineName, BindingName, ReceiveName, "__kwgTranslationConfig"} {
-		if !strings.Contains(payload, needle) {
-			return false
-		}
-	}
-	return true
-}

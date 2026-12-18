@@ -3,9 +3,6 @@ package kimi
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -102,19 +99,12 @@ type SubagentConfig struct {
 // caller must identify the exact selected home, so no default can silently target
 // a different installation.
 func NewSubagentConfig(stateDir, kimiHome string) (*SubagentConfig, error) {
-	if stateDir == "" || !isAbsPath(stateDir) {
-		return nil, errors.New("state_dir_required")
-	}
-	paths, err := newConfigPaths(kimiHome)
-	if err != nil {
-		return nil, err
-	}
-	owner, err := randomUUID()
+	paths, receipt, owner, err := newTOMLConfig(stateDir, kimiHome, subagentReceipt)
 	if err != nil {
 		return nil, err
 	}
 	return &SubagentConfig{stateDir: stateDir, paths: paths,
-		receipt: filepath.Join(stateDir, subagentReceipt), ownerID: owner}, nil
+		receipt: receipt, ownerID: owner}, nil
 }
 
 // HomeDir is the Kimi home this writer targets, for diagnostics.
@@ -194,61 +184,22 @@ type subagentScan struct {
 func scanConfig(raw string) subagentScan {
 	lines := splitTOML(raw)
 	scan := subagentScan{raw: raw, lines: lines, declared: map[string]bool{}}
-	var begins, ends []int
-	for i, line := range lines {
-		switch strings.TrimSpace(line.text) {
-		case subagentBlockBegin:
-			begins = append(begins, i)
-		case subagentBlockEnd:
-			ends = append(ends, i)
-		}
-	}
-	if len(begins) > 1 || len(ends) > 1 {
-		scan.issue = "duplicate_block"
+	var parsed parsedBlock
+	block, issue := scanManagedBlock(lines, subagentBlockBegin, subagentBlockEnd, markerWord,
+		func(body []string) bool {
+			var ok bool
+			parsed, ok = parseSubagentBlockBody(body)
+			return ok
+		})
+	if issue != "" {
+		scan.issue = issue
 		return scan
 	}
-	if len(begins) != len(ends) || (len(begins) == 1 && ends[0] < begins[0]) {
-		scan.issue = "unterminated_block"
-		return scan
-	}
-	var start, stop = -1, -1
-	if len(begins) == 1 {
-		start, stop = begins[0], ends[0]
-	}
-	// A near-miss marker outside our block is ambiguous: refuse rather than scan
-	// the wrong region.
-	for i, line := range lines {
-		if start >= 0 && i >= start && i <= stop {
-			continue
-		}
-		if strings.Contains(line.text, markerWord) {
-			scan.issue = "suspicious_marker"
-			return scan
-		}
-	}
-	if start >= 0 {
-		if start+1 >= len(lines) {
-			scan.issue = "block_modified"
-			return scan
-		}
-		owner := subagentOwnerLine.FindStringSubmatch(lines[start+1].text)
-		if owner == nil {
-			scan.issue = "block_modified"
-			return scan
-		}
-		body := make([]string, 0, stop-start)
-		for _, line := range lines[start+2 : stop] {
-			body = append(body, line.text)
-		}
-		parsed, ok := parseSubagentBlockBody(body)
-		if !ok || tomlDigest(body) != owner[2] {
-			scan.issue = "block_modified"
-			return scan
-		}
+	if block != nil {
 		// A top-level `key = value` right after the block would extend our last
 		// table; a new header is safe because it ends that table.
 		header := false
-		for _, line := range lines[stop+1:] {
+		for _, line := range lines[block.end+1:] {
 			trimmed := strings.TrimSpace(line.text)
 			if header || trimmed == "" || strings.HasPrefix(trimmed, "#") {
 				continue
@@ -264,8 +215,9 @@ func scanConfig(raw string) subagentScan {
 		if parsed.mode == SubagentModeForce {
 			aliases = []string{parsed.defaultModel}
 		}
-		scan.block = &subagentBlock{begin: start, end: stop, ownerID: owner[1], digest: owner[2],
-			addedEOL: owner[3] == "1", mode: parsed.mode, aliases: aliases}
+		block.mode = parsed.mode
+		block.aliases = aliases
+		scan.block = block
 	}
 	// Declared aliases and any foreign secondary_model section. The managed
 	// block is skipped: its own [secondary_model.models] table is ours, not the
@@ -769,17 +721,11 @@ func (c *SubagentConfig) Close() SubagentStatus {
 func (s subagentScan) eol() string { return tomlEOL(s.raw) }
 
 func (c *SubagentConfig) snapshot() (subagentScan, string) {
-	if issue := c.paths.guardConfig(); issue != "" {
+	raw, issue := loadConfigRaw(c.paths)
+	if issue != "" {
 		return subagentScan{}, issue
 	}
-	raw, err := os.ReadFile(c.paths.configPath)
-	if err != nil {
-		if isNotExist(err) {
-			return subagentScan{}, "config_missing"
-		}
-		return subagentScan{}, "config_unavailable"
-	}
-	scan := scanConfig(string(raw))
+	scan := scanConfig(raw)
 	if scan.issue != "" {
 		return scan, scan.issue
 	}
@@ -854,7 +800,7 @@ func (c *SubagentConfig) releaseOwnedReceipt() {
 // commit replaces the config file, and only while the bytes that were parsed are
 // still the bytes on disk: the generator or an editor racing this call wins.
 func (c *SubagentConfig) commit(snapshot subagentScan, next string) string {
-	return commitTOML(c.paths.configPath, snapshot.raw, next, false)
+	return commitConfig(c.paths, snapshot.raw, next)
 }
 
 // digestHex is the ownership hash used by the services module.

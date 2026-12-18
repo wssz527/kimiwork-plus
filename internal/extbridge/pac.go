@@ -10,8 +10,8 @@ import (
 )
 
 // SystemProxyChain describes an existing OS manual proxy (e.g. Clash / Mihomo /
-// v2rayN system proxy) that extbridge.pac should chain for non-target hosts so
-// enabling one-click PAC takeover never breaks the user's existing proxy.
+// v2rayN system proxy) that kcp-extbridge.pac should chain for non-target hosts
+// so enabling one-click PAC takeover never breaks the user's existing proxy.
 type SystemProxyChain struct {
 	Active         bool     `json:"active"`
 	HTTPProxy      string   `json:"httpProxy,omitempty"`
@@ -23,6 +23,7 @@ type SystemProxyChain struct {
 
 // SystemProxyStatus reports live read-only OS automatic proxy (PAC) state.
 type SystemProxyStatus struct {
+	OwnService     bool                `json:"ownService,omitempty"` // May coexist with a sibling on another network service.
 	Supported      bool                `json:"supported"`
 	Active         bool                `json:"active"`
 	ConfiguredURL  string              `json:"configuredUrl,omitempty"`
@@ -44,11 +45,16 @@ type TakeoverResult struct {
 	CombinedPrompted bool              `json:"combinedPrompted,omitempty"`
 }
 
-// IsOurPACURL reports whether raw points to KimiWork +'s loopback PAC endpoint
-// (/kwp-extbridge.pac or legacy /extbridge.pac), never matching sibling apps
-// such as KimiCode+ (/kcp-extbridge.pac).
+// IsOurPACURL reports whether raw points to the default KimiCode+ profile's
+// loopback PAC endpoint, never matching sibling apps such as KimiWork +.
 func IsOurPACURL(raw string, expectedPort int) bool {
-	cls := ClassifyPACURL(raw, expectedPort, nil)
+	return IsOurPACURLWithProfile(KimiCodeProfile(), raw, expectedPort)
+}
+
+// IsOurPACURLWithProfile reports whether raw points to profile's loopback PAC
+// endpoint (canonical or legacy), never matching sibling apps.
+func IsOurPACURLWithProfile(profile Profile, raw string, expectedPort int) bool {
+	cls := ClassifyPACURLWithProfile(profile, raw, expectedPort, nil)
 	if cls.Kind != PACOwnerSelf {
 		return false
 	}

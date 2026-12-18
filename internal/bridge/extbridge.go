@@ -12,26 +12,47 @@ import (
 	"github.com/wssz527/kimiwork-plus/internal/protocol"
 )
 
+func toExtBridgeConfig(cfg core.ExtBridgeSettings) extbridge.Config {
+	return extbridge.Config{
+		Enabled:              cfg.Enabled,
+		Port:                 cfg.Port,
+		TargetModelID:        cfg.TargetModelID,
+		OverrideQuickActions: cfg.OverrideQuickActions,
+		OverrideOfficial:     cfg.OverrideOfficial,
+		InjectModels:         cfg.InjectModels,
+		AutoSystemProxy:      cfg.AutoSystemProxy,
+	}
+}
+
+func kimiWorkExtBridgeProfile() extbridge.Profile {
+	p := extbridge.KimiWorkProfile()
+	p.MaxChatBodyBytes = protocol.BodyLimit
+	return p
+}
+
 // AttachExtBridge creates and attaches an extbridge.Manager wired to this
 // Service's Gateway, Store, and proxy settings. Safe to call once at startup.
 func (s *Service) AttachExtBridge() *extbridge.Manager {
+	profile := kimiWorkExtBridgeProfile()
 	mgr := extbridge.NewManager(extbridge.Options{
+		Profile:  profile,
 		StateDir: s.StateDir,
-		Gateway: func() http.Handler {
+		ChatHandler: func(w http.ResponseWriter, r *http.Request, _ string) {
 			s.mu.RLock()
-			defer s.mu.RUnlock()
-			return s.Gateway
-		},
-		GatewayKey: func() string {
-			s.mu.RLock()
-			g := s.Gateway
+			gw := s.Gateway
 			s.mu.RUnlock()
-			if tp, ok := g.(interface{ Token() string }); ok {
-				return tp.Token()
+			gwKey := ""
+			if tp, ok := gw.(interface{ Token() string }); ok {
+				gwKey = tp.Token()
 			}
-			return ""
+			if gw == nil || gwKey == "" {
+				extbridge.WriteOpenAIError(w, r.Header.Get("Origin"), profile.ErrorType, http.StatusServiceUnavailable, "gateway_unavailable", "KimiWork + 本机网关暂未就绪，请检查 KimiWork + 运行状态。")
+				return
+			}
+			r.Header.Set("Authorization", "Bearer "+gwKey)
+			gw.ServeHTTP(w, r)
 		},
-		ListModels: func() []extbridge.GatewayModel {
+		ListModels: func(context.Context) []extbridge.GatewayModel {
 			if s.Store == nil {
 				return nil
 			}
@@ -61,7 +82,7 @@ func (s *Service) SyncExtBridge(d core.Document) error {
 	if mgr == nil {
 		return nil
 	}
-	if err := mgr.Configure(core.ReadExtBridgeSettings(d)); err != nil {
+	if err := mgr.Configure(toExtBridgeConfig(core.ReadExtBridgeSettings(d))); err != nil {
 		return err
 	}
 	mgr.SyncSilentSystemProxy(context.Background())
@@ -234,7 +255,15 @@ func intFromAny(v any) int {
 	}
 }
 
-func (s *Service) saveExtBridge(in core.Document) (any, error) {
+func (s *Service) saveExtBridge(ctx context.Context, in core.Document) (any, error) {
+	return s.editExtBridge(ctx, in, false)
+}
+
+func (s *Service) extBridgeTakeoverAction(ctx context.Context, in core.Document) (any, error) {
+	return s.editExtBridge(ctx, in, true)
+}
+
+func (s *Service) editExtBridge(ctx context.Context, in core.Document, takeover bool) (any, error) {
 	s.mutation.Lock()
 	defer s.mutation.Unlock()
 
@@ -247,42 +276,36 @@ func (s *Service) saveExtBridge(in core.Document) (any, error) {
 		return nil, core.ErrConflict
 	}
 
-	prevCfg := core.ReadExtBridgeSettings(d)
-	nextCfg := prevCfg
+	nextCfg := core.ReadExtBridgeSettings(d)
 
+	mode := extbridge.SaveSettings
+	if takeover {
+		nextCfg.Enabled = true
+		mode = extbridge.EnableOrDisable
+		if in["allowHandover"] == true {
+			mode = extbridge.SwitchOwner
+		}
+	}
+	flags := map[string]*bool{
+		"enabled": &nextCfg.Enabled, "autoSystemProxy": &nextCfg.AutoSystemProxy,
+		"overrideQuickActions": &nextCfg.OverrideQuickActions, "overrideOfficial": &nextCfg.OverrideOfficial,
+		"injectModels": &nextCfg.InjectModels,
+	}
 	for key, val := range in {
+		if flag := flags[key]; flag != nil {
+			v, ok := val.(bool)
+			if !ok {
+				return nil, errors.New("invalid_ext_bridge_settings")
+			}
+			*flag = v
+			continue
+		}
 		switch key {
 		case "revision":
-		case "enabled":
-			v, ok := val.(bool)
-			if !ok {
+		case "allowHandover":
+			if _, ok := val.(bool); !ok || !takeover {
 				return nil, errors.New("invalid_ext_bridge_settings")
 			}
-			nextCfg.Enabled = v
-		case "overrideQuickActions":
-			v, ok := val.(bool)
-			if !ok {
-				return nil, errors.New("invalid_ext_bridge_settings")
-			}
-			nextCfg.OverrideQuickActions = v
-		case "overrideOfficial":
-			v, ok := val.(bool)
-			if !ok {
-				return nil, errors.New("invalid_ext_bridge_settings")
-			}
-			nextCfg.OverrideOfficial = v
-		case "injectModels":
-			v, ok := val.(bool)
-			if !ok {
-				return nil, errors.New("invalid_ext_bridge_settings")
-			}
-			nextCfg.InjectModels = v
-		case "autoSystemProxy":
-			v, ok := val.(bool)
-			if !ok {
-				return nil, errors.New("invalid_ext_bridge_settings")
-			}
-			nextCfg.AutoSystemProxy = v
 		case "port":
 			port, ok := parseExtBridgePortInput(val)
 			if !ok {
@@ -317,108 +340,34 @@ func (s *Service) saveExtBridge(in core.Document) (any, error) {
 	if err := core.Validate(nextDoc); err != nil {
 		return nil, err
 	}
-
-	mgr := s.extBridgeManager()
-	if mgr != nil {
-		if err := mgr.Configure(nextCfg); err != nil {
+	var committed core.Document
+	var newRev string
+	persist := func() (func() error, error) {
+		var err error
+		committed, newRev, err = s.Store.Commit(nextDoc, rev)
+		if err != nil {
 			return nil, err
 		}
-		mgr.SyncSilentSystemProxy(context.Background())
+		return func() error { _, _, e := s.Store.Commit(d, newRev); return e }, nil
 	}
-	committed, newRev, err := s.Store.Commit(nextDoc, rev)
-	if err != nil {
-		if mgr != nil {
-			_ = mgr.Configure(prevCfg)
-			mgr.SyncSilentSystemProxy(context.Background())
-		}
-		return nil, err
-	}
+	var res extbridge.TakeoverResult
 	defer s.InvalidateState("config")
-
-	state, err := s.stateWithDoc(committed, newRev)
-	return core.Document{"ok": true, "state": state}, err
-}
-
-func (s *Service) extBridgeTakeoverAction(ctx context.Context, in core.Document) (any, error) {
-	s.mutation.Lock()
-	defer s.mutation.Unlock()
-
-	mgr := s.extBridgeManager()
-	if mgr == nil {
+	if mgr := s.extBridgeManager(); mgr != nil {
+		res, err = mgr.CommitSettings(ctx, toExtBridgeConfig(nextCfg), mode, persist)
+	} else if !takeover {
+		_, err = persist()
+	} else {
 		return nil, errors.New("ext_bridge_unavailable")
 	}
-	d, rev, err := s.Store.Read()
 	if err != nil {
 		return nil, err
 	}
-	reqRev := core.String(in["revision"])
-	if reqRev == "" || reqRev != rev {
-		return nil, core.ErrConflict
-	}
-
-	prevCfg := core.ReadExtBridgeSettings(d)
-	nextCfg := prevCfg
-	nextCfg.Enabled = true
-	if v, ok := in["enabled"].(bool); ok {
-		nextCfg.Enabled = v
-	}
-	if v, ok := in["autoSystemProxy"].(bool); ok {
-		nextCfg.AutoSystemProxy = v
-	}
-	if v, ok := in["overrideQuickActions"].(bool); ok {
-		nextCfg.OverrideQuickActions = v
-	}
-	if v, ok := in["overrideOfficial"].(bool); ok {
-		nextCfg.OverrideOfficial = v
-	}
-	if v, ok := in["injectModels"].(bool); ok {
-		nextCfg.InjectModels = v
-	}
-	if rawTarget, exists := in["targetModelId"]; exists {
-		tStr, ok := rawTarget.(string)
-		if !ok {
-			return nil, errors.New("invalid_ext_bridge_settings")
-		}
-		nextCfg.TargetModelID = strings.TrimSpace(tStr)
-	}
-	if (nextCfg.OverrideQuickActions || nextCfg.OverrideOfficial) && nextCfg.TargetModelID == "" {
-		if _, explicit := in["targetModelId"]; !explicit {
-			if rec := recommendedExtBridgeModelID(s.extBridgeModels(d)); rec != "" {
-				nextCfg.TargetModelID = rec
-			}
-		}
-	}
-
-	nextDoc := cloneDocument(d)
-	if err := core.MergeExtBridgeSettings(nextDoc, nextCfg); err != nil {
-		return nil, err
-	}
-	if err := core.Validate(nextDoc); err != nil {
-		return nil, err
-	}
-
-	res, takeoverErr := mgr.OneClickTakeover(ctx, nextCfg)
-	if takeoverErr != nil {
-		if !prevCfg.Enabled {
-			_ = mgr.Configure(prevCfg)
-		}
-		s.InvalidateState("config")
-		code := takeoverErr.Error()
-		if idx := strings.Index(code, ":"); idx > 0 {
-			code = strings.TrimSpace(code[:idx])
-		}
-		return nil, errors.New(code)
-	}
-
-	committed, newRev, err := s.Store.Commit(nextDoc, rev)
-	if err != nil {
-		_ = mgr.Configure(prevCfg)
-		return nil, err
-	}
-	defer s.InvalidateState("config")
-
 	state, err := s.stateWithDoc(committed, newRev)
-	return core.Document{"ok": true, "takeover": res, "state": state}, err
+	out := core.Document{"ok": true, "state": state}
+	if takeover {
+		out["takeover"] = res
+	}
+	return out, err
 }
 
 func (s *Service) extBridgeSysProxyAction(ctx context.Context, apply bool) (any, error) {
@@ -437,11 +386,7 @@ func (s *Service) extBridgeSysProxyAction(ctx context.Context, apply bool) (any,
 	}
 	s.InvalidateState("config")
 	if err != nil {
-		code := err.Error()
-		if idx := strings.Index(code, ":"); idx > 0 {
-			code = strings.TrimSpace(code[:idx])
-		}
-		return nil, errors.New(code)
+		return nil, errors.New(extbridge.ShortErrCode(err))
 	}
 	state, stateErr := s.State()
 	if stateErr != nil {
@@ -493,11 +438,7 @@ func (s *Service) extBridgeCertAction(ctx context.Context, install bool) (any, e
 	}
 	s.InvalidateState("config")
 	if err != nil {
-		code := err.Error()
-		if idx := strings.Index(code, ":"); idx > 0 {
-			code = strings.TrimSpace(code[:idx])
-		}
-		return nil, errors.New(code)
+		return nil, errors.New(extbridge.ShortErrCode(err))
 	}
 	state, stateErr := s.State()
 	if stateErr != nil {

@@ -42,22 +42,22 @@ type KeyStore interface {
 	Delete(string) error
 }
 type Service struct {
-	Store       *core.Store
-	Keys        KeyStore
-	Migration   *MigrationCoordinator
-	Updates     *appupdate.Manager
+	Store           *core.Store
+	Keys            KeyStore
+	Migration       *MigrationCoordinator
+	Updates         *appupdate.Manager
 	Hotpatch        *hotpatch.Manager
 	ExtBridge       *extbridge.Manager
 	DesktopLauncher *launcher.Manager
 	OpenURL         func(string) error
-	ExportDir   string
-	StateDir    string
-	Endpoint    Endpoint
-	Gateway     http.Handler
-	Extra       func(context.Context, string, core.Document) (any, error)
-	NativeState func() core.Document
-	OnConfig    func(core.Document) error
-	OnClose     func(context.Context) error
+	ExportDir       string
+	StateDir        string
+	Endpoint        Endpoint
+	Gateway         http.Handler
+	Extra           func(context.Context, string, core.Document) (any, error)
+	NativeState     func() core.Document
+	OnConfig        func(core.Document) error
+	OnClose         func(context.Context) error
 	// OnInjectionHotpatch is set when the native layer is attached. A hotpatch
 	// that replaced an injection payload calls it so the managed pages re-inject
 	// without waiting for a child restart.
@@ -265,11 +265,15 @@ var statusByCode = map[string]int{
 	"cert_uninstall_cancelled":                409,
 	"cert_install_failed":                     500,
 	"cert_uninstall_failed":                   500,
+	"sysproxy_busy":                           409,
+	"sysproxy_owner_changed":                  409,
+	"ext_bridge_rollback_failed":              409,
 	"sysproxy_conflict_pac":                   409,
 	"sysproxy_no_network_service":             409,
 	"sysproxy_apply_cancelled":                409,
 	"sysproxy_restore_cancelled":              409,
 	"sysproxy_apply_failed":                   500,
+	"sysproxy_read_failed":                    500,
 	"sysproxy_restore_failed":                 500,
 }
 
@@ -443,11 +447,15 @@ var messageByCode = map[string]string{
 	"cert_uninstall_cancelled":                 "已取消卸载本机专用证书。",
 	"cert_install_failed":                      "安装本机专用证书失败，请检查系统权限后重试。",
 	"cert_uninstall_failed":                    "卸载本机专用证书失败，请检查系统权限后重试。",
+	"sysproxy_busy":                            "另一项系统分流操作正在进行，请完成后重试。",
+	"sysproxy_owner_changed":                   "系统分流已由另一款应用接管，请刷新后再点击切回。",
+	"ext_bridge_rollback_failed":               "未能完整还原桥接配置，请检查系统分流和监听端口。",
 	"sysproxy_conflict_pac":                    "检测到系统当前正在使用其他自动代理脚本，已保留原有设置；你可在下方手动分流中添加 1 行规则。",
 	"sysproxy_no_network_service":              "未找到可用的系统网络服务，请改用下方手动分流规则。",
 	"sysproxy_apply_cancelled":                 "已取消开启系统自动分流。",
 	"sysproxy_restore_cancelled":               "已取消恢复系统分流设置，可稍后在高级设置中手动清理。",
 	"sysproxy_apply_failed":                    "自动配置系统分流失败，请改用下方手动分流规则。",
+	"sysproxy_read_failed":                     "无法读取系统分流，请检查网络服务后重试。",
 	"sysproxy_restore_failed":                  "恢复系统分流设置失败，请检查系统网络设置。",
 }
 
@@ -733,7 +741,7 @@ func (s *Service) action(ctx context.Context, method, path string, in core.Docum
 		case "/api/workspace", "/api/models", "/api/connections", "/api/connections/delete", "/api/subagents", "/api/translation", "/api/budget/save", "/api/integration-mode", "/api/kimi-k3-compatibility", "/api/auto-takeover", "/api/proxy", "/api/resilience", "/api/sidebar-menu":
 			return s.configure(path, in)
 		case "/api/ext-bridge":
-			return s.saveExtBridge(in)
+			return s.saveExtBridge(ctx, in)
 		case "/api/ext-bridge/takeover":
 			return s.extBridgeTakeoverAction(ctx, in)
 		case "/api/ext-bridge/cert/install":

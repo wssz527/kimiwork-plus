@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/netip"
 	"net/url"
-	"os"
 	"strings"
 	"time"
 
@@ -715,27 +714,6 @@ func keys(set map[string]bool) []string {
 
 // tablePosition is tableFunction with the extra fields the launch pipeline
 // needs; it exists so both pipelines agree on which bootstrap they read.
-// ReadWorkerJob is a test hook: it exposes the job decoder without exporting
-// the whole pipeline.
-func ReadWorkerJob(stdin io.Reader) (Job, error) {
-	payload, err := io.ReadAll(io.LimitReader(stdin, maxWorkerInput))
-	if err != nil {
-		return Job{}, err
-	}
-	var job Job
-	if err := json.Unmarshal(payload, &job); err != nil {
-		return Job{}, err
-	}
-	return job, nil
-}
-
-// WorkerMain is the one-call entry for cmd/gateway-daemon:
-//
-//	if len(os.Args) > 1 && os.Args[1] == kimi.ContractWorkerFlag {
-//	    os.Exit(kimi.RunContractWorker(os.Stdin, os.Stdout))
-//	}
-func WorkerMain() int { return RunContractWorker(os.Stdin, os.Stdout) }
-
 // runInProcess executes a job without a child process. It exists so tests can
 // compare the pipeline against the original node:vm implementation directly;
 // production callers always use RunJob.

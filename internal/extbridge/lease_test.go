@@ -2,207 +2,198 @@ package extbridge
 
 import (
 	"context"
-	"fmt"
-	"net/http"
 	"path/filepath"
-	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
-
-	"github.com/wssz527/kimiwork-plus/internal/core"
 )
 
-func TestClassifyPACURLSeparatesSelfSiblingAndThirdParty(t *testing.T) {
-	// 1. Canonical KimiWork + path.
-	cls := ClassifyPACURL("http://127.0.0.1:28766/kwp-extbridge.pac", 28766, nil)
-	if cls.Kind != PACOwnerSelf || !cls.MatchesOwnPort || !IsOurPACURL("http://127.0.0.1:28766/kwp-extbridge.pac", 28766) {
-		t.Fatalf("expected self canonical PAC, got %+v", cls)
-	}
-
-	// 2. KimiCode+ canonical path must NEVER be misclassified as self or third-party!
-	cls = ClassifyPACURL("http://127.0.0.1:28767/kcp-extbridge.pac", 28766, nil)
-	if cls.Kind != PACOwnerSibling || cls.Sibling == nil || cls.Sibling.AppID != SiblingKimiCodeAppID || cls.Sibling.AppName != SiblingKimiCodeAppName {
-		t.Fatalf("expected KimiCode+ sibling, got %+v", cls)
-	}
-	if IsOurPACURL("http://127.0.0.1:28767/kcp-extbridge.pac", 0) {
-		t.Fatal("IsOurPACURL must never match KimiCode+ PAC URL")
-	}
-
-	// 3. Legacy /extbridge.pac belongs to self unless shared lease attributes that port to a sibling.
-	cls = ClassifyPACURL("http://127.0.0.1:28766/extbridge.pac", 28766, nil)
-	if cls.Kind != PACOwnerSelf || !cls.MatchesOwnPort {
-		t.Fatalf("expected legacy self PAC, got %+v", cls)
-	}
-	siblingLease := &SharedLease{
-		SchemaVersion: 1,
+func TestClassifyPACURLFourWay(t *testing.T) {
+	kcp := KimiCodeProfile()
+	kwp := KimiWorkProfile()
+	lease := &SharedLease{
+		SchemaVersion: LeaseSchemaVersion,
 		Owner: &LeaseOwner{
-			AppID:   SiblingKimiCodeAppID,
-			AppName: SiblingKimiCodeAppName,
-			Port:    28767,
-			PACURL:  "http://127.0.0.1:28767/extbridge.pac",
+			AppID:   kwp.AppID,
+			AppName: kwp.AppName,
+			Port:    kwp.DefaultPort,
+			PACURL:  "http://127.0.0.1:28766/kwp-extbridge.pac",
 		},
 	}
-	cls = ClassifyPACURL("http://127.0.0.1:28767/extbridge.pac", 28766, siblingLease)
-	if cls.Kind != PACOwnerSibling || cls.Sibling == nil || cls.Sibling.AppID != SiblingKimiCodeAppID {
-		t.Fatalf("expected sibling match via shared lease, got %+v", cls)
+
+	if got := kcp.ClassifyPACURL("", 28767, lease); got.Kind != PACOwnerNone {
+		t.Fatalf("empty URL kind = %q, want none", got.Kind)
 	}
 
-	// 4. Genuine third-party PAC stays third_party.
-	cls = ClassifyPACURL("http://127.0.0.1:7890/clash.pac", 28766, nil)
-	if cls.Kind != PACOwnerThirdParty {
-		t.Fatalf("expected third_party, got %+v", cls)
+	self := kcp.ClassifyPACURL("http://127.0.0.1:28767/kcp-extbridge.pac", 28767, lease)
+	if self.Kind != PACOwnerSelf || !self.MatchesOwnPort || self.Port != 28767 {
+		t.Fatalf("self classification = %+v", self)
+	}
+
+	selfWrongPort := kcp.ClassifyPACURL("http://127.0.0.1:29999/kcp-extbridge.pac", 28767, lease)
+	if selfWrongPort.Kind != PACOwnerSelf || selfWrongPort.MatchesOwnPort {
+		t.Fatalf("self wrong port classification = %+v", selfWrongPort)
+	}
+
+	sibKWP := kcp.ClassifyPACURL("http://127.0.0.1:28766/kwp-extbridge.pac", 28767, lease)
+	if sibKWP.Kind != PACOwnerSibling || sibKWP.Sibling == nil || sibKWP.Sibling.AppID != kwp.AppID {
+		t.Fatalf("sibling kwp classification = %+v", sibKWP)
+	}
+
+	sibLegacy := kcp.ClassifyPACURL("http://127.0.0.1:28766/extbridge.pac", 28767, lease)
+	if sibLegacy.Kind != PACOwnerSibling || sibLegacy.Sibling == nil || sibLegacy.Sibling.AppID != kwp.AppID {
+		t.Fatalf("sibling legacy classification = %+v", sibLegacy)
+	}
+
+	// Symmetric check from KimiWork + perspective: /kwp-extbridge.pac and legacy /extbridge.pac are self; /kcp-extbridge.pac is sibling.
+	kwpSelf := kwp.ClassifyPACURL("http://127.0.0.1:28766/extbridge.pac", 28766, nil)
+	if kwpSelf.Kind != PACOwnerSelf || !kwpSelf.MatchesOwnPort {
+		t.Fatalf("kwp legacy self classification = %+v", kwpSelf)
+	}
+	kwpSib := kwp.ClassifyPACURL("http://127.0.0.1:28767/kcp-extbridge.pac", 28766, nil)
+	if kwpSib.Kind != PACOwnerSibling || kwpSib.Sibling == nil || kwpSib.Sibling.AppID != kcp.AppID {
+		t.Fatalf("kwp sibling kcp classification = %+v", kwpSib)
+	}
+
+	thirdParty := kcp.ClassifyPACURL("http://127.0.0.1:7890/clash.pac", 28767, lease)
+	if thirdParty.Kind != PACOwnerThirdParty {
+		t.Fatalf("third-party classification = %+v", thirdParty)
+	}
+
+	remoteThirdParty := kcp.ClassifyPACURL("https://corp.example.com/proxy.pac", 28767, lease)
+	if remoteThirdParty.Kind != PACOwnerThirdParty {
+		t.Fatalf("remote third-party classification = %+v", remoteThirdParty)
 	}
 }
 
-func TestSiblingCoexistenceYieldHandoverAndNoDelete(t *testing.T) {
-	port := pickFreePort(t)
-	leasePath := filepath.Join(t.TempDir(), "extbridge-lease.json")
-	kcpPAC := "http://127.0.0.1:28767/kcp-extbridge.pac"
+func TestPeacefulHandoverPreservesOriginalProxyAndSiblingSafety(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		self    Profile
+		sibling Profile
+	}{
+		{"kcp_takes_over_from_kwp", KimiCodeProfile(), KimiWorkProfile()},
+		{"kwp_takes_over_from_kcp", KimiWorkProfile(), KimiCodeProfile()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			testPeacefulHandoverForProfile(t, tc.self, tc.sibling)
+		})
+	}
+}
 
-	// Pre-seed shared lease as if KimiCode+ already owns browser extension takeover
-	// and originally backed up user's corporate proxy.
-	if err := WriteSharedLease(leasePath, SharedLease{
-		SchemaVersion: 1,
-		Owner: &LeaseOwner{
-			AppID:       SiblingKimiCodeAppID,
-			AppName:     SiblingKimiCodeAppName,
-			Port:        28767,
-			PACURL:      kcpPAC,
-			ModelPrefix: "kcp/",
-		},
-		OriginalProxy: &SharedOriginalProxy{
-			CapturedBy:     SiblingKimiCodeAppID,
-			WinHadURL:      true,
-			WinPreviousURL: "http://corp.example/original.pac",
-		},
-	}); err != nil {
-		t.Fatal(err)
+func testPeacefulHandoverForProfile(t *testing.T, selfProfile, siblingProfile Profile) {
+	t.Helper()
+	dir := t.TempDir()
+	leasePath := filepath.Join(dir, "extbridge-lease.json")
+	siblingPAC := "http://127.0.0.1:" + "28766" + siblingProfile.CanonicalPACPath
+	if siblingProfile.DefaultPort == 28767 {
+		siblingPAC = "http://127.0.0.1:28767" + siblingProfile.CanonicalPACPath
 	}
 
-	var (
-		mu           sync.Mutex
-		livePAC      = kcpPAC
-		applyCalls   atomic.Int32
-		restoreCalls atomic.Int32
-		silent       = true
-	)
+	initialLease := SharedLease{
+		SchemaVersion: LeaseSchemaVersion,
+		Owner: &LeaseOwner{
+			AppID:       siblingProfile.AppID,
+			AppName:     siblingProfile.AppName,
+			Port:        siblingProfile.DefaultPort,
+			PACURL:      siblingPAC,
+			ModelPrefix: siblingProfile.ModelPrefix,
+		},
+		OriginalProxy: &SharedOriginalProxy{
+			CapturedBy:     siblingProfile.AppID,
+			CapturedAt:     1700000000000,
+			WinHadURL:      true,
+			WinPreviousURL: "https://corp.example.com/orig.pac",
+		},
+		Peers: []LeasePeer{},
+	}
+	if err := WriteSharedLease(leasePath, initialLease); err != nil {
+		t.Fatalf("WriteSharedLease: %v", err)
+	}
+
+	livePAC := siblingPAC
+	applyCalls := 0
+	restoreCalls := 0
+	silent := true
+
 	mgr := NewManager(Options{
-		StateDir:        t.TempDir(),
+		Profile:         selfProfile,
+		StateDir:        dir,
 		SharedLeasePath: leasePath,
 		SilentSysProxy:  &silent,
 		VerifyTrust: func(context.Context, string, []byte, string) (bool, error) {
 			return true, nil
 		},
-		ProbeSiblingAlive: func(context.Context, string, int) bool { return true },
-		InspectSysProxy: func(context.Context, int) SystemProxyStatus {
-			mu.Lock()
-			u := livePAC
-			mu.Unlock()
+		InspectSysProxy: func(_ context.Context, _ int) SystemProxyStatus {
 			return SystemProxyStatus{
 				Supported:     true,
-				ConfiguredURL: u,
+				ConfiguredURL: livePAC,
 			}
 		},
 		ApplySysProxy: func(_ context.Context, _ string, pacURL string) error {
-			applyCalls.Add(1)
-			mu.Lock()
+			applyCalls++
 			livePAC = pacURL
-			mu.Unlock()
 			return nil
 		},
 		RestoreSysProxy: func(_ context.Context, _ string, _ int) error {
-			restoreCalls.Add(1)
-			mu.Lock()
+			restoreCalls++
 			livePAC = ""
-			mu.Unlock()
 			return nil
 		},
+		ProbeSiblingAlive: func(context.Context, string, int) bool {
+			return true
+		},
 	})
-	defer func() { _ = mgr.Close() }()
+	defer mgr.Close()
 
-	cfg := core.DefaultExtBridgeSettings()
+	cfg := selfProfile.DefaultConfig()
 	cfg.Enabled = true
-	cfg.Port = port
-	cfg.AutoSystemProxy = true
+	cfg.Port = pickFreePort(t)
 	if err := mgr.Configure(cfg); err != nil {
 		t.Fatalf("Configure: %v", err)
 	}
 
-	// 1. Status detects KimiCode+ cleanly as SiblingOwner (NOT ConflictPAC!).
-	st := mgr.Status(context.Background())
-	if st.SystemProxy.ConflictPAC || st.SystemProxy.Active {
-		t.Fatalf("expected sibling yield, not conflict/active: %+v", st.SystemProxy)
-	}
-	if st.SystemProxy.SiblingOwner == nil || st.SystemProxy.SiblingOwner.AppID != SiblingKimiCodeAppID || !st.SystemProxy.SiblingOwner.Alive {
-		t.Fatalf("expected alive KimiCode+ sibling owner, got %+v", st.SystemProxy.SiblingOwner)
-	}
-
-	// 2. Background SyncSilentSystemProxy MUST yield peacefully (0 apply, 0 restore!).
+	// 1. Background SyncSilentSystemProxy MUST yield to sibling.
 	mgr.SyncSilentSystemProxy(context.Background())
-	if applyCalls.Load() != 0 || restoreCalls.Load() != 0 {
-		t.Fatalf("silent sync must yield to active sibling: apply=%d restore=%d", applyCalls.Load(), restoreCalls.Load())
+	if applyCalls != 0 {
+		t.Fatalf("SyncSilentSystemProxy stole PAC from sibling (applyCalls=%d)", applyCalls)
+	}
+	st := mgr.Status(context.Background())
+	if st.SystemProxy.SiblingOwner == nil || st.SystemProxy.SiblingOwner.AppID != siblingProfile.AppID || !st.SystemProxy.SiblingOwner.Alive {
+		t.Fatalf("expected active sibling status, got %+v", st.SystemProxy)
 	}
 
-	// 3. Disabling KimiWork + while KimiCode+ owns PAC MUST NOT delete KimiCode+'s PAC or lease!
-	offCfg := cfg
-	offCfg.Enabled = false
-	if _, err := mgr.OneClickTakeover(context.Background(), offCfg); err != nil {
-		t.Fatalf("disable while sibling owns failed: %v", err)
+	// 2. Restore while sibling owns PAC must NOT touch sibling's PAC or lease.
+	if _, err := mgr.RestoreSystemProxy(context.Background()); err != nil {
+		t.Fatalf("RestoreSystemProxy: %v", err)
 	}
-	if restoreCalls.Load() != 0 {
-		t.Fatalf("must never restore sibling PAC on disable, restoreCalls=%d", restoreCalls.Load())
-	}
-	leaseAfterOff, ok := ReadSharedLease(leasePath)
-	if !ok || leaseAfterOff.Owner == nil || leaseAfterOff.Owner.AppID != SiblingKimiCodeAppID {
-		t.Fatalf("sibling lease must stay intact: %+v", leaseAfterOff)
+	if restoreCalls != 0 || livePAC != siblingPAC {
+		t.Fatalf("RestoreSystemProxy disturbed sibling PAC: calls=%d live=%q", restoreCalls, livePAC)
 	}
 
-	// 4. Explicit user OneClickTakeover performs peaceful handover AND preserves KimiCode+'s OriginalProxy!
+	// 3. Explicit user OneClickTakeover performs peaceful handover and preserves originalProxy.
 	res, err := mgr.OneClickTakeover(context.Background(), cfg)
-	if err != nil || !res.OK || !res.SystemProxy.Active || res.SystemProxy.SiblingOwner != nil {
-		t.Fatalf("explicit handover failed: res=%+v err=%v", res, err)
+	if err != nil || !res.OK {
+		t.Fatalf("OneClickTakeover failed: res=%+v err=%v", res, err)
 	}
-	if applyCalls.Load() != 1 {
-		t.Fatalf("expected 1 apply call on explicit handover, got %d", applyCalls.Load())
+	if applyCalls != 1 || !selfProfile.IsOurPACURL(livePAC, cfg.Port) {
+		t.Fatalf("expected takeover to switch PAC to self: applyCalls=%d live=%q", applyCalls, livePAC)
 	}
-	mu.Lock()
-	gotPAC := livePAC
-	mu.Unlock()
-	if !strings.HasSuffix(gotPAC, CanonicalPACPath) {
-		t.Fatalf("expected canonical %s, got %q", CanonicalPACPath, gotPAC)
+	afterHandover, ok := ReadSharedLease(leasePath)
+	if !ok || afterHandover.Owner == nil || afterHandover.Owner.AppID != selfProfile.AppID || afterHandover.Owner.ModelPrefix != selfProfile.ModelPrefix {
+		t.Fatalf("unexpected lease owner after handover: %+v", afterHandover)
 	}
-	leaseAfterHandover, ok := ReadSharedLease(leasePath)
-	if !ok || leaseAfterHandover.Owner == nil || leaseAfterHandover.Owner.AppID != AppID {
-		t.Fatalf("expected KimiWork + lease owner after handover, got %+v", leaseAfterHandover)
-	}
-	if leaseAfterHandover.OriginalProxy == nil || leaseAfterHandover.OriginalProxy.WinPreviousURL != "http://corp.example/original.pac" {
-		t.Fatalf("originalProxy must be preserved across handover, got %+v", leaseAfterHandover.OriginalProxy)
+	if afterHandover.OriginalProxy == nil || afterHandover.OriginalProxy.WinPreviousURL != "https://corp.example.com/orig.pac" {
+		t.Fatalf("originalProxy was lost during peaceful handover: %+v", afterHandover.OriginalProxy)
 	}
 
-	// 5. Canonical /kwp-extbridge.pac and legacy /extbridge.pac both serve PAC, and /health exposes appId.
-	for _, p := range []string{CanonicalPACPath, LegacyPACPath} {
-		resp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d%s", port, p))
-		if err != nil || resp.StatusCode != http.StatusOK {
-			t.Fatalf("GET %s failed: resp=%v err=%v", p, resp, err)
-		}
-		_ = resp.Body.Close()
+	// 4. Explicit disable when self owns PAC restores and clears lease cleanly.
+	cfg.Enabled = false
+	if _, err := mgr.OneClickTakeover(context.Background(), cfg); err != nil {
+		t.Fatalf("disable OneClickTakeover: %v", err)
 	}
-	healthResp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/health", port))
-	if err != nil || healthResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /health failed: %v", err)
+	if restoreCalls != 1 || livePAC != "" {
+		t.Fatalf("expected disable to restore self PAC: restoreCalls=%d live=%q", restoreCalls, livePAC)
 	}
-	_ = healthResp.Body.Close()
-
-	// 6. Simulate KimiCode+ later taking back PAC before KimiWork + closes -> Close() must NOT restore KimiCode+'s PAC!
-	mu.Lock()
-	livePAC = kcpPAC
-	mu.Unlock()
-	mgr.invalidateSysProxyCache()
-	if err := mgr.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-	if restoreCalls.Load() != 0 {
-		t.Fatalf("Close must never delete sibling PAC, restoreCalls=%d", restoreCalls.Load())
+	if _, exists := ReadSharedLease(leasePath); exists {
+		t.Fatalf("expected shared lease file to be removed after clean self restore")
 	}
 }

@@ -153,9 +153,6 @@ func (t *Transaction) Stage(value string) (string, error) {
 	return ref, nil
 }
 
-// Ref is the staged reference, empty before Stage.
-func (t *Transaction) Ref() string { return t.ref }
-
 // Commit accepts the staged reference. The caller must have already made the new
 // reference the active one in its own config; this only records that it did, so
 // Close keeps the value instead of discarding it.

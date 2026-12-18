@@ -225,8 +225,6 @@ func parseStrictJSONInt64(raw []byte) (int64, bool) {
 	return int64(n), true
 }
 
-func present(raw json.RawMessage) bool { return len(raw) > 0 }
-
 func rawString(raw json.RawMessage) (string, bool) {
 	if len(raw) == 0 {
 		return "", false

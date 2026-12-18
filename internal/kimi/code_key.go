@@ -91,14 +91,6 @@ func LocalKimiCodeKey() string {
 	return localKimiCodeKey(home, time.Now())
 }
 
-func LocalKimiCodeKeyStatus() CodeKeyStatus {
-	home, ok := kimiCodeHome()
-	if !ok {
-		return CodeKeyStatus{Status: CodeKeyStatusMissing}
-	}
-	return ReadCodeKeyStatus(home, time.Now())
-}
-
 func ReadCodeKeyStatus(home string, now time.Time) CodeKeyStatus {
 	if home == "" {
 		var ok bool

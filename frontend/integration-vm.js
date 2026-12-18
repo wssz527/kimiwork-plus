@@ -1035,6 +1035,7 @@ export {
   integrationModeSyncText,
   integrationModeTransition,
   isAccountChangedReason,
+  isInFlight,
   modelTakeoverRemoved,
   nativeAccountSyncPending,
   nativeConnectionText,

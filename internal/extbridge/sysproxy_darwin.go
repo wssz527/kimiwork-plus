@@ -5,9 +5,13 @@ package extbridge
 import (
 	"context"
 	"errors"
+	"maps"
 	"os/exec"
+	"slices"
 	"strings"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func readDarwinScutilProxy(ctx context.Context) string {
@@ -66,207 +70,221 @@ func darwinServiceAutoProxy(ctx context.Context, service string) (string, bool, 
 	return u, enabled, nil
 }
 
-func inspectSystemProxy(ctx context.Context, port int) SystemProxyStatus {
+type darwinServiceSetting struct {
+	url     string
+	enabled bool
+}
+
+type darwinServiceChange struct {
+	service string
+	before  darwinServiceSetting
+	after   darwinServiceSetting
+}
+
+type darwinProxyRuntime struct {
+	readScutil     func(context.Context) string
+	targetServices func(context.Context) ([]string, error)
+	readService    func(context.Context, string) (string, bool, error)
+	probeSibling   func(context.Context, string, int) bool
+	runTransaction func(context.Context, []string, []string, string, string) error
+}
+
+func defaultDarwinProxyRuntime() darwinProxyRuntime {
+	return darwinProxyRuntime{
+		readScutil:     readDarwinScutilProxy,
+		targetServices: darwinTargetServices,
+		readService:    darwinServiceAutoProxy,
+		probeSibling:   ProbeSiblingAlive,
+		runTransaction: runDarwinAdminTransaction,
+	}
+}
+
+func inspectSystemProxy(ctx context.Context, profile Profile, port int) SystemProxyStatus {
+	return inspectSystemProxyWithRuntime(ctx, profile, port, DefaultSharedLeasePath(), defaultDarwinProxyRuntime())
+}
+
+func inspectSystemProxyWithRuntime(ctx context.Context, profile Profile, port int, leasePath string, runtime darwinProxyRuntime) SystemProxyStatus {
 	st := SystemProxyStatus{Supported: true}
-	lease, _ := ReadSharedLease(DefaultSharedLeasePath())
-	pacEnabled, pacURL, chain := ParseScutilSystemProxy(readDarwinScutilProxy(ctx), port)
+	lease, _ := ReadSharedLease(leasePath)
+	scutilOutput := ""
+	if runtime.readScutil != nil {
+		scutilOutput = runtime.readScutil(ctx)
+	}
+	pacEnabled, pacURL, chain := ParseScutilSystemProxy(scutilOutput, port)
 	if chain.Active {
 		st.ChainedProxy = chain.Summary
 	}
-	if pacEnabled && pacURL != "" {
-		st.ConfiguredURL = pacURL
-		cls := ClassifyPACURL(pacURL, port, &lease)
-		switch cls.Kind {
-		case PACOwnerSelf:
-			st.Active = cls.MatchesOwnPort
-		case PACOwnerSibling:
-			sib := *cls.Sibling
-			sib.Alive = ProbeSiblingAlive(ctx, sib.PACURL, sib.Port)
-			st.SiblingOwner = &sib
-		case PACOwnerThirdParty:
-			st.ConflictPAC = true
-			st.ConflictPACURL = pacURL
+	// Each service can have a different owner. Keep all signals so a
+	// switch is explicit while cleanup remains limited to our own services.
+	consider := func(raw string, enabled bool) {
+		if raw == "" {
+			return
 		}
-	}
-	if svcs, err := darwinTargetServices(ctx); err == nil && len(svcs) > 0 {
-		st.Services = svcs
-		// If scutil didn't report PAC (e.g. inactive secondary interface), double-check
-		// the primary service directly so port mismatches, sibling ownership, or conflicts are accurate.
-		if !st.Active && !st.ConflictPAC && st.SiblingOwner == nil {
-			for _, svc := range svcs {
-				u, en, gErr := darwinServiceAutoProxy(ctx, svc)
-				if gErr != nil || !en || u == "" {
-					continue
-				}
-				cls := ClassifyPACURL(u, port, &lease)
-				switch cls.Kind {
-				case PACOwnerSelf:
-					st.ConfiguredURL = u
-					if cls.MatchesOwnPort {
-						st.Active = true
-					}
-				case PACOwnerSibling:
-					st.ConfiguredURL = u
-					sib := *cls.Sibling
-					sib.Alive = ProbeSiblingAlive(ctx, sib.PACURL, sib.Port)
-					st.SiblingOwner = &sib
-				case PACOwnerThirdParty:
-					st.ConflictPAC = true
-					st.ConflictPACURL = u
-				}
-				if st.Active || st.ConflictPAC || st.SiblingOwner != nil {
-					break
+		cls := ClassifyPACURLWithProfile(profile, raw, port, &lease)
+		if cls.Kind == PACOwnerSelf {
+			if enabled || lease.OriginalProxy != nil {
+				st.OwnService = true
+				st.ConfiguredURL = raw
+				st.Active = st.Active || (enabled && cls.MatchesOwnPort)
+			}
+			return
+		}
+		if !enabled {
+			return
+		}
+		if st.ConfiguredURL == "" {
+			st.ConfiguredURL = raw
+		}
+		switch cls.Kind {
+		case PACOwnerSibling:
+			if st.SiblingOwner == nil {
+				st.SiblingOwner = cls.Sibling
+				if runtime.probeSibling != nil {
+					st.SiblingOwner.Alive = runtime.probeSibling(ctx, raw, cls.Port)
 				}
 			}
+		case PACOwnerThirdParty:
+			st.ConflictPAC = true
+			st.ConflictPACURL = raw
+		}
+	}
+	consider(pacURL, pacEnabled)
+	if runtime.targetServices == nil || runtime.readService == nil {
+		st.CheckError = "sysproxy_read_failed"
+		return st
+	}
+	if svcs, err := runtime.targetServices(ctx); err != nil {
+		st.CheckError = "sysproxy_read_failed"
+	} else if len(svcs) > 0 {
+		st.Services = svcs
+		for _, svc := range svcs {
+			u, en, readErr := runtime.readService(ctx, svc)
+			if readErr != nil {
+				st.CheckError = "sysproxy_read_failed"
+				continue
+			}
+			consider(u, en)
 		}
 	}
 	return st
 }
 
-func prepareDarwinApplyPACCommands(ctx context.Context, stateDir, pacURL string) ([]string, error) {
-	svcs, err := darwinTargetServices(ctx)
-	if err != nil || len(svcs) == 0 {
-		return nil, errors.New("sysproxy_no_network_service")
+func darwinSettingCommands(service string, setting darwinServiceSetting) []string {
+	quotedService := shellQuote(service)
+	if setting.url == "" {
+		return []string{"/usr/sbin/networksetup -setautoproxystate " + quotedService + " off"}
 	}
-	leasePath := DefaultSharedLeasePath()
-	lease, _ := ReadSharedLease(leasePath)
-	backup := readSysProxyBackup(stateDir)
-	existingBySvc := map[string]darwinServicePACBackup{}
-	if lease.OriginalProxy != nil {
-		for _, b := range lease.OriginalProxy.DarwinServices {
-			existingBySvc[b.Service] = b
-		}
+	state := "off"
+	if setting.enabled {
+		state = "on"
 	}
-	for _, b := range backup.DarwinServices {
-		if _, has := existingBySvc[b.Service]; !has {
-			existingBySvc[b.Service] = b
-		}
+	return []string{
+		"/usr/sbin/networksetup -setautoproxyurl " + quotedService + " " + shellQuote(setting.url),
+		"/usr/sbin/networksetup -setautoproxystate " + quotedService + " " + state,
 	}
-
-	var cmds []string
-	backupChanged := false
-	for _, svc := range svcs {
-		curURL, curEn, gErr := darwinServiceAutoProxy(ctx, svc)
-		if gErr != nil {
-			continue
-		}
-		cls := ClassifyPACURL(curURL, 0, &lease)
-		if curEn && curURL != "" && cls.Kind == PACOwnerThirdParty {
-			return nil, errors.New("sysproxy_conflict_pac")
-		}
-		// Never record a Kimi-family PAC URL (self or sibling) as the original
-		// pre-takeover user PAC backup.
-		if _, has := existingBySvc[svc]; !has && cls.Kind != PACOwnerSelf && cls.Kind != PACOwnerSibling {
-			existingBySvc[svc] = darwinServicePACBackup{
-				Service:         svc,
-				PreviousURL:     curURL,
-				PreviousEnabled: curEn,
-			}
-			backupChanged = true
-		}
-		cmds = append(cmds,
-			"/usr/sbin/networksetup -setautoproxyurl "+shellQuote(svc)+" "+shellQuote(pacURL),
-			"/usr/sbin/networksetup -setautoproxystate "+shellQuote(svc)+" on",
-		)
-	}
-	if len(cmds) == 0 {
-		return nil, errors.New("sysproxy_no_network_service")
-	}
-	if backupChanged {
-		backup.DarwinServices = make([]darwinServicePACBackup, 0, len(existingBySvc))
-		for _, svc := range svcs {
-			if b, ok := existingBySvc[svc]; ok {
-				backup.DarwinServices = append(backup.DarwinServices, b)
-			}
-		}
-		for svc, b := range existingBySvc {
-			found := false
-			for _, cur := range backup.DarwinServices {
-				if cur.Service == svc {
-					found = true
-					break
-				}
-			}
-			if !found {
-				backup.DarwinServices = append(backup.DarwinServices, b)
-			}
-		}
-		_ = writeSysProxyBackup(stateDir, backup)
-		ensureSharedOriginalDarwinBackup(leasePath, backup.DarwinServices)
-	}
-	return cmds, nil
 }
 
-func prepareDarwinRestorePACCommands(ctx context.Context, stateDir string) ([]string, bool) {
-	leasePath := DefaultSharedLeasePath()
+func darwinApplyCommands(changes []darwinServiceChange) []string {
+	var lines []string
+	for _, change := range changes {
+		lines = append(lines, darwinSettingCommands(change.service, change.after)...)
+	}
+	return lines
+}
+
+func darwinRollbackCommands(changes []darwinServiceChange) []string {
+	var lines []string
+	for i := len(changes) - 1; i >= 0; i-- {
+		lines = append(lines, darwinSettingCommands(changes[i].service, changes[i].before)...)
+	}
+	return lines
+}
+
+type darwinProxyPlan struct {
+	changes       []darwinServiceChange
+	siblingActive bool
+}
+
+// An empty target restores our own services. Read all affected interfaces
+// before writing backups or launching a single privileged transaction.
+func buildDarwinProxyPlan(ctx context.Context, profile Profile, stateDir, target, leasePath string, runtime darwinProxyRuntime) (darwinProxyPlan, error) {
+	var plan darwinProxyPlan
+	services, err := runtime.targetServices(ctx)
+	if err != nil {
+		return plan, errors.New("sysproxy_read_failed")
+	}
+	if target != "" && len(services) == 0 {
+		return plan, errors.New("sysproxy_no_network_service")
+	}
 	lease, _ := ReadSharedLease(leasePath)
 	backup := readSysProxyBackup(stateDir)
-	bySvc := map[string]darwinServicePACBackup{}
-	seen := map[string]struct{}{}
-	var candidates []string
+	original := map[string]darwinServicePACBackup{}
+	for _, item := range backup.DarwinServices {
+		original[item.Service] = item
+	}
 	if lease.OriginalProxy != nil {
-		for _, b := range lease.OriginalProxy.DarwinServices {
-			bySvc[b.Service] = b
-			if _, dup := seen[b.Service]; !dup {
-				seen[b.Service] = struct{}{}
-				candidates = append(candidates, b.Service)
+		for _, item := range lease.OriginalProxy.DarwinServices {
+			original[item.Service] = item
+		}
+	}
+	if target == "" {
+		// A service may no longer be on the default route.
+		for _, svc := range slices.Sorted(maps.Keys(original)) {
+			if !slices.Contains(services, svc) {
+				services = append(services, svc)
 			}
 		}
 	}
-	for _, b := range backup.DarwinServices {
-		if _, has := bySvc[b.Service]; !has {
-			bySvc[b.Service] = b
-		}
-		if _, dup := seen[b.Service]; !dup {
-			seen[b.Service] = struct{}{}
-			candidates = append(candidates, b.Service)
-		}
-	}
-	if svcs, err := darwinTargetServices(ctx); err == nil {
-		for _, svc := range svcs {
-			if _, dup := seen[svc]; !dup {
-				seen[svc] = struct{}{}
-				candidates = append(candidates, svc)
-			}
-		}
-	}
-	var cmds []string
-	siblingActive := false
-	for _, svc := range candidates {
-		curURL, curEn, err := darwinServiceAutoProxy(ctx, svc)
+	changed := false
+	for _, svc := range services {
+		raw, enabled, err := runtime.readService(ctx, svc)
 		if err != nil {
-			continue
+			return darwinProxyPlan{}, errors.New("sysproxy_read_failed")
 		}
-		cls := ClassifyPACURL(curURL, 0, &lease)
-		if cls.Kind == PACOwnerSibling {
-			siblingActive = true
-			continue
-		}
-		// Never touch a service whose PAC no longer points to KimiWork +.
-		if cls.Kind != PACOwnerSelf {
-			continue
-		}
-		prev, hasPrev := bySvc[svc]
-		prevCls := ClassifyPACURL(prev.PreviousURL, 0, &lease)
-		if hasPrev && prev.PreviousURL != "" && prevCls.Kind == PACOwnerThirdParty {
-			cmds = append(cmds, "/usr/sbin/networksetup -setautoproxyurl "+shellQuote(svc)+" "+shellQuote(prev.PreviousURL))
-			if prev.PreviousEnabled {
-				cmds = append(cmds, "/usr/sbin/networksetup -setautoproxystate "+shellQuote(svc)+" on")
-			} else {
-				cmds = append(cmds, "/usr/sbin/networksetup -setautoproxystate "+shellQuote(svc)+" off")
+		kind := ClassifyPACURLWithProfile(profile, raw, 0, &lease).Kind
+		before := darwinServiceSetting{url: raw, enabled: enabled}
+		after := darwinServiceSetting{url: target, enabled: target != ""}
+		if target == "" {
+			// A failed apply may have left our URL in a disabled service.
+			if kind == PACOwnerSibling {
+				plan.siblingActive = true
 			}
-		} else if curEn || curURL != "" {
-			cmds = append(cmds, "/usr/sbin/networksetup -setautoproxystate "+shellQuote(svc)+" off")
+			if kind != PACOwnerSelf {
+				continue
+			}
+			prev := original[svc]
+			if ClassifyPACURLWithProfile(profile, prev.PreviousURL, 0, &lease).Kind == PACOwnerThirdParty {
+				after = darwinServiceSetting{url: prev.PreviousURL, enabled: prev.PreviousEnabled}
+			}
+		} else {
+			if enabled && kind == PACOwnerSibling && !handoverAllowed(ctx) {
+				return darwinProxyPlan{}, errors.New("sysproxy_owner_changed")
+			}
+			if enabled && kind == PACOwnerThirdParty {
+				return darwinProxyPlan{}, errors.New("sysproxy_conflict_pac")
+			}
+			if kind != PACOwnerSelf && kind != PACOwnerSibling {
+				original[svc] = darwinServicePACBackup{Service: svc, PreviousURL: raw, PreviousEnabled: enabled}
+				changed = true
+			}
+		}
+		if before != after {
+			plan.changes = append(plan.changes, darwinServiceChange{service: svc, before: before, after: after})
 		}
 	}
-	return cmds, siblingActive
+	if changed {
+		backup.DarwinServices = nil
+		for _, svc := range slices.Sorted(maps.Keys(original)) {
+			backup.DarwinServices = append(backup.DarwinServices, original[svc])
+		}
+		if writeSysProxyBackup(stateDir, backup) != nil || saveOriginalProxy(leasePath, profile, SharedOriginalProxy{DarwinServices: backup.DarwinServices}) != nil {
+			return darwinProxyPlan{}, errors.New("sysproxy_backup_failed")
+		}
+	}
+	return plan, nil
 }
 
-func runDarwinAdminLines(ctx context.Context, lines []string, cancelCode, failCode string) error {
-	if len(lines) == 0 {
-		return nil
-	}
-	script := "set -eu\n" + strings.Join(lines, "\n") + "\n"
+func runDarwinAdminScript(ctx context.Context, script, cancelCode, failCode string) error {
 	cmd := exec.CommandContext(ctx, "/usr/bin/osascript", "-e", darwinAdminScript(script))
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -282,101 +300,133 @@ func runDarwinAdminLines(ctx context.Context, lines []string, cancelCode, failCo
 	return nil
 }
 
-func applySystemProxy(ctx context.Context, stateDir, pacURL string) error {
-	cmds, err := prepareDarwinApplyPACCommands(ctx, stateDir, pacURL)
+func darwinTransactionScript(commands, rollback []string) string {
+	var script strings.Builder
+	script.WriteString("set -u\nstatus=0\n")
+	for _, command := range commands {
+		script.WriteString("if [ \"$status\" -eq 0 ]; then\n  ")
+		script.WriteString(command)
+		script.WriteString(" || status=$?\nfi\n")
+	}
+	if len(rollback) > 0 {
+		script.WriteString("if [ \"$status\" -ne 0 ]; then\n")
+		for _, command := range rollback {
+			script.WriteString("  ")
+			script.WriteString(command)
+			script.WriteString(" || true\n")
+		}
+		script.WriteString("fi\n")
+	}
+	script.WriteString("exit \"$status\"\n")
+	return script.String()
+}
+
+func runDarwinAdminTransaction(ctx context.Context, commands, rollback []string, cancelCode, failCode string) error {
+	if len(commands) == 0 {
+		return nil
+	}
+	return runDarwinAdminScript(ctx, darwinTransactionScript(commands, rollback), cancelCode, failCode)
+}
+
+func executeDarwinChanges(ctx context.Context, runtime darwinProxyRuntime, changes []darwinServiceChange, cancelCode, failCode string) error {
+	if len(changes) == 0 {
+		return nil
+	}
+	if runtime.runTransaction == nil {
+		return runDarwinAdminTransaction(ctx, darwinApplyCommands(changes), darwinRollbackCommands(changes), cancelCode, failCode)
+	}
+	return runtime.runTransaction(ctx, darwinApplyCommands(changes), darwinRollbackCommands(changes), cancelCode, failCode)
+}
+
+func applySystemProxyAt(ctx context.Context, profile Profile, stateDir, pacURL, leasePath string, runtime darwinProxyRuntime) error {
+	plan, err := buildDarwinProxyPlan(ctx, profile, stateDir, pacURL, leasePath, runtime)
 	if err != nil {
 		return err
 	}
-	if err := runDarwinAdminLines(ctx, cmds, "sysproxy_apply_cancelled", "sysproxy_apply_failed"); err != nil {
+	if err := executeDarwinChanges(ctx, runtime, plan.changes, "sysproxy_apply_cancelled", "sysproxy_apply_failed"); err != nil {
 		return err
 	}
 	_, port, _ := parseLoopbackPACURL(pacURL)
-	claimSharedLeaseOwnership(DefaultSharedLeasePath(), port, pacURL)
+	claimSharedLeaseOwnership(leasePath, profile, port, pacURL)
 	return nil
 }
 
-func restoreSystemProxy(ctx context.Context, stateDir string, _ int) error {
-	cmds, siblingActive := prepareDarwinRestorePACCommands(ctx, stateDir)
-	if len(cmds) == 0 {
-		removeSysProxyBackup(stateDir)
-		if !siblingActive {
-			releaseSharedLeaseOwnership(DefaultSharedLeasePath(), false)
-		}
-		return nil
+func applySystemProxy(ctx context.Context, profile Profile, stateDir, pacURL string) error {
+	return applySystemProxyAt(ctx, profile, stateDir, pacURL, DefaultSharedLeasePath(), defaultDarwinProxyRuntime())
+}
+
+func restoreSystemProxyAt(ctx context.Context, profile Profile, stateDir, leasePath string, runtime darwinProxyRuntime) error {
+	plan, err := buildDarwinProxyPlan(ctx, profile, stateDir, "", leasePath, runtime)
+	if err != nil {
+		return err
 	}
-	if err := runDarwinAdminLines(ctx, cmds, "sysproxy_restore_cancelled", "sysproxy_restore_failed"); err != nil {
+	if err := executeDarwinChanges(ctx, runtime, plan.changes, "sysproxy_restore_cancelled", "sysproxy_restore_failed"); err != nil {
 		return err
 	}
 	removeSysProxyBackup(stateDir)
-	if !siblingActive {
-		releaseSharedLeaseOwnership(DefaultSharedLeasePath(), true)
-	}
+	releaseSharedLeaseOwnership(leasePath, profile, !plan.siblingActive)
 	return nil
+}
+
+func restoreSystemProxy(ctx context.Context, profile Profile, stateDir string, _ int) error {
+	return restoreSystemProxyAt(ctx, profile, stateDir, DefaultSharedLeasePath(), defaultDarwinProxyRuntime())
 }
 
 // installCATrustAndApplySystemProxy installs the local CA and configures
 // macOS automatic proxy PAC in ONE single administrator authorization dialog.
-func installCATrustAndApplySystemProxy(ctx context.Context, caCertPath, stateDir, pacURL string) (pacConflict bool, err error) {
+func installCATrustAndApplySystemProxy(ctx context.Context, profile Profile, caCertPath, stateDir, pacURL string) (pacConflict bool, err error) {
 	if err := ensureRegularFile(caCertPath); err != nil {
 		return false, err
 	}
-	lines := []string{
+	commands := []string{
 		"test ! -L " + shellQuote(caCertPath),
 		"/usr/bin/security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain " + shellQuote(caCertPath),
 	}
-	pacCmds, pacErr := prepareDarwinApplyPACCommands(ctx, stateDir, pacURL)
-	pacApplied := false
-	if pacErr != nil {
-		if pacErr.Error() == "sysproxy_conflict_pac" {
-			pacConflict = true
+	plan, planErr := buildDarwinProxyPlan(ctx, profile, stateDir, pacURL, DefaultSharedLeasePath(), defaultDarwinProxyRuntime())
+	if planErr != nil {
+		if planErr.Error() != "sysproxy_conflict_pac" {
+			return false, planErr
 		}
+		pacConflict = true
 	} else {
-		lines = append(lines, pacCmds...)
-		pacApplied = len(pacCmds) > 0
+		commands = append(commands, darwinApplyCommands(plan.changes)...)
 	}
-	if err := runDarwinAdminLines(ctx, lines, "cert_install_cancelled", "cert_install_failed"); err != nil {
+	if err := runDarwinAdminTransaction(ctx, commands, darwinRollbackCommands(plan.changes), "cert_install_cancelled", "cert_install_failed"); err != nil {
 		return pacConflict, err
 	}
-	if pacApplied {
+	if !pacConflict {
 		_, port, _ := parseLoopbackPACURL(pacURL)
-		claimSharedLeaseOwnership(DefaultSharedLeasePath(), port, pacURL)
+		claimSharedLeaseOwnership(DefaultSharedLeasePath(), profile, port, pacURL)
 	}
 	return pacConflict, nil
 }
 
-// restoreSystemProxyAndUninstallCATrust clears any active KimiWork+ PAC and
-// deletes our local CA in ONE single administrator authorization dialog.
-func restoreSystemProxyAndUninstallCATrust(ctx context.Context, caCertPath, sha1Hex, stateDir string, _ int) error {
-	var lines []string
-	pacCmds, siblingActive := prepareDarwinRestorePACCommands(ctx, stateDir)
-	lines = append(lines, pacCmds...)
+// restoreSystemProxyAndUninstallCATrust clears any active PAC owned by this app
+// (never touching a sibling app's PAC) and deletes our local CA in ONE dialog.
+func restoreSystemProxyAndUninstallCATrust(ctx context.Context, profile Profile, caCertPath, sha1Hex, stateDir string, _ int) error {
+	plan, err := buildDarwinProxyPlan(ctx, profile, stateDir, "", DefaultSharedLeasePath(), defaultDarwinProxyRuntime())
+	if err != nil {
+		return err
+	}
+	commands := darwinApplyCommands(plan.changes)
 	if caCertPath != "" {
 		if err := ensureRegularFile(caCertPath); err == nil {
-			lines = append(lines, "/usr/bin/security remove-trusted-cert -d "+shellQuote(caCertPath)+" || true")
+			commands = append(commands, "/usr/bin/security remove-trusted-cert -d "+shellQuote(caCertPath)+" || true")
 		}
 	}
 	if hex40.MatchString(sha1Hex) {
-		lines = append(lines, "/usr/bin/security delete-certificate -Z "+strings.ToUpper(sha1Hex)+" /Library/Keychains/System.keychain || true")
+		commands = append(commands, "/usr/bin/security delete-certificate -Z "+strings.ToUpper(sha1Hex)+" /Library/Keychains/System.keychain || true")
 	}
-	if len(lines) == 0 {
-		removeSysProxyBackup(stateDir)
-		if !siblingActive {
-			releaseSharedLeaseOwnership(DefaultSharedLeasePath(), false)
-		}
-		return nil
-	}
-	if err := runDarwinAdminLines(ctx, lines, "cert_uninstall_cancelled", "cert_uninstall_failed"); err != nil {
+	if err := runDarwinAdminTransaction(ctx, commands, darwinRollbackCommands(plan.changes), "cert_uninstall_cancelled", "cert_uninstall_failed"); err != nil {
 		return err
 	}
 	removeSysProxyBackup(stateDir)
-	if !siblingActive {
-		releaseSharedLeaseOwnership(DefaultSharedLeasePath(), len(pacCmds) > 0)
-	}
+	releaseSharedLeaseOwnership(DefaultSharedLeasePath(), profile, !plan.siblingActive)
 	return nil
 }
 
-// systemProxySilentLifecycle reports whether startup/shutdown can apply or
-// restore OS PAC silently without an interactive OS authorization prompt.
 func systemProxySilentLifecycle() bool {
 	return false
 }
+
+func tryLockPAC(fd uintptr) error { return unix.Flock(int(fd), unix.LOCK_EX|unix.LOCK_NB) }

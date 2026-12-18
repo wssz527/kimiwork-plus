@@ -1,9 +1,6 @@
 package kimi
 
 import (
-	"errors"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -49,6 +46,14 @@ var (
 		kernelTuningFieldImage:    kernelTuningImageKey,
 		kernelTuningFieldSubagent: kernelTuningSubagentKey,
 	}
+	kernelTuningTables = map[string]bool{
+		kernelTuningImageTable:    true,
+		kernelTuningSubagentTable: true,
+	}
+	kernelTuningScanFields = []tomlScanField{
+		{table: kernelTuningImageTable, key: kernelTuningImageKey, name: kernelTuningFieldImage},
+		{table: kernelTuningSubagentTable, key: kernelTuningSubagentKey, name: kernelTuningFieldSubagent},
+	}
 )
 
 // KernelTuningPolicy configures optional [image] and [subagent] kernel parameters.
@@ -83,21 +88,14 @@ type KernelTuningConfig struct {
 
 // NewKernelTuningConfig prepares a writer for one explicit Kimi home.
 func NewKernelTuningConfig(stateDir, kimiHome string) (*KernelTuningConfig, error) {
-	if stateDir == "" || !isAbsPath(stateDir) {
-		return nil, errors.New("state_dir_required")
-	}
-	paths, err := newConfigPaths(kimiHome)
-	if err != nil {
-		return nil, err
-	}
-	owner, err := randomUUID()
+	paths, receipt, owner, err := newTOMLConfig(stateDir, kimiHome, kernelTuningReceipt)
 	if err != nil {
 		return nil, err
 	}
 	return &KernelTuningConfig{
 		stateDir: stateDir,
 		paths:    paths,
-		receipt:  filepath.Join(stateDir, kernelTuningReceipt),
+		receipt:  receipt,
 		ownerID:  owner,
 	}, nil
 }
@@ -230,165 +228,34 @@ func (c *KernelTuningConfig) removeReceipt() { removeFile(c.receipt) }
 // ---------------------------------------------------------------------------
 // scan
 
-type kernelTuningEntry struct {
-	line  int
-	value string
-}
-
 type kernelTuningScan struct {
 	raw      string
 	lines    []tomlLine
 	block    *subagentBlock
-	entries  map[string]kernelTuningEntry
+	entries  map[string]tomlScanValue
 	headerAt map[string]int
 	issue    string
 }
 
 func isKernelTuningTable(name string) bool {
-	return name == kernelTuningImageTable || name == kernelTuningSubagentTable
+	return kernelTuningTables[name]
 }
 
 func scanKernelTuning(raw string) kernelTuningScan {
 	lines := splitTOML(raw)
 	scan := kernelTuningScan{
-		raw:      raw,
-		lines:    lines,
-		entries:  map[string]kernelTuningEntry{},
-		headerAt: map[string]int{},
+		raw:   raw,
+		lines: lines,
 	}
-	var begins, ends []int
-	for i, line := range lines {
-		switch strings.TrimSpace(line.text) {
-		case kernelTuningBlockBegin:
-			begins = append(begins, i)
-		case kernelTuningBlockEnd:
-			ends = append(ends, i)
-		}
-	}
-	if len(begins) > 1 || len(ends) > 1 {
-		scan.issue = "duplicate_block"
+	block, issue := scanManagedBlock(lines, kernelTuningBlockBegin, kernelTuningBlockEnd, kernelTuningMarkerWord, nil)
+	if issue != "" {
+		scan.issue = issue
 		return scan
 	}
-	if len(begins) != len(ends) || (len(begins) == 1 && ends[0] < begins[0]) {
-		scan.issue = "unterminated_block"
+	scan.block = block
+	scan.entries, scan.headerAt, scan.issue = scanTOMLTables(lines, scan.block, kernelTuningTables, kernelTuningScanFields)
+	if scan.issue != "" {
 		return scan
-	}
-	start, stop := -1, -1
-	if len(begins) == 1 {
-		start, stop = begins[0], ends[0]
-	}
-	for i, line := range lines {
-		if start >= 0 && i >= start && i <= stop {
-			continue
-		}
-		if strings.Contains(line.text, kernelTuningMarkerWord) {
-			scan.issue = "suspicious_marker"
-			return scan
-		}
-	}
-	if start >= 0 {
-		if start+1 >= len(lines) {
-			scan.issue = "block_modified"
-			return scan
-		}
-		owner := subagentOwnerLine.FindStringSubmatch(lines[start+1].text)
-		if owner == nil {
-			scan.issue = "block_modified"
-			return scan
-		}
-		body := make([]string, 0, stop-start)
-		for _, line := range lines[start+2 : stop] {
-			body = append(body, line.text)
-		}
-		if tomlDigest(body) != owner[2] {
-			scan.issue = "block_modified"
-			return scan
-		}
-		scan.block = &subagentBlock{
-			begin:    start,
-			end:      stop,
-			ownerID:  owner[1],
-			digest:   owner[2],
-			addedEOL: owner[3] == "1",
-		}
-	}
-
-	table := ""
-	seenHeaders := map[string]int{}
-	for i, line := range lines {
-		if scan.block != nil && i >= scan.block.begin && i <= scan.block.end {
-			continue
-		}
-		trimmed := strings.TrimSpace(line.text)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			continue
-		}
-		code, issue := tomlCode(line.text)
-		if issue != "" {
-			scan.issue = issue
-			return scan
-		}
-		lead := strings.IndexFunc(line.text, func(r rune) bool { return r != ' ' && r != '\t' })
-		if lead < 0 {
-			continue
-		}
-		if line.text[lead] == '[' {
-			array := strings.HasPrefix(line.text[lead:], "[[")
-			closeIdx := strings.LastIndexByte(code, ']')
-			if closeIdx < 0 {
-				table = ""
-				continue
-			}
-			inner := lead + 1
-			if array {
-				inner++
-				closeIdx--
-			}
-			segments := tomlKeySegments(line.text, inner, closeIdx)
-			if len(segments) > 0 && isKernelTuningTable(segments[0]) {
-				if array || len(segments) > 1 {
-					scan.issue = "unsupported_layout"
-					return scan
-				}
-				seenHeaders[segments[0]]++
-				if seenHeaders[segments[0]] > 1 {
-					scan.issue = "duplicate_table"
-					return scan
-				}
-				table = segments[0]
-				scan.headerAt[table] = i
-				continue
-			}
-			table = ""
-			continue
-		}
-		eq := strings.IndexByte(code, '=')
-		if eq < 0 {
-			continue
-		}
-		key := tomlKeySegments(line.text, lead, eq)
-		if table == "" && len(key) > 0 && isKernelTuningTable(key[0]) {
-			scan.issue = "unsupported_layout"
-			return scan
-		}
-		if !isKernelTuningTable(table) || len(key) != 1 {
-			continue
-		}
-		rawValue := strings.TrimSpace(code[eq+1:])
-		for _, field := range kernelTuningFieldOrder {
-			if kernelTuningTableOf[field] != table || kernelTuningKeyOf[field] != key[0] {
-				continue
-			}
-			if _, err := strconv.ParseInt(rawValue, 10, 64); err != nil {
-				scan.issue = "unreadable_value"
-				return scan
-			}
-			if _, duplicate := scan.entries[field]; duplicate {
-				scan.issue = "duplicate_key"
-				return scan
-			}
-			scan.entries[field] = kernelTuningEntry{line: i, value: rawValue}
-		}
 	}
 	return scan
 }
@@ -871,17 +738,11 @@ func (c *KernelTuningConfig) releaseOwnedReceipt() {
 }
 
 func (c *KernelTuningConfig) snapshot() (kernelTuningScan, string) {
-	if issue := c.paths.guardConfig(); issue != "" {
+	raw, issue := loadConfigRaw(c.paths)
+	if issue != "" {
 		return kernelTuningScan{}, issue
 	}
-	raw, err := os.ReadFile(c.paths.configPath)
-	if err != nil {
-		if isNotExist(err) {
-			return kernelTuningScan{}, "config_missing"
-		}
-		return kernelTuningScan{}, "config_unavailable"
-	}
-	scan := scanKernelTuning(string(raw))
+	scan := scanKernelTuning(raw)
 	if scan.issue != "" {
 		return scan, scan.issue
 	}
@@ -889,7 +750,7 @@ func (c *KernelTuningConfig) snapshot() (kernelTuningScan, string) {
 }
 
 func (c *KernelTuningConfig) commit(snapshot kernelTuningScan, next string) string {
-	return commitTOML(c.paths.configPath, snapshot.raw, next, false)
+	return commitConfig(c.paths, snapshot.raw, next)
 }
 
 func renderKernelTuningBlock(policy *KernelTuningPolicy) []string {
