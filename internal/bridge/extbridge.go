@@ -13,13 +13,21 @@ import (
 )
 
 func toExtBridgeConfig(cfg core.ExtBridgeSettings) extbridge.Config {
+	var selected []string
+	if len(cfg.SelectedModelIDs) > 0 {
+		selected = append([]string(nil), cfg.SelectedModelIDs...)
+	}
 	return extbridge.Config{
 		Enabled:              cfg.Enabled,
 		Port:                 cfg.Port,
 		TargetModelID:        cfg.TargetModelID,
+		DefaultModelID:       cfg.DefaultModelID,
 		OverrideQuickActions: cfg.OverrideQuickActions,
 		OverrideOfficial:     cfg.OverrideOfficial,
 		InjectModels:         cfg.InjectModels,
+		HideOfficialModels:   cfg.HideOfficialModels,
+		ModelSyncMode:        cfg.ModelSyncMode,
+		SelectedModelIDs:     selected,
 		AutoSystemProxy:      cfg.AutoSystemProxy,
 	}
 }
@@ -61,6 +69,9 @@ func (s *Service) AttachExtBridge() *extbridge.Manager {
 				return nil
 			}
 			return s.extBridgeModels(d)
+		},
+		OnModelsSynced: func() {
+			s.InvalidateState("config")
 		},
 	})
 	s.mu.Lock()
@@ -119,6 +130,28 @@ func (s *Service) extBridgeState(d core.Document) core.Document {
 			TargetHost: extbridge.TargetHost,
 		}
 	}
+	selectedIDs := make([]string, 0, len(cfg.SelectedModelIDs))
+	selectedSet := make(map[string]struct{}, len(cfg.SelectedModelIDs))
+	for _, id := range cfg.SelectedModelIDs {
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := selectedSet[trimmed]; dup {
+			continue
+		}
+		selectedSet[trimmed] = struct{}{}
+		selectedIDs = append(selectedIDs, trimmed)
+	}
+	injectedCount := len(models)
+	if cfg.ModelSyncMode == core.ExtBridgeModelSyncSelected {
+		injectedCount = 0
+		for _, m := range models {
+			if _, ok := selectedSet[m.ID]; ok {
+				injectedCount++
+			}
+		}
+	}
 	var activeTarget any
 	if cfg.TargetModelID != "" {
 		found := false
@@ -143,16 +176,50 @@ func (s *Service) extBridgeState(d core.Document) core.Document {
 			}
 		}
 	}
+	var activeDefault any
+	if cfg.DefaultModelID != "" {
+		found := false
+		for _, m := range models {
+			if m.ID == cfg.DefaultModelID {
+				_, inSelected := selectedSet[m.ID]
+				inScope := cfg.ModelSyncMode != core.ExtBridgeModelSyncSelected || inSelected
+				activeDefault = core.Document{
+					"id":            m.ID,
+					"displayName":   m.DisplayName,
+					"providerLabel": m.ProviderLabel,
+					"isKimiCode":    m.IsKimiCode,
+					"available":     true,
+					"inScope":       inScope,
+				}
+				found = true
+				break
+			}
+		}
+		if !found {
+			activeDefault = core.Document{
+				"id":          cfg.DefaultModelID,
+				"displayName": cfg.DefaultModelID,
+				"available":   false,
+				"inScope":     false,
+			}
+		}
+	}
 	return core.Document{
 		"enabled":              cfg.Enabled,
 		"port":                 cfg.Port,
 		"targetModelId":        cfg.TargetModelID,
+		"defaultModelId":       cfg.DefaultModelID,
 		"overrideQuickActions": cfg.OverrideQuickActions,
 		"overrideOfficial":     cfg.OverrideOfficial,
 		"injectModels":         cfg.InjectModels,
+		"hideOfficialModels":   cfg.HideOfficialModels,
+		"modelSyncMode":        cfg.ModelSyncMode,
+		"selectedModelIds":     selectedIDs,
+		"injectedModelCount":   injectedCount,
 		"autoSystemProxy":      cfg.AutoSystemProxy,
 		"recommendedModelId":   recommended,
 		"activeTargetModel":    activeTarget,
+		"activeDefaultModel":   activeDefault,
 		"models":               models,
 		"runtime":              runtimeStatus,
 	}
@@ -289,7 +356,7 @@ func (s *Service) editExtBridge(ctx context.Context, in core.Document, takeover 
 	flags := map[string]*bool{
 		"enabled": &nextCfg.Enabled, "autoSystemProxy": &nextCfg.AutoSystemProxy,
 		"overrideQuickActions": &nextCfg.OverrideQuickActions, "overrideOfficial": &nextCfg.OverrideOfficial,
-		"injectModels": &nextCfg.InjectModels,
+		"injectModels": &nextCfg.InjectModels, "hideOfficialModels": &nextCfg.HideOfficialModels,
 	}
 	for key, val := range in {
 		if flag := flags[key]; flag != nil {
@@ -318,6 +385,28 @@ func (s *Service) editExtBridge(ctx context.Context, in core.Document, takeover 
 				return nil, errors.New("invalid_ext_bridge_settings")
 			}
 			nextCfg.TargetModelID = strings.TrimSpace(v)
+		case "defaultModelId":
+			v, ok := val.(string)
+			if !ok {
+				return nil, errors.New("invalid_ext_bridge_settings")
+			}
+			nextCfg.DefaultModelID = strings.TrimSpace(v)
+		case "modelSyncMode":
+			v, ok := val.(string)
+			if !ok {
+				return nil, errors.New("invalid_ext_bridge_settings")
+			}
+			mode := strings.ToLower(strings.TrimSpace(v))
+			if mode != core.ExtBridgeModelSyncAll && mode != core.ExtBridgeModelSyncSelected {
+				return nil, errors.New("invalid_ext_bridge_settings")
+			}
+			nextCfg.ModelSyncMode = mode
+		case "selectedModelIds":
+			ids, ok := parseExtBridgeStringSlice(val)
+			if !ok {
+				return nil, errors.New("invalid_ext_bridge_settings")
+			}
+			nextCfg.SelectedModelIDs = ids
 		default:
 			return nil, errors.New("invalid_ext_bridge_settings")
 		}
@@ -393,6 +482,45 @@ func (s *Service) extBridgeSysProxyAction(ctx context.Context, apply bool) (any,
 		return core.Document{"ok": true, "systemProxy": st}, nil
 	}
 	return core.Document{"ok": true, "systemProxy": st, "state": state}, nil
+}
+
+func parseExtBridgeStringSlice(raw any) ([]string, bool) {
+	if raw == nil {
+		return nil, true
+	}
+	var items []string
+	switch v := raw.(type) {
+	case []string:
+		items = v
+	case []any:
+		items = make([]string, 0, len(v))
+		for _, item := range v {
+			s, ok := item.(string)
+			if !ok {
+				return nil, false
+			}
+			items = append(items, s)
+		}
+	default:
+		return nil, false
+	}
+	if len(items) > 500 {
+		return nil, false
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, rawID := range items {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out, true
 }
 
 func parseExtBridgePortInput(raw any) (int, bool) {

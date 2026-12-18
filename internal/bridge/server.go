@@ -1000,6 +1000,11 @@ func (s *Service) configure(path string, in core.Document) (any, error) {
 	if len(removed.CredentialRefs) > 0 {
 		defer s.discardUnreferencedCredentials(removed.CredentialRefs, "")
 	}
+	if path == "/api/workspace" || path == "/api/models" || path == "/api/connections" || path == "/api/connections/delete" {
+		if mgr := s.extBridgeManager(); mgr != nil {
+			mgr.BumpModelsConfigRev()
+		}
+	}
 	if s.OnConfig != nil {
 		if e = s.OnConfig(d); e != nil {
 			return nil, e

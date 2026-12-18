@@ -1206,13 +1206,14 @@
     <div class="kwp-modal__head">
       <div>
         <h3 id="extbridge-modal-title">Kimi 浏览器扩展接入</h3>
-        <p class="hint">一键接入并代理 Chrome / Edge 中的 Kimi 浏览器扩展：浏览器扩展侧边栏可直接选用本机模型，网页划词按需改选本机模型；不改官方扩展包。</p>
+        <p class="hint">一键接入并代理 Chrome / Edge 中的 Kimi 浏览器扩展：按需导入本机模型、隐藏官方模型或固定默认与划词模型；不改官方扩展包。</p>
       </div>
       <button class="iconbtn" type="button" data-close-enh-modal="extbridge" aria-label="关闭浏览器扩展接入配置"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
     </div>
     <div class="kwp-modal__body">
       <div class="subtabs extbridge-modal-tabs" role="tablist" aria-label="扩展接入配置分区">
-        <button type="button" role="tab" id="extbridge-tab-basic" data-subtab-group="extbridge" data-subtab="basic" aria-selected="true" aria-controls="extbridge-pane-basic" tabindex="0">常规</button>
+        <button type="button" role="tab" id="extbridge-tab-basic" data-subtab-group="extbridge" data-subtab="basic" aria-selected="true" aria-controls="extbridge-pane-basic" tabindex="0">概览与接入</button>
+        <button type="button" role="tab" id="extbridge-tab-models" data-subtab-group="extbridge" data-subtab="models" aria-selected="false" aria-controls="extbridge-pane-models" tabindex="-1">模型与划词</button>
         <button type="button" role="tab" id="extbridge-tab-advanced" data-subtab-group="extbridge" data-subtab="advanced" aria-selected="false" aria-controls="extbridge-pane-advanced" tabindex="-1">高级与分流</button>
       </div>
 
@@ -1224,7 +1225,7 @@
                 <strong class="setting-row__title">一键接入 Kimi 浏览器扩展</strong>
                 <span class="status-pill" id="extbridge-modal-status" data-tone="neutral">未开启</span>
               </div>
-              <p class="setting-row__desc" id="extbridge-sysproxy-line">开启时自动代理浏览器扩展域名并兼容现有系统代理（首次确认一次证书安装）；关闭即自动还原。</p>
+              <p class="setting-row__desc" id="extbridge-sysproxy-line">开启时自动代理浏览器扩展域名并兼容现有系统代理（首次确认证书信任与分流）；关闭即自动还原。</p>
               <p class="setting-row__desc" id="extbridge-stats-line">在浏览器扩展侧边栏发一条消息后，这里会实时显示「已转发」次数与最近实际服务模型。</p>
             </div>
             <div class="extbridge-hero-card__actions">
@@ -1234,25 +1235,87 @@
             </div>
           </div>
 
+          <div class="extbridge-sync-banner" id="extbridge-sync-banner" hidden role="status" data-tone="neutral"></div>
+
           <div class="extbridge-model-callout" id="extbridge-active-model-callout" data-tone="neutral">
-            <span class="extbridge-model-callout__label">当前生效方式</span>
+            <div class="extbridge-model-callout__head">
+              <span class="extbridge-model-callout__label">当前生效方式</span>
+              <button class="btn btn--quiet btn--xs" id="extbridge-open-models-tab" type="button">调整模型与划词</button>
+            </div>
             <strong class="extbridge-model-callout__value" id="extbridge-active-model-name">尚未开启</strong>
             <span class="extbridge-model-callout__note" id="extbridge-active-model-note">点击「一键开启接入」即可代理 Chrome / Edge 的 Kimi 浏览器扩展，在浏览器扩展侧边栏下拉框自由选择官方或本机网关模型。</span>
           </div>
         </div>
 
-        <div class="extbridge-quick-card">
-          <div class="extbridge-quick-card__head">
-            <strong class="setting-row__title">网页划词翻译 / 解释模型</strong>
-            <p class="setting-row__desc">浏览器扩展的网页划词悬浮条没有模型下拉框；「官方默认」会调用官方 K2.8 模型（消耗官方 Work 额度），也可改选下方任意本机网关模型，不影响在浏览器扩展侧边栏手动选择官方模型。</p>
+        <p class="hint extbridge-basic-note" id="extbridge-guide-model-rule">首次接入待扩展原缓存到期后自动刷新，之后每次调整模型范围、隐藏官方或默认模型都会在约 5 秒内自动同步，无需刷新网页或重载扩展。</p>
+      </div>
+
+      <div class="subtab-pane extbridge-pane-compact" id="extbridge-pane-models" data-subtab-group="extbridge" data-subtab-pane="models" role="tabpanel" aria-labelledby="extbridge-tab-models" hidden>
+        <div class="extbridge-quick-card extbridge-quick-card--compact">
+          <div class="extbridge-scope-head">
+            <strong class="setting-row__title">导入到浏览器扩展的模型范围</strong>
+            <div class="extbridge-scope-actions" id="extbridge-selected-actions" hidden>
+              <span class="tag" id="extbridge-selected-count">已选 0 / 0</span>
+              <button class="btn btn--quiet btn--xs" id="extbridge-select-all-btn" type="button">全选</button>
+              <button class="btn btn--quiet btn--xs" id="extbridge-select-none-btn" type="button">清空</button>
+            </div>
           </div>
-          <label class="field" id="extbridge-target-model-wrap" for="extbridge-model-select">
-            <span class="sr-only">网页划词翻译与解释模型</span>
-            <select id="extbridge-model-select" class="setting-select setting-select--wide"></select>
-          </label>
+          <fieldset class="choices choices--segmented extbridge-mode-choices" id="extbridge-sync-mode-group">
+            <legend class="sr-only">模型导入范围</legend>
+            <label class="choice">
+              <input type="radio" name="extbridge-sync-mode" id="extbridge-sync-all" value="all" checked>
+              <span class="choice__body">
+                <span class="choice__title" id="extbridge-sync-all-label">导入全部本机模型</span>
+                <span class="choice__note">随本机网关实时保持一致</span>
+              </span>
+            </label>
+            <label class="choice">
+              <input type="radio" name="extbridge-sync-mode" id="extbridge-sync-selected" value="selected">
+              <span class="choice__body">
+                <span class="choice__title">仅导入指定模型</span>
+                <span class="choice__note">手动勾选需要显示的模型</span>
+              </span>
+            </label>
+          </fieldset>
+          <div class="extbridge-model-checklist" id="extbridge-selected-models-wrap" hidden role="group" aria-label="指定导入模型列表"></div>
+          <p class="hint extbridge-warn-note" id="extbridge-selected-empty-warn" hidden>当前未勾选任何本机模型，扩展侧边栏将自动保留官方模型以避免列表为空。</p>
         </div>
 
-        <p class="hint extbridge-basic-note" id="extbridge-guide-model-rule">开启后浏览器扩展模型列表缓存约 5 分钟自动刷新（重载扩展可立即看到本机模型）；浏览器扩展侧边栏选官方走官方、选本机模型走本机网关，网页划词保持官方默认（调用官方 K2.8 模型）。</p>
+        <div class="setting-group">
+          <div class="setting-row setting-row--compact">
+            <div class="setting-row__info">
+              <strong class="setting-row__title">隐藏官方模型（侧边栏仅显示本机模型）</strong>
+              <p class="setting-row__desc">关闭时官方模型统一排在前、本机模型排在后；开启后侧边栏下拉框仅保留你导入的本机模型。</p>
+            </div>
+            <label class="kwp-switch" aria-label="隐藏浏览器扩展中的官方模型"><input type="checkbox" id="extbridge-hide-official-toggle"><span class="kwp-switch__track"></span></label>
+          </div>
+        </div>
+
+        <div class="extbridge-dual-select-grid">
+          <div class="extbridge-quick-card extbridge-quick-card--compact">
+            <div class="extbridge-quick-card__head">
+              <strong class="setting-row__title">侧边栏固定默认模型</strong>
+              <p class="setting-row__desc">打开扩展时默认选中的对话模型，仍可随时在下拉框切换。</p>
+            </div>
+            <label class="field" for="extbridge-default-model-select">
+              <span class="sr-only">侧边栏固定默认模型</span>
+              <select id="extbridge-default-model-select" class="setting-select setting-select--wide"></select>
+            </label>
+          </div>
+
+          <div class="extbridge-quick-card extbridge-quick-card--compact">
+            <div class="extbridge-quick-card__head">
+              <strong class="setting-row__title">网页划词翻译 / 解释模型</strong>
+              <p class="setting-row__desc">划词默认走官方 K2.8 模型，也可改成本机模型。</p>
+            </div>
+            <label class="field" id="extbridge-target-model-wrap" for="extbridge-model-select">
+              <span class="sr-only">网页划词翻译与解释模型</span>
+              <select id="extbridge-model-select" class="setting-select setting-select--wide"></select>
+            </label>
+          </div>
+        </div>
+
+        <p class="hint extbridge-basic-note" id="extbridge-models-sync-hint">修改后立即保存；开启接入且完成首次同步后，浏览器扩展会在约 5 秒内自动刷新列表。</p>
       </div>
 
       <div class="subtab-pane" id="extbridge-pane-advanced" data-subtab-group="extbridge" data-subtab-pane="advanced" role="tabpanel" aria-labelledby="extbridge-tab-advanced" hidden>
@@ -1329,6 +1392,92 @@
             </div>
           </div>
         </details>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- 增强配置弹窗：3c. Kimi 浏览器扩展一键接入确认 -->
+<div class="kwp-modal" id="enh-modal-extbridge-setup" hidden role="dialog" aria-modal="true" aria-labelledby="extbridge-setup-title">
+  <div class="kwp-modal__dialog kwp-modal__dialog--lg extbridge-setup-dialog">
+    <div class="kwp-modal__head">
+      <div>
+        <h3 id="extbridge-setup-title">一键接入 Kimi 浏览器扩展</h3>
+        <p class="hint" id="extbridge-setup-subtitle">确认导入范围、官方模型与默认设置后立即开启，关闭时自动还原系统代理。</p>
+      </div>
+      <button class="iconbtn" type="button" data-close-enh-modal="extbridgeSetup" aria-label="取消一键接入"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+    </div>
+    <div class="kwp-modal__body extbridge-setup-body">
+      <div class="extbridge-quick-card extbridge-quick-card--compact">
+        <div class="extbridge-scope-head">
+          <strong class="setting-row__title">1. 导入全部模型还是指定模型？</strong>
+          <div class="extbridge-scope-actions" id="extbridge-setup-selected-actions" hidden>
+            <span class="tag" id="extbridge-setup-selected-count">已选 0 / 0</span>
+            <button class="btn btn--quiet btn--xs" id="extbridge-setup-select-all" type="button">全选</button>
+            <button class="btn btn--quiet btn--xs" id="extbridge-setup-select-none" type="button">清空</button>
+          </div>
+        </div>
+        <fieldset class="choices choices--segmented extbridge-mode-choices" id="extbridge-setup-mode-group">
+          <legend class="sr-only">选择导入模型范围</legend>
+          <label class="choice">
+            <input type="radio" name="extbridge-setup-mode" id="extbridge-setup-mode-all" value="all" checked>
+            <span class="choice__body">
+              <span class="choice__title" id="extbridge-setup-mode-all-label">导入全部本机模型</span>
+              <span class="choice__note">与本机网关保持同步</span>
+            </span>
+          </label>
+          <label class="choice">
+            <input type="radio" name="extbridge-setup-mode" id="extbridge-setup-mode-selected" value="selected">
+            <span class="choice__body">
+              <span class="choice__title">仅导入指定模型</span>
+              <span class="choice__note">按需勾选常用模型</span>
+            </span>
+          </label>
+        </fieldset>
+        <div class="extbridge-model-checklist extbridge-model-checklist--setup" id="extbridge-setup-model-list" hidden role="group" aria-label="勾选要导入的模型"></div>
+        <p class="hint extbridge-warn-note" id="extbridge-setup-empty-warn" hidden>未勾选模型时会自动保留官方模型，避免扩展下拉框为空。</p>
+      </div>
+
+      <div class="setting-group">
+        <div class="setting-row setting-row--compact">
+          <div class="setting-row__info">
+            <strong class="setting-row__title">2. 隐藏官方模型（侧边栏仅保留本机模型）</strong>
+            <p class="setting-row__desc">关闭时官方模型在前、本机模型在后；开启后侧边栏不再显示官方模型。</p>
+          </div>
+          <label class="kwp-switch" aria-label="开启时隐藏官方模型"><input type="checkbox" id="extbridge-setup-hide-official"><span class="kwp-switch__track"></span></label>
+        </div>
+      </div>
+
+      <div class="extbridge-dual-select-grid">
+        <div class="extbridge-quick-card extbridge-quick-card--compact">
+          <div class="extbridge-quick-card__head">
+            <strong class="setting-row__title">3. 固定默认模型</strong>
+            <p class="setting-row__desc">打开浏览器扩展侧边栏时默认选中的模型。</p>
+          </div>
+          <label class="field" for="extbridge-setup-default-model">
+            <span class="sr-only">固定默认模型</span>
+            <select id="extbridge-setup-default-model" class="setting-select setting-select--wide"></select>
+          </label>
+        </div>
+
+        <div class="extbridge-quick-card extbridge-quick-card--compact">
+          <div class="extbridge-quick-card__head">
+            <strong class="setting-row__title">4. 网页划词翻译 / 解释模型</strong>
+            <p class="setting-row__desc">划词默认走官方 K2.8 模型，也可改成本机模型。</p>
+          </div>
+          <label class="field" for="extbridge-setup-quick-model">
+            <span class="sr-only">网页划词翻译与解释模型</span>
+            <select id="extbridge-setup-quick-model" class="setting-select setting-select--wide"></select>
+          </label>
+        </div>
+      </div>
+
+      <div class="extbridge-setup-foot">
+        <span class="hint" id="extbridge-setup-foot-note">将自动完成专用证书信任与系统分流配置，之后也可随时在「配置」中微调。</span>
+        <div class="action-line">
+          <button class="btn btn--outline btn--sm" type="button" data-close-enh-modal="extbridgeSetup">取消</button>
+          <button class="btn btn--primary btn--sm" id="extbridge-setup-confirm" type="button">确认并一键接入</button>
+        </div>
       </div>
     </div>
   </div>

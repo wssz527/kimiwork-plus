@@ -339,6 +339,109 @@ func TestExtBridgeAPILifecycleAndRealGatewayForwarding(t *testing.T) {
 	}
 }
 
+func TestExtBridgeTakeoverAtomicallySavesModelPreferencesAndTracksSync(t *testing.T) {
+	svc, _, _, dir := newV12TestService(t)
+	var trusted atomic.Bool
+	var pacActive atomic.Bool
+	port := pickBridgeFreePort(t)
+	mgr := extbridge.NewManager(extbridge.Options{
+		Profile:  kimiWorkExtBridgeProfile(),
+		StateDir: dir,
+		ListModels: func(context.Context) []extbridge.GatewayModel {
+			d, _, err := svc.Store.Read()
+			if err != nil {
+				return nil
+			}
+			return svc.extBridgeModels(d)
+		},
+		OnModelsSynced: func() { svc.InvalidateState("config") },
+		VerifyTrust:    func(context.Context, string, []byte, string) (bool, error) { return trusted.Load(), nil },
+		InspectSysProxy: func(context.Context, int) extbridge.SystemProxyStatus {
+			return extbridge.SystemProxyStatus{Supported: true, Active: pacActive.Load()}
+		},
+		ApplySysProxy:   func(context.Context, string, string) error { pacActive.Store(true); return nil },
+		RestoreSysProxy: func(context.Context, string, int) error { pacActive.Store(false); return nil },
+		InstallAndApply: func(context.Context, string, string, string) (bool, error) {
+			trusted.Store(true)
+			pacActive.Store(true)
+			return false, nil
+		},
+	})
+	svc.ExtBridge = mgr
+	defer mgr.Close()
+
+	_, st := v12Request(t, svc, http.MethodGet, "/api/state", nil)
+	rev := core.String(st["revision"])
+	code, res := v12Request(t, svc, http.MethodPost, "/api/workspace", core.Document{
+		"revision": rev,
+		"connections": []any{
+			core.Document{
+				"id":        "conn-a",
+				"name":      "Provider A",
+				"baseURL":   "https://a.example/v1",
+				"apiKeyEnv": "PROVIDER_A_KEY",
+				"apiKey":    "sk-test-provider-a",
+				"protocols": []any{"chat"},
+			},
+		},
+		"models": []any{
+			core.Document{"id": "kimi-model-a", "name": "Model A", "connectionId": "conn-a", "upstreamModelId": "model-a", "protocol": "chat", "contextWindow": float64(128000)},
+			core.Document{"id": "kimi-model-b", "name": "Model B", "connectionId": "conn-a", "upstreamModelId": "model-b", "protocol": "chat", "contextWindow": float64(128000)},
+		},
+	})
+	if code != 200 {
+		t.Fatalf("seed workspace = %d: %#v", code, res)
+	}
+	rev = core.String(core.Object(res["state"])["revision"])
+
+	code, tkRes := v12Request(t, svc, http.MethodPost, "/api/ext-bridge/takeover", core.Document{
+		"revision":             rev,
+		"enabled":              true,
+		"port":                 port,
+		"modelSyncMode":        core.ExtBridgeModelSyncSelected,
+		"selectedModelIds":     []any{"kimi-model-b"},
+		"hideOfficialModels":   true,
+		"defaultModelId":       "kimi-model-b",
+		"targetModelId":        "kimi-model-a",
+		"overrideQuickActions": true,
+	})
+	if code != 200 || tkRes["ok"] != true {
+		t.Fatalf("takeover with setup choices = %d: %#v", code, tkRes)
+	}
+	st = core.Object(tkRes["state"])
+	rev = core.String(st["revision"])
+	eb := core.Object(st["extBridge"])
+	if eb["modelSyncMode"] != core.ExtBridgeModelSyncSelected ||
+		eb["hideOfficialModels"] != true ||
+		eb["defaultModelId"] != "kimi-model-b" ||
+		eb["targetModelId"] != "kimi-model-a" ||
+		eb["injectedModelCount"] != float64(1) {
+		t.Fatalf("unexpected extBridge state after setup takeover: %#v", eb)
+	}
+	activeDef := core.Object(eb["activeDefaultModel"])
+	if activeDef["id"] != "kimi-model-b" || activeDef["available"] != true || activeDef["inScope"] != true {
+		t.Fatalf("unexpected activeDefaultModel: %#v", activeDef)
+	}
+	revBeforeModelEdit := intFromAny(core.Object(eb["runtime"])["modelsConfigRev"])
+
+	// Mutating gateway models via /api/models advances modelsConfigRev for extension sync tracking.
+	code, mRes := v12Request(t, svc, http.MethodPost, "/api/models", core.Document{
+		"revision": rev,
+		"models": []any{
+			core.Document{"id": "kimi-model-a", "name": "Model A", "connectionId": "conn-a", "upstreamModelId": "model-a", "protocol": "chat", "contextWindow": float64(128000)},
+			core.Document{"id": "kimi-model-b", "name": "Model B", "connectionId": "conn-a", "upstreamModelId": "model-b", "protocol": "chat", "contextWindow": float64(128000)},
+			core.Document{"id": "kimi-model-c", "name": "Model C", "connectionId": "conn-a", "upstreamModelId": "model-c", "protocol": "chat", "contextWindow": float64(128000)},
+		},
+	})
+	if code != 200 {
+		t.Fatalf("update models = %d: %#v", code, mRes)
+	}
+	revAfterModelEdit := intFromAny(core.Object(core.Object(core.Object(mRes["state"])["extBridge"])["runtime"])["modelsConfigRev"])
+	if revAfterModelEdit <= revBeforeModelEdit {
+		t.Fatalf("expected /api/models to bump modelsConfigRev (%d -> %d)", revBeforeModelEdit, revAfterModelEdit)
+	}
+}
+
 func TestExtBridgeModelsPrefersUpstreamModelIDOverGatewayRoutingID(t *testing.T) {
 	svc := &Service{}
 	doc := core.Document{

@@ -99,7 +99,7 @@ function baseStateData() {
 
 /* 加载真实的 app-enhancements.js（连带 app-core.js / ui-primitives.js），
    用假 fetch 拦截全部 HTTP 调用，验证前端真实发出的请求与竞态行为。 */
-async function mountEnhancementsHarness({ initialData = baseStateData() } = {}) {
+async function mountEnhancementsHarness({ initialData = baseStateData(), renderOnAdopt = false } = {}) {
   const nodes = new Map();
   const docListeners = {};
   const els = {};
@@ -169,10 +169,14 @@ async function mountEnhancementsHarness({ initialData = baseStateData() } = {}) 
   core.state.data = initialData;
   core.state.key = 'k';
   core.state.view = 'enhancements';
-  const panel = entry.namespace.mountEnhancements({
+  let panel;
+  panel = entry.namespace.mountEnhancements({
     onAdoptState: (next) => {
       adopted.push(next);
-      if (next) core.state.data = next;
+      if (next) {
+        core.state.data = next;
+        if (renderOnAdopt && panel) panel.render(next);
+      }
     },
     onRefresh: async (opts) => {
       refreshes.push(opts || {});
@@ -276,7 +280,8 @@ test('v1.2 index.html and tray.html enforce zero inline style attributes, zero 2
   assert.ok(html.includes('id="pm-manual-custom-model"'), 'manual custom model fallback present in provider modal');
   assert.ok(html.includes('id="ce-proxy-policy"'), 'per-provider proxy exit policy present in connection editor');
   assert.ok(html.includes('id="enh-tab-interaction"') && html.includes('id="enh-tab-runtime"'), 'enhancements view uses 2 one-screen subtabs');
-  assert.ok(html.includes('id="extbridge-tab-basic"') && html.includes('id="extbridge-tab-advanced"'), 'extbridge modal uses 2 compact subtabs');
+  assert.ok(html.includes('id="extbridge-tab-basic"') && html.includes('id="extbridge-tab-models"') && html.includes('id="extbridge-tab-advanced"'), 'extbridge modal uses 3 compact subtabs');
+  assert.ok(html.includes('id="enh-modal-extbridge-setup"') && html.includes('id="extbridge-setup-confirm"'), 'extbridge one-click setup prompt modal present');
   assert.equal(html.includes('id="extbridge-override-toggle"'), false, 'conflicting hijack-all-official switch removed from extbridge UI');
   assert.ok(html.includes('官方 K2.8 模型'), 'extbridge modal explicitly notes official default uses K2.8');
   assert.ok(html.includes('data-hp-scope="sidebar"'), 'hotpatch sidebar scope pill present');
@@ -864,6 +869,163 @@ test('extBridge sibling ownership renders peaceful handover UX without false con
   await new Promise((r) => setTimeout(r, 0));
   assert.ok(calls.some((c) => c.path === '/api/ext-bridge/takeover' && c.body?.enabled === true));
   assert.equal(els['extbridge-modal-status'].textContent, '已一键接入');
+});
+
+test('extBridge setup prompt modal, model scope/hide/default controls, and live sync banner wire end-to-end', async () => {
+  const extraIds = [
+    'enh-modal-extbridge-setup', 'extbridge-setup-title', 'extbridge-setup-subtitle',
+    'extbridge-setup-mode-all', 'extbridge-setup-mode-selected', 'extbridge-setup-mode-all-label',
+    'extbridge-setup-selected-actions', 'extbridge-setup-selected-count',
+    'extbridge-setup-select-all', 'extbridge-setup-select-none',
+    'extbridge-setup-model-list', 'extbridge-setup-empty-warn',
+    'extbridge-setup-hide-official', 'extbridge-setup-default-model', 'extbridge-setup-quick-model',
+    'extbridge-setup-confirm', 'extbridge-sync-banner', 'extbridge-open-models-tab',
+    'extbridge-sync-all', 'extbridge-sync-selected', 'extbridge-sync-all-label',
+    'extbridge-selected-actions', 'extbridge-selected-count', 'extbridge-select-all-btn', 'extbridge-select-none-btn',
+    'extbridge-selected-models-wrap', 'extbridge-selected-empty-warn',
+    'extbridge-hide-official-toggle', 'extbridge-default-model-select', 'extbridge-models-sync-hint',
+  ];
+  const initial = baseStateData();
+  initial.extBridge.models = [
+    { id: 'kimi-for-coding', displayName: 'Kimi for Coding', providerLabel: 'Kimi Code (国内)', isKimiCode: true },
+    { id: 'deepseek-r1', displayName: 'DeepSeek R1', providerLabel: 'DeepSeek', isKimiCode: false },
+  ];
+  initial.extBridge.modelSyncMode = 'all';
+  initial.extBridge.selectedModelIds = [];
+  initial.extBridge.hideOfficialModels = false;
+  initial.extBridge.defaultModelId = '';
+
+  const origIds = [...ENH_IDS];
+  ENH_IDS.push(...extraIds);
+  let h;
+  try {
+    h = await mountEnhancementsHarness({ initialData: initial, renderOnAdopt: true });
+  } finally {
+    ENH_IDS.length = 0;
+    ENH_IDS.push(...origIds);
+  }
+  const { els, core } = h;
+  els['enh-modal-extbridge-setup'].hidden = true;
+  const calls = [];
+  h.respondWith(async (path, options) => {
+    const body = jsonBody(options);
+    calls.push({ path, body });
+    if (path === '/api/ext-bridge/takeover') {
+      const enabled = Boolean(body.enabled);
+      const next = {
+        ...core.state.data,
+        revision: 'rev-2',
+        extBridge: {
+          ...core.state.data.extBridge,
+          ...body,
+          enabled,
+          injectedModelCount: body.modelSyncMode === 'selected' ? (body.selectedModelIds || []).length : core.state.data.extBridge.models.length,
+          runtime: {
+            running: enabled,
+            port: 28766,
+            cert: { exists: true, trusted: true },
+            systemProxy: { supported: true, active: enabled, configuredUrl: enabled ? 'http://127.0.0.1:28766/kwp-extbridge.pac' : '' },
+            modelsConfigRev: 2,
+            modelsSyncedRev: 0,
+            modelsSyncedAt: 0,
+          },
+        },
+      };
+      return h.okJson({ ok: true, takeover: { ok: true, certTrusted: true, systemProxy: next.extBridge.runtime.systemProxy }, state: next });
+    }
+    if (path === '/api/ext-bridge') {
+      const next = {
+        ...core.state.data,
+        revision: 'rev-3',
+        extBridge: {
+          ...core.state.data.extBridge,
+          ...body,
+          runtime: {
+            ...core.state.data.extBridge.runtime,
+            modelsConfigRev: 3,
+          },
+        },
+      };
+      return h.okJson({ ok: true, state: next });
+    }
+    return h.okJson({ ok: true });
+  });
+
+  // 1. Toggling ON from OFF opens the setup confirmation modal instead of firing takeover blindly.
+  els['enh-extbridge-toggle'].checked = true;
+  await els['enh-extbridge-toggle'].fire('change', { target: els['enh-extbridge-toggle'] });
+  assert.equal(els['enh-extbridge-toggle'].checked, false, 'toggle stays unchecked until setup confirmed');
+  assert.equal(els['enh-modal-extbridge-setup'].hidden, false, 'setup prompt modal opens');
+  assert.equal(calls.length, 0, 'no takeover request before user confirms setup');
+
+  // 2. Configure selected mode, hide official models, fixed default model, and quick-action model in setup modal.
+  els['extbridge-setup-mode-selected'].checked = true;
+  await els['extbridge-setup-mode-selected'].fire('change', { target: els['extbridge-setup-mode-selected'] });
+  assert.equal(els['extbridge-setup-model-list'].hidden, false);
+  assert.equal(els['extbridge-setup-selected-count'].textContent, '已选 2 / 2');
+  assert.equal(els['extbridge-setup-model-list'].children.length, 2, 'renders 2 checklist label rows');
+  const firstLabel = els['extbridge-setup-model-list'].children[0];
+  assert.equal(firstLabel.className, 'extbridge-model-check');
+  assert.equal(firstLabel.children[0].tagName, 'INPUT');
+  assert.equal(firstLabel.children[0].type, 'checkbox');
+  assert.equal(firstLabel.children[0].checked, true);
+  assert.equal(firstLabel.children[1].children[0].textContent, 'Kimi for Coding');
+
+  els['extbridge-setup-hide-official'].checked = true;
+  await els['extbridge-setup-hide-official'].fire('change', { target: els['extbridge-setup-hide-official'] });
+  assert.equal(els['extbridge-setup-default-model'].children[0].textContent, '自动使用首个本机模型');
+  assert.equal(els['extbridge-setup-model-list'].children[0], firstLabel, 'checklist reuses existing DOM nodes without resetting scroll or focus');
+
+  els['extbridge-setup-default-model'].value = 'deepseek-r1';
+  await els['extbridge-setup-default-model'].fire('change', { target: els['extbridge-setup-default-model'] });
+  els['extbridge-setup-quick-model'].value = 'kimi-for-coding';
+  await els['extbridge-setup-quick-model'].fire('change', { target: els['extbridge-setup-quick-model'] });
+
+  await els['extbridge-setup-confirm'].fire('click');
+  await new Promise((r) => setTimeout(r, 0));
+  const tk = calls.find((c) => c.path === '/api/ext-bridge/takeover');
+  assert.ok(tk, 'confirm submits atomic takeover');
+  assert.equal(tk.body.enabled, true);
+  assert.equal(tk.body.modelSyncMode, 'selected');
+  assert.deepEqual(tk.body.selectedModelIds, ['kimi-for-coding', 'deepseek-r1']);
+  assert.equal(tk.body.hideOfficialModels, true);
+  assert.equal(tk.body.defaultModelId, 'deepseek-r1');
+  assert.equal(tk.body.targetModelId, 'kimi-for-coding');
+  assert.equal(tk.body.overrideQuickActions, true);
+  assert.equal(els['enh-modal-extbridge-setup'].hidden, true, 'setup modal closes after takeover');
+
+  // 3. Open config modal and verify sync progress banner states: waiting -> synced -> pending.
+  h.panel.openModal('extbridge');
+  assert.equal(els['extbridge-sync-banner'].hidden, false);
+  assert.equal(els['extbridge-sync-banner'].dataset.tone, 'warn');
+  assert.match(els['extbridge-sync-banner'].textContent, /正等待浏览器扩展同步列表/);
+
+  core.state.data.extBridge.runtime.modelsSyncedRev = 2;
+  core.state.data.extBridge.runtime.modelsSyncedAt = 1797600000;
+  h.panel.render(core.state.data);
+  assert.equal(els['extbridge-sync-banner'].dataset.tone, 'ok');
+  assert.match(els['extbridge-sync-banner'].textContent, /浏览器扩展已同步最新模型列表/);
+
+  // 4. Tab 2 controls save immediately, re-enable controls in finally (even when onAdoptState renders synchronously), and advance sync state to pending.
+  els['extbridge-hide-official-toggle'].checked = false;
+  await els['extbridge-hide-official-toggle'].fire('change', { target: els['extbridge-hide-official-toggle'] });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(calls.some((c) => c.path === '/api/ext-bridge' && c.body.hideOfficialModels === false));
+  assert.equal(els['extbridge-hide-official-toggle'].disabled, false, 'toggle must re-enable after saveExtBridge finishes');
+  assert.equal(els['extbridge-default-model-select'].disabled, false, 'default model select must re-enable after saveExtBridge finishes');
+  assert.equal(els['extbridge-model-select'].disabled, false, 'quick model select must re-enable after saveExtBridge finishes');
+  assert.equal(els['extbridge-select-all-btn'].disabled, false, 'select-all button must re-enable after saveExtBridge finishes');
+  assert.equal(els['extbridge-sync-banner'].dataset.tone, 'warn');
+  assert.match(els['extbridge-sync-banner'].textContent, /约 5 秒内自动刷新/);
+
+  // 5. Clicking 清空 in selected mode clears defaultModelId and surfaces empty fallback warning.
+  await els['extbridge-select-none-btn'].fire('click');
+  await new Promise((r) => setTimeout(r, 0));
+  const clearCall = calls.find((c) => c.path === '/api/ext-bridge' && Array.isArray(c.body.selectedModelIds) && c.body.selectedModelIds.length === 0);
+  assert.ok(clearCall, '清空 saves empty selectedModelIds');
+  assert.equal(clearCall.body.defaultModelId, '', 'clearing all models clears out-of-scope defaultModelId');
+  assert.equal(els['extbridge-selected-empty-warn'].hidden, false);
+  assert.equal(els['extbridge-select-none-btn'].disabled, false);
 });
 
 test('index.html exposes compact desktop-launcher row in Settings connection pane', () => {

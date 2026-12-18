@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/hex"
@@ -24,10 +25,19 @@ import (
 )
 
 const (
-	trustCacheTTL      = 15 * time.Second
-	sysProxyCacheTTL   = 5 * time.Second
-	maxModelsBodyBytes = 4 << 20
+	trustCacheTTL                  = 15 * time.Second
+	sysProxyCacheTTL               = 5 * time.Second
+	maxModelsBodyBytes             = 4 << 20
+	extensionModelsCacheTTLSeconds = 5
+	upstreamModelsCacheTTL         = 60 * time.Second
+	maxUpstreamModelsCacheEntries  = 8
 )
+
+type upstreamModelsCacheEntry struct {
+	headers   http.Header
+	body      []byte
+	expiresAt time.Time
+}
 
 // GatewayModel describes a configured Kimi Code model exposed to the official
 // Kimi Chrome/Edge browser extension under the kcp/ prefix.
@@ -66,6 +76,9 @@ type Options struct {
 	SharedLeasePath string
 	// ProbeSiblingAlive overrides the loopback sibling liveness check in unit tests.
 	ProbeSiblingAlive func(ctx context.Context, pacURL string, port int) bool
+	// OnModelsSynced is invoked asynchronously when a real browser extension
+	// fetches /coding/v1/models and advances the observed sync revision.
+	OnModelsSynced func()
 }
 
 // Status reports the live runtime, certificate, and OS proxy state of the relay.
@@ -82,6 +95,9 @@ type Status struct {
 	LastModel           string            `json:"lastModel,omitempty"`
 	LastError           string            `json:"lastError,omitempty"`
 	LastAt              int64             `json:"lastAt,omitempty"`
+	ModelsConfigRev     int64             `json:"modelsConfigRev"`
+	ModelsSyncedRev     int64             `json:"modelsSyncedRev"`
+	ModelsSyncedAt      int64             `json:"modelsSyncedAt,omitempty"`
 }
 
 // SelfTestResult summarizes a live end-to-end CONNECT + TLS + /models probe.
@@ -128,13 +144,19 @@ type Manager struct {
 	connsMu sync.Mutex
 	conns   map[net.Conn]struct{}
 
-	intercepted atomic.Int64
-	passthrough atomic.Int64
+	intercepted     atomic.Int64
+	passthrough     atomic.Int64
+	modelsConfigRev atomic.Int64
 
-	telemetryMu sync.RWMutex
-	lastModel   string
-	lastError   string
-	lastAt      int64
+	telemetryMu     sync.RWMutex
+	lastModel       string
+	lastError       string
+	lastAt          int64
+	modelsSyncedRev int64
+	modelsSyncedAt  int64
+
+	modelsCacheMu sync.Mutex
+	modelsCache   map[string]upstreamModelsCacheEntry
 }
 
 // NewManager creates an idle extension bridge Manager. Call Configure to start.
@@ -155,6 +177,7 @@ func NewManager(opts Options) *Manager {
 		cfg:           profile.DefaultConfig(),
 		conns:         make(map[net.Conn]struct{}),
 	}
+	m.modelsConfigRev.Store(1)
 	// Direct dial (Proxy: nil) prevents both self-loops and indirect
 	// Clash/Mihomo/ZeroOmega -> extbridge -> Clash loops for agent-gw.kimi.com.
 	m.defaultTrans = &http.Transport{
@@ -208,19 +231,89 @@ func (m *Manager) isSilentSysProxy() bool {
 	return systemProxySilentLifecycle()
 }
 
+func cloneConfig(cfg Config) Config {
+	if len(cfg.SelectedModelIDs) > 0 {
+		cfg.SelectedModelIDs = append([]string(nil), cfg.SelectedModelIDs...)
+	} else {
+		cfg.SelectedModelIDs = nil
+	}
+	return cfg
+}
+
+func modelsCatalogConfigEqual(a, b Config) bool {
+	if a.Enabled != b.Enabled ||
+		a.InjectModels != b.InjectModels ||
+		a.HideOfficialModels != b.HideOfficialModels ||
+		a.ModelSyncMode != b.ModelSyncMode ||
+		a.OverrideOfficial != b.OverrideOfficial ||
+		a.DefaultModelID != b.DefaultModelID ||
+		a.TargetModelID != b.TargetModelID ||
+		len(a.SelectedModelIDs) != len(b.SelectedModelIDs) {
+		return false
+	}
+	for i := range a.SelectedModelIDs {
+		if a.SelectedModelIDs[i] != b.SelectedModelIDs[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// BumpModelsConfigRev marks the exposed gateway model catalog as changed so the
+// UI reports pending sync until the browser extension refreshes /coding/v1/models.
+func (m *Manager) BumpModelsConfigRev() {
+	m.mu.Lock()
+	enabled := m.cfg.Enabled
+	m.mu.Unlock()
+	if enabled {
+		m.modelsConfigRev.Add(1)
+	}
+}
+
+func (m *Manager) resetModelsSyncStateLocked() {
+	m.telemetryMu.Lock()
+	m.modelsSyncedRev = 0
+	m.modelsSyncedAt = 0
+	m.telemetryMu.Unlock()
+}
+
+func (m *Manager) recordModelsSynced(rev int64) {
+	now := time.Now().Unix()
+	m.mu.Lock()
+	if !m.cfg.Enabled {
+		m.mu.Unlock()
+		return
+	}
+	m.telemetryMu.Lock()
+	changed := m.modelsSyncedAt == 0 || rev > m.modelsSyncedRev
+	if rev > m.modelsSyncedRev {
+		m.modelsSyncedRev = rev
+	}
+	m.modelsSyncedAt = now
+	m.telemetryMu.Unlock()
+	m.mu.Unlock()
+	if changed && m.opts.OnModelsSynced != nil {
+		go m.opts.OnModelsSynced()
+	}
+}
+
 // Configure applies updated Config. When enabled on the same port, routing
 // options update live without restarting the listener.
 func (m *Manager) Configure(cfg Config) error {
-	if cfg.Port == 0 {
-		cfg.Port = m.profile.DefaultPort
-	}
+	cfg = m.profile.NormalizeConfig(cloneConfig(cfg))
 	if cfg.Port < 1024 || cfg.Port > 65535 {
 		return errors.New("invalid_ext_bridge_port")
 	}
 
 	m.mu.Lock()
+	prevCfg := m.cfg
+	catalogChanged := !modelsCatalogConfigEqual(prevCfg, cfg)
 	if !cfg.Enabled {
-		m.cfg = cfg
+		m.cfg = cloneConfig(cfg)
+		if catalogChanged {
+			m.modelsConfigRev.Add(1)
+		}
+		m.resetModelsSyncStateLocked()
 		srv, ln := m.detachLocked()
 		m.mu.Unlock()
 		m.shutdownServer(srv, ln)
@@ -228,7 +321,10 @@ func (m *Manager) Configure(cfg Config) error {
 	}
 
 	if m.running && m.listenPort == cfg.Port {
-		m.cfg = cfg
+		m.cfg = cloneConfig(cfg)
+		if catalogChanged {
+			m.modelsConfigRev.Add(1)
+		}
 		m.mu.Unlock()
 		return nil
 	}
@@ -249,7 +345,11 @@ func (m *Manager) Configure(cfg Config) error {
 
 	m.mu.Lock()
 	oldSrv, oldLn := m.detachLocked()
-	m.cfg = cfg
+	catalogChanged = !modelsCatalogConfigEqual(m.cfg, cfg)
+	m.cfg = cloneConfig(cfg)
+	if catalogChanged || !prevCfg.Enabled {
+		m.modelsConfigRev.Add(1)
+	}
 	m.running = true
 	m.listenAddr = ln.Addr().String()
 	if tcp, ok := ln.Addr().(*net.TCPAddr); ok {
@@ -322,7 +422,7 @@ func (m *Manager) shutdownServer(srv *http.Server, ln net.Listener) {
 func (m *Manager) currentConfig() Config {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.cfg
+	return cloneConfig(m.cfg)
 }
 
 func (m *Manager) currentListen() (bool, string, int) {
@@ -358,6 +458,8 @@ func (m *Manager) Status(ctx context.Context) Status {
 	lastModel := m.lastModel
 	lastErr := m.lastError
 	lastAt := m.lastAt
+	syncedRev := m.modelsSyncedRev
+	syncedAt := m.modelsSyncedAt
 	m.telemetryMu.RUnlock()
 
 	pacURL := ""
@@ -377,6 +479,9 @@ func (m *Manager) Status(ctx context.Context) Status {
 		LastModel:           lastModel,
 		LastError:           lastErr,
 		LastAt:              lastAt,
+		ModelsConfigRev:     m.modelsConfigRev.Load(),
+		ModelsSyncedRev:     syncedRev,
+		ModelsSyncedAt:      syncedAt,
 	}
 }
 
@@ -1224,13 +1329,16 @@ func (m *Manager) handleTargetHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/coding/v1/models":
+		reqRev := m.modelsConfigRev.Load()
 		cfg := m.currentConfig()
 		if !cfg.InjectModels && !m.isSelfTest(r) {
 			m.passthrough.Add(1)
-			m.forwardUpstream(w, r, nil)
+			if status := m.forwardUpstream(w, r, nil); status >= 200 && status < 300 {
+				m.recordModelsSynced(reqRev)
+			}
 			return
 		}
-		m.handleModels(w, r, cfg)
+		m.handleModels(w, r, cfg, reqRev)
 	case r.Method == http.MethodPost && r.URL.Path == "/coding/v1/chat/completions":
 		m.handleChatCompletions(w, r)
 	default:
@@ -1288,13 +1396,70 @@ func writeCORSHeaders(w http.ResponseWriter, origin, reqHeaders string) {
 	h.Add("Vary", "Origin")
 }
 
-func (m *Manager) handleModels(w http.ResponseWriter, r *http.Request, cfg Config) {
+func setExtensionModelsCacheTTL(doc map[string]any) {
+	// Official Kimi extension reads `o.cacheTtlSeconds ?? o.cache_ttl_seconds`,
+	// so strip any upstream camelCase TTL before setting our short local TTL.
+	delete(doc, "cacheTtlSeconds")
+	doc["cache_ttl_seconds"] = extensionModelsCacheTTLSeconds
+}
+
+func upstreamModelsCacheKey(r *http.Request) string {
+	sum := sha256.Sum256([]byte(
+		strings.TrimSpace(r.Header.Get("Authorization")) + "\x00" +
+			strings.TrimSpace(r.Header.Get("X-Language")) + "\x00" +
+			r.URL.RequestURI(),
+	))
+	return hex.EncodeToString(sum[:])
+}
+
+func (m *Manager) getCachedUpstreamModels(key string) (http.Header, []byte, bool) {
+	m.modelsCacheMu.Lock()
+	defer m.modelsCacheMu.Unlock()
+	if m.modelsCache == nil {
+		return nil, nil, false
+	}
+	entry, ok := m.modelsCache[key]
+	if !ok || time.Now().After(entry.expiresAt) {
+		delete(m.modelsCache, key)
+		return nil, nil, false
+	}
+	return entry.headers.Clone(), append([]byte(nil), entry.body...), true
+}
+
+func (m *Manager) putCachedUpstreamModels(key string, headers http.Header, body []byte) {
+	m.modelsCacheMu.Lock()
+	defer m.modelsCacheMu.Unlock()
+	if m.modelsCache == nil {
+		m.modelsCache = make(map[string]upstreamModelsCacheEntry)
+	}
+	now := time.Now()
+	for k, v := range m.modelsCache {
+		if now.After(v.expiresAt) {
+			delete(m.modelsCache, k)
+		}
+	}
+	if len(m.modelsCache) >= maxUpstreamModelsCacheEntries {
+		for k := range m.modelsCache {
+			delete(m.modelsCache, k)
+			if len(m.modelsCache) < maxUpstreamModelsCacheEntries {
+				break
+			}
+		}
+	}
+	m.modelsCache[key] = upstreamModelsCacheEntry{
+		headers:   headers.Clone(),
+		body:      append([]byte(nil), body...),
+		expiresAt: now.Add(upstreamModelsCacheTTL),
+	}
+}
+
+func (m *Manager) handleModels(w http.ResponseWriter, r *http.Request, cfg Config, configRev int64) {
 	origin := r.Header.Get("Origin")
 	if m.isSelfTest(r) {
 		base := map[string]any{
 			"object":            "list",
 			"default_model_id":  "",
-			"cache_ttl_seconds": 30,
+			"cache_ttl_seconds": extensionModelsCacheTTLSeconds,
 			"data":              []any{},
 		}
 		m.mergeInjectedModels(r.Context(), base, cfg)
@@ -1306,53 +1471,62 @@ func (m *Manager) handleModels(w http.ResponseWriter, r *http.Request, cfg Confi
 		return
 	}
 
-	upReq, err := m.buildUpstreamRequest(r, nil, true)
-	if err != nil {
-		m.recordError("models_request_failed")
-		m.writeOpenAIError(w, origin, http.StatusBadGateway, "upstream_error", "无法连接官方扩展服务，请检查网络后重试。")
-		return
-	}
-	resp, err := m.upstreamClient().Do(upReq)
-	if err != nil {
-		m.recordError("models_upstream_unreachable")
-		m.writeOpenAIError(w, origin, http.StatusBadGateway, "upstream_error", "无法连接官方扩展服务，请检查网络后重试。")
-		return
-	}
-	defer resp.Body.Close()
+	cacheKey := upstreamModelsCacheKey(r)
+	respHeaders, body, cached := m.getCachedUpstreamModels(cacheKey)
+	if !cached {
+		upReq, err := m.buildUpstreamRequest(r, nil, true)
+		if err != nil {
+			m.recordError("models_request_failed")
+			m.writeOpenAIError(w, origin, http.StatusBadGateway, "upstream_error", "无法连接官方扩展服务，请检查网络后重试。")
+			return
+		}
+		resp, err := m.upstreamClient().Do(upReq)
+		if err != nil {
+			m.recordError("models_upstream_unreachable")
+			m.writeOpenAIError(w, origin, http.StatusBadGateway, "upstream_error", "无法连接官方扩展服务，请检查网络后重试。")
+			return
+		}
+		defer resp.Body.Close()
 
-	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxModelsBodyBytes+1))
-	if readErr != nil || len(body) > maxModelsBodyBytes {
-		m.recordError("models_upstream_read_failed")
-		m.writeOpenAIError(w, origin, http.StatusBadGateway, "upstream_error", "读取扩展模型列表失败。")
-		return
-	}
+		var readErr error
+		body, readErr = io.ReadAll(io.LimitReader(resp.Body, maxModelsBodyBytes+1))
+		if readErr != nil || len(body) > maxModelsBodyBytes {
+			m.recordError("models_upstream_read_failed")
+			m.writeOpenAIError(w, origin, http.StatusBadGateway, "upstream_error", "读取扩展模型列表失败。")
+			return
+		}
 
-	if resp.StatusCode != http.StatusOK {
-		copyResponseHeaders(w.Header(), resp.Header, false)
-		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(body)
-		return
+		if resp.StatusCode != http.StatusOK {
+			copyResponseHeaders(w.Header(), resp.Header, false)
+			w.WriteHeader(resp.StatusCode)
+			_, _ = w.Write(body)
+			return
+		}
+		respHeaders = resp.Header
 	}
 
 	var doc map[string]any
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 	if err := dec.Decode(&doc); err != nil || doc == nil {
-		copyResponseHeaders(w.Header(), resp.Header, false)
+		copyResponseHeaders(w.Header(), respHeaders, false)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(body)
 		return
+	}
+	if !cached {
+		m.putCachedUpstreamModels(cacheKey, respHeaders, body)
 	}
 
 	m.mergeInjectedModels(r.Context(), doc, cfg)
 	out, err := json.Marshal(doc)
 	if err != nil {
-		copyResponseHeaders(w.Header(), resp.Header, false)
+		copyResponseHeaders(w.Header(), respHeaders, false)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(body)
 		return
 	}
-	copyResponseHeaders(w.Header(), resp.Header, true)
+	copyResponseHeaders(w.Header(), respHeaders, true)
 	if isExtensionOrigin(origin) && w.Header().Get("Access-Control-Allow-Origin") == "" {
 		writeCORSHeaders(w, origin, "")
 	}
@@ -1360,15 +1534,40 @@ func (m *Manager) handleModels(w http.ResponseWriter, r *http.Request, cfg Confi
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(out)
+	m.recordModelsSynced(configRev)
+}
+
+func filterInjectedModels(models []GatewayModel, cfg Config) []GatewayModel {
+	if !strings.EqualFold(strings.TrimSpace(cfg.ModelSyncMode), ModelSyncSelected) {
+		return models
+	}
+	if len(cfg.SelectedModelIDs) == 0 {
+		return nil
+	}
+	allowed := make(map[string]struct{}, len(cfg.SelectedModelIDs))
+	for _, id := range cfg.SelectedModelIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			allowed[trimmed] = struct{}{}
+		}
+	}
+	out := make([]GatewayModel, 0, len(allowed))
+	for _, gm := range models {
+		if _, ok := allowed[gm.ID]; ok {
+			out = append(out, gm)
+		}
+	}
+	return out
 }
 
 func (m *Manager) mergeInjectedModels(ctx context.Context, doc map[string]any, cfg Config) {
-	models := m.listModels(ctx)
+	models := filterInjectedModels(m.listModels(ctx), cfg)
 	if len(models) == 0 {
+		setExtensionModelsCacheTTL(doc)
 		return
 	}
+	existing, _ := doc["data"].([]any)
 	officialNames := make(map[string]bool)
-	if existing, ok := doc["data"].([]any); ok {
+	if !cfg.HideOfficialModels {
 		for _, raw := range existing {
 			obj, _ := raw.(map[string]any)
 			if obj == nil {
@@ -1379,28 +1578,19 @@ func (m *Manager) mergeInjectedModels(ctx context.Context, doc map[string]any, c
 			}
 		}
 	}
-	ordered := orderGatewayModels(models, cfg.TargetModelID)
-	seen := make(map[string]struct{}, len(ordered))
-	merged := make([]any, 0, len(ordered)+4)
-	targetExists := false
-	for _, gm := range ordered {
-		if gm.ID == "" {
-			continue
-		}
-		extID := m.profile.ModelPrefix + gm.ID
-		if _, dup := seen[extID]; dup {
-			continue
-		}
-		seen[extID] = struct{}{}
-		if cfg.TargetModelID != "" && gm.ID == cfg.TargetModelID {
-			targetExists = true
-		}
-		merged = append(merged, buildExtensionModelEntryWithOfficial(m.profile, gm, officialNames))
+	primaryID := strings.TrimSpace(cfg.DefaultModelID)
+	if primaryID == "" && cfg.OverrideOfficial {
+		primaryID = strings.TrimSpace(cfg.TargetModelID)
 	}
-	if existing, ok := doc["data"].([]any); ok {
+	ordered := orderGatewayModels(models, primaryID)
+	seen := make(map[string]struct{}, len(ordered)+len(existing))
+	merged := make([]any, 0, len(ordered)+len(existing))
+
+	// When official models are shown, keep all official models first as a
+	// contiguous block and place imported models cleanly after them.
+	if !cfg.HideOfficialModels {
 		for _, raw := range existing {
-			obj, _ := raw.(map[string]any)
-			if obj != nil {
+			if obj, _ := raw.(map[string]any); obj != nil {
 				if id, _ := obj["id"].(string); id != "" {
 					if _, dup := seen[id]; dup {
 						continue
@@ -1411,10 +1601,42 @@ func (m *Manager) mergeInjectedModels(ctx context.Context, doc map[string]any, c
 			merged = append(merged, raw)
 		}
 	}
+
+	firstInjectedExtID := ""
+	defaultExists := false
+	targetExists := false
+	for _, gm := range ordered {
+		if gm.ID == "" {
+			continue
+		}
+		extID := m.profile.ModelPrefix + gm.ID
+		if _, dup := seen[extID]; dup {
+			continue
+		}
+		seen[extID] = struct{}{}
+		if firstInjectedExtID == "" {
+			firstInjectedExtID = extID
+		}
+		if cfg.DefaultModelID != "" && gm.ID == cfg.DefaultModelID {
+			defaultExists = true
+		}
+		if cfg.TargetModelID != "" && gm.ID == cfg.TargetModelID {
+			targetExists = true
+		}
+		merged = append(merged, buildExtensionModelEntryWithOfficial(m.profile, gm, officialNames))
+	}
 	doc["data"] = merged
-	doc["cache_ttl_seconds"] = 30
-	if cfg.OverrideOfficial && targetExists {
+	if cfg.HideOfficialModels && firstInjectedExtID != "" {
+		delete(doc, "more_models")
+		delete(doc, "moreModels")
+	}
+	setExtensionModelsCacheTTL(doc)
+	if cfg.DefaultModelID != "" && defaultExists {
+		doc["default_model_id"] = m.profile.ModelPrefix + cfg.DefaultModelID
+	} else if cfg.OverrideOfficial && targetExists {
 		doc["default_model_id"] = m.profile.ModelPrefix + cfg.TargetModelID
+	} else if cfg.HideOfficialModels && firstInjectedExtID != "" {
+		doc["default_model_id"] = firstInjectedExtID
 	}
 }
 
@@ -1685,16 +1907,16 @@ func extractPayloadText(content any) string {
 	}
 }
 
-func (m *Manager) forwardUpstream(w http.ResponseWriter, r *http.Request, bufferedBody []byte) {
+func (m *Manager) forwardUpstream(w http.ResponseWriter, r *http.Request, bufferedBody []byte) int {
 	upReq, err := m.buildUpstreamRequest(r, bufferedBody, false)
 	if err != nil {
 		http.Error(w, "bad gateway", http.StatusBadGateway)
-		return
+		return 0
 	}
 	resp, err := m.upstreamClient().Do(upReq)
 	if err != nil {
 		http.Error(w, "upstream unreachable", http.StatusBadGateway)
-		return
+		return 0
 	}
 	defer resp.Body.Close()
 
@@ -1705,19 +1927,19 @@ func (m *Manager) forwardUpstream(w http.ResponseWriter, r *http.Request, buffer
 	isStream := strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
 	if !isStream || !canFlush {
 		_, _ = io.Copy(w, resp.Body)
-		return
+		return resp.StatusCode
 	}
 	buf := make([]byte, 4096)
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
 			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
-				return
+				return resp.StatusCode
 			}
 			flusher.Flush()
 		}
 		if readErr != nil {
-			return
+			return resp.StatusCode
 		}
 	}
 }
@@ -1976,7 +2198,7 @@ func copyRequestHeaders(dst, src http.Header, stripAcceptEncoding bool) {
 		if ck == "Host" {
 			continue
 		}
-		if stripAcceptEncoding && ck == "Accept-Encoding" {
+		if stripAcceptEncoding && (ck == "Accept-Encoding" || ck == "If-None-Match" || ck == "If-Modified-Since") {
 			continue
 		}
 		for _, v := range vals {
@@ -1991,7 +2213,7 @@ func copyResponseHeaders(dst, src http.Header, rewrittenBody bool) {
 		if _, hop := hopByHopHeaders[ck]; hop {
 			continue
 		}
-		if rewrittenBody && (ck == "Content-Length" || ck == "Content-Encoding") {
+		if rewrittenBody && (ck == "Content-Length" || ck == "Content-Encoding" || ck == "Etag" || ck == "Last-Modified") {
 			continue
 		}
 		for _, v := range vals {

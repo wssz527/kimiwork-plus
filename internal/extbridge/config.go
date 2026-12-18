@@ -8,17 +8,26 @@ const (
 
 	// MaxChatBodyBytes caps /coding/v1/chat/completions payloads (supports screenshots/images).
 	MaxChatBodyBytes = 20 << 20
+
+	// ModelSyncAll injects every configured gateway model into the browser extension.
+	ModelSyncAll = "all"
+	// ModelSyncSelected injects only the models explicitly selected in SelectedModelIDs.
+	ModelSyncSelected = "selected"
 )
 
 // Config holds persisted user settings for the browser extension bridge.
 type Config struct {
-	Enabled              bool   `json:"enabled"`
-	Port                 int    `json:"port"`
-	TargetModelID        string `json:"targetModelId"`
-	OverrideQuickActions bool   `json:"overrideQuickActions"`
-	OverrideOfficial     bool   `json:"overrideOfficial"`
-	InjectModels         bool   `json:"injectModels"`
-	AutoSystemProxy      bool   `json:"autoSystemProxy"`
+	Enabled              bool     `json:"enabled"`
+	Port                 int      `json:"port"`
+	TargetModelID        string   `json:"targetModelId"`
+	DefaultModelID       string   `json:"defaultModelId,omitempty"`
+	OverrideQuickActions bool     `json:"overrideQuickActions"`
+	OverrideOfficial     bool     `json:"overrideOfficial"`
+	InjectModels         bool     `json:"injectModels"`
+	HideOfficialModels   bool     `json:"hideOfficialModels,omitempty"`
+	ModelSyncMode        string   `json:"modelSyncMode,omitempty"`
+	SelectedModelIDs     []string `json:"selectedModelIds,omitempty"`
+	AutoSystemProxy      bool     `json:"autoSystemProxy"`
 }
 
 // DefaultConfig returns the safe initial settings for the default KimiCode+ profile.

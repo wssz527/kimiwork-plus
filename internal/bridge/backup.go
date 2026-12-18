@@ -301,6 +301,12 @@ func (s *Service) importBackup(ctx context.Context, in core.Document) (core.Docu
 		s.ScheduleAutoSync("/api/workspace", previous, committed)
 	}
 	_ = s.SyncExtBridge(committed)
+	if mgr := s.extBridgeManager(); mgr != nil {
+		mgr.BumpModelsConfigRev()
+	}
+	if state != nil {
+		state["extBridge"] = s.extBridgeState(committed)
+	}
 
 	return core.Document{
 		"ok":      true,

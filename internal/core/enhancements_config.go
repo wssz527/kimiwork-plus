@@ -16,7 +16,9 @@ const (
 	SidebarMenuSettingsKey = "sidebarMenu"
 	ExtBridgeSettingsKey   = "extBridge"
 
-	DefaultExtBridgePort = 28766
+	DefaultExtBridgePort       = 28766
+	ExtBridgeModelSyncAll      = "all"
+	ExtBridgeModelSyncSelected = "selected"
 
 	ProxyPolicySystem = "system"
 	ProxyPolicyDirect = "direct"
@@ -53,13 +55,17 @@ type SidebarMenuSettings struct {
 // relay (routing agent-gw.kimi.com sidepanel inference to KimiWork+ gateway
 // models such as Kimi Code or third-party providers). Defaults to disabled.
 type ExtBridgeSettings struct {
-	Enabled              bool   `json:"enabled"`
-	Port                 int    `json:"port"`
-	TargetModelID        string `json:"targetModelId"`
-	OverrideQuickActions bool   `json:"overrideQuickActions"`
-	OverrideOfficial     bool   `json:"overrideOfficial"`
-	InjectModels         bool   `json:"injectModels"`
-	AutoSystemProxy      bool   `json:"autoSystemProxy"`
+	Enabled              bool     `json:"enabled"`
+	Port                 int      `json:"port"`
+	TargetModelID        string   `json:"targetModelId"`
+	DefaultModelID       string   `json:"defaultModelId"`
+	OverrideQuickActions bool     `json:"overrideQuickActions"`
+	OverrideOfficial     bool     `json:"overrideOfficial"`
+	InjectModels         bool     `json:"injectModels"`
+	HideOfficialModels   bool     `json:"hideOfficialModels"`
+	ModelSyncMode        string   `json:"modelSyncMode"`
+	SelectedModelIDs     []string `json:"selectedModelIds"`
+	AutoSystemProxy      bool     `json:"autoSystemProxy"`
 }
 
 func DefaultExtBridgeSettings() ExtBridgeSettings {
@@ -67,11 +73,37 @@ func DefaultExtBridgeSettings() ExtBridgeSettings {
 		Enabled:              false,
 		Port:                 DefaultExtBridgePort,
 		TargetModelID:        "",
+		DefaultModelID:       "",
 		OverrideQuickActions: false,
 		OverrideOfficial:     false,
 		InjectModels:         true,
+		HideOfficialModels:   false,
+		ModelSyncMode:        ExtBridgeModelSyncAll,
+		SelectedModelIDs:     nil,
 		AutoSystemProxy:      true,
 	}
+}
+
+func (s ExtBridgeSettings) Equal(other ExtBridgeSettings) bool {
+	if s.Enabled != other.Enabled ||
+		s.Port != other.Port ||
+		s.TargetModelID != other.TargetModelID ||
+		s.DefaultModelID != other.DefaultModelID ||
+		s.OverrideQuickActions != other.OverrideQuickActions ||
+		s.OverrideOfficial != other.OverrideOfficial ||
+		s.InjectModels != other.InjectModels ||
+		s.HideOfficialModels != other.HideOfficialModels ||
+		s.ModelSyncMode != other.ModelSyncMode ||
+		s.AutoSystemProxy != other.AutoSystemProxy ||
+		len(s.SelectedModelIDs) != len(other.SelectedModelIDs) {
+		return false
+	}
+	for i := range s.SelectedModelIDs {
+		if s.SelectedModelIDs[i] != other.SelectedModelIDs[i] {
+			return false
+		}
+	}
+	return true
 }
 
 type SystemProxyInfo struct {
@@ -355,6 +387,76 @@ func validateExtBridgePort(raw any) (int, error) {
 	return port, nil
 }
 
+func validateExtBridgeModelID(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) > 256 {
+		return "", errors.New("invalid_ext_bridge_settings")
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return "", errors.New("invalid_ext_bridge_settings")
+		}
+	}
+	return trimmed, nil
+}
+
+func normalizeExtBridgeModelSyncMode(raw string) (string, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	switch trimmed {
+	case "", ExtBridgeModelSyncAll:
+		return ExtBridgeModelSyncAll, nil
+	case ExtBridgeModelSyncSelected:
+		return ExtBridgeModelSyncSelected, nil
+	default:
+		return "", errors.New("invalid_ext_bridge_settings")
+	}
+}
+
+func validateExtBridgeSelectedModels(raw any) ([]string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+	var items []string
+	switch v := raw.(type) {
+	case []string:
+		items = v
+	case []any:
+		items = make([]string, 0, len(v))
+		for _, item := range v {
+			s, ok := item.(string)
+			if !ok {
+				return nil, errors.New("invalid_ext_bridge_settings")
+			}
+			items = append(items, s)
+		}
+	default:
+		return nil, errors.New("invalid_ext_bridge_settings")
+	}
+	if len(items) > 500 {
+		return nil, errors.New("invalid_ext_bridge_settings")
+	}
+	seen := make(map[string]struct{}, len(items))
+	out := make([]string, 0, len(items))
+	for _, rawID := range items {
+		id, err := validateExtBridgeModelID(rawID)
+		if err != nil {
+			return nil, err
+		}
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
 func validateExtBridgeDocument(raw any) error {
 	if raw == nil {
 		return nil
@@ -365,7 +467,7 @@ func validateExtBridgeDocument(raw any) error {
 	}
 	for key, val := range obj {
 		switch key {
-		case "enabled", "overrideQuickActions", "overrideOfficial", "injectModels", "autoSystemProxy":
+		case "enabled", "overrideQuickActions", "overrideOfficial", "injectModels", "hideOfficialModels", "autoSystemProxy":
 			if val != nil {
 				if _, ok := val.(bool); !ok {
 					return errors.New("invalid_ext_bridge_settings")
@@ -375,17 +477,29 @@ func validateExtBridgeDocument(raw any) error {
 			if _, err := validateExtBridgePort(val); err != nil {
 				return err
 			}
-		case "targetModelId":
+		case "targetModelId", "defaultModelId":
 			if val != nil {
 				s, ok := val.(string)
-				if !ok || len(s) > 256 {
+				if !ok {
 					return errors.New("invalid_ext_bridge_settings")
 				}
-				for _, r := range s {
-					if r < 0x20 || r == 0x7f {
-						return errors.New("invalid_ext_bridge_settings")
-					}
+				if _, err := validateExtBridgeModelID(s); err != nil {
+					return err
 				}
+			}
+		case "modelSyncMode":
+			if val != nil {
+				s, ok := val.(string)
+				if !ok {
+					return errors.New("invalid_ext_bridge_settings")
+				}
+				if _, err := normalizeExtBridgeModelSyncMode(s); err != nil {
+					return err
+				}
+			}
+		case "selectedModelIds":
+			if _, err := validateExtBridgeSelectedModels(val); err != nil {
+				return err
 			}
 		default:
 			return errors.New("invalid_ext_bridge_settings")
@@ -412,6 +526,9 @@ func ReadExtBridgeSettings(d Document) ExtBridgeSettings {
 	if s, ok := obj["targetModelId"].(string); ok {
 		out.TargetModelID = strings.TrimSpace(s)
 	}
+	if s, ok := obj["defaultModelId"].(string); ok {
+		out.DefaultModelID = strings.TrimSpace(s)
+	}
 	if v, ok := obj["overrideQuickActions"].(bool); ok {
 		out.OverrideQuickActions = v
 	}
@@ -420,6 +537,17 @@ func ReadExtBridgeSettings(d Document) ExtBridgeSettings {
 	}
 	if v, ok := obj["injectModels"].(bool); ok {
 		out.InjectModels = v
+	}
+	if v, ok := obj["hideOfficialModels"].(bool); ok {
+		out.HideOfficialModels = v
+	}
+	if s, ok := obj["modelSyncMode"].(string); ok {
+		if mode, err := normalizeExtBridgeModelSyncMode(s); err == nil {
+			out.ModelSyncMode = mode
+		}
+	}
+	if ids, err := validateExtBridgeSelectedModels(obj["selectedModelIds"]); err == nil {
+		out.SelectedModelIDs = ids
 	}
 	if v, ok := obj["autoSystemProxy"].(bool); ok {
 		out.AutoSystemProxy = v
@@ -437,16 +565,24 @@ func MergeExtBridgeSettings(d Document, in ExtBridgeSettings) error {
 	if in.Port < 1024 || in.Port > 65535 {
 		return errors.New("invalid_ext_bridge_port")
 	}
-	in.TargetModelID = strings.TrimSpace(in.TargetModelID)
-	if len(in.TargetModelID) > 256 {
-		return errors.New("invalid_ext_bridge_settings")
+	var err error
+	in.TargetModelID, err = validateExtBridgeModelID(in.TargetModelID)
+	if err != nil {
+		return err
 	}
-	for _, r := range in.TargetModelID {
-		if r < 0x20 || r == 0x7f {
-			return errors.New("invalid_ext_bridge_settings")
-		}
+	in.DefaultModelID, err = validateExtBridgeModelID(in.DefaultModelID)
+	if err != nil {
+		return err
 	}
-	if in == DefaultExtBridgeSettings() {
+	in.ModelSyncMode, err = normalizeExtBridgeModelSyncMode(in.ModelSyncMode)
+	if err != nil {
+		return err
+	}
+	in.SelectedModelIDs, err = validateExtBridgeSelectedModels(in.SelectedModelIDs)
+	if err != nil {
+		return err
+	}
+	if in.Equal(DefaultExtBridgeSettings()) {
 		delete(d, ExtBridgeSettingsKey)
 		return nil
 	}
@@ -460,6 +596,22 @@ func MergeExtBridgeSettings(d Document, in ExtBridgeSettings) error {
 	}
 	if in.TargetModelID != "" {
 		entry["targetModelId"] = in.TargetModelID
+	}
+	if in.DefaultModelID != "" {
+		entry["defaultModelId"] = in.DefaultModelID
+	}
+	if in.HideOfficialModels {
+		entry["hideOfficialModels"] = true
+	}
+	if in.ModelSyncMode == ExtBridgeModelSyncSelected {
+		entry["modelSyncMode"] = ExtBridgeModelSyncSelected
+	}
+	if len(in.SelectedModelIDs) > 0 {
+		rawIDs := make([]any, len(in.SelectedModelIDs))
+		for i, id := range in.SelectedModelIDs {
+			rawIDs[i] = id
+		}
+		entry["selectedModelIds"] = rawIDs
 	}
 	d[ExtBridgeSettingsKey] = entry
 	return nil

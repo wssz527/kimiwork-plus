@@ -189,9 +189,13 @@ func (p Profile) DefaultConfig() Config {
 		Enabled:              false,
 		Port:                 p.DefaultPort,
 		TargetModelID:        "",
+		DefaultModelID:       "",
 		OverrideQuickActions: false,
 		OverrideOfficial:     false,
 		InjectModels:         true,
+		HideOfficialModels:   false,
+		ModelSyncMode:        ModelSyncAll,
+		SelectedModelIDs:     nil,
 		AutoSystemProxy:      true,
 	}
 }
@@ -201,6 +205,31 @@ func (p Profile) NormalizeConfig(cfg Config) Config {
 	p = p.Normalize()
 	if cfg.Port < 1024 || cfg.Port > 65535 {
 		cfg.Port = p.DefaultPort
+	}
+	cfg.TargetModelID = strings.TrimSpace(cfg.TargetModelID)
+	cfg.DefaultModelID = strings.TrimSpace(cfg.DefaultModelID)
+	if strings.EqualFold(strings.TrimSpace(cfg.ModelSyncMode), ModelSyncSelected) {
+		cfg.ModelSyncMode = ModelSyncSelected
+	} else {
+		cfg.ModelSyncMode = ModelSyncAll
+	}
+	if len(cfg.SelectedModelIDs) > 0 {
+		seen := make(map[string]struct{}, len(cfg.SelectedModelIDs))
+		clean := make([]string, 0, len(cfg.SelectedModelIDs))
+		for _, id := range cfg.SelectedModelIDs {
+			trimmed := strings.TrimSpace(id)
+			if trimmed == "" {
+				continue
+			}
+			if _, dup := seen[trimmed]; dup {
+				continue
+			}
+			seen[trimmed] = struct{}{}
+			clean = append(clean, trimmed)
+		}
+		cfg.SelectedModelIDs = clean
+	} else {
+		cfg.SelectedModelIDs = nil
 	}
 	return cfg
 }

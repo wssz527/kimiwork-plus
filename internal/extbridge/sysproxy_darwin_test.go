@@ -448,6 +448,27 @@ func TestDarwinMixedOwnershipNeedsExplicitHandover(t *testing.T) {
 	})
 }
 
+func TestDarwinTrustHelpers(t *testing.T) {
+	if got := parseDarwinKeychainPath("    \"/Users/demo/Library/Keychains/login.keychain-db\"\n"); got != "/Users/demo/Library/Keychains/login.keychain-db" {
+		t.Fatalf("parseDarwinKeychainPath = %q", got)
+	}
+	if got := parseDarwinKeychainPath("\"/Library/Keychains/System.keychain\"\n"); got != "" {
+		t.Fatalf("expected System.keychain to be ignored, got %q", got)
+	}
+	if !isDarwinSecurityCancel("SecTrustSettingsSetTrustSettings: The authorization was canceled by the user.") {
+		t.Fatalf("expected macOS user cancel text to be classified as cancel")
+	}
+	if !isDarwinSecurityCancel("execution error: User canceled. (-128)") {
+		t.Fatalf("expected -128 cancel to be classified as cancel")
+	}
+	if isDarwinSecurityCancel("SecTrustSettingsSetTrustSettings: The authorization was denied since no user interaction was possible.") {
+		t.Fatalf("expected -60007 interaction denied NOT to be classified as user cancel")
+	}
+	if !isDarwinSecurityNotFound("SecTrustSettingsRemoveTrustSettings: The specified Trust Settings Record was not found.") {
+		t.Fatalf("expected missing trust record to be classified as not found")
+	}
+}
+
 func cloneDarwinState(in map[string]darwinServiceSetting) map[string]darwinServiceSetting {
 	out := make(map[string]darwinServiceSetting, len(in))
 	for service, setting := range in {

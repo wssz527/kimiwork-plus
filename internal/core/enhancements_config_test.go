@@ -28,7 +28,7 @@ func TestEnhancementSettingsDefaultsAndRollbackCompatibility(t *testing.T) {
 	if got := ReadSidebarMenuSettings(legacy); got != (SidebarMenuSettings{}) {
 		t.Fatalf("default sidebarMenu settings = %+v, want zero value", got)
 	}
-	if got := ReadExtBridgeSettings(legacy); got != DefaultExtBridgeSettings() {
+	if got := ReadExtBridgeSettings(legacy); !got.Equal(DefaultExtBridgeSettings()) {
 		t.Fatalf("default extBridge settings = %+v, want %+v", got, DefaultExtBridgeSettings())
 	}
 	conn := Object(Rows(legacy["connections"])[0])
@@ -47,8 +47,21 @@ func TestEnhancementSettingsDefaultsAndRollbackCompatibility(t *testing.T) {
 	if err := MergeSidebarMenuSettings(legacy, SidebarMenuSettings{Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
-	if err := MergeExtBridgeSettings(legacy, ExtBridgeSettings{Enabled: true, Port: 28766, TargetModelID: "k3.1-pro", OverrideOfficial: true, InjectModels: true}); err != nil {
+	if err := MergeExtBridgeSettings(legacy, ExtBridgeSettings{
+		Enabled:            true,
+		Port:               28766,
+		TargetModelID:      "k3.1-pro",
+		DefaultModelID:     "gpt-5",
+		OverrideOfficial:   true,
+		InjectModels:       true,
+		HideOfficialModels: true,
+		ModelSyncMode:      ExtBridgeModelSyncSelected,
+		SelectedModelIDs:   []string{"gpt-5", "gpt-5", " k3.1-pro "},
+	}); err != nil {
 		t.Fatal(err)
+	}
+	if got := ReadExtBridgeSettings(legacy); got.DefaultModelID != "gpt-5" || !got.HideOfficialModels || got.ModelSyncMode != ExtBridgeModelSyncSelected || len(got.SelectedModelIDs) != 2 || got.SelectedModelIDs[0] != "gpt-5" || got.SelectedModelIDs[1] != "k3.1-pro" {
+		t.Fatalf("ReadExtBridgeSettings round-trip = %+v", got)
 	}
 	if err := Validate(legacy); err != nil {
 		t.Fatalf("modified enhancements failed Validate: %v", err)
@@ -201,6 +214,11 @@ func TestMergeAndValidateEnhancementSettings(t *testing.T) {
 		{ExtBridgeSettingsKey, true, "invalid_ext_bridge_settings"},
 		{ExtBridgeSettingsKey, Document{"port": 80}, "invalid_ext_bridge_port"},
 		{ExtBridgeSettingsKey, Document{"port": 70000}, "invalid_ext_bridge_port"},
+		{ExtBridgeSettingsKey, Document{"modelSyncMode": "invalid"}, "invalid_ext_bridge_settings"},
+		{ExtBridgeSettingsKey, Document{"selectedModelIds": "not-a-slice"}, "invalid_ext_bridge_settings"},
+		{ExtBridgeSettingsKey, Document{"selectedModelIds": []any{123}}, "invalid_ext_bridge_settings"},
+		{ExtBridgeSettingsKey, Document{"defaultModelId": "bad\x00id"}, "invalid_ext_bridge_settings"},
+		{ExtBridgeSettingsKey, Document{"hideOfficialModels": "yes"}, "invalid_ext_bridge_settings"},
 		{ExtBridgeSettingsKey, Document{"unknown": true}, "invalid_ext_bridge_settings"},
 	}
 	for _, tc := range invalidDocs {
