@@ -532,3 +532,84 @@ func TestModelsSyncRevisionAdvancesOnCatalogChangeAndResetsOnDisable(t *testing.
 		t.Fatalf("expected sync state reset and guarded on disable, got %+v", st3)
 	}
 }
+
+func TestUpstreamModelsCacheIsolatesHeadersAndRegeneratesCORS(t *testing.T) {
+	upstreamCalls := 0
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamCalls++
+		if orig := r.Header.Get("Origin"); orig != "" {
+			w.Header().Set("Access-Control-Allow-Origin", orig)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		cookie := r.Header.Get("Cookie")
+		_, _ = fmt.Fprintf(w, `{"object":"list","default_model_id":"k3.1-pro","data":[{"id":"k3.1-pro","display_name":"K3.1 %s"}]}`, cookie)
+	}))
+	defer upstream.Close()
+
+	dir := t.TempDir()
+	m := NewManager(Options{
+		Profile:         KimiWorkProfile(),
+		StateDir:        dir,
+		TargetOrigin:    upstream.URL,
+		SharedLeasePath: filepath.Join(dir, "lease.json"),
+		ListModels: func(context.Context) []GatewayModel {
+			return []GatewayModel{{ID: "openai/gpt-5", DisplayName: "GPT-5"}}
+		},
+	})
+	defer m.Close()
+	m.mu.Lock()
+	m.cfg.Enabled = true
+	m.mu.Unlock()
+	cfg := Config{InjectModels: true, ModelSyncMode: ModelSyncAll}
+
+	call := func(origin, cookie, trackID string) (http.Header, map[string]any) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "https://agent-gw.kimi.com/coding/v1/models", nil)
+		req.Header.Set("Authorization", "Bearer tok")
+		req.Header.Set("X-Language", "zh-CN")
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Cookie", cookie)
+		req.Header.Set("X-Msh-Track-Id", trackID)
+		rec := httptest.NewRecorder()
+		m.handleModels(rec, req, cfg, m.modelsConfigRev.Load())
+		if rec.Code != http.StatusOK {
+			t.Fatalf("handleModels status = %d", rec.Code)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		return rec.Header(), doc
+	}
+
+	h1, _ := call("chrome-extension://ext-aaa", "sid=user-a", "track-1")
+	if h1.Get("Access-Control-Allow-Origin") != "chrome-extension://ext-aaa" {
+		t.Fatalf("first CORS origin = %q", h1.Get("Access-Control-Allow-Origin"))
+	}
+	// Changing only volatile per-request X-Msh-Track-Id must still hit cache.
+	h2, _ := call("chrome-extension://ext-aaa", "sid=user-a", "track-2")
+	if upstreamCalls != 1 {
+		t.Fatalf("expected cache hit when only X-Msh-Track-Id changed, upstreamCalls=%d", upstreamCalls)
+	}
+	if h2.Get("Access-Control-Allow-Origin") != "chrome-extension://ext-aaa" {
+		t.Fatalf("cached CORS origin = %q", h2.Get("Access-Control-Allow-Origin"))
+	}
+	// Different Origin must not reuse cached entry or leak previous Origin CORS header.
+	h3, _ := call("chrome-extension://ext-bbb", "sid=user-a", "track-3")
+	if upstreamCalls != 2 {
+		t.Fatalf("expected cache miss on different Origin, upstreamCalls=%d", upstreamCalls)
+	}
+	if h3.Get("Access-Control-Allow-Origin") != "chrome-extension://ext-bbb" {
+		t.Fatalf("second extension CORS origin = %q, want chrome-extension://ext-bbb", h3.Get("Access-Control-Allow-Origin"))
+	}
+	// Different Cookie must isolate upstream response.
+	_, doc4 := call("chrome-extension://ext-aaa", "sid=user-b", "track-4")
+	if upstreamCalls != 3 {
+		t.Fatalf("expected cache miss on different Cookie, upstreamCalls=%d", upstreamCalls)
+	}
+	data4, _ := doc4["data"].([]any)
+	first4, _ := data4[0].(map[string]any)
+	if first4["display_name"] != "K3.1 sid=user-b" {
+		t.Fatalf("cookie isolation failed, got %v", first4["display_name"])
+	}
+}

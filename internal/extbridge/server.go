@@ -1403,13 +1403,70 @@ func setExtensionModelsCacheTTL(doc map[string]any) {
 	doc["cache_ttl_seconds"] = extensionModelsCacheTTLSeconds
 }
 
+func stripCORSHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	for _, k := range []string{
+		"Access-Control-Allow-Origin",
+		"Access-Control-Allow-Credentials",
+		"Access-Control-Allow-Methods",
+		"Access-Control-Allow-Headers",
+		"Access-Control-Expose-Headers",
+		"Access-Control-Max-Age",
+		"Vary",
+	} {
+		h.Del(k)
+	}
+}
+
+var volatileTraceHeaders = map[string]struct{}{
+	"X-Msh-Track-Id":    {},
+	"X-Request-Id":      {},
+	"X-Kimi-Message-Id": {},
+	"X-Kimi-Chat-Id":    {},
+	"Traceparent":       {},
+	"Tracestate":        {},
+}
+
 func upstreamModelsCacheKey(r *http.Request) string {
-	sum := sha256.Sum256([]byte(
-		strings.TrimSpace(r.Header.Get("Authorization")) + "\x00" +
-			strings.TrimSpace(r.Header.Get("X-Language")) + "\x00" +
-			r.URL.RequestURI(),
-	))
-	return hex.EncodeToString(sum[:])
+	keys := make([]string, 0, len(r.Header))
+	seen := make(map[string]struct{}, len(r.Header))
+	for k := range r.Header {
+		ck := http.CanonicalHeaderKey(k)
+		if _, hop := hopByHopHeaders[ck]; hop {
+			continue
+		}
+		if ck == "Host" || ck == "Accept-Encoding" || ck == "If-None-Match" || ck == "If-Modified-Since" {
+			continue
+		}
+		if _, volatile := volatileTraceHeaders[ck]; volatile {
+			continue
+		}
+		if _, dup := seen[ck]; dup {
+			continue
+		}
+		seen[ck] = struct{}{}
+		keys = append(keys, ck)
+	}
+	sort.Strings(keys)
+
+	h := sha256.New()
+	_, _ = h.Write([]byte(r.URL.RequestURI()))
+	_, _ = h.Write([]byte{0})
+	for _, ck := range keys {
+		_, _ = h.Write([]byte(ck))
+		_, _ = h.Write([]byte{':'})
+		vals := r.Header.Values(ck)
+		for i, v := range vals {
+			if i > 0 {
+				_, _ = h.Write([]byte{','})
+			}
+			_, _ = h.Write([]byte(strings.TrimSpace(v)))
+		}
+		_, _ = h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func (m *Manager) getCachedUpstreamModels(key string) (http.Header, []byte, bool) {
@@ -1446,8 +1503,10 @@ func (m *Manager) putCachedUpstreamModels(key string, headers http.Header, body 
 			}
 		}
 	}
+	cachedHeaders := headers.Clone()
+	stripCORSHeaders(cachedHeaders)
 	m.modelsCache[key] = upstreamModelsCacheEntry{
-		headers:   headers.Clone(),
+		headers:   cachedHeaders,
 		body:      append([]byte(nil), body...),
 		expiresAt: now.Add(upstreamModelsCacheTTL),
 	}
@@ -1527,7 +1586,8 @@ func (m *Manager) handleModels(w http.ResponseWriter, r *http.Request, cfg Confi
 		return
 	}
 	copyResponseHeaders(w.Header(), respHeaders, true)
-	if isExtensionOrigin(origin) && w.Header().Get("Access-Control-Allow-Origin") == "" {
+	if isExtensionOrigin(origin) {
+		stripCORSHeaders(w.Header())
 		writeCORSHeaders(w, origin, "")
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")

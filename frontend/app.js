@@ -186,7 +186,7 @@ let renderGrowth = () => {};
 let usagePanel = { show() {}, reload: async () => {}, reset() {} };
 let plusPanel = { render() {}, refresh: async () => {}, maybeRefreshQuota: async () => {} };
 let conversationsPanel = { show() {}, refresh: async () => {}, onState() {}, anyModalOpen: () => false, closeModals() {} };
-let enhancementsPanel = { render() {}, openModal() {}, closeModal() {}, anyModalOpen: () => false, reset() {} };
+let enhancementsPanel = { render() {}, openModal() {}, closeModal() {}, anyModalOpen: () => false, isExtBridgeBusy: () => false, reset() {} };
 let whatsNew = { open() {}, close() {}, isOpen: () => false, maybeAutoOpen() {} };
 
 /* ---------- 视图与二级页签调度（按激活视图惰性渲染，彻底消除双渲染） ---------- */
@@ -503,11 +503,20 @@ function editingBusy() {
       || (dom.providerModal && !dom.providerModal.hidden && active && typeof dom.providerModal.contains === 'function' && dom.providerModal.contains(active))
       || (active && active.dataset && ('connPickerQuery' in active.dataset || 'connPickerItem' in active.dataset || 'connPickerCustomInput' in active.dataset))));
   const onboardQuickInput = Boolean(active && (active === dom.onboardCustomModelId || active === dom.onboardPresetQuery));
-  const modalInputActive = Boolean(active && active.closest?.('.kwp-modal:not([hidden])') && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName));
+  const activeModal = active?.closest?.('.kwp-modal:not([hidden])') || null;
+  // #enh-modal-extbridge saves controls immediately, keeps portInput guarded by
+  // activeElement, and reuses checklist/select DOM in place, so focusing controls
+  // there must not delay live SSE sync-status updates.
+  const modalInputActive = Boolean(
+    active && activeModal && activeModal.id !== 'enh-modal-extbridge'
+    && ['INPUT', 'TEXTAREA', 'SELECT'].includes(active.tagName),
+  );
+  const extBridgeBusy = typeof enhancementsPanel !== 'undefined' && Boolean(enhancementsPanel?.isExtBridgeBusy?.());
   return Boolean(state.composing || state.modelsSaving || state.connsSaving || state.connDeletingId || state.subagentSaving
     || connPickerActive
     || onboardQuickInput
     || modalInputActive
+    || extBridgeBusy
     || (state.onboard && (state.onboard.saving || state.onboard.busy)) || onboardEditingText()
     || (state.conns && state.conns.editing && (state.conns.editing.discovering || connEditing)));
 }
@@ -1035,6 +1044,7 @@ function bindEvents() {
     },
     onRefresh: (opts) => loadState(opts),
     onRunAction: (action) => runAction(action),
+    onExtBridgeIdle: () => stateSync.flushPendingRefresh(),
   });
   whatsNew = mountWhatsNew({
     onNavigate: (view, modal) => {

@@ -462,3 +462,77 @@ func TestExtBridgeModelsPrefersUpstreamModelIDOverGatewayRoutingID(t *testing.T)
 		t.Fatalf("expected blank display name to fall back to upstreamModelId DeepSeek-Flash, got %+v", models)
 	}
 }
+
+func TestExtBridgeNormalizesLegacyOverrideOfficialAndInjectModels(t *testing.T) {
+	svc, _, _, dir := newV12TestService(t)
+	port := pickBridgeFreePort(t)
+	mgr := extbridge.NewManager(extbridge.Options{
+		Profile:  kimiWorkExtBridgeProfile(),
+		StateDir: dir,
+		ListModels: func(context.Context) []extbridge.GatewayModel {
+			d, _, err := svc.Store.Read()
+			if err != nil {
+				return nil
+			}
+			return svc.extBridgeModels(d)
+		},
+		VerifyTrust:     func(context.Context, string, []byte, string) (bool, error) { return true, nil },
+		InspectSysProxy: func(context.Context, int) extbridge.SystemProxyStatus { return extbridge.SystemProxyStatus{Supported: true} },
+	})
+	defer mgr.Close()
+	svc.ExtBridge = mgr
+
+	// Seed a legacy v1.2.0-preview.4 gateway.json with overrideOfficial=true & injectModels=false.
+	doc, rev, err := svc.Store.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyDoc := cloneDocument(doc)
+	legacyDoc["connections"] = []any{
+		core.Document{"id": "conn-a", "name": "Kimi Code", "providerPresetId": "kimi-code", "baseURL": "https://api.kimi.com/coding/v1"},
+	}
+	legacyDoc["models"] = []any{
+		core.Document{"id": "kimi-for-coding", "name": "Kimi for Coding", "connectionId": "conn-a", "upstreamModelId": "kimi-for-coding", "protocol": "chat", "contextWindow": float64(256000)},
+	}
+	if err := core.MergeExtBridgeSettings(legacyDoc, core.ExtBridgeSettings{
+		Enabled:              true,
+		Port:                 port,
+		TargetModelID:        "kimi-for-coding",
+		OverrideOfficial:     true,
+		OverrideQuickActions: false,
+		InjectModels:         false,
+		AutoSystemProxy:      true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	committed, rev, err := svc.Store.Commit(legacyDoc, rev)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.SyncExtBridge(committed); err != nil {
+		t.Fatal(err)
+	}
+
+	// Read-path state must truthfully reflect normalized effective settings.
+	eb := svc.extBridgeState(committed)
+	if eb["overrideOfficial"] != false || eb["overrideQuickActions"] != true || eb["injectModels"] != true || eb["injectedModelCount"] != 1 {
+		t.Fatalf("expected legacy overrideOfficial/injectModels normalized in state, got %#v", eb)
+	}
+
+	// Saving an unrelated Tab 2 option (hideOfficialModels) must clean legacy flags on disk.
+	code, res := v12Request(t, svc, http.MethodPost, "/api/ext-bridge", core.Document{
+		"revision":           rev,
+		"hideOfficialModels": true,
+	})
+	if code != 200 {
+		t.Fatalf("save hideOfficialModels = %d: %#v", code, res)
+	}
+	afterDoc, _, err := svc.Store.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterCfg := core.ReadExtBridgeSettings(afterDoc)
+	if afterCfg.OverrideOfficial || !afterCfg.OverrideQuickActions || !afterCfg.InjectModels || !afterCfg.HideOfficialModels {
+		t.Fatalf("expected disk config cleaned after Tab 2 save, got %+v", afterCfg)
+	}
+}

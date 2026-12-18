@@ -115,6 +115,7 @@ async function mountEnhancementsHarness({ initialData = baseStateData(), renderO
   const toasts = [];
   const adopted = [];
   const refreshes = [];
+  let extBridgeIdleCount = 0;
   const window = {
     document: {
       getElementById: (id) => els[id] || null,
@@ -182,6 +183,9 @@ async function mountEnhancementsHarness({ initialData = baseStateData(), renderO
       refreshes.push(opts || {});
       return true;
     },
+    onExtBridgeIdle: () => {
+      extBridgeIdleCount += 1;
+    },
   });
   function okJson(payload, status = 200) {
     return {
@@ -193,6 +197,7 @@ async function mountEnhancementsHarness({ initialData = baseStateData(), renderO
   }
   return {
     panel, core, els, fetchCalls, toasts, adopted, refreshes, docListeners, window,
+    getExtBridgeIdleCount: () => extBridgeIdleCount,
     respondWith(impl) { fetchImpl = impl; },
     okJson,
   };
@@ -1026,6 +1031,141 @@ test('extBridge setup prompt modal, model scope/hide/default controls, and live 
   assert.equal(clearCall.body.defaultModelId, '', 'clearing all models clears out-of-scope defaultModelId');
   assert.equal(els['extbridge-selected-empty-warn'].hidden, false);
   assert.equal(els['extbridge-select-none-btn'].disabled, false);
+});
+
+test('extBridge setup blocks cancel while busy, Tab 2 avoids snapback and preserves focus, and empty hideOfficial toast reports fallback', async () => {
+  const extraIds = [
+    'enh-modal-extbridge-setup', 'extbridge-setup-title', 'extbridge-setup-subtitle',
+    'extbridge-setup-close', 'extbridge-setup-cancel',
+    'extbridge-setup-mode-all', 'extbridge-setup-mode-selected', 'extbridge-setup-mode-all-label',
+    'extbridge-setup-selected-actions', 'extbridge-setup-selected-count',
+    'extbridge-setup-select-all', 'extbridge-setup-select-none',
+    'extbridge-setup-model-list', 'extbridge-setup-empty-warn',
+    'extbridge-setup-hide-official', 'extbridge-setup-default-model', 'extbridge-setup-quick-model',
+    'extbridge-setup-confirm', 'extbridge-sync-banner', 'extbridge-open-models-tab',
+    'extbridge-sync-all', 'extbridge-sync-selected', 'extbridge-sync-all-label',
+    'extbridge-selected-actions', 'extbridge-selected-count', 'extbridge-select-all-btn', 'extbridge-select-none-btn',
+    'extbridge-selected-models-wrap', 'extbridge-selected-empty-warn',
+    'extbridge-hide-official-toggle', 'extbridge-default-model-select', 'extbridge-models-sync-hint',
+    'extbridge-save-port-btn',
+  ];
+  const initial = baseStateData();
+  initial.extBridge.models = [];
+  initial.extBridge.modelSyncMode = 'all';
+  initial.extBridge.selectedModelIds = [];
+  initial.extBridge.hideOfficialModels = false;
+  initial.extBridge.defaultModelId = '';
+
+  const origIds = [...ENH_IDS];
+  ENH_IDS.push(...extraIds);
+  let h;
+  try {
+    h = await mountEnhancementsHarness({ initialData: initial, renderOnAdopt: true });
+  } finally {
+    ENH_IDS.length = 0;
+    ENH_IDS.push(...origIds);
+  }
+  const { els, core, window: win } = h;
+  els['enh-modal-extbridge-setup'].hidden = true;
+  els['enh-modal-extbridge'].hidden = true;
+
+  let resolvePending = null;
+  h.respondWith(async (path, options) => {
+    const body = jsonBody(options);
+    return new Promise((resolve) => {
+      resolvePending = () => {
+        const next = {
+          ...core.state.data,
+          revision: 'rev-next',
+          extBridge: {
+            ...core.state.data.extBridge,
+            ...body,
+            injectedModelCount: 0,
+            runtime: {
+              running: true,
+              port: 28766,
+              cert: { exists: true, trusted: true },
+              systemProxy: { supported: true, active: true, configuredUrl: 'http://127.0.0.1:28766/kwp-extbridge.pac' },
+              modelsConfigRev: 2,
+              modelsSyncedRev: 0,
+              modelsSyncedAt: 0,
+            },
+          },
+        };
+        if (path === '/api/ext-bridge/takeover') {
+          resolve(h.okJson({ ok: true, takeover: { ok: true, certTrusted: true, systemProxy: next.extBridge.runtime.systemProxy }, state: next }));
+        } else {
+          resolve(h.okJson({ ok: true, state: next }));
+        }
+      };
+    });
+  });
+
+  // 1. Setup modal with 0 gateway models in "all" mode displays fallback warning.
+  h.panel.openModal('extbridgeSetup');
+  assert.equal(els['extbridge-setup-empty-warn'].hidden, false, 'empty warn must show even in all mode when 0 gateway models exist');
+
+  // 2. While takeover request is in flight, closeModal / Escape cannot dismiss setup modal and cancel/close buttons are disabled.
+  els['extbridge-setup-hide-official'].checked = true;
+  await els['extbridge-setup-hide-official'].fire('change', { target: els['extbridge-setup-hide-official'] });
+  const confirmPromise = els['extbridge-setup-confirm'].fire('click');
+  assert.equal(h.panel.isExtBridgeBusy(), true);
+  assert.equal(els['extbridge-setup-close'].disabled, true, 'close X disabled while busy');
+  assert.equal(els['extbridge-setup-cancel'].disabled, true, 'cancel button disabled while busy');
+  assert.equal(h.panel.closeModal('extbridgeSetup'), false, 'cannot close setup modal while takeover in flight');
+  assert.equal(h.panel.closeModal(), false, 'Escape cannot close setup modal while takeover in flight');
+  assert.equal(els['enh-modal-extbridge-setup'].hidden, false, 'setup modal remains open while busy');
+
+  const toastText = () => (els['toast'].children || []).map((c) => c.textContent || '').join('');
+  // Resolve takeover: toast must accurately report fallback instead of claiming "仅显示 0 个本机模型".
+  resolvePending();
+  await confirmPromise;
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(els['enh-modal-extbridge-setup'].hidden, true, 'setup modal closes after takeover finishes');
+  assert.match(toastText(), /自动保留官方模型/, 'empty hideOfficial takeover toast reports fallback');
+  assert.doesNotMatch(toastText(), /仅显示 0 个本机模型/);
+
+  // 3. Tab 2 immediate save does not snap back checkbox state while request is in flight, and restores focus after completion.
+  core.state.data.extBridge.hideOfficialModels = false;
+  h.panel.openModal('extbridge');
+  const toggle = els['extbridge-hide-official-toggle'];
+  let focusCalls = 0;
+  toggle.focus = () => { focusCalls++; win.document.activeElement = toggle; };
+  win.document.activeElement = toggle;
+
+  toggle.checked = true;
+  const savePromise = toggle.fire('change', { target: toggle });
+  assert.equal(toggle.disabled, true, 'toggle disabled while saveExtBridge in flight');
+  assert.equal(toggle.checked, true, 'toggle must NOT snap back to stale false while in flight');
+  // Simulate browser blurring disabled element while request is in flight.
+  win.document.activeElement = null;
+  resolvePending();
+  await savePromise;
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(toggle.disabled, false, 'toggle re-enabled after save completes');
+  assert.equal(focusCalls, 1, 'focus restored to toggle after save completes');
+  assert.match(toastText(), /自动保留官方模型/, 'empty hideOfficial Tab 2 save toast reports fallback');
+  assert.equal(h.getExtBridgeIdleCount(), 2, 'onExtBridgeIdle invoked after both takeover and saveExtBridge');
+
+  // 4. Toggling #extbridge-modal-enabled (runExtBridgeTakeover path) also avoids snapback, restores focus, and flushes pending refresh.
+  core.state.data.extBridge.enabled = true;
+  h.panel.render(core.state.data);
+  const modalEnabledToggle = els['extbridge-modal-enabled'];
+  let modalToggleFocusCalls = 0;
+  modalEnabledToggle.focus = () => { modalToggleFocusCalls++; win.document.activeElement = modalEnabledToggle; };
+  win.document.activeElement = modalEnabledToggle;
+
+  modalEnabledToggle.checked = false;
+  const disablePromise = modalEnabledToggle.fire('change', { target: modalEnabledToggle });
+  assert.equal(modalEnabledToggle.disabled, true, 'modal enabled toggle disabled while takeover in flight');
+  assert.equal(modalEnabledToggle.checked, false, 'modal enabled toggle must NOT snap back to stale true while takeover in flight');
+  win.document.activeElement = null;
+  resolvePending();
+  await disablePromise;
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(modalEnabledToggle.disabled, false, 'modal enabled toggle re-enabled after takeover completes');
+  assert.equal(modalToggleFocusCalls, 1, 'focus restored to modal enabled toggle after takeover completes');
+  assert.equal(h.getExtBridgeIdleCount(), 3, 'onExtBridgeIdle invoked after takeover disable completes');
 });
 
 test('index.html exposes compact desktop-launcher row in Settings connection pane', () => {

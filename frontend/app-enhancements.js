@@ -48,7 +48,7 @@ function kernelTuningStatusLabel(data) {
   return parts.length ? `已自定义：${parts.join(' · ')}` : '跟随官方默认';
 }
 
-function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
+function mountEnhancements({ onAdoptState, onRefresh, onRunAction, onExtBridgeIdle } = {}) {
   const modals = {
     translation: $('enh-modal-translation'),
     resilience: $('enh-modal-resilience'),
@@ -110,7 +110,12 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     if (name === 'backupImport') resetBackupImportModal();
   }
 
-  function closeModal(name) {
+  function closeModal(name, { force = false } = {}) {
+    if (!force && busyExtBridge && (!name || name === 'extbridgeSetup')) {
+      if (modals.extbridgeSetup && !modals.extbridgeSetup.hidden) {
+        return false;
+      }
+    }
     if (!name || name === 'backupExport') resetBackupExportModal();
     if (!name || name === 'proxy') {
       const field = $('proxy-url-input');
@@ -125,12 +130,13 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     if (name) {
       setHidden(modals[name], true);
       if (name === 'backupImport') resetBackupImportModal();
-      return;
+      return true;
     }
     for (const node of Object.values(modals)) {
       if (node) setHidden(node, true);
     }
     resetBackupImportModal();
+    return true;
   }
 
   function anyModalOpen() {
@@ -367,28 +373,119 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     };
   }
 
+  const EXTBRIDGE_MODAL_CONTROL_IDS = [
+    'extbridge-modal-enabled',
+    'extbridge-takeover-btn',
+    'extbridge-sync-all',
+    'extbridge-sync-selected',
+    'extbridge-select-all-btn',
+    'extbridge-select-none-btn',
+    'extbridge-hide-official-toggle',
+    'extbridge-default-model-select',
+    'extbridge-model-select',
+    'extbridge-autosysproxy-toggle',
+    'extbridge-save-port-btn',
+  ];
+
+  function isInsideNode(root, target) {
+    if (!root || !target) return false;
+    if (typeof root.contains === 'function') return root.contains(target);
+    let cur = target;
+    while (cur) {
+      if (cur === root) return true;
+      cur = cur.parentNode || null;
+    }
+    return false;
+  }
+
+  function captureExtBridgeFocus() {
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    if (!active) return null;
+    const checklistWrap = $('extbridge-selected-models-wrap');
+    if (Array.isArray(checklistWrap?._extBridgeInputs) && checklistWrap._extBridgeInputs.includes(active)) {
+      return { checklistValue: String(active.value || '') };
+    }
+    if (active.id && (EXTBRIDGE_MODAL_CONTROL_IDS.includes(active.id) || isInsideNode(modals.extbridge, active))) {
+      return { id: active.id };
+    }
+    return null;
+  }
+
+  function restoreExtBridgeFocus(target) {
+    if (!target || !modals.extbridge || modals.extbridge.hidden) return;
+    const active = typeof document !== 'undefined' ? document.activeElement : null;
+    const safeToRestore = !active
+      || active === document.body
+      || active === document.documentElement
+      || isInsideNode(modals.extbridge, active);
+    if (!safeToRestore) return;
+    let node = null;
+    if (target.checklistValue) {
+      const inputs = $('extbridge-selected-models-wrap')?._extBridgeInputs;
+      if (Array.isArray(inputs)) {
+        node = inputs.find((inp) => inp.value === target.checklistValue) || null;
+      }
+    } else if (target.id) {
+      node = $(target.id);
+    }
+    if (node && !node.disabled && typeof node.focus === 'function') {
+      try {
+        node.focus({ preventScroll: true });
+      } catch {
+        node.focus();
+      }
+    }
+  }
+
+  function setExtBridgeModalControlsDisabled(disabled) {
+    const flag = Boolean(disabled);
+    for (const id of EXTBRIDGE_MODAL_CONTROL_IDS) {
+      const elNode = $(id);
+      if (!elNode) continue;
+      if (id === 'extbridge-takeover-btn') {
+        elNode.disabled = flag || busyExtBridgeCert || busyExtBridgeSysProxy;
+      } else {
+        elNode.disabled = flag;
+      }
+    }
+    const certInstall = $('extbridge-cert-install');
+    if (certInstall) certInstall.disabled = flag || busyExtBridgeCert;
+    const certUninstall = $('extbridge-cert-uninstall');
+    if (certUninstall) certUninstall.disabled = flag || busyExtBridgeCert;
+    const sysApply = $('extbridge-sysproxy-apply-btn');
+    if (sysApply) sysApply.disabled = flag || busyExtBridgeSysProxy;
+    const sysRestore = $('extbridge-sysproxy-restore-btn');
+    if (sysRestore) sysRestore.disabled = flag || busyExtBridgeSysProxy;
+    const inputs = $('extbridge-selected-models-wrap')?._extBridgeInputs;
+    if (Array.isArray(inputs)) {
+      for (const inp of inputs) inp.disabled = flag;
+    }
+  }
+
   function fillExtBridgeModelSelect(selectEl, models, currentValue, { emptyLabel, staleSuffix = '（当前模型已停用，请重选）' } = {}) {
     if (!selectEl) return;
-    const opts = [];
-    const emptyOpt = document.createElement('option');
-    emptyOpt.value = '';
-    emptyOpt.textContent = emptyLabel || '';
-    opts.push(emptyOpt);
+    const val = String(currentValue || '');
+    const optionSpecs = [{ value: '', label: emptyLabel || '' }];
     for (const m of models) {
-      const opt = document.createElement('option');
-      opt.value = m.id;
       const prefix = m.isKimiCode ? '[推荐 · Kimi Code] ' : '';
       const suffix = m.providerLabel ? ` · ${m.providerLabel}` : '';
-      opt.textContent = `${prefix}${m.displayName || m.id}${suffix}`;
-      opts.push(opt);
+      optionSpecs.push({ value: m.id, label: `${prefix}${m.displayName || m.id}${suffix}` });
     }
-    const val = String(currentValue || '');
     if (val && !models.some((m) => m.id === val)) {
-      const staleOpt = document.createElement('option');
-      staleOpt.value = val;
-      staleOpt.textContent = `${val}${staleSuffix}`;
-      opts.push(staleOpt);
+      optionSpecs.push({ value: val, label: `${val}${staleSuffix}` });
     }
+    const sig = optionSpecs.map((o) => `${o.value}\u001f${o.label}`).join('\u001e');
+    if (selectEl._extBridgeSelectSig === sig && selectEl.children && selectEl.children.length === optionSpecs.length) {
+      if (selectEl.value !== val) selectEl.value = val;
+      return;
+    }
+    const opts = optionSpecs.map((spec) => {
+      const opt = document.createElement('option');
+      opt.value = spec.value;
+      opt.textContent = spec.label;
+      return opt;
+    });
+    selectEl._extBridgeSelectSig = sig;
     selectEl.replaceChildren(...opts);
     selectEl.value = val;
   }
@@ -494,6 +591,7 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
 
     const isSelected = draft.modelSyncMode === 'selected';
     const validSelectedCount = models.filter((m) => draft.selectedModelIds.has(m.id)).length;
+    const effectiveCount = isSelected ? validSelectedCount : models.length;
     setHidden($('extbridge-setup-selected-actions'), !isSelected);
     setText($('extbridge-setup-selected-count'), `已选 ${validSelectedCount} / ${models.length}`);
     const setupAllBtn = $('extbridge-setup-select-all');
@@ -501,7 +599,16 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     if (setupAllBtn) setupAllBtn.disabled = busyExtBridge;
     if (setupNoneBtn) setupNoneBtn.disabled = busyExtBridge;
     setHidden($('extbridge-setup-model-list'), !isSelected);
-    setHidden($('extbridge-setup-empty-warn'), !isSelected || validSelectedCount > 0);
+    const setupEmptyWarn = $('extbridge-setup-empty-warn');
+    setHidden(setupEmptyWarn, effectiveCount > 0);
+    if (setupEmptyWarn && effectiveCount === 0) {
+      setText(
+        setupEmptyWarn,
+        models.length === 0
+          ? '本机网关暂未添加模型，开启后会自动保留官方模型；添加本机模型后会自动同步。'
+          : '未勾选模型时会自动保留官方模型，避免扩展下拉框为空。',
+      );
+    }
     if (isSelected) {
       renderExtBridgeChecklist($('extbridge-setup-model-list'), models, draft.selectedModelIds, {
         disabled: busyExtBridge,
@@ -538,6 +645,10 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     });
     if (setupQuickSel) setupQuickSel.disabled = busyExtBridge;
 
+    const setupCloseBtn = $('extbridge-setup-close');
+    if (setupCloseBtn) setupCloseBtn.disabled = busyExtBridge;
+    const setupCancelBtn = $('extbridge-setup-cancel');
+    if (setupCancelBtn) setupCancelBtn.disabled = busyExtBridge;
     const confirmBtn = $('extbridge-setup-confirm');
     if (confirmBtn) {
       confirmBtn.disabled = busyExtBridge;
@@ -557,12 +668,24 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
 
   async function saveExtBridge(patch, { silent = false } = {}) {
     if (busyExtBridge || !state.data) return false;
+    const focusTarget = captureExtBridgeFocus();
     busyExtBridge = true;
-    renderExtBridgeModal(state.data);
+    setExtBridgeModalControlsDisabled(true);
     try {
+      const touchesModelCfg = patch.modelSyncMode !== undefined
+        || patch.selectedModelIds !== undefined
+        || patch.hideOfficialModels !== undefined
+        || patch.defaultModelId !== undefined
+        || patch.targetModelId !== undefined
+        || patch.overrideQuickActions !== undefined;
+      const body = {
+        revision: state.data.revision,
+        ...(touchesModelCfg ? { injectModels: true, overrideOfficial: false } : {}),
+        ...patch,
+      };
       const res = await request(API.extBridge, {
         method: 'POST',
-        body: { revision: state.data.revision, ...patch },
+        body,
       });
       applyUpdatedState(res?.state);
       if (!silent) {
@@ -579,9 +702,12 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
             'ok',
           );
         } else if (patch.hideOfficialModels !== undefined) {
+          const count = resolveExtBridgeInjectedCount(nextEb);
           showToast(
             nextEb.hideOfficialModels === true
-              ? `已开启隐藏官方模型（侧边栏仅显示本机模型）${syncSuffix}`
+              ? (count > 0
+                ? `已开启隐藏官方模型（侧边栏仅显示 ${count} 个本机模型）${syncSuffix}`
+                : `已开启隐藏官方模型，但当前未选中本机模型，已自动保留官方模型以防列表为空${syncSuffix}`)
               : `已恢复显示官方模型（官方在前、本机在后）${syncSuffix}`,
             'ok',
           );
@@ -618,13 +744,17 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     } finally {
       busyExtBridge = false;
       renderExtBridgeModal(state.data);
+      restoreExtBridgeFocus(focusTarget);
+      if (typeof onExtBridgeIdle === 'function') onExtBridgeIdle();
     }
   }
 
   async function runExtBridgeTakeover(enabled, extraPatch = {}) {
     if (busyExtBridge || !state.data) return false;
+    const focusTarget = captureExtBridgeFocus();
     busyExtBridge = true;
-    renderExtBridgeModal(state.data);
+    setExtBridgeModalControlsDisabled(true);
+    setText($('extbridge-takeover-btn'), '正在处理…');
     renderExtBridgeSetupModal(state.data);
     try {
       const res = await request(API.extBridgeTakeover, {
@@ -644,20 +774,29 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
       if (enabled) {
         if (tk.warning === 'sysproxy_conflict_pac' || sp.conflictPac) {
           if (modals.extbridgeSetup && !modals.extbridgeSetup.hidden) {
-            closeModal('extbridgeSetup');
+            closeModal('extbridgeSetup', { force: true });
             openModal('extbridge');
           }
           setSubtab('extbridge', 'advanced', { persist: false });
           const fold = $('extbridge-advanced-fold');
           if (fold) fold.open = true;
-          showToast('证书与中转已就绪，但系统正在使用其他自动代理脚本未覆盖，请在「高级与分流」手动规则中复制 1 行配置。', 'warn');
+          showToast('检测到系统已启用其他自动代理配置，暂不自动替换。请在「高级与分流」复制 1 行规则手动加入。', 'warn');
         } else if (sp.active) {
           const hasReplace = nextEb.overrideQuickActions === true;
           const hideOfficial = nextEb.hideOfficialModels === true;
           const injectedCount = resolveExtBridgeInjectedCount(nextEb);
-          const modelNote = hasReplace && target && target.available
-            ? `，划词模型为「${target.label}」`
-            : (hideOfficial ? `，侧边栏仅显示 ${injectedCount} 个本机模型` : `，已在扩展下拉框加入 ${injectedCount} 个本机模型`);
+          let modelNote = `，已在扩展下拉框加入 ${injectedCount} 个本机模型`;
+          if (hideOfficial && injectedCount === 0) {
+            modelNote = hasReplace && target && target.available
+              ? `，未选中本机模型已自动保留官方列表，划词模型为「${target.label}」`
+              : '，未选中本机模型，已自动保留官方模型以防列表为空';
+          } else if (hasReplace && target && target.available) {
+            modelNote = hideOfficial
+              ? `，侧边栏仅显示 ${injectedCount} 个本机模型，划词模型为「${target.label}」`
+              : `，划词模型为「${target.label}」`;
+          } else if (hideOfficial) {
+            modelNote = `，侧边栏仅显示 ${injectedCount} 个本机模型`;
+          }
           const chainNote = sp.chainedProxy ? `（已自动串联现有代理 ${sp.chainedProxy}）` : '';
           showToast(`已一键开启浏览器扩展接入${modelNote}${chainNote}。`, 'ok');
         } else {
@@ -687,6 +826,8 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
       busyExtBridge = false;
       renderExtBridgeModal(state.data);
       renderExtBridgeSetupModal(state.data);
+      restoreExtBridgeFocus(focusTarget);
+      if (typeof onExtBridgeIdle === 'function') onExtBridgeIdle();
     }
   }
 
@@ -1066,7 +1207,12 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     }
 
     const autoSysToggle = $('extbridge-autosysproxy-toggle');
-    if (autoSysToggle) autoSysToggle.checked = autoSysProxy;
+    if (autoSysToggle) {
+      autoSysToggle.checked = autoSysProxy;
+      autoSysToggle.disabled = busyExtBridge;
+    }
+    const savePortBtn = $('extbridge-save-port-btn');
+    if (savePortBtn) savePortBtn.disabled = busyExtBridge;
 
     const portInput = $('extbridge-port-input');
     if (portInput && document.activeElement !== portInput) {
@@ -2070,10 +2216,11 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction } = {}) {
     openModal,
     closeModal,
     anyModalOpen,
+    isExtBridgeBusy: () => busyExtBridge,
     resetGatewayCreds,
     reset() {
       resetGatewayCreds();
-      closeModal();
+      closeModal(undefined, { force: true });
     },
   };
 }

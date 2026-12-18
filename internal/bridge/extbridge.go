@@ -12,7 +12,23 @@ import (
 	"github.com/wssz527/kimiwork-plus/internal/protocol"
 )
 
+// effectiveExtBridgeSettings normalizes legacy v1.2.0-preview.4 flags
+// (overrideOfficial=true, injectModels=false) that are no longer exposed in the
+// v1.2.2 UI so persisted or restored configs never silently hijack official
+// sidebar requests or suppress model injection.
+func effectiveExtBridgeSettings(cfg core.ExtBridgeSettings) core.ExtBridgeSettings {
+	if cfg.OverrideOfficial {
+		cfg.OverrideOfficial = false
+		if cfg.TargetModelID != "" {
+			cfg.OverrideQuickActions = true
+		}
+	}
+	cfg.InjectModels = true
+	return cfg
+}
+
 func toExtBridgeConfig(cfg core.ExtBridgeSettings) extbridge.Config {
+	cfg = effectiveExtBridgeSettings(cfg)
 	var selected []string
 	if len(cfg.SelectedModelIDs) > 0 {
 		selected = append([]string(nil), cfg.SelectedModelIDs...)
@@ -114,7 +130,7 @@ func (s *Service) extBridgePACScript(ctx context.Context) string {
 }
 
 func (s *Service) extBridgeState(d core.Document) core.Document {
-	cfg := core.ReadExtBridgeSettings(d)
+	cfg := effectiveExtBridgeSettings(core.ReadExtBridgeSettings(d))
 	models := s.extBridgeModels(d)
 	recommended := recommendedExtBridgeModelID(models)
 
@@ -143,12 +159,15 @@ func (s *Service) extBridgeState(d core.Document) core.Document {
 		selectedSet[trimmed] = struct{}{}
 		selectedIDs = append(selectedIDs, trimmed)
 	}
-	injectedCount := len(models)
-	if cfg.ModelSyncMode == core.ExtBridgeModelSyncSelected {
-		injectedCount = 0
-		for _, m := range models {
-			if _, ok := selectedSet[m.ID]; ok {
-				injectedCount++
+	injectedCount := 0
+	if cfg.InjectModels {
+		injectedCount = len(models)
+		if cfg.ModelSyncMode == core.ExtBridgeModelSyncSelected {
+			injectedCount = 0
+			for _, m := range models {
+				if _, ok := selectedSet[m.ID]; ok {
+					injectedCount++
+				}
 			}
 		}
 	}
@@ -343,7 +362,7 @@ func (s *Service) editExtBridge(ctx context.Context, in core.Document, takeover 
 		return nil, core.ErrConflict
 	}
 
-	nextCfg := core.ReadExtBridgeSettings(d)
+	nextCfg := effectiveExtBridgeSettings(core.ReadExtBridgeSettings(d))
 
 	mode := extbridge.SaveSettings
 	if takeover {
@@ -412,9 +431,13 @@ func (s *Service) editExtBridge(ctx context.Context, in core.Document, takeover 
 		}
 	}
 
+	// Normalize legacy overrideOfficial / injectModels flags after applying the
+	// patch so v1.2.2 UI saves never leave hidden hijack or suppressed injection.
+	nextCfg = effectiveExtBridgeSettings(nextCfg)
+
 	// Auto-select recommended model (preferring Kimi Code) when enabling quick-action
-	// or official override with no targetModelId yet specified.
-	if (nextCfg.OverrideQuickActions || nextCfg.OverrideOfficial) && nextCfg.TargetModelID == "" {
+	// override with no targetModelId yet specified.
+	if nextCfg.OverrideQuickActions && nextCfg.TargetModelID == "" {
 		if _, explicit := in["targetModelId"]; !explicit {
 			if rec := recommendedExtBridgeModelID(s.extBridgeModels(d)); rec != "" {
 				nextCfg.TargetModelID = rec

@@ -1405,7 +1405,7 @@
         <h3 id="extbridge-setup-title">一键接入 Kimi 浏览器扩展</h3>
         <p class="hint" id="extbridge-setup-subtitle">确认导入范围、官方模型与默认设置后立即开启，关闭时自动还原系统代理。</p>
       </div>
-      <button class="iconbtn" type="button" data-close-enh-modal="extbridgeSetup" aria-label="取消一键接入"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
+      <button class="iconbtn" id="extbridge-setup-close" type="button" data-close-enh-modal="extbridgeSetup" aria-label="取消一键接入"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
     </div>
     <div class="kwp-modal__body extbridge-setup-body">
       <div class="extbridge-quick-card extbridge-quick-card--compact">
@@ -1475,7 +1475,7 @@
       <div class="extbridge-setup-foot">
         <span class="hint" id="extbridge-setup-foot-note">将自动完成专用证书信任与系统分流配置，之后也可随时在「配置」中微调。</span>
         <div class="action-line">
-          <button class="btn btn--outline btn--sm" type="button" data-close-enh-modal="extbridgeSetup">取消</button>
+          <button class="btn btn--outline btn--sm" id="extbridge-setup-cancel" type="button" data-close-enh-modal="extbridgeSetup">取消</button>
           <button class="btn btn--primary btn--sm" id="extbridge-setup-confirm" type="button">确认并一键接入</button>
         </div>
       </div>
