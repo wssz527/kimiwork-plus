@@ -32,25 +32,25 @@ func kthImportContext(t *testing.T) context.Context {
 func TestImportRebindsTheGatewayRouteBeforeTheOfficialImport(t *testing.T) {
 	home := kthTestHome(t)
 	account := AccountScope(home)
-	oldURL, newURL := "http://127.0.0.1:9100/v1", "http://127.0.0.1:9200/v1"
-	kthTestWrite(t, home, kthTestStore(account, kthTestAccount(oldURL,
-		map[string]any{"gpt": "byok-kth-resp", kimiRouteKey(oldURL): kthProviderID})))
+	baseURL := "http://127.0.0.1:9100/v1"
+	kthTestWrite(t, home, kthTestStore(account, kthTestAccount(baseURL,
+		map[string]any{"gpt": "byok-kth-resp"})))
 	page := &fakePage{surface: "work", actions: true, importAPI: true}
 
 	result, err := kthImportActions(t, home, page).ImportModels(kthImportContext(t), ImportRequest{
-		URL: newURL, Token: "gateway-token", ExpectedAccountKey: account})
+		URL: baseURL, Token: "gateway-token", ExpectedAccountKey: account})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !result.OK || result.State != ImportStateAccepted {
 		t.Fatalf("result: %+v", result)
 	}
-	if page.importCalls != 1 {
-		t.Fatalf("imports = %d", page.importCalls)
+	if page.importCalls != 1 || page.kthDisconnectCalls != 0 {
+		t.Fatalf("imports=%d disconnects=%d", page.importCalls, page.kthDisconnectCalls)
 	}
 	bindings := kthTestSourceOf(t, kthTestAccountOf(t, home))["routeBindings"].(map[string]any)
-	if bindings[kimiRouteKey(newURL)] != kthProviderID {
-		t.Fatalf("the new route was not bound before the import: %v", bindings)
+	if bindings[kimiRouteKey(baseURL)] != kthProviderID {
+		t.Fatalf("the same-port route was not bound before the import: %v", bindings)
 	}
 }
 
@@ -357,6 +357,29 @@ func TestImportSkipsTheRepairOnALegacyBuild(t *testing.T) {
 	}
 	if string(after) != string(before) {
 		t.Fatal("a build without byokSources was repaired")
+	}
+
+	// Port-drifted canonical v3 store on a legacy build without byokSources must
+	// likewise leave the store untouched and proceed to importByokModels.
+	home2 := kthTestHome(t)
+	account2 := AccountScope(home2)
+	before2 := kthTestWrite(t, home2, kthTestStore(account2, kthTestAccount("http://127.0.0.1:9100/v1", nil)))
+	page2 := &fakePage{surface: "work", actions: true, importAPI: true,
+		kthDisconnectReply: map[string]any{"ok": true, "skipped": true}}
+	result2, err := kthImportActions(t, home2, page2).ImportModels(kthImportContext(t), ImportRequest{
+		URL: "http://127.0.0.1:9200/v1", Token: "gateway-token", ExpectedAccountKey: account2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result2.OK || page2.importCalls != 1 {
+		t.Fatalf("legacy port-drift result=%+v imports=%d", result2, page2.importCalls)
+	}
+	after2, err := os.ReadFile(filepath.Join(home2, NativeWorkStore))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after2) != string(before2) {
+		t.Fatal("a port-drifted store on a build without byokSources was modified")
 	}
 }
 
@@ -1431,5 +1454,219 @@ globalThis.clawBridgeAPI={byokSources:{
 	}
 	if value, err := vm.RunString(`applies`); err != nil || value.ToInteger() != 0 {
 		t.Fatalf("an unrelated managed Direct revision was applied: %v, %v", value, err)
+	}
+}
+
+// Reproduces the exact Savitr port-drift failure: active.providers still holds
+// `byok-kth-kimi` on an older port (49958) alongside a previously-written
+// routeBindings entry for the new port (63501). Official Kimi's preview guard
+// throws `byok-route-identity-changed` if `byok-kth` is not disconnected first.
+func TestImportDisconnectsPortDriftedCanonicalProviderAndImportsCleanly(t *testing.T) {
+	home := kthTestHome(t)
+	account := AccountScope(home)
+	const oldURL = "http://127.0.0.1:49958/v1"
+	const newURL = "http://127.0.0.1:63501/v1"
+
+	seed := kthTestAccount(oldURL, map[string]any{
+		`[null,"kimi",null,"http://127.0.0.1:49958/v1"]`: kthProviderID,
+		kimiRouteKey(newURL):                             kthProviderID,
+	})
+	kthTestWrite(t, home, kthTestStore(account, seed))
+
+	vm := goja.New()
+	if err := vm.Set("onDisconnect", func() {
+		disconnected := kthTestStore(account, kthTestAccount(oldURL, nil))
+		row := disconnected["accounts"].(map[string]any)[account].(map[string]any)
+		row["sources"] = []any{}
+		row["active"] = map[string]any{"rev": "active-rev-2", "providers": []any{}, "models": []any{}}
+		row["pending"] = nil
+		row["blockedAliases"] = map[string]any{
+			"byok-kth-kimi/kimi-a": "disconnected",
+			"byok-uuid/other":      "delisted",
+		}
+		kthTestWrite(t, home, disconnected)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vm.RunString(`
+const calls=[];
+let rev="rev-1";
+let activeBase="http://127.0.0.1:49958/v1";
+let hasSource=true;
+globalThis.clawBridgeAPI={
+  revealByok(){return {available:true};},
+  byokSources:{
+    list(){
+      calls.push("list");
+      const sources=hasSource?[{id:"byok-kth",kind:"kth",revision:"src-1",registryUrl:activeBase+"/models/api.json"}]:[];
+      return {ok:true,value:{scopeToken:"scope-1",accountRevision:rev,applyState:"applied",sources}};
+    },
+    disconnect(req){
+      calls.push("disconnect:"+req.sourceId);
+      hasSource=false;
+      activeBase="";
+      rev="rev-2";
+      onDisconnect();
+      return {ok:true,value:{status:"applied",accountRevision:rev}};
+    },
+    preview(req){
+      calls.push("preview");
+      const targetBase=String(req?.draft?.registryUrl||"").replace(/\/models\/api\.json$/,"");
+      if(activeBase&&activeBase!==targetBase){
+        return {ok:false,reasonCode:"byok-route-identity-changed"};
+      }
+      return {ok:true,value:{
+        previewId:"prev-1",sourceId:"byok-kth",canSave:true,
+        scopeToken:"scope-1",accountRevision:rev,sourceRevision:req.sourceRevision??null,
+        source:{providers:[{id:"byok-kth-kimi",protocol:"kimi",baseUrl:targetBase}],notices:[]},
+        candidates:[{id:"c1",modelId:"m1"},{id:"c2",modelId:"m2"}],
+      }};
+    },
+    save(req){
+      calls.push("save");
+      rev="rev-3";
+      return {ok:true,value:{sourceId:"byok-kth",status:"applied",accountRevision:rev}};
+    },
+    discard(){calls.push("discard");},
+  },
+};
+`); err != nil {
+		t.Fatal(err)
+	}
+	page := &fakePage{surface: "work", actions: true, importAPI: true, evaluateAction: executeSourceActions(t, vm)}
+	result, err := kthImportActions(t, home, page).ImportModels(kthImportContext(t), ImportRequest{
+		URL: newURL, Token: "gateway-token", ExpectedAccountKey: account,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.OK || result.State != ImportStateAccepted || result.Models != 2 {
+		t.Fatalf("result = %+v, want OK/accepted/2 models", result)
+	}
+	gotCalls, err := vm.RunString(`calls.join(",")`)
+	if err != nil || gotCalls.String() != "list,disconnect:byok-kth,list,preview,save" {
+		t.Fatalf("calls = %q err=%v", gotCalls, err)
+	}
+	blocked := kthTestAccountOf(t, home)["blockedAliases"].(map[string]any)
+	if _, present := blocked["byok-kth-kimi/kimi-a"]; present {
+		t.Fatalf("byok-kth-kimi blocked alias survived: %v", blocked)
+	}
+	if _, present := blocked["byok-uuid/other"]; !present {
+		t.Fatalf("unrelated blocked alias was dropped: %v", blocked)
+	}
+}
+
+// If Electron restores an older-port store between repairKthProvider and
+// sources.preview, ImportModels retries on `byok-route-identity-changed` and
+// recovers cleanly instead of failing immediately.
+func TestImportRetriesOnRouteIdentityChangedRace(t *testing.T) {
+	home := kthTestHome(t)
+	account := AccountScope(home)
+	const oldURL = "http://127.0.0.1:49958/v1"
+	const newURL = "http://127.0.0.1:63501/v1"
+
+	// Store starts empty so pass 1 goes straight to preview; preview simulates
+	// an Electron refresh writing back the old-port active provider once.
+	empty := kthTestAccount(newURL, nil)
+	empty["sources"] = []any{}
+	empty["active"] = map[string]any{"rev": "a0", "providers": []any{}, "models": []any{}}
+	empty["pending"] = nil
+	kthTestWrite(t, home, kthTestStore(account, empty))
+
+	vm := goja.New()
+	if err := vm.Set("restoreOldPort", func() {
+		kthTestWrite(t, home, kthTestStore(account, kthTestAccount(oldURL, nil)))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := vm.Set("clearAfterDisconnect", func() {
+		cleared := kthTestAccount(oldURL, nil)
+		cleared["sources"] = []any{}
+		cleared["active"] = map[string]any{"rev": "a2", "providers": []any{}, "models": []any{}}
+		cleared["pending"] = nil
+		cleared["blockedAliases"] = map[string]any{"byok-kth-kimi/kimi-a": "disconnected"}
+		kthTestWrite(t, home, kthTestStore(account, cleared))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vm.RunString(`
+let raced=false, hasOld=false, rev="r1";
+let previews=0, disconnects=0;
+globalThis.clawBridgeAPI={
+  revealByok(){return {available:true};},
+  byokSources:{
+    list(){
+      const sources=hasOld?[{id:"byok-kth",kind:"kth",revision:"s1",registryUrl:"http://127.0.0.1:49958/v1/models/api.json"}]:[];
+      return {ok:true,value:{scopeToken:"sc1",accountRevision:rev,applyState:"applied",sources}};
+    },
+    disconnect(){
+      disconnects++;
+      hasOld=false;
+      rev="r2";
+      clearAfterDisconnect();
+      return {ok:true,value:{status:"applied",accountRevision:rev}};
+    },
+    preview(req){
+      previews++;
+      if(!raced){
+        raced=true;
+        hasOld=true;
+        restoreOldPort();
+        return {ok:false,reasonCode:"byok-route-identity-changed"};
+      }
+      return {ok:true,value:{
+        previewId:"p2",sourceId:"byok-kth",canSave:true,
+        scopeToken:"sc1",accountRevision:rev,sourceRevision:req.sourceRevision??null,
+        source:{providers:[{id:"byok-kth-kimi",protocol:"kimi",baseUrl:"http://127.0.0.1:63501/v1"}],notices:[]},
+        candidates:[{id:"c1",modelId:"m1"}],
+      }};
+    },
+    save(){return {ok:true,value:{sourceId:"byok-kth",status:"applied",accountRevision:"r3"}};},
+  },
+};
+`); err != nil {
+		t.Fatal(err)
+	}
+	page := &fakePage{surface: "work", actions: true, importAPI: true, evaluateAction: executeSourceActions(t, vm)}
+	result, err := kthImportActions(t, home, page).ImportModels(kthImportContext(t), ImportRequest{
+		URL: newURL, Token: "gateway-token", ExpectedAccountKey: account,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.OK || result.State != ImportStateAccepted {
+		t.Fatalf("result = %+v", result)
+	}
+	if v, _ := vm.RunString(`previews + ":" + disconnects`); v.String() != "2:1" {
+		t.Fatalf("previews:disconnects = %q, want 2:1", v.String())
+	}
+}
+
+func TestGatewayImportFailureReasonNormalizesHyphensAndSpecialCodes(t *testing.T) {
+	cases := map[string]string{
+		"byok-route-identity-changed": "native_import_byok_route_identity_changed",
+		"byok-discovery-unreachable":  "native_import_byok_discovery_unreachable",
+		"catalog-unconfirmed":         "native_import_catalog_unconfirmed",
+		"foreign-url":                 "native_import_foreign_url",
+		"route-selection-required":    "native_import_route_selection_required",
+		"non-canonical-provider":      "native_import_non_canonical_provider",
+		"feature-disabled":            "native_import_feature_disabled",
+		"no-account":                  "native_import_no_account",
+		"byok-not-ready":              "native_import_byok_not_ready",
+		"import-failed":               "native_import_failed",
+		"contract-changed":            NativeContractChanged,
+		"account-changed":             NativeAccountChanged,
+		"":                            "native_import_failed",
+	}
+	for code, want := range cases {
+		got := gatewayImportFailureReason(code)
+		if got != want {
+			t.Errorf("gatewayImportFailureReason(%q) = %q, want %q", code, got, want)
+		}
+		for _, ch := range got {
+			if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '_') {
+				t.Errorf("gatewayImportFailureReason(%q) = %q contains non-underscore character %q", code, got, ch)
+			}
+		}
 	}
 }

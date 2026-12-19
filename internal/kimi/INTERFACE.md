@@ -1379,17 +1379,21 @@ therefore leaves `byok-<uuid>` behind, and the picker starts a new conversation.
 mode for the account `AccountScope` verified. Repairs to a live `byok-kth`
 source require a `kth` source with loopback registry and provider addresses.
 
-- the canonical provider is present but the gateway route is not bound to it:
-  `routeBindings[routeKey]` is set to `byok-kth-kimi`;
+- the canonical provider is present on the same gateway URL while the gateway
+  route binding entry is missing: `routeBindings[routeKey]` is set to
+  `byok-kth-kimi`;
 - no live source and no active or pending model uses the prefix, but
   `blockedAliases` still carries `byok-kth-kimi/` entries: only those entries are
   deleted;
-- the source is ours while its `kimi` provider is on another id: the source is
-  disconnected through the official `byokSources.disconnect` (and `applyPending`
-  when the reply is `pending`), one poll step is waited out because Electron
-  fires its own post-restart model refresh (`onDaimonReady` → `promote()`) that
-  writes the pre-disconnect bytes back, and only then the aliases that apply
-  blocked are cleared and the normal import runs in the same settings overlay.
+- the source is ours while its `kimi` provider is on another id **or** its
+  registry/provider URL still points at an older loopback port (Kimi rejects
+  reusing `byok-kth-kimi` across `baseUrl` changes with
+  `byok-route-identity-changed`): the source is disconnected through the official
+  `byokSources.disconnect` (and `applyPending` when the reply is `pending`), one
+  poll step is waited out because Electron fires its own post-restart model
+  refresh (`onDaimonReady` → `promote()`) that writes the pre-disconnect bytes
+  back, and only then the aliases that apply blocked are cleared and the normal
+  import runs in the same settings overlay.
 - no live `byok-kth` source remains, `active` still holds the canonical provider
   or one of its model aliases, and `pending` contains neither. The repair
   checks the page's account revision and calls `applyPending` only when the

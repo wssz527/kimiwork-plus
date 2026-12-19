@@ -17,10 +17,10 @@ import (
 // a matching provider, then in the source's route binding for the gateway URL,
 // and only then allocates a fresh one - and a fresh allocation is canonical only
 // while no earlier `byok-kth-kimi/` alias is blocked and no provider of that
-// name exists. A user who upgraded from an older build, switched Direct Mode
-// off, or restarted on another loopback port therefore keeps a random
-// `byok-<uuid>` provider, and the model picker opens a new conversation instead
-// of switching in place.
+// name exists. Kimi also enforces route-identity immutability on active/pending
+// providers (`byok-route-identity-changed` if `byok-kth-kimi` changes `baseUrl`),
+// so a loopback port drift must disconnect the old source and clear blocked
+// aliases rather than rebinding `routeBindings` in place.
 //
 // The repair below acts on the signed-in account only. A live byok-kth source
 // must point at loopback. Direct store edits compare-and-swap against the bytes
@@ -54,6 +54,7 @@ type kthStoreScan struct {
 	present       bool
 	owned         bool
 	canonical     bool
+	portDrift     bool
 	stuck         string
 	bound         bool
 	modeled       bool
@@ -61,17 +62,19 @@ type kthStoreScan struct {
 	blocked       []string
 }
 
-// needsDisconnect reports a byok-kth source this product owns whose kimi
-// provider is on a non-canonical id with no canonical provider beside it.
+// needsDisconnect reports a byok-kth source this product owns that cannot be
+// updated in place: either its kimi provider is stuck on a non-canonical id, or
+// its live registry/provider route points at an older loopback gateway URL
+// (Kimi rejects reusing `byok-kth-kimi` across baseUrl changes with
+// `byok-route-identity-changed`).
 func (s kthStoreScan) needsDisconnect() bool {
-	return s.owned && !s.canonical && s.stuck != ""
+	return s.owned && ((!s.canonical && s.stuck != "") || s.portDrift)
 }
 
-// needsRebind reports a source that already carries the canonical provider
-// while its gateway route still points at an older id. The official preview
-// only reuses the canonical id through that binding after a port change.
+// needsRebind reports a source that already carries the canonical provider on
+// the current gateway URL while its route binding entry is missing.
 func (s kthStoreScan) needsRebind() bool {
-	return s.owned && s.canonical && !s.bound
+	return s.owned && s.canonical && !s.portDrift && !s.bound
 }
 
 // needsBlockedCleanup reports blocked aliases that keep the official allocator
@@ -104,6 +107,9 @@ func scanKthStore(store map[string]any, accountKey, baseURL string) kthStoreScan
 	}
 	providers, kimi := kthProviderIDs(account, scan.source)
 	scan.canonical = providers[kthProviderID]
+	if scan.owned {
+		scan.portDrift = kthHasPortDrift(account, scan.source, kthGatewayBase(baseURL))
+	}
 	if scan.owned && !scan.canonical {
 		scan.stuck = kimi
 	}
@@ -180,6 +186,27 @@ func kthSourceOwned(source, account map[string]any) bool {
 		proved = true
 	}
 	return proved
+}
+
+// kthHasPortDrift reports whether any owned byok-kth route (its registry URL or
+// any active, pending, or desired provider belonging to byok-kth) still points
+// at a different loopback base URL than the current gateway. Kimi's preview and
+// save guards throw `byok-route-identity-changed` if a provider id is reused
+// with a changed baseUrl, so port drift requires a disconnect and clean re-add.
+func kthHasPortDrift(account, source map[string]any, targetBase string) bool {
+	if targetBase == "" {
+		return false
+	}
+	if registry := kthGatewayBase(stringField(source, "registryUrl")); registry != "" && !strings.EqualFold(registry, targetBase) {
+		return true
+	}
+	for _, provider := range kthProviderRows(account, source) {
+		base := kthGatewayBase(providerBaseURL(provider))
+		if base != "" && !strings.EqualFold(base, targetBase) {
+			return true
+		}
+	}
+	return false
 }
 
 // kthGatewayBase reduces a registry or provider address to its /v1 root so the
@@ -320,8 +347,10 @@ func updateKthStore(kimiDir string, update func(map[string]any) bool) (bool, err
 	return true, nil
 }
 
-// rebindKthRouteBinding points the gateway route at the canonical provider so
-// the official preview reuses it on the new loopback port.
+// rebindKthRouteBinding restores a missing gateway route binding for an owned
+// canonical provider already on the same loopback URL. Cross-port drift is
+// never rebound in place because Kimi rejects changing an active/pending
+// provider's baseUrl with `byok-route-identity-changed`.
 func rebindKthRouteBinding(kimiDir, accountKey, baseURL string) (bool, error) {
 	return updateKthStore(kimiDir, func(store map[string]any) bool {
 		scan := scanKthStore(store, accountKey, baseURL)
@@ -514,6 +543,12 @@ func (a *cdpActions) repairKthProvider(ctx context.Context, settings actionTarge
 			return nil, nil
 		}
 		pass++
+	}
+	// The store may have settled on the final pass (e.g. disconnect -> CAS retry
+	// -> successful blocked-alias cleanup). Re-scan once before giving up.
+	finalScan := kthStoreState(a.kimiHome, account, baseURL)
+	if !finalScan.valid || (!finalScan.needsDisconnect() && !finalScan.needsPendingSettle() && !finalScan.needsRebind() && !finalScan.needsBlockedCleanup()) {
+		return nil, nil
 	}
 	// The store kept changing under every pass. Proceeding would let the
 	// official allocator mint a random id, so the import stops and the next sync

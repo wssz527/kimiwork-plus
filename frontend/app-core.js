@@ -433,6 +433,15 @@ const DIAG_REASON = {
   native_import_provider_reset_failed: '修复期间 Kimi 配置发生了变化，请再点一次「重新同步模型」。',
   native_import_non_canonical_provider: '模型切换配置尚未修复完成，请点击「重新同步模型」重试。',
   native_import_apply_failed: '模型已提交但尚未完全生效，请稍后重试或重启一次 Kimi。',
+  native_import_byok_route_identity_changed: 'Kimi 中保留着上次连接使用的模型配置，需要重置后重新写入；请点击「一键恢复连接」或「重新同步模型」。',
+  native_import_byok_discovery_unreachable: 'Kimi 暂时无法连接到本机网关读取模型列表，请确认后台服务正在运行后点击「重新同步模型」。',
+  native_import_byok_incomplete_catalog: '本机网关返回的模型目录不完整，请前往「模型」页核对模型参数后点击「重新同步模型」。',
+  native_import_byok_source_stale: '同步期间 Kimi 配置发生了变化，请再点一次「重新同步模型」。',
+  native_import_byok_store_unavailable: '暂时无法读写 Kimi 模型配置文件，请确认 Kimi 正常运行后重试。',
+  native_import_byok_save_failed: 'Kimi 未能保存本次模型配置，请稍后重试或重启一次 Kimi。',
+  native_import_catalog_unconfirmed: 'Kimi 尚未确认本机模型目录，请确认后台服务运行正常后点击「重新同步模型」。',
+  native_import_foreign_url: '检测到 Kimi 中已存在其他地址的自定义模型配置，为防覆盖已暂停同步，请先在 Kimi 中核对。',
+  native_import_route_selection_required: '模型列表中存在重复项需要确认，请前往「模型」页核对后重新同步。',
   model_provider_reset_pending: '修复配置已提交，请等当前对话结束后重启一次 Kimi 完成生效。',
   kimi_process_state_unknown: '暂时无法确认 Kimi 的运行状态，请先手动关闭 Kimi，再从这里启动。',
   kimi_not_running: '官方 Kimi 当前未打开，请先点击「启动 Kimi Work」。',
@@ -1009,7 +1018,7 @@ function catalogModelLabel(data, id) {
 
 function reasonText(code) {
   if (typeof code !== 'string' || !code) return '';
-  return DIAG_REASON[code] || directReasonText(code) || code;
+  return DIAG_REASON[code] || DIAG_REASON[code.replace(/-/g, '_')] || directReasonText(code) || code;
 }
 
 function syncDefaultOptions(list, current) {

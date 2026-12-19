@@ -534,8 +534,14 @@ func (a *cdpActions) ImportModels(ctx context.Context, request ImportRequest) (I
 			}
 			result.State = ImportStateFailed
 			result.Reason = gatewayImportFailureReason(code)
+			switch result.Reason {
+			case NativeContractChanged:
+				result.State = ImportStateContractChanged
+			case NativeAccountChanged:
+				result.State = ImportStateAccountChanged
+			}
 		}
-		if code == "non-canonical-provider" && attempt+1 < attempts {
+		if (code == "non-canonical-provider" || code == "byok-route-identity-changed") && attempt+1 < attempts {
 			if err := a.waitStep(ctx); err != nil {
 				state, reason, surfaced := classifyActionError(err)
 				result := ImportResult{State: state, Reason: reason, Opened: opened}
@@ -1480,21 +1486,26 @@ func isLoopbackGateway(value string) bool {
 }
 
 // gatewayImportFailureReason maps a page code onto the underscore vocabulary the
-// panel, the auto-sync publisher and the recovery helpers share. The official
-// reasonCodes are hyphenated, so the known gates are named explicitly instead of
-// leaking a code that no other layer recognises.
+// panel, the diagnostics log, the auto-sync publisher and the recovery helpers
+// share. Official reasonCodes are hyphenated; normalizing `-` to `_` keeps them
+// accepted by core.ErrorCode and diagnosticReason instead of collapsing into
+// `operation_failed` / `redacted`.
 func gatewayImportFailureReason(code string) string {
-	switch code {
-	case "non-canonical-provider":
-		return "native_import_non_canonical_provider"
-	case "feature-disabled":
-		return "native_import_feature_disabled"
-	case "no-account":
-		return "native_import_no_account"
-	case "byok-not-ready":
-		return "native_import_byok_not_ready"
+	normalized := strings.ReplaceAll(safeActionCode(code), "-", "_")
+	normalized = strings.TrimPrefix(normalized, "native_import_")
+	switch normalized {
+	case "", "import_failed":
+		return "native_import_failed"
+	case "contract_changed":
+		return NativeContractChanged
+	case "account_changed":
+		return NativeAccountChanged
 	}
-	return "native_import_" + safeActionCode(code)
+	reason := "native_import_" + normalized
+	if len(reason) > 100 {
+		reason = reason[:100]
+	}
+	return reason
 }
 
 func directImportFailureReason(code string) string {

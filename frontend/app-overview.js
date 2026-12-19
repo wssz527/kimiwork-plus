@@ -966,6 +966,80 @@ function runOverviewIssueAction(target = state.overviewIssueAction) {
   }
 }
 
+function renderSyncDiagnosticFact(data) {
+  const op = data && data.operation;
+  const integration = (data && data.integration) || {};
+  const nativeImport = integration.nativeImport || null;
+  const autoSync = integration.autoSync || null;
+  const direct = savedIntegrationMode(data) === 'direct';
+  const syncAction = op && ['connect-kimi', 'prepare-native', 'recover-integration', 'auto-sync'].includes(op.action);
+  const opFailed = syncAction && ['failed', 'interrupted', 'unavailable', 'incompatible', 'contract-changed'].includes(op.state);
+  const opWaiting = syncAction && ['account-changed', 'waiting-kimi-exit', 'waiting-login', 'waiting-work', 'waiting-settings'].includes(op.state);
+  const nativeImportBad = nativeImport && nativeImport.ok === false && ['failed', 'contract-changed'].includes(nativeImport.state);
+  const nativeImportWaiting = nativeImport && nativeImport.ok === false
+    && ['account-changed', 'waiting-login', 'waiting-work', 'waiting-settings'].includes(nativeImport.state);
+  const needsRestart = autoSync?.state === 'requires_restart'
+    || (direct ? directRestartRequired(data) : nativeRestartReceipt(data))
+    || (integration.applied === true && integration.desktop?.managed === true && integration.adopted === false);
+
+  let tone = 'neutral';
+  let word = '未检查';
+  let sub = '等待与官方 Kimi 同步模型目录';
+
+  if (opFailed) {
+    tone = 'bad';
+    word = (ACTION_LABEL[op.action] || '模型同步') + ' · 未完成';
+    const stageCode = op.stage || op.currentStage || op.step || '';
+    const stageWord = stageCode ? (ACTION_STAGE_LABEL[stageCode] || '') : '';
+    const specific = (op.result && typeof op.result.reason === 'string' && op.result.reason)
+      || (nativeImport && typeof nativeImport.reason === 'string' && nativeImport.reason)
+      || '';
+    const reason = (op.reason && op.reason !== 'operation_failed')
+      ? op.reason
+      : (specific || op.reason || autoSync?.reason || integration.reason || '');
+    const translated = reason ? reasonText(reason) : '请导出诊断报告查看详情。';
+    sub = stageWord ? `停在「${stageWord}」：${translated}` : translated;
+  } else if (opWaiting) {
+    tone = 'warn';
+    word = ACTION_STATE[op.state] || '待继续同步';
+    sub = operationNote(op) || '请按提示在 Kimi 窗口完成后重新同步。';
+  } else if (nativeImportBad) {
+    tone = 'bad';
+    word = nativeImport.state === 'contract-changed' ? '模型接口已变化' : '最近同步未完成';
+    sub = nativeImport.reason ? reasonText(nativeImport.reason) : '模型同步未能写入 Kimi，请重试或导出诊断报告。';
+  } else if (nativeImportWaiting) {
+    tone = 'warn';
+    word = ACTION_STATE[nativeImport.state] || (nativeImport.state === 'account-changed' ? '当前账号待同步' : '待继续同步');
+    sub = nativeImport.reason ? reasonText(nativeImport.reason) : '请按提示在 Kimi 窗口完成后重新同步。';
+  } else if (autoSync && autoSync.state === 'failed') {
+    tone = 'bad';
+    word = '自动同步未完成';
+    const reason = autoSync.reason || integration.reason || '';
+    sub = reason ? reasonText(reason) : '后台自动同步未能完成，请点击重新同步。';
+  } else if (needsRestart) {
+    tone = 'warn';
+    word = '配置已写入，待重启生效';
+    sub = '重启一次官方 Kimi 后即可在模型菜单看到最新配置';
+  } else if (integration.applied === true) {
+    tone = 'ok';
+    word = '已同步生效';
+    const count = typeof integration.readback?.models === 'number' ? integration.readback.models : 0;
+    sub = count > 0 ? `当前账号已载入 ${fmtCount(count)} 个模型` : '当前账号模型目录已与配置一致';
+  } else if (integration.state === 'disabled') {
+    tone = 'neutral';
+    word = '已断开连接';
+    sub = '本地服务商和模型仍完整保留，随时可重新同步';
+  } else if (integration.state || integration.reason) {
+    tone = 'warn';
+    word = integration.reason === 'account_changed' ? '当前账号待同步' : '待同步';
+    sub = integration.reason ? reasonText(integration.reason) : '等待与官方 Kimi 同步模型目录';
+  }
+
+  setDot(dom.factSyncDot, tone);
+  setText(dom.factSync, word);
+  setText(dom.factSyncSub, sub);
+}
+
 function renderRoutingFacts(data) {
   const rows = connectionRowsOf(data);
   const modelCount = Array.isArray(data.models) ? data.models.length : 0;
@@ -978,6 +1052,7 @@ function renderRoutingFacts(data) {
     const unset = rows.filter((row) => !row.apiKeySet).length;
     setText(dom.factConnectionsSub, unset ? unset + ' 家服务商缺少 API Key' : '全部服务商 API Key 已就绪');
   }
+  renderSyncDiagnosticFact(data);
 }
 
 function requestErrorText(row) {
@@ -1119,7 +1194,10 @@ function operationNote(op) {
     return '模型配置已写入，等当前对话结束后点「重启并连接 Kimi」即可生效。';
   }
   if (op?.action === 'open-work' && op.state === 'failed') return '请手动切换到 Kimi 的 Work 页面，或在「设置 → 接入模式」检查连接。';
-  const code = op && typeof op.reason === 'string' && op.reason ? op.reason : '';
+  const specific = op?.result && typeof op.result.reason === 'string' && op.result.reason ? op.result.reason : '';
+  const code = (op && typeof op.reason === 'string' && op.reason && op.reason !== 'operation_failed')
+    ? op.reason
+    : (specific || (op && typeof op.reason === 'string' ? op.reason : ''));
   return code ? reasonText(code) : '';
 }
 

@@ -494,3 +494,35 @@ func TestNativeStatePublishesOperationLogSummary(t *testing.T) {
 		t.Fatalf("operation log leaked a path: %s", blob)
 	}
 }
+
+func TestNormalizedImportFailureReasonsSurviveErrorCodeAndDiagnosticsLog(t *testing.T) {
+	log := newDiagnosticsLog(t.TempDir())
+	for _, reason := range []string{
+		"native_import_byok_route_identity_changed",
+		"native_import_byok_discovery_unreachable",
+		"native_import_catalog_unconfirmed",
+		"native_import_foreign_url",
+		"native_import_byok_source_stale",
+	} {
+		err := importResultError(kimi.ImportResult{State: kimi.ImportStateFailed, Reason: reason})
+		if got := core.ErrorCode(err); got != reason {
+			t.Fatalf("core.ErrorCode(%q) = %q, want %q (must not collapse to operation_failed)", reason, got, reason)
+		}
+		if got := diagnosticReason(reason); got != reason {
+			t.Fatalf("diagnosticReason(%q) = %q, want %q (must not redact)", reason, got, reason)
+		}
+		log.record(diagnosticEvent{
+			Time: 1000, Action: "connect-kimi", Phase: diagnosticPhaseFinish,
+			State: "failed", Stage: diagnosticStageImportModels, Reason: core.ErrorCode(err),
+			Import: diagnosticImportOf(kimi.ImportResult{State: kimi.ImportStateFailed, Reason: reason, Opened: true}),
+		})
+	}
+	events := log.history()
+	if len(events) != 5 {
+		t.Fatalf("events = %d, want 5", len(events))
+	}
+	if events[0].Reason != "native_import_byok_route_identity_changed" ||
+		events[0].Import == nil || events[0].Import.Reason != "native_import_byok_route_identity_changed" {
+		t.Fatalf("first event redacted or collapsed: %+v", events[0])
+	}
+}

@@ -147,50 +147,103 @@ func TestKthRouteKeyMatchesTheOfficialStoreString(t *testing.T) {
 func TestKthScanRecognizesAPortDriftOnACanonicalProvider(t *testing.T) {
 	home := kthTestHome(t)
 	account := AccountScope(home)
-	oldURL := "http://127.0.0.1:9100/v1"
+	oldURL, newURL := "http://127.0.0.1:9100/v1", "http://127.0.0.1:9200/v1"
 	kthTestWrite(t, home, kthTestStore(account, kthTestAccount(oldURL,
 		map[string]any{"gpt": "byok-kth-resp", kimiRouteKey(oldURL): kthProviderID})))
 
-	scan := kthStoreState(home, account, "http://127.0.0.1:9200/v1")
-	if !scan.valid || !scan.owned || !scan.canonical {
+	scan := kthStoreState(home, account, newURL)
+	if !scan.valid || !scan.owned || !scan.canonical || !scan.portDrift {
 		t.Fatalf("scan: %+v", scan)
 	}
-	if scan.needsDisconnect() || scan.needsBlockedCleanup() {
-		t.Fatalf("a canonical source must only need a rebind: %+v", scan)
+	if !scan.needsDisconnect() || scan.stuck != "" {
+		t.Fatalf("a port-drifted canonical source must disconnect cleanly without claiming a stuck uuid: %+v", scan)
 	}
-	if !scan.needsRebind() {
-		t.Fatalf("the new port must ask for a rebind: %+v", scan)
+	if scan.needsRebind() || scan.needsBlockedCleanup() {
+		t.Fatalf("a port-drifted source must not rebind in place: %+v", scan)
 	}
-	// The old port's own key stays bound; the scan answers about this gateway.
-	if scan.bound {
-		t.Fatal("the new route key was reported as bound")
+	// Even if an earlier build already wrote a conflicting routeBindings entry
+	// for the new port while active.providers stayed on the old port, scan must
+	// still detect portDrift and require disconnect.
+	kthTestWrite(t, home, kthTestStore(account, kthTestAccount(oldURL,
+		map[string]any{"gpt": "byok-kth-resp", kimiRouteKey(oldURL): kthProviderID, kimiRouteKey(newURL): kthProviderID})))
+	poisoned := kthStoreState(home, account, newURL)
+	if !poisoned.portDrift || !poisoned.needsDisconnect() || poisoned.needsRebind() {
+		t.Fatalf("poisoned routeBindings on old port must still disconnect: %+v", poisoned)
 	}
-	if bound := kthStoreState(home, account, oldURL); !bound.bound || bound.needsRebind() {
+	// Same-port canonical source stays clean (no disconnect, no rebind when bound).
+	if bound := kthStoreState(home, account, oldURL); bound.portDrift || bound.needsDisconnect() || !bound.bound || bound.needsRebind() {
 		t.Fatalf("the old port must stay bound: %+v", bound)
+	}
+}
+
+func TestKthScanDetectsPortDriftAcrossRegistryAndProviders(t *testing.T) {
+	const oldURL = "http://127.0.0.1:49958/v1"
+	const newURL = "http://127.0.0.1:63501/v1"
+	for _, tc := range []struct {
+		name      string
+		targetURL string
+		edit      func(account map[string]any)
+		wantDrift bool
+	}{
+		{name: "active and desired on old port", targetURL: newURL, wantDrift: true},
+		{name: "only registryUrl on old port", targetURL: newURL, edit: func(account map[string]any) {
+			source := account["sources"].([]any)[0].(map[string]any)
+			source["desired"].(map[string]any)["providers"].([]any)[0].(map[string]any)["baseUrl"] = newURL
+			account["active"].(map[string]any)["providers"].([]any)[0].(map[string]any)["baseUrl"] = newURL
+		}, wantDrift: true},
+		{name: "only active provider on old port", targetURL: newURL, edit: func(account map[string]any) {
+			source := account["sources"].([]any)[0].(map[string]any)
+			source["registryUrl"] = newURL + "/models/api.json"
+			source["desired"].(map[string]any)["providers"].([]any)[0].(map[string]any)["baseUrl"] = newURL
+		}, wantDrift: true},
+		{name: "only pending provider on old port", targetURL: newURL, edit: func(account map[string]any) {
+			source := account["sources"].([]any)[0].(map[string]any)
+			source["registryUrl"] = newURL + "/models/api.json"
+			source["desired"].(map[string]any)["providers"].([]any)[0].(map[string]any)["baseUrl"] = newURL
+			account["active"].(map[string]any)["providers"].([]any)[0].(map[string]any)["baseUrl"] = newURL
+			account["pending"] = map[string]any{
+				"rev": "pending-rev-2",
+				"providers": []any{map[string]any{
+					"id": kthProviderID, "sourceId": "byok-kth", "protocol": "kimi", "baseUrl": oldURL,
+				}},
+				"models": []any{},
+			}
+		}, wantDrift: true},
+		{name: "same port trailing slash is not drift", targetURL: oldURL + "/", wantDrift: false},
+		{name: "empty target URL does not claim drift", targetURL: "", wantDrift: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			account := kthTestAccount(oldURL, map[string]any{kimiRouteKey(oldURL): kthProviderID})
+			if tc.edit != nil {
+				tc.edit(account)
+			}
+			scan := scanKthStore(kthTestStore("acct", account), "acct", tc.targetURL)
+			if scan.portDrift != tc.wantDrift || scan.needsDisconnect() != tc.wantDrift {
+				t.Fatalf("portDrift=%v needsDisconnect=%v, want %v (scan=%+v)", scan.portDrift, scan.needsDisconnect(), tc.wantDrift, scan)
+			}
+		})
 	}
 }
 
 func TestKthRepairRebindsTheGatewayRouteAndKeepsEverythingElse(t *testing.T) {
 	home := kthTestHome(t)
 	account := AccountScope(home)
-	oldURL, newURL := "http://127.0.0.1:9100/v1", "http://127.0.0.1:9200/v1"
-	kthTestWrite(t, home, kthTestStore(account, kthTestAccount(oldURL,
-		map[string]any{"gpt": "byok-kth-resp", kimiRouteKey(oldURL): kthProviderID})))
+	baseURL := "http://127.0.0.1:9100/v1"
+	kthTestWrite(t, home, kthTestStore(account, kthTestAccount(baseURL,
+		map[string]any{"gpt": "byok-kth-resp"})))
 
-	changed, err := rebindKthRouteBinding(home, account, newURL)
+	changed, err := rebindKthRouteBinding(home, account, baseURL)
 	if err != nil || !changed {
 		t.Fatalf("rebind changed=%v err=%v", changed, err)
 	}
 	source := kthTestSourceOf(t, kthTestAccountOf(t, home))
 	bindings := source["routeBindings"].(map[string]any)
-	if bindings[kimiRouteKey(newURL)] != kthProviderID {
-		t.Fatalf("new route = %v", bindings)
+	if bindings[kimiRouteKey(baseURL)] != kthProviderID {
+		t.Fatalf("route binding = %v", bindings)
 	}
-	// The older binding and every non-kimi route survive.
-	for _, key := range []string{kimiRouteKey(oldURL), "gpt"} {
-		if bindings[key] == nil {
-			t.Fatalf("binding %s was dropped: %v", key, bindings)
-		}
+	// Every non-kimi route survives.
+	if bindings["gpt"] == nil {
+		t.Fatalf("non-kimi binding was dropped: %v", bindings)
 	}
 	store := kthTestRead(t, home)
 	for _, name := range []string{"ownedResources", "secrets"} {
@@ -205,13 +258,18 @@ func TestKthRepairRebindsTheGatewayRouteAndKeepsEverythingElse(t *testing.T) {
 	if mode := info.Mode().Perm(); mode != 0o600 {
 		t.Fatalf("store mode = %o", mode)
 	}
-	if scan := kthStoreState(home, account, newURL); scan.needsRebind() {
+	if scan := kthStoreState(home, account, baseURL); scan.needsRebind() {
 		t.Fatalf("the repair did not settle: %+v", scan)
 	}
 	// A second pass writes nothing.
-	changed, err = rebindKthRouteBinding(home, account, newURL)
+	changed, err = rebindKthRouteBinding(home, account, baseURL)
 	if err != nil || changed {
 		t.Fatalf("rebind was not idempotent: changed=%v err=%v", changed, err)
+	}
+	// Cross-port calls must not write a conflicting routeBindings entry.
+	changed, err = rebindKthRouteBinding(home, account, "http://127.0.0.1:9200/v1")
+	if err != nil || changed {
+		t.Fatalf("rebind poisoned routeBindings across ports: changed=%v err=%v", changed, err)
 	}
 }
 

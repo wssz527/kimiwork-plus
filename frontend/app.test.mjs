@@ -9334,6 +9334,138 @@ test('resetting to the system proxy survives provider validation and probing', (
   assert.equal(form.buildProbeBody(value, saved, []).body.proxyPolicy, 'system');
 });
 
+test('gateway import failure reasons translate cleanly and surface in the diagnostics modal', () => {
+  const reasonText = makeReasonText();
+  const codes = [
+    'native_import_byok_route_identity_changed',
+    'native_import_byok-route-identity-changed',
+    'native_import_byok_discovery_unreachable',
+    'native_import_byok_incomplete_catalog',
+    'native_import_byok_source_stale',
+    'native_import_byok_store_unavailable',
+    'native_import_byok_save_failed',
+    'native_import_catalog_unconfirmed',
+    'native_import_foreign_url',
+    'native_import_route_selection_required',
+  ];
+  for (const code of codes) {
+    const text = reasonText(code);
+    assert.notEqual(text, code, code + ' must be translated');
+    assert.match(text, /[\u4e00-\u9fff]/, code + ' must resolve to Chinese');
+    assert.doesNotMatch(text, /native_import|byok/, code + ' must not leak raw code');
+  }
+  assert.equal(
+    reasonText('native_import_byok-route-identity-changed'),
+    reasonText('native_import_byok_route_identity_changed'),
+  );
+
+  const diagModalStart = htmlSource.indexOf('id="diagnostics-modal"');
+  const diagModalSlice = htmlSource.slice(diagModalStart, diagModalStart + 3500);
+  for (const id of ['id="fact-sync-dot"', 'id="fact-sync"', 'id="fact-sync-sub"']) {
+    assert.ok(diagModalSlice.includes(id), 'diagnostics modal must include ' + id);
+  }
+
+  const factSyncDot = { dataset: {} };
+  const factSync = { textContent: '' };
+  const factSyncSub = { textContent: '' };
+  const renderSyncFact = compileFixture('dom', 'reasonText', `
+    const ACTION_LABEL = { 'connect-kimi': '重新同步模型', 'recover-integration': '一键恢复连接', 'auto-sync': '自动同步模型' };
+    const ACTION_STAGE_LABEL = { 'import-models': '同步并确认第三方模型' };
+    const ACTION_STATE = { 'waiting-login': '等待登录 Kimi', 'waiting-work': '等待 Kimi Work 就绪' };
+    const fmtCount = n => String(n);
+    const setDot = (el, tone) => { if (el) el.dataset.tone = tone; };
+    const setText = (el, v) => { if (el) el.textContent = v; };
+    ${sourceFunction('savedIntegrationMode')}
+    ${sourceFunction('directModeOf')}
+    ${sourceFunction('directImportComplete')}
+    ${sourceFunction('nativeRestartReceipt')}
+    ${sourceFunction('directRestartRequired')}
+    ${sourceFunction('operationNote')}
+    ${sourceFunction('renderSyncDiagnosticFact')}
+    return { renderSyncDiagnosticFact, operationNote };
+  `)({ factSyncDot, factSync, factSyncSub }, reasonText);
+
+  renderSyncFact.renderSyncDiagnosticFact({
+    operation: {
+      action: 'recover-integration',
+      state: 'failed',
+      stage: 'import-models',
+      reason: 'operation_failed',
+      result: { reason: 'native_import_byok_route_identity_changed' },
+    },
+    integration: { applied: false, nativeImport: { ok: false, state: 'failed', reason: 'native_import_byok_route_identity_changed' } },
+  });
+  assert.equal(factSyncDot.dataset.tone, 'bad');
+  assert.match(factSync.textContent, /一键恢复连接.*未完成/);
+  assert.match(factSyncSub.textContent, /停在「同步并确认第三方模型」/);
+  assert.match(factSyncSub.textContent, /上次连接使用/);
+
+  /* Even after check-compatibility replaces data.operation, failed nativeImport stays visible. */
+  renderSyncFact.renderSyncDiagnosticFact({
+    operation: { action: 'check-compatibility', state: 'done' },
+    integration: { applied: false, nativeImport: { ok: false, state: 'failed', reason: 'native_import_byok_route_identity_changed' } },
+  });
+  assert.equal(factSyncDot.dataset.tone, 'bad');
+  assert.equal(factSync.textContent, '最近同步未完成');
+  assert.match(factSyncSub.textContent, /上次连接使用/);
+
+  /* contract-changed and account-changed receipts must not be masked by an older applied=true snapshot. */
+  renderSyncFact.renderSyncDiagnosticFact({
+    operation: { action: 'check-compatibility', state: 'done' },
+    integration: { applied: true, adopted: true, nativeImport: { ok: false, state: 'contract-changed', reason: 'native_bridge_contract_changed' } },
+  });
+  assert.equal(factSyncDot.dataset.tone, 'bad');
+  assert.equal(factSync.textContent, '模型接口已变化');
+  assert.match(factSyncSub.textContent, /页面接口已更新/);
+
+  renderSyncFact.renderSyncDiagnosticFact({
+    operation: { action: 'check-compatibility', state: 'done' },
+    integration: { applied: true, adopted: true, nativeImport: { ok: false, state: 'account-changed', reason: 'native_import_account_changed' } },
+  });
+  assert.equal(factSyncDot.dataset.tone, 'warn');
+  assert.equal(factSync.textContent, '当前账号待同步');
+  assert.match(factSyncSub.textContent, /切换了登录账号/);
+
+  /* Written config awaiting restart (requires-restart or managed adopted=false) must warn instead of claiming active sync. */
+  renderSyncFact.renderSyncDiagnosticFact({
+    operation: { action: 'connect-kimi', state: 'requires-restart' },
+    integration: {
+      applied: true,
+      adopted: false,
+      desktop: { managed: true },
+      nativeImport: { ok: true, state: 'requires-restart', requiresRestart: true },
+    },
+  });
+  assert.equal(factSyncDot.dataset.tone, 'warn');
+  assert.equal(factSync.textContent, '配置已写入，待重启生效');
+
+  renderSyncFact.renderSyncDiagnosticFact({
+    operation: { action: 'connect-kimi', state: 'prepared' },
+    integration: { applied: true, adopted: true, desktop: { managed: true }, readback: { models: 3 } },
+  });
+  assert.equal(factSyncDot.dataset.tone, 'ok');
+  assert.equal(factSync.textContent, '已同步生效');
+  assert.match(factSyncSub.textContent, /3 个模型/);
+
+  /* Unmanaged Kimi with applied=true preserves existing healthy semantics (no false restart alarm). */
+  renderSyncFact.renderSyncDiagnosticFact({
+    operation: { action: 'check-compatibility', state: 'done' },
+    integration: { applied: true, adopted: false, desktop: { managed: false }, readback: { models: 2 } },
+  });
+  assert.equal(factSyncDot.dataset.tone, 'ok');
+  assert.equal(factSync.textContent, '已同步生效');
+
+  assert.match(
+    renderSyncFact.operationNote({
+      action: 'connect-kimi',
+      state: 'failed',
+      reason: 'operation_failed',
+      result: { reason: 'native_import_byok_route_identity_changed' },
+    }),
+    /上次连接使用/,
+  );
+});
+
 test('panel rendering obeys the self-only style and script policy', () => {
   const files = ['./app-enhancements.js', './whats-new.js', './usage.js', './plus.js'];
   const panel = [source, htmlSource, growthSource, ...files.map(file => readFileSync(new URL(file, import.meta.url), 'utf8'))];

@@ -729,7 +729,10 @@ async function confirmActionResult(action, opId) {
   }
 
   if (failed) {
-    showToast((ACTION_LABEL[action] || action) + '未完成：' + (ACTION_STATE[op.state] || op.state) + (op.reason ? '（' + reasonText(op.reason) + '）' : ''), 'error');
+    const detailReason = (op.reason && op.reason !== 'operation_failed')
+      ? op.reason
+      : ((op.result && typeof op.result.reason === 'string' && op.result.reason) || op.reason || '');
+    showToast((ACTION_LABEL[action] || action) + '未完成：' + (ACTION_STATE[op.state] || op.state) + (detailReason ? '（' + reasonText(detailReason) + '）' : ''), 'error');
     return;
   }
 
