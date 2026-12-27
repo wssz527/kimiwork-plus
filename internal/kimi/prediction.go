@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -22,13 +23,36 @@ var errPredictionUnavailable = errors.New("prediction_unavailable")
 // The service is private. Merely finding it in the shared kernel does not
 // establish that Work still lacks a caller. Only enable audited host builds.
 const (
-	predictionVersion    = "3.2.35"
-	predictionKernelHash = "43685769178e581f25012c8456b02be0c082d2ffa9c35221cfa0949f19c1e632"
+	predictionVersion = "3.2.35"
 )
+
+var predictionKernelHashes = map[string]string{
+	"darwin":  "43685769178e581f25012c8456b02be0c082d2ffa9c35221cfa0949f19c1e632",
+	"windows": "92af6143b19b2b7b23788d7437ab0a86394647f5f6db03c5a5350da1dedacb1e",
+}
+
+var predictionHostDigests = map[string]map[string]string{
+	"darwin": {
+		EntryPath:                                          "9eecd67d13cd20c9eb4b3c286e3140b74fc030bae2d903d70e7018f73ad96833",
+		"out/preload/preload-kimi-agent.mjs":               "239b7b0b83935a11ce99aa856dfb54486cb2795a764164f3d9298ef15bf5dc77",
+		"out/renderer/kimi-agent.html":                     "84dcd65a3c8c5daa478b4d788d1314a1adfabf9200bd8f10bedf1ba90c626c61",
+		"out/renderer/assets/ConversationView-DpKeRH7m.js": "18a78bc6740ed764555cefd3d44afb81ed6c9d0efda8f57f96b1159239b16aed",
+	},
+	"windows": {
+		EntryPath:                                          "9acbe78ff605947f66c7169234c02b2d223876cf49696d9c46bb313077111d08",
+		"out/preload/preload-kimi-agent.mjs":               "2b6f432e3db571342048985b7d70f0143afd737be09ebb129b9f3f86951fb0d4",
+		"out/renderer/kimi-agent.html":                     "93774a4bfcb05b7590ff14e5c47a55a6e48ba78a57d39565794c332645cca203",
+		"out/renderer/assets/ConversationView-B0QnDjde.js": "fb5a405ca859d5ac3c131a520e064b2ba9edd7d63c1dcf9055ba760077dd26df",
+	},
+}
 
 var predictionHostCache fileCache[bool]
 
 func predictionHostSupported(archive string) bool {
+	digests := predictionHostDigests[runtime.GOOS]
+	if len(digests) == 0 {
+		return false
+	}
 	info, err := os.Lstat(archive)
 	if err != nil || !info.Mode().IsRegular() {
 		return false
@@ -42,12 +66,7 @@ func predictionHostSupported(archive string) bool {
 	}
 	defer a.file.Close()
 	ok := archivePackageVersion(a) == predictionVersion
-	for name, digest := range map[string]string{
-		EntryPath:                                          "9eecd67d13cd20c9eb4b3c286e3140b74fc030bae2d903d70e7018f73ad96833",
-		"out/preload/preload-kimi-agent.mjs":               "239b7b0b83935a11ce99aa856dfb54486cb2795a764164f3d9298ef15bf5dc77",
-		"out/renderer/kimi-agent.html":                     "84dcd65a3c8c5daa478b4d788d1314a1adfabf9200bd8f10bedf1ba90c626c61",
-		"out/renderer/assets/ConversationView-DpKeRH7m.js": "18a78bc6740ed764555cefd3d44afb81ed6c9d0efda8f57f96b1159239b16aed",
-	} {
+	for name, digest := range digests {
 		data, err := a.readEntryLimit(name, 16<<20)
 		if err != nil || sha256Hex(data) != digest {
 			ok = false
@@ -70,21 +89,25 @@ func resolvePredictionRuntime(install Installation) (predictionRuntime, bool) {
 	if install.Version != predictionVersion || !filepath.IsAbs(install.Archive) || !predictionHostSupported(install.Archive) {
 		return predictionRuntime{}, false
 	}
-	resources := filepath.Join(filepath.Dir(install.Archive), "resources")
-	kernel := filepath.Join(resources, "daimon-bundle", filepath.FromSlash(capabilityKernel))
-	key, ok := capabilityBundleKey(resources, install.Version)
-	if !ok {
+	wantKernel := predictionKernelHashes[runtime.GOOS]
+	if wantKernel == "" {
 		return predictionRuntime{}, false
 	}
-	if st, err := os.Lstat(kernel); err != nil || !st.Mode().IsRegular() {
+	resources := filepath.Join(filepath.Dir(install.Archive), "resources")
+	key, ok := capabilityBundleKey(resources, install.Version)
+	if !ok {
 		return predictionRuntime{}, false
 	}
 	ProbeWorkCapabilities(install)
 	capabilityCache.RLock()
 	snapshot := capabilityCache.entries[resources]
 	capabilityCache.RUnlock()
-	if snapshot.key != key || snapshot.value.State != "inspected" || hex.EncodeToString(snapshot.digest[:]) != predictionKernelHash {
+	if snapshot.key != key || snapshot.value.State != "inspected" || hex.EncodeToString(snapshot.digest[:]) != wantKernel {
 		return predictionRuntime{}, false
+	}
+	kernel := filepath.Join(resources, "daimon-bundle", filepath.FromSlash(capabilityKernel))
+	if st, err := os.Lstat(kernel); err != nil || !st.Mode().IsRegular() {
+		kernel = ""
 	}
 	for _, node := range bundledConversationNodes(install, runtime.GOOS) {
 		if info, err := os.Lstat(node.path); err == nil && info.Mode().IsRegular() {
@@ -366,6 +389,14 @@ func (c *Controller) predictPrompt(ctx context.Context, key, sessionID, model st
 		}
 		check, err := readPredictionRoute(home, s.AccountScope, model)
 		return err == nil && check == route && ctx.Err() == nil
+	}
+	if rt.kernel == "" {
+		kernel, kerr := preparePredictionKernel(s.StateDir, s.Installation)
+		if kerr != nil {
+			log.Printf("prediction: kernel prepare failed")
+			return "", errPredictionUnavailable
+		}
+		rt.kernel = kernel
 	}
 	text, err := runPrediction(ctx, s.StateDir, rt, route, frame, current)
 	if err != nil || !current() {

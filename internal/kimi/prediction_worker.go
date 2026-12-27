@@ -25,7 +25,7 @@ func predictionEnv(dir string, node conversationNodeCandidate) []string {
 	}
 	if runtime.GOOS == "windows" {
 		system := os.Getenv("SystemRoot")
-		env = append(env, "SystemRoot="+system, "PATH="+filepath.Join(system, "System32"))
+		env = append(env, "SystemRoot="+system, "WINDIR="+system, "ComSpec="+filepath.Join(system, "System32", "cmd.exe"), "PATH="+filepath.Join(system, "System32"))
 	} else {
 		env = append(env, "PATH=/usr/bin:/bin:/usr/sbin:/sbin")
 	}
