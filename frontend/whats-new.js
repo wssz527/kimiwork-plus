@@ -1,6 +1,6 @@
 import { $, setHidden, setText } from './ui-primitives.js';
 
-const WHATSNEW_VERSION = '1.2.4';
+const WHATSNEW_VERSION = '1.2.5';
 const WHATSNEW_SEEN_STORE = 'kwg.panel.whatsnew.seen';
 
 function compareSemver(a, b) {
@@ -233,7 +233,7 @@ const BASE_SLIDES = [
 const RELEASE_SLIDES = [
   {
     id: 'providers',
-    kicker: 'v1.2.4 新功能 · 服务商登录',
+    kicker: 'v1.2.5 新功能 · 服务商登录',
     title: '用 OpenCode 或 Open Design 账号导入模型',
     lead: '在「模型 → 添加服务商」选择上面的任一服务商，点击登录并在浏览器中授权。回来后，勾选想用的模型并保存。',
     bullets: [
@@ -305,7 +305,7 @@ function mountWhatsNew({ onNavigate } = {}) {
     slides = visibleSlides();
     index = Math.max(0, slides.indexOf(current));
     if (!isOpen()) return;
-    if (slides[index] !== current) close();
+    if (slides[index] !== current) close({ markSeen: false });
     else renderSlide();
   }
 
@@ -360,9 +360,9 @@ function mountWhatsNew({ onNavigate } = {}) {
     nextBtn?.focus?.({ preventScroll: true });
   }
 
-  function close() {
+  function close({ markSeen = true } = {}) {
     if (!backdrop || backdrop.hidden) return;
-    markSeenVersion();
+    if (markSeen) markSeenVersion();
     setHidden(backdrop, true);
   }
 
@@ -377,7 +377,6 @@ function mountWhatsNew({ onNavigate } = {}) {
       markSeenVersion();
       return;
     }
-    markSeenVersion();
     open(0, true);
   }
 

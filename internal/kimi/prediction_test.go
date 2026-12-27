@@ -160,3 +160,22 @@ export function createKernelClient({configPath}) {
 		t.Fatal("worker home retained")
 	}
 }
+
+func TestPredictionAvailabilitySeparateFromConsent(t *testing.T) {
+	c, err := NewController(ControllerSettings{StateDir: t.TempDir(), PromptPrediction: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowed := false
+	c.SetPredictionConsent(func() bool { return allowed })
+	if predictionConsentAllows(c) {
+		t.Fatal("consent hook must gate prompt requests")
+	}
+	allowed = true
+	if !predictionConsentAllows(c) {
+		t.Fatal("enabled preference must allow prompt requests")
+	}
+	if c.PredictionAvailable() {
+		t.Fatal("unknown installation must stay unavailable")
+	}
+}

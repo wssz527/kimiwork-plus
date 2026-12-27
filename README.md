@@ -154,7 +154,8 @@ Go + Wails 原生桌面应用 · 不修改官方程序包体 · 国内 CNB 镜�
 正式版首次启动会自动检测旧预览版数据与钥匙串凭据并安全迁移至新加密存储，迁移读回确认一致前不删除旧数据。
 
 ### 近期里程碑摘要
-- **v1.2.4（最新）** 支持 OpenCode Go、OpenCode Zen 和 Open Design 账号登录及额度查看，新增默认关闭的 Kimi Work 提示词预测（实验性）和升级引导。
+- **v1.2.5（最新）** 修复 v1.2.4 提示词预测开关被默认关闭偏好隐藏、升级弹窗提前写入已读导致升级后看不到提示的问题。
+- **v1.2.4** 支持 OpenCode Go、OpenCode Zen 和 Open Design 账号登录及额度查看，新增默认关闭的 Kimi Work 提示词预测（实验性）和升级引导。
 - **v1.2.3**：修复本机网关端口变化后（如多账号切回历史账号或重启端口漂移）在官方 Kimi 中同步模型目录与「恢复接入 Kimi Work」触发 `byok-route-identity-changed` 反复失败的问题（Mac / Windows 跨平台生效，自动安全断开旧端口配置并重新写入规范模型路由）；修复官方连字符错误码被折叠为泛化「操作未能完成」或被诊断日志脱敏的问题，补齐常见同步失败中文说明，并在「详细诊断」弹窗紧凑展示当前「模型同步状态」与失败原因。
 - **v1.2.2**：全面升级 **Kimi 浏览器扩展接入**——点击外层开关时先弹出简洁「一键接入」确认窗，可一次性选定导入全部还是指定本机模型、是否隐藏官方模型（默认保留且官方模型在前、本机模型在后）、侧边栏固定默认模型与网页划词翻译/解释模型；配置弹窗拆分为 `概览与接入 / 模型与划词 / 高级与分流` 三页签保持一屏零滚动，新增扩展模型列表约 5 秒自动刷新与实时同步进度提示，并修复 macOS 26 经非图形会话安装证书触发 `-60007` 失败的问题。
 - **v1.2.1**：沿用原正式更新通道。Kimi 浏览器扩展可在 KimiWork + 与 KimiCode+ 之间手动切换接管方，保护已有第三方自动代理。优化多网卡恢复、同名模型区分和冷启动，支持可还原的启动入口。
@@ -187,10 +188,10 @@ go test -count=1 ./...
 go test -race -count=1 ./...
 
 # 构建 macOS 分架构应用与 DMG（ARCH 可选 arm64 / amd64 / universal）
-VERSION=1.2.4 BUILD_ID=1.2.4-local ARCH=arm64 bash build/macos-dmg.sh
+VERSION=1.2.5 BUILD_ID=1.2.5-local ARCH=arm64 bash build/macos-dmg.sh
 
 # 交叉构建 Windows amd64 便携包与用户级安装程序
-VERSION=1.2.4 BUILD_ID=1.2.4-local bash build/windows.sh
+VERSION=1.2.5 BUILD_ID=1.2.5-local bash build/windows.sh
 ```
 
 更多关于证书管理、签名工具（`cmd/signrelease`）、开发态参数与内部架构契约，请查阅 [BUILDING.md](BUILDING.md) 与 [internal/kimi/INTERFACE.md](internal/kimi/INTERFACE.md)。

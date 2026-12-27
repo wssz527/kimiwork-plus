@@ -170,6 +170,9 @@ func AttachNative(ctx context.Context, s *Service, gateway *Runtime) (*Native, e
 		return nil, e
 	}
 	s.OnConfig = func(d core.Document) error {
+		n.mu.Lock()
+		n.predictionAvailable = n.controller.PredictionAvailable()
+		n.mu.Unlock()
 		if !core.PromptPrediction(d) {
 			n.mu.Lock()
 			settings := n.controller.Settings()
@@ -287,8 +290,8 @@ func (n *Native) Configure(d core.Document) error {
 		settings.ConversationDirectSpec = buildDirectSpecForPlan(buildDirectPlan(d))
 	}
 	nextSidebar := core.ReadSidebarMenuSettings(d).Enabled
-	n.predictionAvailable = core.PromptPrediction(d) && n.controller.PredictionAvailable()
-	nextPrediction := n.predictionAvailable
+	n.predictionAvailable = n.controller.PredictionAvailable()
+	nextPrediction := core.PromptPrediction(d) && n.predictionAvailable
 	enablingInjection := (!settings.Translation.Enabled && translation.Enabled) || (!settings.SidebarMenu && nextSidebar) || (!settings.PromptPrediction && nextPrediction)
 	settings.Translation = kimi.TranslationSettings{Enabled: translation.Enabled, Provider: translation.Provider, TargetLanguage: translation.TargetLanguage, View: translation.View}
 	settings.SidebarMenu = nextSidebar

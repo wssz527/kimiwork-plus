@@ -251,6 +251,20 @@ test('whats-new tour respects fresh-install anti-collision and persists seen ver
     assert.equal(freshEnv.byId['whatsnew-backdrop'].hidden, true);
     assert.equal(freshEnv.store.get(WHATSNEW_SEEN_STORE), WHATSNEW_VERSION);
 
+    const interruptedEnv = makeEnv();
+    interruptedEnv.store.set(WHATSNEW_SEEN_STORE, '1.2.3');
+    const interruptedTour = mountWhatsNew({ onNavigate: () => {} });
+    interruptedTour.maybeAutoOpen({ promptPrediction: { available: true, enabled: false }, models: [{ id: 'm1' }] }, { isFreshInstall: false });
+    assert.equal(interruptedTour.isOpen(), true);
+    assert.equal(interruptedEnv.store.get(WHATSNEW_SEEN_STORE), '1.2.3');
+    interruptedTour.close({ markSeen: false });
+    assert.equal(interruptedTour.isOpen(), false);
+    assert.equal(interruptedEnv.store.get(WHATSNEW_SEEN_STORE), '1.2.3');
+    const resumedTour = mountWhatsNew();
+    resumedTour.maybeAutoOpen({ promptPrediction: { available: true, enabled: false }, models: [{ id: 'm1' }] });
+    assert.equal(resumedTour.isOpen(), true);
+    resumedTour.close();
+
     const upgEnv = makeEnv();
     upgEnv.store.set(WHATSNEW_SEEN_STORE, '1.2.1');
     const navigated = [];

@@ -94,15 +94,16 @@ func resolvePredictionRuntime(install Installation) (predictionRuntime, bool) {
 	return predictionRuntime{}, false
 }
 
-// PredictionAvailable is independent of the saved opt-in. On an update or
-// account transition the opt-in survives, but no speculative request is made.
-func (c *Controller) PredictionAvailable() bool {
+func predictionConsentAllows(c *Controller) bool {
 	c.mu.Lock()
 	consent := c.predictionConsent
 	c.mu.Unlock()
-	if consent != nil && !consent() {
-		return false
-	}
+	return consent == nil || consent()
+}
+
+// PredictionAvailable is independent of the saved opt-in. On an update or
+// account transition the opt-in survives, but no speculative request is made.
+func (c *Controller) PredictionAvailable() bool {
 	s := c.Settings()
 	if c.PredictionClaimed() || s.profileMode() == ProfileModeExistingAuthorized {
 		return false
@@ -300,7 +301,7 @@ func (c *Controller) predictPrompt(ctx context.Context, key, sessionID, model st
 		return "", errPredictionUnavailable
 	}
 	current := func() bool {
-		if ctx.Err() != nil || !c.Settings().PromptPrediction || !c.PredictionAvailable() || c.Settings().Installation != s.Installation {
+		if ctx.Err() != nil || !c.Settings().PromptPrediction || !predictionConsentAllows(c) || !c.PredictionAvailable() || c.Settings().Installation != s.Installation {
 			return false
 		}
 		home, err := c.WorkHome()
