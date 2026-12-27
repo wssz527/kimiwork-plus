@@ -170,22 +170,25 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction, onExtBridgeId
     }
   }
 
+  const DEFAULT_PREDICTION_NOTICE = '默认关闭。开启后会向所用模型额外发送对话内容。即使没有显示或采纳建议，也可能消耗额度或产生费用。';
+
   function renderPromptPrediction(data) {
     const available = data?.promptPrediction?.available === true;
     const enabled = available && data.promptPrediction.enabled === true;
-    // 账号切换或官方接管后，迟到的保存响应不能恢复旧入口。
     if (!available) pendingPrediction = null;
-    setHidden($('enh-prediction-row'), !available);
+    setHidden($('enh-prediction-row'), false);
     const toggle = $('enh-prediction-toggle');
     if (toggle) {
-      toggle.checked = pendingPrediction?.enabled ?? enabled;
+      toggle.checked = available && (pendingPrediction?.enabled ?? enabled);
       toggle.disabled = !available || Boolean(pendingPrediction);
     }
     const badge = $('enh-prediction-badge');
     if (badge) {
-      setText(badge, pendingPrediction ? '正在保存…' : enabled ? '已开启' : '已关闭');
+      setText(badge, !available ? '暂不可用' : pendingPrediction ? '正在保存…' : enabled ? '已开启' : '已关闭');
       badge.dataset.tone = enabled && !pendingPrediction ? 'ok' : 'neutral';
     }
+    const notice = $('enh-prediction-notice');
+    if (notice) setText(notice, available ? DEFAULT_PREDICTION_NOTICE : (data?.promptPrediction?.reason || '当前环境暂不支持提示词预测。'));
     return enabled;
   }
 

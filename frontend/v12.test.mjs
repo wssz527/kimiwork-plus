@@ -44,7 +44,7 @@ const ENH_IDS = [
   'enh-modal-translation', 'enh-modal-resilience', 'enh-modal-proxy', 'enh-modal-extbridge', 'enh-modal-kernel',
   'enh-modal-web', 'backup-export-modal', 'backup-import-modal',
   'enh-tr-toggle', 'enh-tr-badge', 'enh-tr-restart', 'enh-sidebar-toggle', 'enh-sidebar-badge', 'enh-sidebar-restart',
-  'enh-prediction-row', 'enh-prediction-toggle', 'enh-prediction-badge',
+  'enh-prediction-row', 'enh-prediction-toggle', 'enh-prediction-badge', 'enh-prediction-notice',
   'enh-resilience-toggle', 'enh-resilience-badge', 'resilience-retry-toggle', 'resilience-notify-toggle',
   'resilience-alerts-list', 'enh-proxy-toggle', 'enh-proxy-badge', 'enh-extbridge-toggle', 'enh-extbridge-badge',
   'enh-extbridge-model-tag', 'enh-extbridge-desc',
@@ -533,11 +533,14 @@ test('prompt prediction only posts on explicit change when available and restore
   const toggle = els['enh-prediction-toggle'];
   const count = els['nav-enhancements-count'];
   for (const available of [undefined, false, 'true']) {
-    core.state.data.promptPrediction = { enabled: true, available };
+    core.state.data.promptPrediction = { enabled: true, available, reason: '当前已适配 Kimi Work 3.2.35，本机版本为 3.2.40' };
     panel.render(core.state.data);
-    assert.equal(row.hidden, true);
+    assert.equal(row.hidden, false);
     assert.equal(count.hidden, true);
     assert.equal(toggle.disabled, true);
+    assert.equal(toggle.checked, false);
+    assert.equal(els['enh-prediction-badge'].textContent, '暂不可用');
+    assert.match(els['enh-prediction-notice'].textContent, /本机版本为 3.2.40/);
     await toggle.fire('change');
   }
   core.state.data.promptPrediction = { available: true };
@@ -592,7 +595,9 @@ test('an in-flight prompt prediction save cannot restore a retired feature', asy
   finish(h.okJson({ state: { ...initialData, promptPrediction: { available: true, enabled: true } } }));
   await new Promise((r) => setImmediate(r));
   assert.equal(h.adopted.length, 0);
-  assert.equal(h.els['enh-prediction-row'].hidden, true);
+  assert.equal(h.els['enh-prediction-row'].hidden, false);
+  assert.equal(h.els['enh-prediction-toggle'].disabled, true);
+  assert.equal(h.els['enh-prediction-toggle'].checked, false);
   assert.equal(h.els['nav-enhancements-count'].hidden, true);
 });
 

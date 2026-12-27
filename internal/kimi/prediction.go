@@ -104,19 +104,39 @@ func predictionConsentAllows(c *Controller) bool {
 // PredictionAvailable is independent of the saved opt-in. On an update or
 // account transition the opt-in survives, but no speculative request is made.
 func (c *Controller) PredictionAvailable() bool {
+	return c.PredictionUnavailableReason() == ""
+}
+
+func (c *Controller) PredictionUnavailableReason() string {
 	s := c.Settings()
-	if c.PredictionClaimed() || s.profileMode() == ProfileModeExistingAuthorized {
-		return false
+	if c.PredictionClaimed() {
+		return "Kimi Work 已提供官方预测，Plus 已自动让位"
+	}
+	if s.profileMode() == ProfileModeExistingAuthorized {
+		return "当前登录档案模式暂不支持提示词预测"
+	}
+	if s.Installation.Version != predictionVersion {
+		version := s.Installation.Version
+		if version == "" {
+			version = "未识别"
+		}
+		return "当前已适配 Kimi Work " + predictionVersion + "，本机版本为 " + version
 	}
 	if _, ok := resolvePredictionRuntime(s.Installation); !ok {
-		return false
+		return "当前 Kimi Work 安装包未通过提示词预测兼容性校验"
 	}
 	home, err := c.WorkHome()
 	if err != nil {
-		return false
+		return "未能读取 Kimi Work 的本地数据目录"
 	}
 	config, reason := readJSONSnapshot(filepath.Join(home, NativeWorkConfig), maxConfigBytes)
-	return reason == "" && predictionAccount(config, s.AccountScope) != "" && predictionConfigAvailable(home)
+	if reason != "" || predictionAccount(config, s.AccountScope) == "" {
+		return "当前账号信息尚未就绪，请先在 Kimi Work 中登录"
+	}
+	if !predictionConfigAvailable(home) {
+		return "Kimi Work 已提供官方预测开关或配置文件当前不可用"
+	}
+	return ""
 }
 
 // Reserve before starting the worker, not after a positive answer. Empty,

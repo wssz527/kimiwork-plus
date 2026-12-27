@@ -182,6 +182,9 @@ func TestPredictionAvailabilitySeparateFromConsent(t *testing.T) {
 	if c.PredictionAvailable() {
 		t.Fatal("unknown installation must stay unavailable")
 	}
+	if reason := c.PredictionUnavailableReason(); reason == "" {
+		t.Fatal("unavailable controller must explain reason")
+	}
 }
 
 func TestPredictionFrameRetryWaitsForDiskFlush(t *testing.T) {
@@ -212,5 +215,23 @@ func TestPredictionFrameRetryWaitsForDiskFlush(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("persistent read failure must return error after budget")
+	}
+}
+
+func TestPredictionUnavailableReasonVersion(t *testing.T) {
+	c, err := NewController(ControllerSettings{StateDir: t.TempDir(), Installation: Installation{Version: "3.2.40", Archive: "/nonexistent/app.asar"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reason := c.PredictionUnavailableReason()
+	if !strings.Contains(reason, "3.2.35") || !strings.Contains(reason, "3.2.40") {
+		t.Fatalf("unexpected version reason: %q", reason)
+	}
+	c2, err := NewController(ControllerSettings{StateDir: t.TempDir(), ProfileMode: ProfileModeExistingAuthorized})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := c2.PredictionUnavailableReason(); r == "" {
+		t.Fatal("existing-authorized mode must report reason")
 	}
 }

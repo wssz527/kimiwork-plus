@@ -1301,7 +1301,7 @@ func (s *Service) stateWithDoc(d core.Document, rev string) (core.Document, erro
 		state["translation"] = s.translationState(d, settings, core.Document{"state": runtimeState, "reason": reason})
 	}
 	if _, exists := state["promptPrediction"]; !exists {
-		state["promptPrediction"] = core.Document{"enabled": core.PromptPrediction(d), "available": false}
+		state["promptPrediction"] = core.Document{"enabled": core.PromptPrediction(d), "available": false, "reason": "后台组件尚未就绪，请稍候"}
 	}
 	if _, exists := state["sidebarMenu"]; !exists {
 		sb := core.ReadSidebarMenuSettings(d)
