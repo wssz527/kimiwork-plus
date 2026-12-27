@@ -1183,6 +1183,10 @@ input:disabled, select:disabled, textarea:disabled { opacity: 0.55; cursor: not-
 .provider-filter-chip[aria-pressed="true"] { border-color: var(--accent-rule); background: var(--accent-soft); color: var(--accent); font-weight: 600; }
 
 /* Centered 3-Step Add Provider Modal Wizard (hide collapsed summary bar so there is no duplicate entry) */
+.provider-auth { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.provider-auth > input, .provider-auth > span { min-width: 0; flex: 1 1 0; overflow-wrap: anywhere; }
+.provider-auth > span { font-size: 13px; font-variant-numeric: tabular-nums; user-select: text; }
+.provider-auth > button { flex-shrink: 0; }
 .onboard-disclosure { border: 1px solid var(--rule); border-radius: 14px; background: var(--surface); overflow: hidden; }
 .onboard-disclosure[data-modal="true"]:not([open]) { display: none; }
 .onboard-disclosure > summary {
@@ -2119,6 +2123,7 @@ input:disabled, select:disabled, textarea:disabled { opacity: 0.55; cursor: not-
 .setting-row__title-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .setting-row__title { font-size: 13.5px; font-weight: 600; color: var(--ink); line-height: 1.35; }
 .setting-row__desc { font-size: 12px; color: var(--ink-3); line-height: 1.45; overflow-wrap: anywhere; }
+#enh-prediction-notice { color: var(--ink-2); }
 .setting-row__controls { display: flex; align-items: center; gap: 8px; flex: none; flex-wrap: wrap; justify-content: flex-end; }
 
 .setting-select {
@@ -2449,6 +2454,7 @@ input:disabled, select:disabled, textarea:disabled { opacity: 0.55; cursor: not-
 .wn-accent-soft { fill: var(--accent-soft); }
 .wn-ink { fill: var(--ink); opacity: 0.78; }
 .wn-muted { fill: var(--ink-4); opacity: 0.5; }
+.wn-suggestion { fill: var(--ink-3); font-size: 14px; }
 .wn-pill { fill: var(--rule); }
 .wn-track { fill: var(--rule); }
 .wn-knob { fill: #ffffff; }
@@ -2510,7 +2516,7 @@ input:disabled, select:disabled, textarea:disabled { opacity: 0.55; cursor: not-
   transform: scaleX(0.42);
   transition: transform 160ms var(--ease), background 160ms var(--ease);
 }
-.whatsnew-dot[aria-selected="true"] { transform: scaleX(1); background: var(--accent); }
+.whatsnew-dot[aria-current="step"] { transform: scaleX(1); background: var(--accent); }
 .whatsnew-actions { display: flex; align-items: center; gap: 6px; }
 
 /* Browser extension bridge modal */

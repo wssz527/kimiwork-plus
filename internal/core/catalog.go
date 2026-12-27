@@ -204,6 +204,10 @@ func Discover(ctx context.Context, base, key, presetID string) (Document, error)
 }
 
 func DiscoverWithClient(ctx context.Context, base, key, presetID string, client *http.Client) (Document, error) {
+	return DiscoverWithClientOrg(ctx, base, key, presetID, client, "")
+}
+
+func DiscoverWithClientOrg(ctx context.Context, base, key, presetID string, client *http.Client, org string) (Document, error) {
 	if client == nil {
 		client = &discoveryClient
 	}
@@ -237,6 +241,9 @@ func DiscoverWithClient(ctx context.Context, base, key, presetID string, client 
 	}
 	if ua := String(preset["userAgent"]); ua != "" && protocol.SameUpstreamOrigin(base, String(preset["baseURL"])) {
 		req.Header.Set("User-Agent", ua)
+	}
+	if org != "" && req.URL.Scheme == "https" && req.URL.Host == "opencode.ai" {
+		req.Header.Set("x-opencode-org-id", org)
 	}
 	req.Header.Set("Accept", "application/json")
 	res, e := client.Do(req)

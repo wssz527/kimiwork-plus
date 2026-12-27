@@ -29,6 +29,7 @@ type Runtime struct {
 	invalidate       func(...string)
 	usage            *ledger.Ledger
 	quota            *quota.Accounts
+	loginMu          sync.Mutex
 	budget           *budgetGate
 	alerts           *alertStore
 	instructionsPath string
@@ -90,7 +91,7 @@ func (r *Runtime) credential(ref string) string {
 		return ""
 	}
 	id := strings.TrimPrefix(ref, "connection:")
-	if c := findConnection(d, id); c != nil {
+	if c := findConnection(d, id); c != nil && !providerLogin(c) {
 		key, _ := credentialFor(c, r.keys)
 		return key
 	}
@@ -101,7 +102,7 @@ func (r *Runtime) quotaTransport(ref, target string) (http.RoundTripper, error) 
 	if err != nil {
 		return nil, err
 	}
-	conn := findConnection(d, strings.TrimPrefix(ref, "connection:"))
+	conn := findConnection(d, strings.TrimPrefix(strings.TrimPrefix(ref, "connection:"), "provider:"))
 	if conn == nil {
 		return nil, errors.New("connection_unavailable")
 	}
@@ -129,6 +130,7 @@ func (r *Runtime) Apply(d core.Document) error {
 		return e
 	}
 	endpoints := []protocol.Endpoint{}
+	var providerAccounts []quota.ProviderAccount
 	contexts := map[string]protocol.UsageContext{}
 	for _, v := range core.Rows(d["connections"]) {
 		c := core.Object(v)
@@ -159,6 +161,17 @@ func (r *Runtime) Apply(d core.Document) error {
 		}
 		endpoint := protocol.Endpoint{ID: id, BaseURL: base, APIKey: key, Protocols: protocols, OptionalAPIKey: optionalKey, ProxyPolicy: effPolicy, ProxyURL: effProxyURL}
 		endpoint.SessionHeader, endpoint.UserAgent = presetRequestHeaders(base, preset)
+		if providerLogin(c) || c["providerPresetId"] == "opencode-go" && base == loginBase("opencode-go") {
+			client, err := protocol.HTTPClientForProxy(base, effPolicy, effProxyURL, nil)
+			if err != nil {
+				return err
+			}
+			conn := cloneDocument(c)
+			if providerLogin(c) && c["providerPresetId"] != "opendesign" {
+				endpoint.Authorize = r.openCodeAuth(conn, client)
+			}
+			providerAccounts = append(providerAccounts, r.providerQuota(conn, client))
+		}
 		endpoints = append(endpoints, endpoint)
 		contexts[id] = protocol.UsageContext{ConnectionID: optional(id), ProviderID: optional(core.String(c["providerPresetId"])), Account: optional(id), APIKeyID: optional(key)}
 	}
@@ -210,6 +223,9 @@ func (r *Runtime) Apply(d core.Document) error {
 	// configuration that fails to build must leave the running policy untouched,
 	// because a new limit with an old catalog would price the wrong models.
 	r.mu.Lock()
+	if r.quota != nil {
+		r.quota.SetProviderAccounts(providerAccounts)
+	}
 	r.budget.configure(policy, prices)
 	r.gateway = g
 	r.active, r.activeRev = active, activeRev
@@ -367,7 +383,8 @@ func (r *Runtime) Action(ctx context.Context, path string, in core.Document) (an
 				Name:           core.String(c["name"]),
 				ProviderPreset: optional(core.String(c["providerPresetId"])),
 				BaseURL:        core.String(c["baseURL"]),
-				HasCredential:  key != "",
+				HasCredential:  key != "" && !providerLogin(c),
+				AccountLogin:   providerLogin(c),
 			})
 		}
 		return r.quota.PanelAction(ctx, path, map[string]any(in), connections)

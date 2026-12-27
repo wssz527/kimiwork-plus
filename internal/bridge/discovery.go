@@ -29,6 +29,8 @@ func (s *Service) discover(ctx context.Context, in core.Document) (any, error) {
 		return nil, errors.New("invalid_discovery")
 	}
 	var saved map[string]any
+	var org string
+	var savedLogin bool
 	if id != "" {
 		saved = findConnection(d, id)
 		if saved == nil {
@@ -39,13 +41,30 @@ func (s *Service) discover(ctx context.Context, in core.Document) (any, error) {
 			if own := core.String(saved["providerPresetId"]); own != "" {
 				preset = own
 			}
-			if key == "" {
+			savedLogin = key == "" && providerLogin(saved)
+			if key == "" && (!savedLogin || preset == "opendesign") {
 				key, e = credentialFor(saved, s.Keys)
 				if e != nil {
 					return nil, errors.New("credentials_unavailable")
 				}
 			}
 		}
+	}
+	if loginID := core.String(in["loginId"]); loginID != "" {
+		grant, err := s.signIn.approved(loginID)
+		if err != nil {
+			return nil, err
+		}
+		if id != "" || key != "" || preset != grant.Preset || base != loginBase(preset) || core.String(in["proxyPolicy"]) != "" {
+			return nil, errors.New("invalid_provider_login")
+		}
+		if grant.connectionID != "" {
+			saved = findConnection(d, grant.connectionID)
+			if !grant.matches(saved) {
+				return nil, errors.New("invalid_provider_login")
+			}
+		}
+		key, org = grant.Access, grant.Org
 	}
 	overridePolicy := core.String(in["proxyPolicy"])
 	if overridePolicy != "" {
@@ -57,7 +76,17 @@ func (s *Service) discover(ctx context.Context, in core.Document) (any, error) {
 	if e != nil {
 		return nil, e
 	}
-	result, e := core.DiscoverWithClient(ctx, base, key, preset, client)
+	if (savedLogin || core.String(in["loginId"]) != "") && s.signIn.transport != nil {
+		client.Transport = s.signIn.transport
+	}
+	if savedLogin && preset != "opendesign" {
+		grant, err := s.savedOpenCodeGrant(ctx, saved, client)
+		if err != nil {
+			return nil, err
+		}
+		key, org = grant.Access, grant.Org
+	}
+	result, e := core.DiscoverWithClientOrg(ctx, base, key, preset, client, org)
 	if e != nil {
 		return nil, e
 	}
@@ -65,7 +94,7 @@ func (s *Service) discover(ctx context.Context, in core.Document) (any, error) {
 	if id != "" {
 		result["connectionId"] = id
 	}
-	if result["state"] == "passed" && saved != nil && base == saved["baseURL"] {
+	if result["state"] == "passed" && id != "" && saved != nil && base == saved["baseURL"] {
 		s.mu.Lock()
 		if s.discoveries == nil {
 			s.discoveries = map[string]core.Document{}

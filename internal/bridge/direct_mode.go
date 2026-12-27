@@ -196,6 +196,10 @@ func buildDirectPlan(d core.Document, availability ...map[string]bool) directPla
 			plan.skip(id, directSkipMissingConnection)
 			continue
 		}
+		if providerLogin(connection) && connection["providerPresetId"] != "opendesign" {
+			plan.skip(id, "provider_login_gateway")
+			continue
+		}
 		if credentials != nil && !credentials[connectionID] {
 			plan.skip(id, directSkipMissingAPIKey)
 			continue
@@ -400,7 +404,7 @@ func directImportRequest(d core.Document, keys KeyStore, visible func(KeyStore, 
 	for _, provider := range plan.providers {
 		connection := plan.connections[provider.connectionID]
 		key, err := credentialFor(connection, keys)
-		if (err != nil || key == "") && keys != nil && visible != nil {
+		if (err != nil || key == "") && keys != nil && visible != nil && !providerLogin(connection) {
 			if recovered, visibleErr := visible(keys, credentialReference(connection)); visibleErr == nil {
 				key = recovered
 			}

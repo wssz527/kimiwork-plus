@@ -8,7 +8,7 @@ import {
   discoveryReasonText, enrichCatalogRow, findProviderPreset, inferModelDefaults as inferDefaultsFromProviders,
   isAnthropicPreset, mergeOnboardModels, normalizeBaseURL, positiveInteger, presetMatchesFilter,
   presetMetadataSource, presetModelsOf, presetSupportsOptionalApiKey, presetsSuggestedId,
-  previousOnboardModel, probeAndMergeCatalog, protocolLabel, protocolList, providerPresetGroup,
+  preserveOnboardModelNames, previousOnboardModel, probeAndMergeCatalog, protocolLabel, protocolList, providerPresetGroup,
   providerPresetGroups as buildPresetGroups, providerPresetsOf, renderProbeNote,
   resolvePresetProtocol, savedOnboardModelRow, staleSuggested, syncGroupedPresetOptions as syncGroupedPresets,
   uniqueConnectionId, upstreamReasonText, validateConnectionDraft, validateCustomModelId,
@@ -67,6 +67,7 @@ function connectionDraftRow(row) {
     legacy: Boolean(row.legacy),
     modelCount: Number.isInteger(row.modelCount) ? row.modelCount : null,
     apiKeySet: row.apiKeySet === true,
+    ...(row.accountLogin ? { accountLogin: true } : {}),
     credentialError: typeof row.credentialError === 'string' ? row.credentialError : '',
     apiKey: '',
     secretSet: false,
@@ -456,8 +457,127 @@ function onboardEndpointKey() {
   return JSON.stringify([base.value || v.baseURL, v.providerPresetId || null]);
 }
 
+function loginProvider(values) {
+  const id = values.providerPresetId;
+  const name = id === 'opendesign' ? 'Open Design' : ['opencode-go', 'opencode-zen'].includes(id) ? 'OpenCode' : '';
+  return name && normalizeBaseURL(values.baseURL).value === providerPreset(id)?.baseURL ? name : '';
+}
+
+function renderOnboardLogin(values, busy) {
+  const button = $('ob-login');
+  if (!button) return;
+  const login = state.onboard.login;
+  const provider = loginProvider(values);
+  const status = $('ob-login-status');
+  setHidden(button, !provider);
+  setHidden(dom.onboardKey, Boolean(login));
+  setHidden(status, !login);
+  setText(status, !login ? '' : login.ready ? provider + ' 已登录' : login.code ? '授权码 ' + login.code : login.loginId ? '等待授权…' : '正在打开浏览器…');
+  if (!provider) {
+    if (['opencode-go', 'opencode-zen', 'opendesign'].includes(values.providerPresetId)) {
+      setText(dom.onboardKeyHint, '自定义地址请填写 API Key。');
+    }
+    return;
+  }
+  button.disabled = busy || !configReady(state.data);
+  setText(button, login ? (login.ready ? '改用 API Key' : '取消登录') : '登录 ' + provider);
+  setText(dom.onboardKeyLabel, '第二步：账号登录或填写 API Key');
+  const hint = login?.code ? '请在浏览器中核对授权码并确认。' : '请在浏览器中确认登录。';
+  setText(dom.onboardKeyHint, !login ? '登录后自动获取模型，也可直接填写 API Key。' : login.ready ? '登录信息加密保存在本机。可在「用量」查看额度。' : hint);
+}
+
+function discardProviderLogin(loginId) {
+  if (loginId) void request(API.providerLogin, { method: 'POST', body: { action: 'cancel', loginId } }).catch(() => {});
+}
+
+function cancelOnboardLogin() {
+  const login = state.onboard?.login;
+  if (!login) return;
+  state.onboard.login = null;
+  state.onboard.busy = false;
+  clearTimeout(login.timer);
+  discardProviderLogin(login.loginId);
+  setText(dom.onboardDiscoverState, '可重新登录或填写 API Key 后加载模型。');
+}
+
+async function advanceOnboardLogin(login) {
+  if (state.onboard.login !== login) return;
+  try {
+    const body = login.loginId ? { action: 'poll', loginId: login.loginId } : { action: 'start', presetId: login.presetId, connectionId: login.connectionId };
+    const result = await request(API.providerLogin, { method: 'POST', body });
+    if (state.onboard.login !== login) { discardProviderLogin(result.loginId); return; }
+    if (result.loginId) Object.assign(login, { loginId: result.loginId, code: result.code });
+    if (result.ready) {
+      login.ready = true;
+      ensureOnboardProtocolFallback(providerPreset(login.presetId));
+      const discovery = await discoverOnboardModels();
+      if (discovery && state.onboard.login === login) dom.onboardCatalogue?.scrollIntoView?.({ block: 'nearest' });
+      return;
+    }
+    login.timer = setTimeout(() => { void advanceOnboardLogin(login); }, Math.max(500, result.waitMs || 3000));
+    renderOnboard();
+  } catch (error) {
+    if (state.onboard.login !== login) return;
+    cancelOnboardLogin();
+    setText(dom.onboardDiscoverState, error.message || '授权未完成，请重新登录。');
+    renderOnboard();
+  }
+}
+
+function toggleOnboardLogin() {
+  if (onboardBusy()) return;
+  if (state.onboard.login) {
+    cancelOnboardLogin();
+    renderOnboard();
+    dom.onboardKey?.focus();
+    return;
+  }
+  const values = onboardConnectionValues();
+  if (!loginProvider(values)) return;
+  markOnboardEdited();
+  state.onboard.probeResult = null;
+  const saved = savedOnboardRow(values.id);
+  const connectionId = saved?.providerPresetId === values.providerPresetId && saved.baseURL === normalizeBaseURL(values.baseURL).value ? saved.id : undefined;
+  state.onboard.login = { presetId: values.providerPresetId, endpoint: onboardEndpointKey(), connectionId };
+  setText(dom.onboardDiscoverState, '等待浏览器授权，完成后会自动加载模型。');
+  renderOnboard();
+  void advanceOnboardLogin(state.onboard.login);
+}
+
+async function discoverLoginModels(login) {
+  const { baseURL, id, upstreamProtocol } = onboardConnectionValues();
+  state.onboard.busy = true;
+  setText(dom.onboardDiscoverState, '正在读取模型列表…');
+  renderOnboard();
+  try {
+    const { discovery } = await request(API.discovery, { method: 'POST', body: { baseURL, presetId: login.presetId, loginId: login.loginId } });
+    if (state.onboard.login !== login) return null;
+    if (!discovery?.models?.length) {
+      setText(dom.onboardDiscoverState, '暂未读到模型列表，可重新加载或手动输入模型名称。');
+      return null;
+    }
+    const presetMap = new Map(presetOnboardModels(login.presetId).map(row => [row.upstreamModelId, row]));
+    const saved = savedOnboardRow(id);
+    const rows = new Map(onboardModelRows().filter(row => row.manualAdded || row.selected).map(row => [row.upstreamModelId, row]));
+    const loaded = discovery.models.map(item => enrichCatalogRow(item, presetMap, state.providers, login.presetId, saved, upstreamProtocol));
+    for (const row of saved ? preserveOnboardModelNames(loaded, state.data?.models, id) : loaded) {
+      if (!rows.has(row.upstreamModelId)) rows.set(row.upstreamModelId, row);
+    }
+    state.onboard.discoveryFor = login.endpoint;
+    state.onboard.discovery = { checkedAt: discovery.checkedAt, models: [...rows.values()], modelCount: rows.size };
+    setText(dom.onboardDiscoverState, '已加载 ' + fmtCount(rows.size) + ' 个模型，请勾选要导入的模型。');
+    return discovery;
+  } catch (error) {
+    if (state.onboard.login === login) setText(dom.onboardDiscoverState, error.message || '读取失败，可手动输入模型名称。');
+    return null;
+  } finally {
+    if (state.onboard.login === login) { state.onboard.busy = false; renderOnboard(); }
+  }
+}
+
 function syncOnboardEndpoint() {
   const key = onboardEndpointKey();
+  if (state.onboard.login && state.onboard.login.endpoint !== key) cancelOnboardLogin();
   if (state.onboard.discovery && state.onboard.discoveryFor == null) state.onboard.discoveryFor = key;
   else if (state.onboard.discovery && state.onboard.discoveryFor !== key) {
     state.onboard.discovery = null;
@@ -566,13 +686,16 @@ function onboardProblems({ models = [] } = {}) {
   const preset = providerPreset(values.providerPresetId);
   const optRef = preset || (values.optionalApiKey ? { optionalApiKey: true } : null);
   const localPreset = presetSupportsOptionalApiKey(optRef, state.providers);
-  if (!values.apiKey.trim() && !keepKey && !allowsOptionalApiKey(optRef, normBase.value || values.baseURL, state.providers)) {
+  const login = state.onboard?.login;
+  if (login && !login.ready) problems.push('请先完成浏览器授权。');
+  if (!login && !values.apiKey.trim() && !keepKey && !allowsOptionalApiKey(optRef, normBase.value || values.baseURL, state.providers)) {
     problems.push(localPreset ? '当前地址不是本机地址（如 localhost 或 127.0.0.1），请填写 API Key。' : '请填写 API Key。');
   }
   if (values.protocol !== 'chat' && values.protocol !== 'responses') {
     problems.push('请选择接口类型：Chat 或 Responses，或点击「连接并加载模型」自动识别。');
   }
-  if (!models.length) problems.push('请至少勾选 1 个模型。');
+  const renewing = Boolean(login?.ready && saved && saved.providerPresetId === login.presetId && saved.baseURL === normBase.value);
+  if (!models.length && !renewing) problems.push('请至少勾选 1 个模型。');
 
   const badCtx = models.filter((r) => r.contextWindow !== undefined && r.contextWindow !== null && r.contextWindow !== '' && !positiveInteger(r.contextWindow));
   if (badCtx.length) problems.push('上下文长度需为正整数：' + badCtx.map((r) => r.upstreamModelId).join('、') + '。');
@@ -602,7 +725,7 @@ function onboardProblems({ models = [] } = {}) {
     if (model.id) ids.add(model.id);
     built.push(model);
   }
-  return { problems, built, values };
+  return { problems, built, values, renewing };
 }
 
 function refreshOnboardSaveState({ selected = null } = {}) {
@@ -610,12 +733,14 @@ function refreshOnboardSaveState({ selected = null } = {}) {
   const rows = onboardModelRows();
   const chosen = Array.isArray(selected) ? selected : selectedOnboardModels();
   const busy = onboardBusy();
-  const blocking = (chosen.length ? onboardProblems({ models: chosen }).problems : []).filter((t) => !t.startsWith('请至少勾选'));
+  const validation = chosen.length || state.onboard.login?.ready ? onboardProblems({ models: chosen }) : null;
+  const renewing = !chosen.length && validation?.renewing;
+  const blocking = chosen.length || renewing ? validation.problems : [];
   setHidden(dom.onboardErrors, blocking.length === 0);
   if (dom.onboardErrors) dom.onboardErrors.replaceChildren(...blocking.map((msg) => el('p', '', msg)));
-  dom.onboardSave.disabled = !configReady(state.data) || busy || !rows.length || !chosen.length || blocking.length > 0;
-  setText(dom.onboardSave, state.onboard.saving ? '正在保存…' : '保存并导入 Kimi Work');
-  setText(dom.onboardDraft, rows.length
+  dom.onboardSave.disabled = !configReady(state.data) || busy || (!renewing && !chosen.length) || blocking.length > 0;
+  setText(dom.onboardSave, state.onboard.saving ? '正在保存…' : renewing ? '更新登录' : '保存并导入 Kimi Work');
+  setText(dom.onboardDraft, renewing ? '保留已有模型并更新登录' : rows.length
     ? (chosen.length ? '将保存并导入 ' + fmtCount(chosen.length) + ' 个模型' : '尚未勾选模型')
     : '点击「连接并加载模型」，或在下方直接输入模型名称');
 }
@@ -778,7 +903,7 @@ function renderOnboard() {
   if (dom.onboardCustomModelId) dom.onboardCustomModelId.disabled = busy;
   if (dom.onboardCustomModelAdd) dom.onboardCustomModelAdd.disabled = busy;
   if (dom.onboardGatewayHint) {
-    const needsGw = Boolean(selectedPreset?.requiresGateway === true);
+    const needsGw = selectedPreset?.requiresGateway === true || Boolean(draft.login && values.providerPresetId === 'opencode-zen');
     setHidden(dom.onboardGatewayHint, !needsGw);
     if (needsGw) setText(dom.onboardGatewayHint, '这家服务商需要网关转发才能正常工作，请保持使用「本机网关模式」。');
   }
@@ -823,7 +948,11 @@ function renderOnboard() {
     dom.onboardDisclosure.open = !(connectionRowsOf(data) || []).some((r) => r && !r.legacy);
     dom.onboardDisclosure.dataset.initialized = 'true';
   }
-  if (dom.onboardDiscover) { dom.onboardDiscover.disabled = !ready || busy; setText(dom.onboardDiscover, draft.busy ? '正在连接并加载…' : '连接并加载模型'); }
+  renderOnboardLogin(values, busy);
+  if (dom.onboardDiscover) {
+    dom.onboardDiscover.disabled = !ready || busy || Boolean(draft.login && !draft.login.ready);
+    setText(dom.onboardDiscover, draft.busy ? '正在连接并加载…' : draft.login ? '重新加载模型' : '连接并加载模型');
+  }
   if (dom.onboardRecommended) {
     const presetId = dom.onboardPreset?.value || '';
     const available = presetOnboardModels(presetId).length > 0;
@@ -846,6 +975,7 @@ function openOnboardWizard() {
   if (typeof setSubtab === 'function') setSubtab('models', 'providers', { persist: false });
   closeEditor(true);
   if (state.onboard) {
+    if (state.onboard.login) cancelOnboardLogin();
     Object.assign(state.onboard, { touched: true, discovery: null, discoveryFor: null, query: '', presetQuery: '', saveErrors: [], probeResult: null, protocol: null, protocolMode: 'auto', upstreamProtocol: '', protocolTouched: false });
   }
   if (dom.onboardPreset) { dom.onboardPreset.value = ''; if (dom.onboardPreset.dataset) dom.onboardPreset.dataset.presetId = ''; }
@@ -857,7 +987,7 @@ function openOnboardWizard() {
   if (dom.onboardAdvancedFields) dom.onboardAdvancedFields.open = false;
   setText(dom.onboardKeyLabel, '第二步：填写 API Key');
   setText(dom.onboardKeyHint, 'API Key 仅安全加密保存在本机，保存后不会再次显示原文。');
-  setText(dom.onboardDiscoverState, '选好服务商并填好 API Key 后点击「连接并加载模型」，也可以在下方手动输入模型名称。');
+  setText(dom.onboardDiscoverState, '选择服务商后可获取模型列表，也可直接输入模型 ID。');
   setHidden(dom.onboardErrors, true);
   renderErrorList(dom.onboardSaveErrors, []);
   if (dom.onboardDisclosure) {
@@ -867,11 +997,24 @@ function openOnboardWizard() {
   }
   if (state.data) renderOnboard();
   dom.onboardPreset?.focus?.({ preventScroll: true });
+  return true;
+}
+
+function renewProviderLogin(id) {
+  const row = savedOnboardRow(id);
+  if (!row || !loginProvider(row) || !openOnboardWizard()) return;
+  applyOnboardPreset(row.providerPresetId);
+  dom.onboardId.value = id;
+  dom.onboardName.value = row.name;
+  state.onboard.protocol = connectionProtocol(row) || state.onboard.protocol;
+  toggleOnboardLogin();
 }
 
 async function discoverOnboardModels() {
   const data = state.data;
   if (!data || state.onboard.busy) return null;
+  const login = state.onboard.login;
+  if (login) return login.ready ? discoverLoginModels(login) : null;
   clearOnboardSaveErrors();
   setHidden(dom.onboardErrors, true);
   const values = onboardConnectionValues();
@@ -1026,7 +1169,8 @@ async function saveOnboard() {
 
   try {
     const saved = savedOnboardRow(values.id);
-    let apiKey = String(values.apiKey || '').trim();
+    const login = state.onboard.login;
+    let apiKey = login ? '' : String(values.apiKey || '').trim();
     const optRef = providerPreset(values.providerPresetId) || (values.optionalApiKey ? { optionalApiKey: true } : null);
     if (!apiKey && !(saved && saved.apiKeySet) && allowsOptionalApiKey(optRef, values.baseURL, state.providers)) apiKey = 'local';
     const connection = {
@@ -1044,10 +1188,15 @@ async function saveOnboard() {
     }
     const result = await request(API.workspace, {
       method: 'POST',
-      body: { revision: data.revision, connections: [...others, connection], models: mergeOnboardModels(Array.isArray(data.models) ? data.models : [], built, values.id) },
+      body: {
+        revision: data.revision, connections: [...others, connection],
+        models: mergeOnboardModels(Array.isArray(data.models) ? data.models : [], built, values.id),
+        ...(login?.ready ? { loginId: login.loginId, loginConnectionId: values.id } : {}),
+      },
     });
     if (!result?.state) throw new ApiError('保存未返回最新状态，请刷新确认。', 'STATE', 200);
     if (!current()) return false;
+    state.onboard.login = null;
     const prevProbe = state.onboard.probeResult;
     const prevDiscovery = state.onboard.discovery;
     if (dom.onboardKey) dom.onboardKey.value = '';
@@ -1082,7 +1231,7 @@ async function saveOnboard() {
     Object.assign(state.onboard, { touched: false, saving: false, probeResult: null, discovery: null, discoveryFor: null, seq: 0 });
     fillOnboardForm();
     renderAll();
-    showToast('已保存服务商及 ' + fmtCount(built.length) + ' 个模型，正在自动同步到 Kimi Work。', 'ok');
+    showToast(login && !built.length ? '已更新服务商登录。' : '已保存服务商及 ' + fmtCount(built.length) + ' 个模型，正在自动同步到 Kimi Work。', 'ok');
     return true;
   } catch (error) {
     if (current()) { state.onboard.saving = false; await handleSaveFailure(error, 'onboard'); }
@@ -1117,7 +1266,7 @@ function applyOnboardPreset(presetId) {
     if (switched) {
       state.onboard.discovery = null;
       state.onboard.discoveryFor = null;
-      setText(dom.onboardDiscoverState, '选好服务商并填好 API Key 后点击「连接并加载模型」，也可以在下方手动输入模型名称。');
+      setText(dom.onboardDiscoverState, '选择服务商后可获取模型列表，也可直接输入模型 ID。');
     }
 
     /* B7 修复：切换自定义服务商清空上一预设残留的地址/名称/编号，避免带着错误地址提交。 */
@@ -1161,6 +1310,10 @@ function applyOnboardPreset(presetId) {
     setText(dom.onboardPresetHint, preset.name
       ? (optKey ? '已自动填入「' + preset.name + '」的本机地址，直接点击「连接并加载模型」即可。' : '已自动填入「' + preset.name + '」的接口地址，填写 API Key 后点击「连接并加载模型」即可。')
       : '已自动填入接口地址，填写 API Key 后点击「连接并加载模型」即可。');
+    if (['opencode-go', 'opencode-zen', 'opendesign'].includes(normalizedId)) {
+      setText(dom.onboardPresetHint, '已自动填入「' + preset.name + '」的官方接口地址。');
+      setText(dom.onboardDiscoverState, '登录或填写 API Key 获取模型，也可手动输入模型名称。');
+    }
     syncOnboardProtocolToDraft(state.onboard.protocol);
     renderOnboard();
     notifyPresetChanged();
@@ -1317,6 +1470,7 @@ function renderConnection() {
 
 function connectionKeyText(row) {
   if (row.apiKey) return '已输入新 API Key（待保存）';
+  if (row.accountLogin) return row.apiKeySet ? '账号已登录' : '请重新登录';
   if (row.apiKeySet) return 'API Key 已就绪';
   const code = row.credentialError;
   if (!code) {
@@ -1388,6 +1542,9 @@ function buildConnectionRowBody(row, modelCount) {
       actions.append(btn);
     };
     addBtn(check?.busy ? '测试中…' : '测试连接', 'connectionCheck', row.id, { disabled: Boolean(check?.busy) || busyRow });
+    if (row.accountLogin || (!row.apiKeySet && !row.apiKey && ['opencode-go', 'opencode-zen', 'opendesign'].includes(row.providerPresetId) && loginProvider(row))) {
+      addBtn(row.accountLogin ? '重新登录' : '登录', 'connectionLogin', row.id, { disabled: busyRow });
+    }
     addBtn('编辑', 'connectionEdit', row.id, { disabled: busyRow });
     addBtn('移除', 'connectionRemove', row.id, { disabled: busyRow });
   } else {
@@ -1798,7 +1955,7 @@ async function fetchConnectionPickerModels(id, seq, connRow) {
   const alive = () => state.connPicker?.connectionId === id && state.connPicker.seq === seq && epoch === state.stateReadEpoch && key === state.key;
 
   const out = await probeAndMergeCatalog({
-    requestFn: request, apiProbe: API.connectionsProbe, apiDiscovery: API.discovery,
+    requestFn: request, apiProbe: connRow.accountLogin ? '' : API.connectionsProbe, apiDiscovery: API.discovery,
     body: { connectionId: id }, discoveryBody: { revision: state.data?.revision, connectionId: id },
     presetId: connRow.providerPresetId, providers: state.providers, connection: connRow,
     savedModels: state.data.models, connectionId: id, sameEndpoint: true,
@@ -2078,5 +2235,5 @@ export {
   setConnectionPickerQuery, setOnboardPresetQuery, setOnboardProtocol, switchProviderModalConnection,
   switchProviderModalTab, syncGroupedPresetOptions, toggleConnectionModelPicker,
   toggleConnectionPickerItem, toggleConnectionPickerSelectAll, toggleFilteredOnboardModels,
-  upstreamReasonText, useRecommendedOnboardModels,
+  upstreamReasonText, useRecommendedOnboardModels, cancelOnboardLogin, toggleOnboardLogin, renewProviderLogin,
 };

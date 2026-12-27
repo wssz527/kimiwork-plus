@@ -44,6 +44,7 @@ const ENH_IDS = [
   'enh-modal-translation', 'enh-modal-resilience', 'enh-modal-proxy', 'enh-modal-extbridge', 'enh-modal-kernel',
   'enh-modal-web', 'backup-export-modal', 'backup-import-modal',
   'enh-tr-toggle', 'enh-tr-badge', 'enh-tr-restart', 'enh-sidebar-toggle', 'enh-sidebar-badge', 'enh-sidebar-restart',
+  'enh-prediction-row', 'enh-prediction-toggle', 'enh-prediction-badge',
   'enh-resilience-toggle', 'enh-resilience-badge', 'resilience-retry-toggle', 'resilience-notify-toggle',
   'resilience-alerts-list', 'enh-proxy-toggle', 'enh-proxy-badge', 'enh-extbridge-toggle', 'enh-extbridge-badge',
   'enh-extbridge-model-tag', 'enh-extbridge-desc',
@@ -207,7 +208,7 @@ function jsonBody(options) {
   try { return JSON.parse(options?.body ?? '{}'); } catch { return {}; }
 }
 
-test('whats-new tour respects fresh-install anti-collision and persists seen version', async () => {
+async function withTourEnv(run) {
   const ids = [
     'whatsnew-backdrop', 'whatsnew-kicker', 'whatsnew-art', 'whatsnew-title',
     'whatsnew-lead', 'whatsnew-bullets', 'whatsnew-dots', 'whatsnew-prev',
@@ -234,6 +235,15 @@ test('whats-new tour respects fresh-install anti-collision and persists seen ver
   };
 
   try {
+    await run(makeEnv);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.localStorage = prevLS;
+  }
+}
+
+test('whats-new tour respects fresh-install anti-collision and persists seen version', async () => {
+  await withTourEnv(async (makeEnv) => {
     // 1) Fresh install must NOT auto-open What's New (avoid colliding with quickstart)
     const freshEnv = makeEnv();
     const freshTour = mountWhatsNew({ onNavigate: () => {} });
@@ -241,34 +251,77 @@ test('whats-new tour respects fresh-install anti-collision and persists seen ver
     assert.equal(freshEnv.byId['whatsnew-backdrop'].hidden, true);
     assert.equal(freshEnv.store.get(WHATSNEW_SEEN_STORE), WHATSNEW_VERSION);
 
-    // 2) Upgrade user (including prior 1.2 preview user) gets the 5-slide feature guide
     const upgEnv = makeEnv();
-    upgEnv.store.set(WHATSNEW_SEEN_STORE, '1.2');
+    upgEnv.store.set(WHATSNEW_SEEN_STORE, '1.2.1');
     const navigated = [];
     const upgradeTour = mountWhatsNew({ onNavigate: (v, modal) => navigated.push([v, modal]) });
     upgradeTour.maybeAutoOpen({ models: [{ id: 'm1' }] }, { isFreshInstall: false });
     assert.equal(upgEnv.byId['whatsnew-backdrop'].hidden, false);
-    assert.equal(upgEnv.byId['whatsnew-dots'].children.length, 5);
+    assert.equal(upgEnv.byId['whatsnew-dots'].children.length, 1);
     assert.equal(upgEnv.byId['whatsnew-prev'].disabled, true);
     assert.equal(upgEnv.byId['whatsnew-art'].children.length, 1);
-
-    // Slide 1 CTA opens enhancements -> extbridge modal directly
+    assert.match(upgEnv.byId['whatsnew-title'].textContent, /OpenCode.*Open Design/);
+    assert.match(upgEnv.byId['whatsnew-bullets'].children[0].textContent, /额度总览.*Zen/);
     await upgEnv.byId['whatsnew-cta'].fire('click');
-    assert.deepEqual(navigated, [['enhancements', 'extbridge']]);
+    assert.deepEqual(navigated, [['models', 'add-provider']]);
     assert.equal(upgEnv.byId['whatsnew-backdrop'].hidden, true);
     assert.equal(upgEnv.store.get(WHATSNEW_SEEN_STORE), WHATSNEW_VERSION);
-
-    // Reopen and advance to Slide 2 (sessions) -> CTA navigates to conversations
-    upgradeTour.open(0);
+    upgradeTour.open(1);
+    assert.match(upgEnv.byId['whatsnew-kicker'].textContent, /浏览器扩展.*2 \/ 6/);
+    await upgEnv.byId['whatsnew-cta'].fire('click');
+    assert.deepEqual(navigated[1], ['enhancements', 'extbridge']);
+    upgradeTour.open(1);
     await upgEnv.byId['whatsnew-next'].fire('click');
     assert.equal(upgEnv.byId['whatsnew-prev'].disabled, false);
-    assert.match(upgEnv.byId['whatsnew-kicker'].textContent, /2 \/ 5/);
+    assert.match(upgEnv.byId['whatsnew-kicker'].textContent, /3 \/ 6/);
     await upgEnv.byId['whatsnew-cta'].fire('click');
-    assert.deepEqual(navigated[1], ['conversations', '']);
-  } finally {
-    globalThis.document = prevDoc;
-    globalThis.localStorage = prevLS;
-  }
+    assert.deepEqual(navigated[2], ['conversations', '']);
+    const nextLaunch = mountWhatsNew();
+    nextLaunch.maybeAutoOpen({ models: [{ id: 'm1' }] });
+    assert.equal(nextLaunch.isOpen(), false);
+  });
+});
+
+test('prediction tour follows availability without replaying the old tour or leaving a stale CTA', async () => {
+  await withTourEnv(async (makeEnv) => {
+    const { byId, store } = makeEnv();
+    store.set(WHATSNEW_SEEN_STORE, '1.2.1');
+    const navigated = [];
+    const tour = mountWhatsNew({ onNavigate: (...args) => navigated.push(args) });
+    const available = { promptPrediction: { available: true, enabled: false } };
+    tour.maybeAutoOpen(available);
+    assert.equal(tour.isOpen(), true);
+    assert.equal(byId['whatsnew-dots'].children.length, 2);
+    await byId['whatsnew-next'].fire('click');
+    assert.equal(byId['whatsnew-title'].textContent, '提纲写好了，接着写开场白');
+    assert.match(byId['whatsnew-lead'].textContent, /按这份提纲写开场白.*按 Tab 填入/);
+    assert.equal(byId['whatsnew-cta'].textContent, '前往「增强」');
+    await byId['whatsnew-cta'].fire('click');
+    assert.deepEqual(navigated, [['enhancements', '', 'enh-prediction-toggle']]);
+    assert.equal(tour.isOpen(), false);
+
+    tour.open(1);
+    tour.onState({ promptPrediction: { enabled: true, available: false } });
+    assert.equal(tour.isOpen(), false);
+    await byId['whatsnew-cta'].fire('click');
+    assert.equal(navigated.length, 1);
+    tour.open(1);
+    assert.equal(byId['whatsnew-dots'].children.length, 6);
+    assert.match(byId['whatsnew-title'].textContent, /浏览器扩展/);
+    tour.onState(available);
+    assert.match(byId['whatsnew-kicker'].textContent, /浏览器扩展.*3 \/ 7/);
+    tour.onState({});
+    assert.match(byId['whatsnew-kicker'].textContent, /浏览器扩展.*2 \/ 6/);
+    tour.onState({ promptPrediction: { available: 'true' } });
+    assert.equal(byId['whatsnew-dots'].children.length, 6);
+    tour.onState(available);
+    await byId['whatsnew-prev'].fire('click');
+    assert.match(byId['whatsnew-kicker'].textContent, /提示词预测/);
+    const { core } = await mountEnhancementsHarness();
+    core.state.whatsNewStateChanged = tour.onState;
+    core.clearKey();
+    assert.equal(tour.isOpen(), false);
+  });
 });
 
 test('v1.2 index.html and tray.html enforce zero inline style attributes, zero 2M buttons, and zero dead MCP panel', () => {
@@ -444,6 +497,89 @@ test('visibility reset clears the import modal and the gateway key row; subtab c
   h.window.document.hidden = true;
   for (const fn of docListeners.visibilitychange || []) fn();
   assert.equal(els['settings-gw-key'].textContent, '', 'hidden document clears the key');
+});
+
+test('prompt prediction has a single opt-in with visible privacy, cost and Tab behavior before enabling', () => {
+  const html = readFileSync(new URL('./index.html', import.meta.url), 'utf8');
+  const pane = html.slice(html.indexOf('id="enh-pane-interaction"'), html.indexOf('id="enh-pane-runtime"'));
+  assert.match(pane, /id="enh-prediction-row" hidden/);
+  assert.match(pane, /提示词预测（实验性）/);
+  assert.match(pane, /按 Tab 只填入，不会自动发送/);
+  assert.match(pane, /默认关闭。.*所用模型额外发送对话内容.*没有显示或采纳建议.*消耗额度或产生费用/);
+  assert.equal(html.match(/id="enh-prediction-toggle"/g)?.length, 1);
+  const toggle = pane.match(/<input [^>]*id="enh-prediction-toggle"[^>]*>/)?.[0];
+  assert.match(toggle, /type="checkbox"/);
+  assert.doesNotMatch(toggle, /checked/);
+});
+
+test('prompt prediction only posts on explicit change when available and restores saved state after failure', async () => {
+  const h = await mountEnhancementsHarness({ renderOnAdopt: true });
+  const { panel, core, els, fetchCalls, okJson } = h;
+  const row = els['enh-prediction-row'];
+  const toggle = els['enh-prediction-toggle'];
+  const count = els['nav-enhancements-count'];
+  for (const available of [undefined, false, 'true']) {
+    core.state.data.promptPrediction = { enabled: true, available };
+    panel.render(core.state.data);
+    assert.equal(row.hidden, true);
+    assert.equal(count.hidden, true);
+    assert.equal(toggle.disabled, true);
+    await toggle.fire('change');
+  }
+  core.state.data.promptPrediction = { available: true };
+  panel.render(core.state.data);
+  assert.equal(row.hidden, false);
+  assert.equal(toggle.checked, false);
+  assert.equal(toggle.disabled, false);
+  assert.equal(fetchCalls.length, 0);
+
+  const requests = [];
+  h.respondWith(async (path, opts) => {
+    requests.push([path, opts.method, jsonBody(opts)]);
+    return okJson({ state: { ...baseStateData(), revision: 'rev-2', promptPrediction: { available: true, enabled: true } } });
+  });
+  toggle.checked = true;
+  await toggle.fire('change');
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(requests, [['/api/prompt-prediction', 'POST', { revision: 'rev-1', enabled: true }]]);
+  assert.equal(toggle.checked, true);
+  assert.equal(toggle.disabled, false);
+  assert.equal(count.textContent, '1');
+  assert.equal(els['enh-prediction-badge'].textContent, '已开启');
+
+  h.respondWith(async (path, opts) => {
+    requests.push([path, opts.method, jsonBody(opts)]);
+    return okJson({ error: { code: 'configuration_conflict' } }, 409);
+  });
+  toggle.checked = false;
+  await toggle.fire('change');
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(requests[1], ['/api/prompt-prediction', 'POST', { revision: 'rev-2', enabled: false }]);
+  assert.equal(h.refreshes[0]?.force, true);
+  assert.equal(toggle.checked, true);
+  assert.equal(toggle.disabled, false);
+  assert.equal(els.toast.dataset.tone, 'error');
+});
+
+test('an in-flight prompt prediction save cannot restore a retired feature', async () => {
+  const initialData = { ...baseStateData(), promptPrediction: { available: true, enabled: false } };
+  const h = await mountEnhancementsHarness({ initialData, renderOnAdopt: true });
+  const toggle = h.els['enh-prediction-toggle'];
+  let finish;
+  h.respondWith(() => new Promise((resolve) => { finish = resolve; }));
+  h.panel.render(initialData);
+  toggle.checked = true;
+  await toggle.fire('change');
+  assert.equal(toggle.disabled, true);
+  await toggle.fire('change');
+  assert.equal(h.fetchCalls.length, 1);
+  h.core.state.data = baseStateData();
+  h.panel.render(h.core.state.data);
+  finish(h.okJson({ state: { ...initialData, promptPrediction: { available: true, enabled: true } } }));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(h.adopted.length, 0);
+  assert.equal(h.els['enh-prediction-row'].hidden, true);
+  assert.equal(h.els['nav-enhancements-count'].hidden, true);
 });
 
 test('resilience save surfaces backend conflict instead of a success toast', async () => {

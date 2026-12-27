@@ -66,7 +66,7 @@
     'baidu-qianfan': { label: '百度千帆控制台', url: 'https://console.bce.baidu.com/qianfan' },
     modelscope: { label: '魔搭 ModelScope 控制台', url: 'https://modelscope.cn/my/myaccesstoken' },
     'opencode-go': { label: 'OpenCode Go 控制台', url: 'https://opencode.ai/zen' },
-    'opencode-zen': { label: 'OpenCode Zen 控制台', url: 'https://opencode.ai/zen' },
+    'opencode-zen': { label: 'OpenCode Zen 钱包余额', url: 'https://opencode.ai/console' },
     opendesign: { label: 'OpenDesign Cloud 控制台', url: 'https://open-design.ai' },
     commandcode: { label: 'Command Code Studio', url: 'https://commandcode.ai/studio' },
     openai: { label: 'OpenAI 账单页', url: 'https://platform.openai.com/settings/organization/billing/overview' },
@@ -152,6 +152,7 @@
   const kindNames = { subscription_window: '订阅配额', coding_plan: 'Coding Plan', api_balance: 'API 余额', gateway_limit: '外部网关额度' };
   const quotaReason = code => ({
     credential_missing: '未填写 API Key', auth_rejected: '认证失败或已过期', rate_limited: '服务方限制了查询频率',
+    provider_login_required: '请重新登录服务商账号', opencode_plan_unavailable: '该工作区没有可查询的 Go 套餐，Zen 余额请到控制台查看',
     upstream_error: '服务方查询失败', network_error: '网络连接失败', timeout: '查询超时',
     invalid_response: '返回格式与官方余额接口不符', value_missing: '返回结果中缺少对应的余额数值',
     response_too_large: '返回内容超过允许大小', blocked_target: '目标地址已被安全规则拒绝',
@@ -400,6 +401,7 @@
       if (sequence !== loadQuota.sequence) return;
       state.quota = quota;
       renderQuota();
+      if (state.tab === 'quotas') await loadNewProviderQuota();
     } catch (error) {
       if (sequence !== loadQuota.sequence || error?.name === 'AbortError') return;
       showError(error);
@@ -417,11 +419,20 @@
     return sources.some(s => s.status !== 'unsupported' && s.supported !== false);
   }
 
-  async function refreshExternalQuota() {
+  function loadNewProviderQuota() {
+    const ids = (state.quota?.sources || []).filter(source => source.status === 'not_read' && source.credentialRef?.startsWith('provider:')).map(source => source.sourceId);
+    if (ids.length && !state.readingProviders) {
+      state.readingProviders = true;
+      return refreshExternalQuota({ sourceIds: ids }).finally(() => { state.readingProviders = false; });
+    }
+  }
+
+  async function refreshExternalQuota(body = {}) {
     const origin = session;
+    const sequence = loadQuota.sequence;
     try {
-      const quota = await request('/api/quota/refresh', { method: 'POST', body: {} });
-      if (origin !== session) return;
+      const quota = await request('/api/quota/refresh', { method: 'POST', body });
+      if (origin !== session || sequence !== loadQuota.sequence) return;
       cancelQuotaRead();
       state.quota = quota;
       renderQuota();
@@ -449,7 +460,10 @@
       state.dirtyRequests = false;
       renderUsage();
     }
-    if (active === 'quotas' && !state.quota && !state.quotaLoading) void loadQuota();
+    if (active === 'quotas' && !state.quotaLoading) {
+      if (state.quota) void loadNewProviderQuota();
+      else void loadQuota();
+    }
     if (focus && activeButton && typeof activeButton.focus === 'function') activeButton.focus();
   }
 
@@ -806,6 +820,7 @@
     const seen = new Set();
     for (const conn of connections) {
       if (!conn?.id || detectAdapterForConnection(conn)) continue;
+      if (state.quota?.sources?.some(source => source.credentialRef === 'provider:' + conn.id)) continue;
       const info = consoleLinkForConnection(conn);
       if (!info) continue;
       const key = conn.id;
@@ -979,11 +994,16 @@
       const main = document.createElement('div'); const title = document.createElement('h3'); title.textContent = record.sourceName || record.sourceId || '未命名来源'; main.append(title);
       const kind = document.createElement('p'); kind.textContent = (kindNames[record.kind] || '额度来源') + (record.windowLabel ? ' · ' + record.windowLabel : ''); main.append(kind);
       const status = document.createElement('small'); status.textContent = quotaStatus(record); main.append(status); row.append(main);
-      const identity = document.createElement('p'); identity.textContent = '账号：' + (record.accountRefMasked || '未确认'); main.append(identity);
+      const managed = sources.some(source => source.sourceId === record.sourceId && source.credentialRef?.startsWith('provider:'));
+      if (!managed) {
+        const identity = document.createElement('p'); identity.textContent = '账号：' + (record.accountRefMasked || '未确认'); main.append(identity);
+      }
       const value = document.createElement('div'); value.className = 'quota-row__value';
       if (record.unit === '%' && amount(record.remaining) !== null) {
         const usedPart = amount(record.used) !== null ? ` · 已用 ${fmtAmount(record.used)}%` : '';
         value.textContent = `剩余 ${fmtAmount(record.remaining)}%${usedPart}`;
+      } else if (record.unit === 'credits' && amount(record.remaining) !== null && amount(record.limit) !== null) {
+        value.textContent = `剩余 ${fmtAmount(record.remaining)} / ${fmtAmount(record.limit)} 积分`;
       } else {
         value.textContent = amount(record.remaining) !== null ? fmtAmount(record.remaining) + ' ' + (record.unit || '') : amount(record.used) !== null ? '已用 ' + fmtAmount(record.used) + ' ' + (record.unit || '') : amount(record.limit) !== null ? '限额 ' + fmtAmount(record.limit) + ' ' + (record.unit || '') : record.status === 'unsupported' ? '不可查询' : '未提供';
       }
@@ -1001,7 +1021,7 @@
             const link = document.createElement('a');
             link.href = parsed.href;
             link.rel = 'noopener noreferrer';
-            link.textContent = '打开官方额度页';
+            link.textContent = record.providerId === 'opencode-zen' ? '到控制台查看 Zen 余额' : '打开官方额度页';
             link.addEventListener('click', async event => {
               event.preventDefault();
               if (link.dataset.busy === 'true') return;
@@ -1054,7 +1074,7 @@
       </div></details>
       <p class="errors" id="quota-source-error" hidden></p><div class="action-line"><button class="btn btn--quiet" id="quota-source-cancel" type="button">取消</button><button class="btn btn--primary" type="submit">保存数据来源</button></div>
     </form>`;
-    const connections = Array.isArray(state.quota?.connections) ? state.quota.connections : [];
+    const connections = (state.quota?.connections || []).filter(conn => !conn.accountLogin);
     const select = $('quota-source-connection');
     for (const connection of connections) {
       const option = document.createElement('option'); option.value = connection.id; option.textContent = connection.name || connection.id;
@@ -1121,8 +1141,9 @@
     for (const source of sources) {
       const row = document.createElement('article'); row.className = 'usage-source';
       const title = document.createElement('h3'); title.textContent = source.sourceName || source.name || source.sourceId || '数据来源'; row.append(title);
-      const desc = document.createElement('p'); desc.textContent = (kindNames[source.kind] || '数据来源') + ' · ' + (source.accountRefMasked || source.providerId || '账号未识别'); row.append(desc);
-      const stateText = document.createElement('p'); stateText.textContent = source.status === 'unsupported' || source.supported === false ? '暂不支持自动查询，不会通过对话请求估算。' : source.credentialSet === false || source.credentials === 'missing' ? '尚未填写 API Key，请先在「模型」页为该服务商填写并保存后重试。' : '支持手动刷新；切换页面不会自动发起查询。'; row.append(stateText);
+      const managed = source.credentialRef?.startsWith('provider:');
+      const desc = document.createElement('p'); desc.textContent = managed ? '随服务商自动添加' : (kindNames[source.kind] || '数据来源') + ' · ' + (source.accountRefMasked || source.providerId || '账号未识别'); row.append(desc);
+      const stateText = document.createElement('p'); stateText.textContent = managed ? '首次查看时查询，之后可手动刷新。' : source.status === 'unsupported' || source.supported === false ? '暂不支持自动查询，不会通过对话请求估算。' : source.credentialSet === false || source.credentials === 'missing' ? '尚未填写 API Key，请先在「模型」页为该服务商填写并保存后重试。' : '支持手动刷新；切换页面不会自动发起查询。'; row.append(stateText);
       const details = document.createElement('p'); details.textContent = '来源：' + (source.endpoint || source.officialUrl || source.adapter) + (source.windowLabel ? ' · 周期：' + source.windowLabel : ''); row.append(details);
       for (const note of source.notes || []) { const detail = document.createElement('p'); detail.textContent = note; row.append(detail); }
       if (source.errorReason) { const reason = document.createElement('p'); reason.textContent = '最近失败：' + quotaReason(source.errorReason); row.append(reason); }
@@ -1278,7 +1299,11 @@
           state.result = null;
         }
         if (filterChanged || (!state.result && !state.loading)) void loadUsage();
-        if (!state.quota && !state.quotaLoading) void loadQuota();
+        const revision = options.revision?.();
+        if ((!state.quota && !state.quotaLoading) || revision !== state.quotaRevision) {
+          state.quotaRevision = revision;
+          void loadQuota();
+        }
       },
       reload,
       reset() {

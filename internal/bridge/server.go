@@ -68,6 +68,7 @@ type Service struct {
 	// document before and after every save that can change the Kimi catalog.
 	ScheduleAutoSync   func(path string, prev, next core.Document)
 	autoSync           *autoSyncCoordinator
+	signIn             providerSignIn
 	mutation           sync.Mutex
 	mu                 sync.RWMutex
 	discoveries        map[string]core.Document
@@ -314,6 +315,13 @@ func fail(w http.ResponseWriter, e error) {
 }
 
 var messageByCode = map[string]string{
+	"invalid_provider_login":                   "请选用官方服务商地址，选择账号登录或填写 API Key。",
+	"provider_login_unreachable":               "暂时连不上服务商，请检查网络后重试。",
+	"provider_login_failed":                    "服务商未能完成授权，请重新登录。",
+	"provider_login_denied":                    "你已取消授权，可重新登录。",
+	"provider_login_expired":                   "授权已过期，请重新登录。",
+	"provider_login_required":                  "服务商登录已失效，请重新登录。",
+	"provider_login_workspace":                 "无法确认 OpenCode 工作区，请在授权时选择一个工作区后重试，或使用 API Key。",
 	"configuration_conflict":                   "配置已在其他窗口修改，请刷新后再保存。",
 	"native_preview_unavailable":               "此项原生能力当前不可用，请检查后台服务状态后重试。",
 	"invalid_base_url":                         "请输入有效的服务商 API 地址。",
@@ -420,6 +428,7 @@ var messageByCode = map[string]string{
 	"invalid_proxy_settings":                   "网络代理参数无效，请检查后重试。",
 	"proxy_unavailable":                        "指定的代理地址或认证信息不可用，请在增强页重新保存。",
 	"invalid_resilience_settings":              "网关防断流设置参数无效，请检查后重试。",
+	"invalid_prompt_prediction_settings":       "提示词预测开关参数无效。",
 	"invalid_sidebar_menu_settings":            "侧边栏右键增强开关参数无效。",
 	"invalid_kernel_tuning":                    "内核调优参数无效，请检查范围后重试。",
 	"invalid_conversation_search":              "会话正文搜索参数无效，请输入不超过 200 字的关键词。",
@@ -726,6 +735,8 @@ func (s *Service) action(ctx context.Context, method, path string, in core.Docum
 	}
 	if method == "POST" {
 		switch path {
+		case "/api/connections/login":
+			return s.providerLoginAction(ctx, in)
 		case "/api/connections/probe":
 			return s.probeConnection(ctx, in)
 		case "/api/open-url":
@@ -738,7 +749,7 @@ func (s *Service) action(ctx context.Context, method, path string, in core.Docum
 			return s.hotpatchAction(ctx, path)
 		case "/api/updates/check", "/api/updates/download", "/api/updates/cancel", "/api/updates/rollback", "/api/updates/open-release", "/api/updates/settings":
 			return s.updatesAction(ctx, path, in)
-		case "/api/workspace", "/api/models", "/api/connections", "/api/connections/delete", "/api/subagents", "/api/translation", "/api/budget/save", "/api/integration-mode", "/api/kimi-k3-compatibility", "/api/auto-takeover", "/api/proxy", "/api/resilience", "/api/sidebar-menu":
+		case "/api/workspace", "/api/models", "/api/connections", "/api/connections/delete", "/api/subagents", "/api/translation", "/api/budget/save", "/api/integration-mode", "/api/kimi-k3-compatibility", "/api/auto-takeover", "/api/proxy", "/api/resilience", "/api/sidebar-menu", "/api/prompt-prediction":
 			return s.configure(path, in)
 		case "/api/ext-bridge":
 			return s.saveExtBridge(ctx, in)
@@ -881,7 +892,7 @@ func (s *Service) configure(path string, in core.Document) (any, error) {
 				return e
 			}
 			var staged []string
-			if staged, e = s.stageCredentials(d, changes); e == nil {
+			if staged, e = s.stageConnectionSave(previous, d, in, changes); e == nil {
 				pending = staged
 			}
 			return e
@@ -902,7 +913,7 @@ func (s *Service) configure(path string, in core.Document) (any, error) {
 				return e
 			}
 			var staged []string
-			if staged, e = s.stageCredentials(d, changes); e == nil {
+			if staged, e = s.stageConnectionSave(previous, d, in, changes); e == nil {
 				pending = staged
 			}
 			return e
@@ -974,6 +985,15 @@ func (s *Service) configure(path string, in core.Document) (any, error) {
 				cur.NotifyErrors = v
 			}
 			return core.MergeResilienceSettings(d, cur)
+		case "/api/prompt-prediction":
+			if core.String(in["revision"]) == "" {
+				return core.ErrConflict
+			}
+			enabled, ok := in["enabled"].(bool)
+			if !ok {
+				return errors.New("invalid_prompt_prediction_settings")
+			}
+			core.SetPromptPrediction(d, enabled)
 		case "/api/sidebar-menu":
 			if core.String(in["revision"]) == "" {
 				return core.ErrConflict
@@ -997,6 +1017,9 @@ func (s *Service) configure(path string, in core.Document) (any, error) {
 		return nil, e
 	}
 	defer s.InvalidateState("config")
+	if path == "/api/workspace" || path == "/api/connections" {
+		s.finishProviderSave(previous, d, in)
+	}
 	if len(removed.CredentialRefs) > 0 {
 		defer s.discardUnreferencedCredentials(removed.CredentialRefs, "")
 	}
@@ -1276,6 +1299,9 @@ func (s *Service) stateWithDoc(d core.Document, rev string) (core.Document, erro
 			runtimeState, reason = "disabled", "translation_disabled"
 		}
 		state["translation"] = s.translationState(d, settings, core.Document{"state": runtimeState, "reason": reason})
+	}
+	if _, exists := state["promptPrediction"]; !exists {
+		state["promptPrediction"] = core.Document{"enabled": core.PromptPrediction(d), "available": false}
 	}
 	if _, exists := state["sidebarMenu"]; !exists {
 		sb := core.ReadSidebarMenuSettings(d)

@@ -1,0 +1,162 @@
+package kimi
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// Work's UI metadata uses strings for both time and turnId, unlike kernel
+// events. The first live fixture included this between turn.prompt and usage.
+const predictionLog = `{"type":"profile.bind","agentId":"main","modelAlias":"provider/m","thinkingEffort":"max"}
+{"type":"turn.prompt","agentId":"main","turnId":0,"promptId":"p0","origin":{"kind":"user"}}
+{"type":"context.append_message","agentId":"main","message":{"role":"user","content":[{"type":"text","text":"go"}]}}
+{"type":"daimon.conversation.inlineUi.versions","time":"2026-12-27T13:21:43.487Z","turnId":"0"}
+{"type":"usage.record","agentId":"main","usageScope":"turn","model":"provider/m"}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"content.part"}}
+{"type":"turn.ended","agentId":"main","turnId":0,"reason":"completed","time":1000000}
+{"type":"prompt.completed","agentId":"main","reason":"completed","promptId":"p0"}
+`
+
+func TestPredictionRequiresCurrentCompletedMainTurn(t *testing.T) {
+	now := time.UnixMilli(1000001)
+	frame, err := predictionHistory([]byte(predictionLog), "provider/m", now)
+	if err != nil || frame.Turn != 0 || frame.Thinking != "max" || len(frame.Records) != 5 {
+		t.Fatal("valid first turn rejected")
+	}
+	for _, bad := range []string{
+		strings.Replace(predictionLog, "completed", "cancelled", 1),
+		strings.Replace(predictionLog, "provider/m", "different", 1),
+		strings.Replace(predictionLog, "p0", "p1", 1),
+		strings.Replace(predictionLog, `"user"`, `"system"`, 1),
+		strings.Replace(predictionLog, `"agentId":"main","turnId"`, `"agentId":"sub","turnId"`, 1),
+		strings.Replace(predictionLog, `"time":1000000`, `"time":1`, 1),
+		predictionLog + `{"type":"context.undo"}` + "\n",
+		predictionLog + `{"type":"usage.record","usageScope":"prediction"}` + "\n",
+		predictionLog + `{"type":"turn.prompt","agentId":"main","turnId":1}` + "\n",
+		predictionLog + `{"type":"`,
+		strings.Repeat(" ", conversationMaxLineBytes+1) + predictionLog,
+	} {
+		if _, err := predictionHistory([]byte(bad), "provider/m", now); err == nil {
+			t.Fatal("accepted stale or incomplete input")
+		}
+	}
+	if _, err := predictionHistory([]byte(predictionLog), "different", now); err == nil {
+		t.Fatal("model mismatch")
+	}
+}
+
+func TestPredictionReservesOnceEvenWhenEmptyOrCancelled(t *testing.T) {
+	var turns predictionAttempts
+	var wg sync.WaitGroup
+	var n atomic.Int32
+	now := time.Now()
+	for range 20 {
+		wg.Go(func() {
+			if turns.reserve("account", "s", "p", now) {
+				n.Add(1)
+			}
+		})
+	}
+	wg.Wait()
+	if n.Load() != 1 || !turns.reserve("account", "s", "p2", now) || !turns.reserve("account", "s2", "p", now) {
+		t.Fatal("wrong duplicate boundary")
+	}
+}
+
+func TestPredictionRouteMatchesCurrentWorkOnly(t *testing.T) {
+	key := "test-" + "ephemeral-only"
+	raw := fmt.Sprintf(`[providers.other]
+api_key = "not-selected"
+[providers.test]
+type = "openai"
+base_url = "https://example.invalid/v1"
+api_key = %q
+[models."test/m"]
+model = "m"
+provider = "test"
+max_context_size = 234567
+capabilities = ["tool_use", "image_in"]
+`, key)
+	d := map[string]any{"credentials": map[string]any{"kimiWeb": map[string]any{"userId": "acct"}, "current": map[string]any{"apiKey": key}}, "model": map[string]any{"providers": map[string]any{"test": map[string]any{"type": "openai", "credential": "current", "baseUrl": "https://example.invalid/v1"}}, "models": map[string]any{"test/m": map[string]any{"model": "m", "provider": "test"}}}}
+	route, err := predictionModelConfig(raw, d, sha256Hex("acct"), "test/m")
+	if err != nil || strings.Contains(route.Config, key) || strings.Contains(route.Config, "not-selected") || !strings.Contains(route.Config, "234567") || !strings.Contains(route.Config, "api_key_env") || !strings.Contains(route.Config, "image_in") {
+		t.Fatal("unexpected worker configuration")
+	}
+	for _, bad := range []string{strings.Replace(raw, key, "mismatch", 1), strings.Replace(raw, "example.invalid", "other.invalid", 1), raw + "api_key = 'unsafe'\n", raw + "[experimental]\nprompt_prediction = false\n"} {
+		if _, err := predictionModelConfig(bad, d, "", "test/m"); err == nil {
+			t.Fatal("ambiguous route accepted")
+		}
+	}
+	if _, err := predictionModelConfig(raw, d, "other", "test/m"); err == nil {
+		t.Fatal("wrong account")
+	}
+	d["features"] = map[string]any{"promptPrediction": false}
+	if _, err := predictionModelConfig(raw, d, "", "test/m"); err == nil {
+		t.Fatal("official off must win")
+	}
+	if _, ok := resolvePredictionRuntime(Installation{Version: "3.2.36"}); ok {
+		t.Fatal("unaudited host enabled")
+	}
+}
+
+func TestPredictionWorkerHandshakeAndCancellation(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed")
+	}
+	dir := t.TempDir()
+	kernel := filepath.Join(dir, "fixture.mjs")
+	// Stub only the kernel boundary. The real worker remains embedded and
+	// receives its sole permission to start over the private control pipe.
+	source := `import fs from 'node:fs';
+const record=(n)=>fs.writeFileSync(new URL(n,import.meta.url),'ok');
+export const appendKernelSessionRecord=()=>{},flushKernelSessionRecords=()=>{};
+export function createKernelClient({configPath}) {
+ const key=process.env.KWP_PREDICTION_KEY;
+ if (!key || fs.readFileSync(configPath,'utf8').includes(key) || process.argv.includes(key)) throw Error();
+ const svc={predict(){record('started');return new Promise(resolve=>{this.finish=resolve})},cancel(){record('cancelled');this.finish(null)}};
+ return {createSession:()=>({id:'copy'}),closeSession(){},resumeSession:({id})=>({id}),checkSessionFreshness(){},getStatus:()=>({model:'test'}),app:{instantiation:{_children:[{debugLabel:'copy',_services:['sessionPromptPredictionService']}]}},requireLiveSession(){return {accessor:{get:()=>svc}}},close(){}};
+}`
+	if err := os.WriteFile(kernel, []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rt := predictionRuntime{node: conversationNodeCandidate{path: node}, kernel: kernel}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	call := func(allow bool) {
+		_, _ = runPrediction(ctx, dir, rt, predictionRoute{Model: "test", Key: "only-" + "fixture"}, predictionFrame{Records: []json.RawMessage{}}, func() bool { return allow })
+	}
+	call(false)
+	if _, err := os.Stat(filepath.Join(dir, "started")); !os.IsNotExist(err) {
+		t.Fatal("billed stale request")
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); call(true) }()
+	for {
+		if _, err := os.Stat(filepath.Join(dir, "started")); err == nil {
+			break
+		}
+		select {
+		case <-done:
+			t.Fatal("worker never started")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	cancel()
+	<-done
+	if _, err := os.Stat(filepath.Join(dir, "cancelled")); err != nil {
+		t.Fatal("native cancel not invoked")
+	}
+	if matches, _ := filepath.Glob(filepath.Join(dir, ".prediction-*")); len(matches) > 0 {
+		t.Fatal("worker home retained")
+	}
+}

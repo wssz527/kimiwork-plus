@@ -70,6 +70,7 @@ type SurfaceSession struct {
 	sidebarState            string
 	sidebarInjectedMenus    int
 	sidebarFailed           bool
+	prediction              *predictionMount
 
 	// retired closes when the host lets this session go: the target left the
 	// surface or the view was withdrawn. A reply in flight listens to it, so a
@@ -207,6 +208,11 @@ type InjectionOptions struct {
 	SidebarEnabled bool
 	// OnSidebarAction is called for each __kwgSidebarAction binding payload on Work pages.
 	OnSidebarAction func(ctx context.Context, session *SurfaceSession, generation int, id string, value any)
+	// Prediction uses the Work page's main world and owns its own requests.
+	PredictionEnabled   bool
+	PredictionPayload   string
+	OnPredict           func(ctx context.Context, key, sessionID, model string) (string, error)
+	OnPredictionClaimed func()
 	// CallTimeout bounds one CDP call.
 	CallTimeout time.Duration
 	// ReplyTimeout bounds one OnReply call. It is separate from CallTimeout
@@ -222,8 +228,9 @@ type Host struct {
 	// options is read by the event loop and replaced by Configure, so every
 	// access goes through optionsMu. A caller that mutated it directly would
 	// race Sync.
-	optionsMu sync.RWMutex
-	options   InjectionOptions
+	optionsMu         sync.RWMutex
+	options           InjectionOptions
+	predictionClaimed bool // guarded by optionsMu, sticky for the life of this host
 
 	// syncMu serializes every operation that replaces a page's scripts or
 	// settings: Sync, ApplySettings and the withdrawal. Without it a view update
@@ -235,14 +242,15 @@ type Host struct {
 	// caller.
 	syncMu sync.Mutex
 
-	mu             sync.Mutex
-	sessions       map[string]*SurfaceSession // keyed by target id
-	stopped        bool
-	replySlots     chan struct{}
-	busyReplySlots chan struct{}
-	stopCh         chan struct{}
-	stopOnce       sync.Once
-	loopDone       chan struct{}
+	mu                sync.Mutex
+	sessions          map[string]*SurfaceSession // keyed by target id
+	stopped           bool
+	replySlots        chan struct{}
+	busyReplySlots    chan struct{}
+	stopCh            chan struct{}
+	stopOnce          sync.Once
+	loopDone          chan struct{}
+	predictionWorkers sync.WaitGroup
 	// cancelBindings is closed and replaced whenever the attached pages are
 	// withdrawn. A reply in flight reads the channel before it starts, so
 	// disabling translation or retiring the host cancels an upstream request
@@ -368,14 +376,22 @@ func (h *Host) invalidateInjectionLocked(translation, sidebar bool) {
 // running the previous script until the child restarts, which defeats the
 // hotpatch channel.
 func (h *Host) RefreshPayloads(payload, sidebar string) bool {
+	return h.refreshPayloads(payload, sidebar, "")
+}
+
+func (h *Host) refreshPayloads(payload, sidebar, prediction string) bool {
 	h.syncMu.Lock()
 	defer h.syncMu.Unlock()
-	if payload == "" && sidebar == "" {
+	if payload == "" && sidebar == "" && prediction == "" {
 		return false
 	}
 	h.optionsMu.Lock()
 	payloadChanged := payload != "" && payload != h.options.Payload
 	sidebarChanged := sidebar != "" && sidebar != h.options.SidebarPayload
+	predictionChanged := prediction != "" && prediction != h.options.PredictionPayload
+	if predictionChanged {
+		h.options.PredictionPayload = prediction
+	}
 	if payload != "" {
 		h.options.Payload = payload
 	}
@@ -383,11 +399,13 @@ func (h *Host) RefreshPayloads(payload, sidebar string) bool {
 		h.options.SidebarPayload = sidebar
 	}
 	h.optionsMu.Unlock()
-	if !payloadChanged && !sidebarChanged {
-		return false
+	if payloadChanged || sidebarChanged {
+		h.invalidateInjectionLocked(payloadChanged, sidebarChanged)
 	}
-	h.invalidateInjectionLocked(payloadChanged, sidebarChanged)
-	return true
+	if predictionChanged {
+		h.withdrawPredictionsLocked()
+	}
+	return payloadChanged || sidebarChanged || predictionChanged
 }
 
 func (h *Host) callTimeout() time.Duration {
@@ -414,6 +432,8 @@ type settingsSnapshot struct {
 	translationDesired bool
 	sidebarEnabled     bool
 	sidebarPayload     string
+	predictionEnabled  bool
+	predictionPayload  string
 }
 
 func (h *Host) snapshot() settingsSnapshot {
@@ -434,6 +454,8 @@ func (h *Host) snapshot() settingsSnapshot {
 		translationDesired: translationDesired,
 		sidebarEnabled:     h.options.SidebarEnabled && h.options.SidebarPayload != "",
 		sidebarPayload:     h.options.SidebarPayload,
+		predictionEnabled:  h.predictionEnabledLocked(),
+		predictionPayload:  h.options.PredictionPayload,
 	}
 }
 
@@ -456,6 +478,8 @@ func (h *Host) onSidebarHandler() func(context.Context, *SurfaceSession, int, st
 // it would only see a fraction of the bindings and navigation events.
 func (h *Host) eventLoop() {
 	defer close(h.loopDone)
+	defer h.predictionWorkers.Wait()
+	defer h.cancelPredictions()
 	events := h.pipe.Events()
 	done := h.pipe.Done()
 	for {
@@ -587,7 +611,8 @@ func (h *Host) Sync(ctx context.Context) ([]*SurfaceSession, error) {
 			continue
 		}
 		surface := ClassifySurface(targetType, targetURL)
-		if !snap.translationDesired && !(snap.sidebarEnabled && surface == "work") {
+		if !snap.translationDesired && !(snap.sidebarEnabled && surface == "work") &&
+			!(snap.predictionEnabled && predictionTarget(targetType, targetURL)) {
 			continue
 		}
 		current[targetID] = surface
@@ -686,6 +711,7 @@ func (h *Host) Sync(ctx context.Context) ([]*SurfaceSession, error) {
 
 		if session.Surface == "work" {
 			h.syncSidebarOnSession(ctx, session, snap, targetURL)
+			h.syncPredictionOnSession(ctx, session, snap, stringField(target, "type"), targetURL)
 		}
 		sessions = append(sessions, session)
 	}
@@ -723,6 +749,7 @@ func (h *Host) attach(ctx context.Context, targetID, surface string) (*SurfaceSe
 }
 
 func (h *Host) detach(ctx context.Context, session *SurfaceSession) error {
+	h.withdrawPredictionOnSession(session)
 	if scriptID := session.ScriptID(); scriptID != "" {
 		_, _ = h.pipe.Send(ctx, "Page.removeScriptToEvaluateOnNewDocument",
 			map[string]any{"identifier": scriptID}, session.SessionID, h.callTimeout())
@@ -771,9 +798,11 @@ func (h *Host) ensureSessionWorld(ctx context.Context, session *SurfaceSession) 
 	if err != nil {
 		return 0, err
 	}
-	session.mu.Lock()
-	session.mainContextID = contextID
-	session.mu.Unlock()
+	// trackContext owns the main-world identity. Never restore a waiter result
+	// after a navigation or context destruction invalidated it.
+	if session.ContextID() != contextID {
+		return 0, ErrRendererUnconfirmed
+	}
 	return contextID, nil
 }
 
@@ -997,7 +1026,7 @@ func (h *Host) WithdrawTranslation(ctx context.Context) {
 	snap := h.snapshot()
 	for _, session := range sessions {
 		h.withdrawTranslationOnSession(ctx, session, snap)
-		if session.Surface != "work" || !snap.sidebarEnabled {
+		if session.Surface != "work" || (!snap.sidebarEnabled && !snap.predictionEnabled) {
 			cleanCtx, cancel := context.WithTimeout(context.Background(), h.callTimeout())
 			_ = h.detach(cleanCtx, session)
 			cancel()
@@ -1065,7 +1094,10 @@ func (h *Host) inject(ctx context.Context, session *SurfaceSession, snap setting
 		return err
 	}
 	session.mu.Lock()
-	session.mainContextID = contextID
+	if session.mainContextID != contextID {
+		session.mu.Unlock()
+		return ErrRendererUnconfirmed
+	}
 	bindingStale := session.bindingContextID != contextID
 	session.mu.Unlock()
 	if bindingStale {
@@ -1236,7 +1268,35 @@ func (h *Host) handleEvent(session *SurfaceSession, event Event) {
 		return
 	}
 	switch event.Method {
+	case "Target.detachedFromTarget", "Target.targetDestroyed", "Inspector.detached", "Inspector.targetCrashed":
+		// Target notifications are sent on the parent connection. Only the
+		// identified session is gone, even when several pages share this pipe.
+		switch event.Method {
+		case "Target.detachedFromTarget":
+			if stringField(event.Params, "sessionId") != session.SessionID {
+				return
+			}
+		case "Target.targetDestroyed":
+			if stringField(event.Params, "targetId") != session.TargetID {
+				return
+			}
+		default:
+			if event.SessionID != session.SessionID {
+				return
+			}
+		}
+		h.mu.Lock()
+		if h.sessions[session.TargetID] == session {
+			delete(h.sessions, session.TargetID)
+			session.retire()
+		}
+		h.mu.Unlock()
+		h.dropWorld(session)
+		h.releaseContextWaiters(session, 0)
 	case "Runtime.executionContextCreated":
+		if event.SessionID != session.SessionID {
+			return
+		}
 		context, _ := event.Params["context"].(map[string]any)
 		h.trackContext(session, context)
 	case "Runtime.executionContextDestroyed":
@@ -1274,7 +1334,16 @@ func (h *Host) handleEvent(session *SurfaceSession, event Event) {
 		session.state = ""
 		session.sidebarApplied = false
 		session.sidebarState = ""
+		p := session.prediction
+		frameID := stringField(event.Params, "frameId")
+		retire := p != nil && !p.retired && (frameID == "" || frameID == session.mainFrameID)
+		if retire {
+			session.retirePredictionLocked()
+		}
 		session.mu.Unlock()
+		if retire {
+			go h.withdrawRetiredPrediction(session, p)
+		}
 	case "Runtime.bindingCalled":
 		if event.SessionID == session.SessionID {
 			h.deliverBinding(session, event)
@@ -1287,7 +1356,7 @@ func (h *Host) trackContext(session *SurfaceSession, context map[string]any) {
 		return
 	}
 	id, ok := numberField(context["id"])
-	if !ok {
+	if !ok || id <= 0 || float64(int(id)) != id {
 		return
 	}
 	aux, _ := context["auxData"].(map[string]any)
@@ -1299,8 +1368,12 @@ func (h *Host) trackContext(session *SurfaceSession, context map[string]any) {
 	mainFrameID := session.mainFrameID
 	matched := isDefault && frameID != "" && frameID == mainFrameID
 	if matched {
+		if session.mainContextID != int(id) {
+			session.dropPredictionWorldLocked()
+		}
 		session.mainContextID = int(id)
 	} else if session.mainContextID == int(id) {
+		session.dropPredictionWorldLocked()
 		session.mainContextID = 0
 		session.bindingContextID = 0
 	}
@@ -1319,6 +1392,7 @@ func (h *Host) dropContext(session *SurfaceSession, id int) {
 	// The world that held the injection is gone, so its acknowledgement and the
 	// settings it was running are gone with it: a session that kept the revision
 	// would look applied and skip the binding the new world needs.
+	session.dropPredictionWorldLocked()
 	session.mainContextID = 0
 	session.bindingContextID = 0
 	session.sidebarBindingContextID = 0
@@ -1332,6 +1406,7 @@ func (h *Host) dropContext(session *SurfaceSession, id int) {
 func (h *Host) dropWorld(session *SurfaceSession) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
+	session.dropPredictionWorldLocked()
 	session.mainContextID = 0
 	session.bindingContextID = 0
 	session.sidebarBindingContextID = 0
@@ -1348,6 +1423,10 @@ func (h *Host) dropWorld(session *SurfaceSession) {
 // replaced it.
 func (h *Host) deliverBinding(session *SurfaceSession, event Event) {
 	name := stringField(event.Params, "name")
+	if name == PredictionBindingName {
+		h.deliverPredictionBinding(session, event)
+		return
+	}
 	if name == SidebarBindingName {
 		h.deliverSidebarBinding(session, event)
 		return
@@ -1729,6 +1808,7 @@ func (h *Host) withdraw(ctx context.Context, stop bool) {
 	h.cancelSidebarLocked()
 	h.cancelPendingBindingsLocked()
 	h.mu.Unlock()
+	h.cancelPredictions()
 
 	h.syncMu.Lock()
 	defer func() {
@@ -1757,6 +1837,7 @@ func (h *Host) withdraw(ctx context.Context, stop bool) {
 	for _, session := range sessions {
 		session.mu.Lock()
 		contextID := session.mainContextID
+		hadTranslation := session.scriptID != "" || session.revision != "" || session.appliedSettings != ""
 		hadSidebar := session.sidebarApplied || session.sidebarScriptID != ""
 		session.appliedSettings = ""
 		session.revision = ""
@@ -1765,8 +1846,10 @@ func (h *Host) withdraw(ctx context.Context, stop bool) {
 		session.sidebarState = ""
 		session.mu.Unlock()
 		cleanCtx, cancel := context.WithTimeout(context.Background(), h.callTimeout())
-		_, _ = h.Evaluate(cleanCtx, session.SessionID,
-			"globalThis.__kwgTranslation?.configure("+string(encoded)+")", contextID)
+		if hadTranslation {
+			_, _ = h.Evaluate(cleanCtx, session.SessionID,
+				"globalThis.__kwgTranslation?.configure("+string(encoded)+")", contextID)
+		}
 		if hadSidebar {
 			_, _ = h.Evaluate(cleanCtx, session.SessionID,
 				"globalThis.__kwgSidebarMenu?.stop()", contextID)

@@ -269,13 +269,13 @@
             <div class="band__head">
               <div>
                 <h2 id="connection-heading">已添加的服务商</h2>
-                <p>内置 40 家常用服务商与自定义兼容接口；点击任意服务商即可在弹窗中管理模型与出口策略，API Key 仅加密保存在本机。</p>
+                <p>选择服务商可管理模型和网络设置。登录信息和 API Key 加密保存在本机。</p>
               </div>
               <button class="btn btn--primary" id="conns-add" type="button"><svg class="icon" aria-hidden="true"><use href="#i-plus"/></svg>添加服务商</button>
             </div>
             <p class="note note--warn" id="conns-unavailable" hidden>后台服务暂不支持多服务商管理。</p>
             <ul class="conns" id="conns-list"></ul>
-            <p class="empty" id="conns-empty" hidden><span class="empty__title">还没有添加服务商</span><span class="empty__note">点击右上角「添加服务商」，填入 API Key 并一键获取可用模型。</span></p>
+            <p class="empty" id="conns-empty" hidden><span class="empty__title">还没有添加服务商</span><span class="empty__note">点击右上角「添加服务商」，登录账号或填写 API Key 后获取模型。</span></p>
 
             <div class="provider-modal" id="provider-modal" hidden role="dialog" aria-modal="true" aria-labelledby="provider-modal-title">
               <div class="provider-modal__dialog">
@@ -363,11 +363,11 @@
               <div class="wizard-modal__head">
                 <div>
                   <h3>添加服务商与导入模型</h3>
-                  <p class="hint">从 40 家内置服务商中选择，或填写任意兼容接口地址。</p>
+                  <p class="hint">选择内置服务商，或填写兼容接口地址。</p>
                 </div>
                 <button class="iconbtn" id="ob-modal-close" type="button" aria-label="关闭添加服务商向导"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
               </div>
-              <ol class="steps steps--inline steps--three" id="onboard-steps"><li data-step="connection"><span>1. 选服务商与 API Key</span></li><li data-step="catalogue"><span>2. 获取或输入模型</span></li><li data-step="sync"><span>3. 保存并导入 Kimi Work</span></li></ol>
+              <ol class="steps steps--inline steps--three" id="onboard-steps"><li data-step="connection"><span>1. 选择服务商和登录方式</span></li><li data-step="catalogue"><span>2. 获取或输入模型</span></li><li data-step="sync"><span>3. 保存并导入 Kimi Work</span></li></ol>
               <div id="onboard-form" class="onboard-form">
                 <div class="onboard-provider-picker" id="ob-provider-picker">
                   <div class="onboard-provider-picker__head">
@@ -379,7 +379,10 @@
                 </div>
                 <div class="form-grid">
                   <label class="field" for="ob-preset"><span class="field__label">全部服务商列表</span><select id="ob-preset"></select><span class="field__hint" id="ob-preset-hint">选好服务商后自动填入地址；如列表里没有，可选「自定义兼容接口」。</span></label>
-                  <label class="field" for="ob-key"><span class="field__label" id="ob-key-label">第 2 步：填写 API Key</span><input id="ob-key" class="mono" type="password" autocomplete="off" spellcheck="false" aria-describedby="ob-key-hint"><span class="field__hint" id="ob-key-hint">仅加密保存在本机，不会上传；未改地址的已有服务商可留空。</span></label>
+                  <div class="field"><label class="field__label" id="ob-key-label" for="ob-key">第 2 步：填写 API Key</label>
+                    <div class="provider-auth"><input id="ob-key" class="mono" type="password" autocomplete="off" spellcheck="false" aria-describedby="ob-key-hint"><span id="ob-login-status" role="status" hidden></span><button class="btn btn--outline btn--sm" type="button" id="ob-login" hidden>账号登录</button></div>
+                    <span class="field__hint" id="ob-key-hint">密钥仅加密保存在本机。</span>
+                  </div>
                 </div>
                 <div class="kimi-code-hint" id="ob-kimi-code-hint" hidden>
                   <div><strong>提示：</strong>订阅 99 元及以上 Kimi 会员套餐已包含 Kimi Code 独立额度。你可以按需在此填入 Kimi Code 控制台 API Key 作为第三方模型接入，不会修改默认官方配置。</div>
@@ -396,7 +399,7 @@
                     </div>
                   </div>
                 </details>
-                <div class="action-line action-line--start"><button class="btn btn--primary" id="ob-discover" type="button"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span class="btn__label">连接并获取模型</span></button><button class="btn btn--quiet" id="ob-recommended" type="button">使用内置常用模型</button><p class="hint" id="ob-recommended-hint" hidden></p><p class="hint" id="ob-discover-state">选好服务商并填好 API Key 后点「连接并获取模型」，也可直接输入模型 ID。</p></div>
+                <div class="action-line action-line--start"><button class="btn btn--primary" id="ob-discover" type="button"><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span class="btn__label">连接并获取模型</span></button><button class="btn btn--quiet" id="ob-recommended" type="button">使用内置常用模型</button><p class="hint" id="ob-recommended-hint" hidden></p><p class="hint" id="ob-discover-state">选择服务商后可获取模型列表，也可直接输入模型 ID。</p></div>
                 <p class="note probe-note" id="ob-probe-result" role="status" hidden></p>
                 <div id="ob-catalogue" hidden>
                   <div class="list-heading"><p class="field__label">第 3 步：勾选模型或手动添加自定义模型</p><p class="hint" id="ob-catalogue-count">—</p></div>
@@ -614,6 +617,21 @@
                   <button class="btn btn--primary btn--sm" type="button" id="enh-tr-restart" hidden>重启 Kimi 生效</button>
                   <button class="btn btn--outline btn--sm" type="button" data-open-enh-modal="translation">配置</button>
                   <label class="kwp-switch" aria-label="启用思考过程实时翻译"><input type="checkbox" id="enh-tr-toggle"><span class="kwp-switch__track"></span></label>
+                </div>
+              </div>
+
+              <div class="setting-row" id="enh-prediction-row" hidden>
+                <div class="setting-row__icon"><svg class="icon" aria-hidden="true"><use href="#i-chat"/></svg></div>
+                <div class="setting-row__info">
+                  <div class="setting-row__title-line">
+                    <strong class="setting-row__title" id="enh-prediction-title">提示词预测（实验性）</strong>
+                    <span class="status-pill" id="enh-prediction-badge" data-tone="neutral">已关闭</span>
+                  </div>
+                  <p class="setting-row__desc" id="enh-prediction-desc">接入 Kimi Work 内置的预测能力，在输入框里建议下一句。按 Tab 只填入，不会自动发送。</p>
+                  <p class="setting-row__desc" id="enh-prediction-notice">默认关闭。开启后会向所用模型额外发送对话内容。即使没有显示或采纳建议，也可能消耗额度或产生费用。</p>
+                </div>
+                <div class="setting-row__controls">
+                  <label class="kwp-switch"><input type="checkbox" id="enh-prediction-toggle" aria-labelledby="enh-prediction-title" aria-describedby="enh-prediction-desc enh-prediction-notice" disabled><span class="kwp-switch__track"></span></label>
                 </div>
               </div>
 
@@ -1715,7 +1733,7 @@
 <div class="whatsnew-backdrop" id="whatsnew-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="whatsnew-title">
   <div class="whatsnew-dialog">
     <div class="whatsnew-head">
-      <span class="whatsnew-kicker" id="whatsnew-kicker">功能引导 · 1 / 5</span>
+      <span class="whatsnew-kicker" id="whatsnew-kicker">功能引导</span>
       <button class="btn btn--quiet btn--sm" id="whatsnew-skip" type="button">跳过</button>
     </div>
     <div class="whatsnew-art" id="whatsnew-art"></div>

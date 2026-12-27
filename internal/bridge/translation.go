@@ -74,6 +74,9 @@ func (s *Service) translationCredential(d core.Document, c core.TranslationConfi
 	for _, v := range core.Rows(d["connections"]) {
 		row := core.Object(v)
 		if row["apiKeyEnv"] == c.APIKeyEnv {
+			if providerLogin(row) {
+				return "", ""
+			}
 			key, _ := credentialFor(row, s.Keys)
 			if key != "" {
 				return key, "connection"
@@ -284,6 +287,9 @@ func (s *Service) translationAction(ctx context.Context, path string, in core.Do
 		}
 	} else if model["protocol"] != "chat" {
 		return nil, errors.New("translation_connection_chat_undeclared")
+	}
+	if providerLogin(connection) {
+		return nil, errors.New("translation_connection_key_missing")
 	}
 	key, e := credentialFor(connection, s.Keys)
 	if e != nil || key == "" {

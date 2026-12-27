@@ -32,6 +32,7 @@ func SyncHotpatchOverrides(patches *hotpatch.Manager) error {
 		kimi.SetCompatRulesOverride(nil)
 		injection.SetTranslationRendererOverride(nil)
 		injection.SetSidebarMenuRendererOverride(nil)
+		injection.SetPredictionRendererOverride(nil)
 		hotpatchOverrides.manager, hotpatchOverrides.version, hotpatchOverrides.err = nil, "", nil
 		return nil
 	}
@@ -56,6 +57,9 @@ func SyncHotpatchOverrides(patches *hotpatch.Manager) error {
 		})
 		injection.SetSidebarMenuRendererOverride(func() ([]byte, bool) {
 			return patches.ReadInjection("sidebar-menu.v1.js")
+		})
+		injection.SetPredictionRendererOverride(func() ([]byte, bool) {
+			return patches.ReadInjection("prompt-prediction.v1.js")
 		})
 	}
 	hotpatchOverrides.manager, hotpatchOverrides.version, hotpatchOverrides.err = patches, version, err

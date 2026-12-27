@@ -174,7 +174,7 @@ func (a *Accounts) upsertFromPanel(value map[string]any, connections []Connectio
 		return false, panelError(400, "invalid_quota_source")
 	}
 	connection := findConnection(connections, connectionID)
-	if connection == nil {
+	if connection == nil || connection.AccountLogin {
 		return false, panelError(409, "quota_credential_connection_unavailable")
 	}
 	credentialRef := "connection:" + connection.ID

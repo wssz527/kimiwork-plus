@@ -45,6 +45,7 @@ type Endpoint struct {
 	ID             string
 	BaseURL        string
 	APIKey         string
+	Authorize      func(*http.Request) error
 	Protocols      []string
 	SessionHeader  string
 	UserAgent      string
@@ -464,6 +465,11 @@ func (b *HTTPBackend) clientFor(endpoint *Endpoint) (*http.Client, error) {
 }
 
 func (b *HTTPBackend) do(request *http.Request, endpoint *Endpoint) (*http.Response, error) {
+	if endpoint.Authorize != nil {
+		if err := endpoint.Authorize(request); err != nil {
+			return nil, err
+		}
+	}
 	client, err := b.clientFor(endpoint)
 	if err != nil {
 		return nil, err

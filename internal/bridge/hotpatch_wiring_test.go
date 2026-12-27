@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wssz527/kimiwork-plus/assets/injection"
 	"github.com/wssz527/kimiwork-plus/internal/core"
 	"github.com/wssz527/kimiwork-plus/internal/hotpatch"
 	"github.com/wssz527/kimiwork-plus/internal/kimi"
@@ -83,15 +84,21 @@ func TestHotpatchWiringSyncsProvidersCompatAndRecoveryHook(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, embedded, err := injection.PredictionRenderer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const prediction = "__kwgPrediction;__kwgPredictionAction;__kwgPredictionGeneration;status;deliver;retirePrevious;"
 	providersPayload := `{"presets":[{"id":"hotpatch-demo","name":"Hotpatch Demo","kind":"api","region":"global","baseURL":"https://demo.example.com/v1","protocols":["chat"],"models":[{"id":"demo-1","name":"Demo 1","protocols":["chat"],"contextWindow":131072,"tools":true,"reasoning":false,"inputModalities":["text"]}]}]}`
 	hintsPayload := `[{"id":"demo-1","patterns":["demo-1"],"name":"Demo 1","contextWindow":262144,"tools":true,"reasoning":true,"inputModalities":["text"]}]`
 	compatPayload := `{"extraAgentApiSymbols":["kimiAgentAPIv2"],"rulesVersion":"2026.11.29.1"}`
 
 	archive, manifest := buildSignedHotpatchArchive(t, priv, "2026.11.29.1", map[string]string{
-		"providers/providers.json":   providersPayload,
-		"providers/model-hints.json": hintsPayload,
-		"compat/compat-rules.json":   compatPayload,
-	}, []string{"providers", "compat"})
+		"providers/providers.json":          providersPayload,
+		"providers/model-hints.json":        hintsPayload,
+		"compat/compat-rules.json":          compatPayload,
+		"injection/prompt-prediction.v1.js": prediction,
+	}, []string{"providers", "compat", "injection"})
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -133,6 +140,9 @@ func TestHotpatchWiringSyncsProvidersCompatAndRecoveryHook(t *testing.T) {
 	if p := core.Preset("hotpatch-demo"); p == nil || core.String(p["name"]) != "Hotpatch Demo" {
 		t.Fatalf("expected hotpatch provider preset active, got %#v", p)
 	}
+	if data, _, err := injection.PredictionRenderer(); err != nil || string(data) != prediction {
+		t.Fatalf("prediction override not active: %v", err)
+	}
 	if hook(context.Background()) {
 		t.Fatalf("expected second recovery hook call to report no newer hotpatch")
 	}
@@ -142,6 +152,9 @@ func TestHotpatchWiringSyncsProvidersCompatAndRecoveryHook(t *testing.T) {
 	}
 	if core.Preset("hotpatch-demo") != nil {
 		t.Fatalf("expected hotpatch preset cleared after rollback")
+	}
+	if _, restored, err := injection.PredictionRenderer(); err != nil || restored != embedded {
+		t.Fatalf("prediction override survived rollback: %+v, %v", restored, err)
 	}
 	if core.Preset("opencode-go") == nil {
 		t.Fatalf("expected embedded opencode-go preset restored after rollback")
@@ -200,7 +213,7 @@ func TestApplyHotpatchFailedRollbackDoesNotBroadcastReloadUI(t *testing.T) {
 		t.Fatal(err)
 	}
 	files := map[string]string{
-		"frontend/index.html":     "<html><body>bad</body></html>",
+		"frontend/index.html":      "<html><body>bad</body></html>",
 		"compat/compat-rules.json": `{"extraAgentApiSymbols":12}`,
 	}
 	archive, manifest := buildSignedHotpatchArchive(t, priv, "2026.12.8.1", files, []string{"frontend", "compat"})

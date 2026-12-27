@@ -353,6 +353,7 @@ func TestArchiveExcludesUnsafeAndOversizedEntries(t *testing.T) {
 		{"compat", "compat/compat-rules.json", `[]`},
 		{"injection", rendererPath, "__kwgTranslationReceive;__kwgTranslationConfig;__kwgTranslationGeneration;__kwgTranslate;"},
 		{"injection", sidebarPath, "__kwgSidebarMenu;__kwgSidebarAction;__kwgSidebarReceive;"},
+		{"injection", predictionPath, "__kwgPrediction;__kwgPredictionAction;__kwgPredictionGeneration;status;deliver;"},
 	} {
 		if err := ValidateArchive(testArchive(t, archiveEntry{tc.name, tc.body, tar.TypeReg}), []string{tc.component}); err == nil {
 			t.Errorf("accepted invalid %s", tc.name)

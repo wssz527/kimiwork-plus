@@ -14,6 +14,7 @@ const (
 	ProxySettingsKey       = "proxy"
 	ResilienceSettingsKey  = "resilience"
 	SidebarMenuSettingsKey = "sidebarMenu"
+	PromptPredictionKey    = "promptPrediction"
 	ExtBridgeSettingsKey   = "extBridge"
 
 	DefaultExtBridgePort       = 28766
@@ -707,6 +708,20 @@ func MergeResilienceSettings(d Document, in ResilienceSettings) error {
 		"notifyErrors":   in.NotifyErrors,
 	}
 	return nil
+}
+
+// PromptPrediction is deliberately opt-in. Missing settings, including old
+// backups, never authorize an extra model request.
+func PromptPrediction(d Document) bool {
+	return Object(d[PromptPredictionKey])["enabled"] == true
+}
+
+func SetPromptPrediction(d Document, enabled bool) {
+	if enabled {
+		d[PromptPredictionKey] = map[string]any{"enabled": true}
+	} else {
+		delete(d, PromptPredictionKey)
+	}
 }
 
 func ReadSidebarMenuSettings(d Document) SidebarMenuSettings {

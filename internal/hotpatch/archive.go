@@ -16,8 +16,9 @@ import (
 )
 
 const (
-	rendererPath = "injection/translation-renderer.v1.js"
-	sidebarPath  = "injection/sidebar-menu.v1.js"
+	rendererPath   = "injection/translation-renderer.v1.js"
+	sidebarPath    = "injection/sidebar-menu.v1.js"
+	predictionPath = "injection/prompt-prediction.v1.js"
 )
 
 // ValidateArchive checks that a bundle can be read by the runtime before it is signed.
@@ -102,7 +103,7 @@ func componentForPath(name string) string {
 	switch name {
 	case "providers/providers.json", "providers/model-hints.json":
 		return "providers"
-	case rendererPath, sidebarPath:
+	case rendererPath, sidebarPath, predictionPath:
 		return "injection"
 	case "compat/compat-rules.json":
 		return "compat"
@@ -152,6 +153,8 @@ func validateResource(name string, data []byte) error {
 		return injection.ValidateTranslationRenderer(data)
 	case sidebarPath:
 		return injection.ValidateSidebarMenuRenderer(data)
+	case predictionPath:
+		return injection.ValidatePredictionRenderer(data)
 	case "frontend/index.html":
 		document := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(string(data), "\ufeff")))
 		document = strings.TrimSpace(strings.TrimPrefix(document, "<!doctype html>"))

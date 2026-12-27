@@ -20,6 +20,7 @@ const API = {
   connections: '/api/connections',
   connectionsDelete: '/api/connections/delete',
   connectionsProbe: '/api/connections/probe',
+  providerLogin: '/api/connections/login',
   subagents: '/api/subagents',
   translation: '/api/translation',
   actions: '/api/actions',
@@ -37,6 +38,7 @@ const API = {
   proxySystem: '/api/proxy/system',
   resilience: '/api/resilience',
   sidebarMenu: '/api/sidebar-menu',
+  promptPrediction: '/api/prompt-prediction',
   extBridge: '/api/ext-bridge',
   extBridgeTakeover: '/api/ext-bridge/takeover',
   extBridgeCertInstall: '/api/ext-bridge/cert/install',
@@ -81,6 +83,7 @@ const DIRECT_SKIP_REASON = {
   tools_required: '暂未开启工具调用能力',
   missing_connection: '未关联服务商',
   invalid_base_url: '接口地址不支持直连',
+  provider_login_gateway: 'OpenCode 账号登录需要本机网关',
   invalid_context_window: '最大对话长度设置无效',
   missing_api_key: '缺少 API Key',
   duplicate_endpoint: '接口地址与协议重复',
@@ -706,6 +709,7 @@ function clearKey() {
   state.key = null;
   state.etag = '';
   state.stateReadEpoch++;
+  state.whatsNewStateChanged?.(null);
 }
 
 /* ---------- api ---------- */

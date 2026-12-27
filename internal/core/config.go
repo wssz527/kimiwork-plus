@@ -270,6 +270,12 @@ func validate(d Document, normalize bool) error {
 	if err := validateResilienceDocument(d[ResilienceSettingsKey]); err != nil {
 		return err
 	}
+	if value, present := d[PromptPredictionKey]; present {
+		obj := Object(value)
+		if _, ok := obj["enabled"].(bool); !ok || len(obj) != 1 {
+			return errors.New("invalid_prompt_prediction_settings")
+		}
+	}
 	if err := validateSidebarMenuDocument(d[SidebarMenuSettingsKey]); err != nil {
 		return err
 	}
@@ -516,7 +522,7 @@ func DeleteConnection(d Document, id string, cascade bool) (ConnectionRemoval, e
 		return ConnectionRemoval{}, errors.New("connection_unavailable")
 	}
 	result := ConnectionRemoval{ConnectionID: id, Models: []string{}, FailoverStripped: []string{}}
-	for _, field := range []string{"apiKeyRef", "apiKeyEnv"} {
+	for _, field := range []string{"apiKeyRef", "providerLoginRef", "apiKeyEnv"} {
 		if ref := String(connection[field]); ref != "" && !slices.Contains(result.CredentialRefs, ref) {
 			result.CredentialRefs = append(result.CredentialRefs, ref)
 		}
@@ -662,8 +668,10 @@ func MergeConnections(d Document, input []any) (map[string]*string, error) {
 			c["apiKeyEnv"] = env
 		}
 		if old := existing[id]; old != nil && old["apiKeyEnv"] == env {
-			if ref, exists := old["apiKeyRef"]; exists {
-				c["apiKeyRef"] = ref
+			for _, field := range []string{"apiKeyRef", "providerLoginRef"} {
+				if ref, exists := old[field]; exists {
+					c[field] = ref
+				}
 			}
 		}
 		if v, ok := row["apiKey"]; ok {

@@ -18,6 +18,7 @@ import (
 const maxCatalogModels = 500
 
 type ProbeRequest struct {
+	OpenCodeOrg             string
 	BaseURL                 string
 	APIKey                  string
 	PresetID                string
@@ -279,6 +280,9 @@ func probeHTTP(ctx context.Context, client *http.Client, in ProbeRequest, wire, 
 	}
 	if in.UserAgent != "" {
 		req.Header.Set("User-Agent", in.UserAgent)
+	}
+	if in.OpenCodeOrg != "" && req.URL.Scheme == "https" && req.URL.Host == "opencode.ai" {
+		req.Header.Set("x-opencode-org-id", in.OpenCodeOrg)
 	}
 	setUpstreamAuth(req.Header, in.APIKey, wire == ProtocolAnthropic)
 	return client.Do(req)

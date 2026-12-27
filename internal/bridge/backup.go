@@ -96,6 +96,9 @@ func (s *Service) snapshotBackup() (core.BackupPayload, error) {
 		if id == "" {
 			continue
 		}
+		if providerLogin(conn) {
+			continue
+		}
 		secret, credErr := credentialFor(conn, s.Keys)
 		if credErr != nil || (core.String(conn["apiKeyRef"]) != "" && secret == "") {
 			return core.BackupPayload{}, errors.New("credentials_unavailable")
@@ -232,9 +235,14 @@ func (s *Service) importBackup(ctx context.Context, in core.Document) (core.Docu
 		id := core.String(row["id"])
 		dest := findConnection(next, id)
 		if payload.Credentials[backupCredConnPrefix+id] == "" {
+			delete(dest, "providerLoginRef")
 			dest["apiKeyRef"] = ""
 			if old := findConnection(previous, id); mode == "merge" && old != nil && old["baseURL"] == row["baseURL"] {
-				dest["apiKeyRef"] = credentialReference(old)
+				if !providerLogin(old) {
+					dest["apiKeyRef"] = credentialReference(old)
+				} else if old["providerPresetId"] == row["providerPresetId"] {
+					dest["providerLoginRef"] = old["providerLoginRef"]
+				}
 			}
 		}
 	}
@@ -385,7 +393,7 @@ func applyBackupReplace(dst, src core.Document) {
 	keys := []string{
 		"connections", "models", "subagents", "translation", "budget",
 		"context", "kernelTuning",
-		core.ProxySettingsKey, core.ResilienceSettingsKey, core.SidebarMenuSettingsKey, core.ExtBridgeSettingsKey,
+		core.ProxySettingsKey, core.ResilienceSettingsKey, core.SidebarMenuSettingsKey, core.PromptPredictionKey, core.ExtBridgeSettingsKey,
 		"integrationMode", core.AutoTakeoverKey, core.KimiK3CompatibilityKey,
 	}
 	for _, key := range keys {
@@ -404,7 +412,7 @@ func applyBackupMerge(dst, src core.Document) {
 	dst["models"] = mergeRowsByID(core.Rows(dst["models"]), core.Rows(src["models"]))
 	for _, key := range []string{
 		"subagents", "translation", "budget", "context", "kernelTuning",
-		core.ProxySettingsKey, core.ResilienceSettingsKey, core.SidebarMenuSettingsKey, core.ExtBridgeSettingsKey,
+		core.ProxySettingsKey, core.ResilienceSettingsKey, core.SidebarMenuSettingsKey, core.PromptPredictionKey, core.ExtBridgeSettingsKey,
 		"integrationMode", core.AutoTakeoverKey, core.KimiK3CompatibilityKey,
 	} {
 		if val, ok := src[key]; ok && val != nil {
@@ -475,6 +483,7 @@ func (s *Service) stageBackupCredentials(d core.Document, creds map[string]strin
 			return nil, err
 		}
 		staged = append(staged, ref)
+		delete(conn, "providerLoginRef")
 		conn["apiKeyRef"] = ref
 	}
 

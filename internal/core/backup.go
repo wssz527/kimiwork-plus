@@ -52,6 +52,7 @@ var portableBackupKeys = []string{
 	ProxySettingsKey,
 	ResilienceSettingsKey,
 	SidebarMenuSettingsKey,
+	PromptPredictionKey,
 	ExtBridgeSettingsKey,
 	"integrationMode",
 	AutoTakeoverKey,
@@ -77,20 +78,21 @@ type BackupEnvelope struct {
 }
 
 type BackupSummary struct {
-	SchemaVersion      int    `json:"schemaVersion"`
-	ExportedAt         string `json:"exportedAt,omitempty"`
-	AppVersion         string `json:"appVersion,omitempty"`
-	ConnectionCount    int    `json:"connectionCount"`
-	ModelCount         int    `json:"modelCount"`
-	CredentialCount    int    `json:"credentialCount"`
-	IntegrationMode    string `json:"integrationMode"`
-	HasTranslation     bool   `json:"hasTranslation"`
-	HasBudget          bool   `json:"hasBudget"`
-	HasSubagents       bool   `json:"hasSubagents"`
-	ProxyEnabled       bool   `json:"proxyEnabled"`
-	ProxyURLMasked     string `json:"proxyUrlMasked,omitempty"`
-	ResilienceEnabled  bool   `json:"resilienceEnabled"`
-	SidebarMenuEnabled bool   `json:"sidebarMenuEnabled"`
+	SchemaVersion           int    `json:"schemaVersion"`
+	ExportedAt              string `json:"exportedAt,omitempty"`
+	AppVersion              string `json:"appVersion,omitempty"`
+	ConnectionCount         int    `json:"connectionCount"`
+	ModelCount              int    `json:"modelCount"`
+	CredentialCount         int    `json:"credentialCount"`
+	IntegrationMode         string `json:"integrationMode"`
+	HasTranslation          bool   `json:"hasTranslation"`
+	HasBudget               bool   `json:"hasBudget"`
+	HasSubagents            bool   `json:"hasSubagents"`
+	ProxyEnabled            bool   `json:"proxyEnabled"`
+	ProxyURLMasked          string `json:"proxyUrlMasked,omitempty"`
+	ResilienceEnabled       bool   `json:"resilienceEnabled"`
+	PromptPredictionEnabled bool   `json:"promptPredictionEnabled"`
+	SidebarMenuEnabled      bool   `json:"sidebarMenuEnabled"`
 }
 
 // SanitizeBackupConfig extracts only portable configuration fields and strips
@@ -139,6 +141,7 @@ func sanitizeBackupConnections(raw any) []any {
 			continue
 		}
 		delete(conn, "apiKeyRef")
+		delete(conn, "providerLoginRef")
 		delete(conn, "apiKey")
 		out = append(out, conn)
 	}
@@ -397,19 +400,20 @@ func SummarizeBackup(payload BackupPayload) BackupSummary {
 	}
 
 	return BackupSummary{
-		SchemaVersion:      payload.SchemaVersion,
-		ExportedAt:         payload.ExportedAt,
-		AppVersion:         payload.AppVersion,
-		ConnectionCount:    len(Rows(cfg["connections"])),
-		ModelCount:         len(Rows(cfg["models"])),
-		CredentialCount:    credCount,
-		IntegrationMode:    IntegrationMode(cfg),
-		HasTranslation:     hasTranslation,
-		HasBudget:          hasBudget,
-		HasSubagents:       hasSubagents,
-		ProxyEnabled:       proxy.Enabled,
-		ProxyURLMasked:     MaskProxyURL(proxy.URL),
-		ResilienceEnabled:  resilience.Enabled,
-		SidebarMenuEnabled: sidebar.Enabled,
+		SchemaVersion:           payload.SchemaVersion,
+		ExportedAt:              payload.ExportedAt,
+		AppVersion:              payload.AppVersion,
+		ConnectionCount:         len(Rows(cfg["connections"])),
+		ModelCount:              len(Rows(cfg["models"])),
+		CredentialCount:         credCount,
+		IntegrationMode:         IntegrationMode(cfg),
+		HasTranslation:          hasTranslation,
+		HasBudget:               hasBudget,
+		HasSubagents:            hasSubagents,
+		ProxyEnabled:            proxy.Enabled,
+		ProxyURLMasked:          MaskProxyURL(proxy.URL),
+		ResilienceEnabled:       resilience.Enabled,
+		SidebarMenuEnabled:      sidebar.Enabled,
+		PromptPredictionEnabled: PromptPrediction(cfg),
 	}
 }

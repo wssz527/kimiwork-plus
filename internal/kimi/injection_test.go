@@ -98,6 +98,10 @@ type fakePage struct {
 	kthDisconnectCalls int
 	onKthDisconnect    func()
 
+	// Prediction tests inspect the exact target and main world.
+	evaluatePrediction func(sessionID string, contextID int, expression string) any
+	predictionBindings []string
+
 	// observations
 	methods       []string
 	injections    int
@@ -232,6 +236,9 @@ func (p *fakePage) handle(write func(string)) func(string) {
 		case "Runtime.addBinding":
 			p.mu.Lock()
 			p.bindingCalls++
+			if request.Params["name"] == PredictionBindingName {
+				p.predictionBindings = append(p.predictionBindings, request.SessionID+"/"+itoa(intField(request.Params, "executionContextId")))
+			}
 			p.mu.Unlock()
 		case "Page.addScriptToEvaluateOnNewDocument":
 			p.mu.Lock()
@@ -263,6 +270,8 @@ func (p *fakePage) handle(write func(string)) func(string) {
 				p.onEvaluate(expression)
 			}
 			switch {
+			case p.evaluatePrediction != nil && (strings.HasPrefix(expression, "globalThis===globalThis.top") || strings.Contains(expression, "globalThis.__kwgPrediction")):
+				result["result"] = p.evaluatePrediction(request.SessionID, intField(request.Params, "contextId"), expression)
 			case strings.Contains(expression, "__kwgSidebarGeneration"):
 				// The sidebar-menu injection evaluates its whole preamble+payload
 				// source and expects a sidebar status receipt back.

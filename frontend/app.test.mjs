@@ -8752,6 +8752,63 @@ test('v1.1.18 providerPresetGroup classifies local, aggregator, cn and global pr
   }
 });
 
+test('device sign-in loads the catalog without probing, submits only a login handle and discards stale approvals', async () => {
+  const baseURL = 'https://amr-link.open-design.ai/v1';
+  const state = {
+    data: { revision: 'original', models: [], connections: { saved: [] } }, conns: { draft: [] },
+    onboard: { protocol: 'chat' }, providers: { presets: [{ id: 'opendesign', baseURL, name: 'Open Design', protocols: ['chat'] }] },
+  };
+  const dom = { onboardPreset: { value: 'opendesign' }, onboardKey: { value: 'ignored-old-key' }, onboardBase: { value: baseURL }, onboardId: { value: 'design' }, onboardDiscoverState: {} };
+  const calls = [];
+  const request = async (path, { body }) => {
+    calls.push([path, body]);
+    if (body.action === 'start') return { code: 'ABCD', loginId: 'session', waitMs: 1000 };
+    if (body.action === 'poll') return { ready: true };
+    if (body.action === 'cancel') return { ok: true };
+    if (path === 'catalog') return { discovery: { models: [{ id: 'example', contextWindow: 32000, tools: true }] } };
+    if (path === 'workspace') return { state: state.data };
+    throw new Error('unexpected request');
+  };
+  const code = [
+    ...['onboardProtocol', 'onboardBusy', 'savedOnboardRow', 'onboardConnectionValues', 'onboardEndpointKey', 'onboardModelRows',
+      'syncOnboardEndpoint', 'loginProvider', 'discardProviderLogin', 'cancelOnboardLogin', 'toggleOnboardLogin', 'advanceOnboardLogin',
+      'discoverOnboardModels', 'discoverLoginModels', 'routeIdFor', 'onboardProblems', 'selectedOnboardModels', 'presetOnboardModels', 'saveOnboard'].map(sourceFunction),
+    'const renderOnboard = () => {}, renderAll = () => {}, renderActions = () => {}, markOnboardEdited = () => {}, clearOnboardSaveErrors = () => {};',
+    'const syncSavedConnectionsState = () => {}, showToast = () => {}, fillOnboardForm = () => {}, connectionPayload = () => [];',
+    'const setTimeout = () => 1, clearTimeout = () => {}, setText = (el, str) => { el.textContent = str; }, fmtCount = String;',
+    'return { toggleOnboardLogin, advanceOnboardLogin, saveOnboard, syncOnboardEndpoint };',
+  ].join('\n');
+  const api = compileFixture('state', 'dom', 'API', 'request', code)(state, dom, { providerLogin: 'login', discovery: 'catalog', workspace: 'workspace' }, request);
+  api.toggleOnboardLogin();
+  await Promise.resolve();
+  assert.equal(state.onboard.login.code, 'ABCD');
+  await api.advanceOnboardLogin(state.onboard.login);
+  assert.equal(state.onboard.login.ready, true);
+  state.onboard.discovery.models[0].selected = true;
+  assert.equal(await api.saveOnboard(), true);
+  assert.deepEqual(calls.map(([path]) => path), ['login', 'login', 'catalog', 'workspace']);
+  const body = calls[3][1];
+  assert.equal(body.loginId, 'session');
+  assert.equal(body.loginConnectionId, 'design');
+  assert.equal(body.connections[0].apiKey, undefined);
+  assert.equal(body.models[0].connectionId, 'design');
+  state.data.connections.saved = [{ id: 'design', providerPresetId: 'opendesign', baseURL, accountLogin: true }];
+  state.data.models = [{ connectionId: 'design', upstreamModelId: 'example', name: 'Custom name' }];
+  state.onboard.discovery = null;
+  api.toggleOnboardLogin();
+  await Promise.resolve();
+  assert.equal(calls.at(-1)[1].connectionId, 'design');
+  await api.advanceOnboardLogin(state.onboard.login);
+  assert.equal(state.onboard.discovery.models[0].name, 'Custom name');
+  assert.ok(form.isProbeAuthError({ code: 'provider_login_required' }));
+  assert.ok(form.isProbeAuthError({ reason: 'provider_login_expired' }));
+  dom.onboardBase.value = 'https://other.example/v1';
+  api.syncOnboardEndpoint();
+  await Promise.resolve();
+  assert.equal(state.onboard.login, null);
+  assert.equal(calls.at(-1)[1].action, 'cancel');
+});
+
 test('v1.1.18 wizard handles requiresGateway hint, optionalApiKey keyless local flow, soft fallback and custom model IDs', async () => {
   const presets = [
     {

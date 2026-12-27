@@ -102,16 +102,17 @@ type Native struct {
 	// operationStart holds the saved surface digest a manual prepare started
 	// from, keyed by operation id. It is private: the published operation keeps
 	// its existing shape, and the entry is dropped when that operation finishes.
-	operationStart    map[string]string
-	hostsCache        fileCache[bool]
-	byokCache         fileCache[byokdns.Status]
-	routeCache        fileCache[bool]
-	instructionsCache fileCache[bool]
-	toolsCache        fileCache[core.Document]
-	toolsPath         string
-	lastUpdates       core.Document
-	lastAccounts      core.Document
-	watchWake         chan struct{}
+	operationStart      map[string]string
+	hostsCache          fileCache[bool]
+	byokCache           fileCache[byokdns.Status]
+	routeCache          fileCache[bool]
+	instructionsCache   fileCache[bool]
+	toolsCache          fileCache[core.Document]
+	toolsPath           string
+	lastUpdates         core.Document
+	lastAccounts        core.Document
+	watchWake           chan struct{}
+	predictionAvailable bool
 }
 
 func AttachNative(ctx context.Context, s *Service, gateway *Runtime) (*Native, error) {
@@ -155,6 +156,8 @@ func AttachNative(ctx context.Context, s *Service, gateway *Runtime) (*Native, e
 	n.gatewayActiveRequests = gateway.ActiveRequests
 	s.OnClose = n.Close
 	n.autoTakeover = newAutoTakeoverCoordinator(n)
+	kimi.CleanupPredictionHomes(s.StateDir)
+	controller.SetPredictionConsent(n.predictionConsent)
 	controller.SetTranslationHandler(n.translate)
 	controller.SetSidebarMenuHandler(n.handleSidebarMenuAction)
 	s.BackupExportExtra = n.exportWebProvider
@@ -167,6 +170,15 @@ func AttachNative(ctx context.Context, s *Service, gateway *Runtime) (*Native, e
 		return nil, e
 	}
 	s.OnConfig = func(d core.Document) error {
+		if !core.PromptPrediction(d) {
+			n.mu.Lock()
+			settings := n.controller.Settings()
+			if settings.PromptPrediction {
+				settings.PromptPrediction = false
+				_ = n.controller.Configure(settings)
+			}
+			n.mu.Unlock()
+		}
 		if e := gateway.Apply(d); e != nil {
 			return e
 		}
@@ -275,9 +287,12 @@ func (n *Native) Configure(d core.Document) error {
 		settings.ConversationDirectSpec = buildDirectSpecForPlan(buildDirectPlan(d))
 	}
 	nextSidebar := core.ReadSidebarMenuSettings(d).Enabled
-	enablingInjection := (!settings.Translation.Enabled && translation.Enabled) || (!settings.SidebarMenu && nextSidebar)
+	n.predictionAvailable = core.PromptPrediction(d) && n.controller.PredictionAvailable()
+	nextPrediction := n.predictionAvailable
+	enablingInjection := (!settings.Translation.Enabled && translation.Enabled) || (!settings.SidebarMenu && nextSidebar) || (!settings.PromptPrediction && nextPrediction)
 	settings.Translation = kimi.TranslationSettings{Enabled: translation.Enabled, Provider: translation.Provider, TargetLanguage: translation.TargetLanguage, View: translation.View}
 	settings.SidebarMenu = nextSidebar
+	settings.PromptPrediction = nextPrediction
 	if e := n.controller.Configure(settings); e != nil {
 		return e
 	}
@@ -302,6 +317,32 @@ func (n *Native) Configure(d core.Document) error {
 	}
 	return n.policies.Configure(d)
 }
+
+// Re-evaluate independently of preference changes: a Work update, account
+// switch or official rollout can retire a previously enabled renderer.
+func (n *Native) predictionConsent() bool {
+	d, _, err := n.service.Store.Read()
+	return err == nil && core.PromptPrediction(d)
+}
+
+func (n *Native) refreshPredictionAvailability() {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	optedIn := n.predictionConsent()
+	available := n.controller.PredictionAvailable()
+	settings := n.controller.Settings()
+	if enabled := optedIn && available; settings.PromptPrediction != enabled {
+		settings.PromptPrediction = enabled
+		if n.controller.Configure(settings) != nil {
+			return
+		}
+	}
+	if available != n.predictionAvailable {
+		n.predictionAvailable = available
+		n.invalidateState("integration")
+	}
+}
+
 func (n *Native) watch(ctx context.Context) {
 	native := n.controller.NativeState(ctx)
 	n.mu.Lock()
@@ -369,6 +410,7 @@ func (n *Native) watchStep(ctx context.Context, configObserved os.FileInfo) os.F
 		n.mu.Unlock()
 	}
 
+	n.refreshPredictionAvailability()
 	before := n.controller.Status(ctx)
 	n.controller.Tick(ctx)
 	if !modelBlocked && !restarting {
@@ -715,6 +757,7 @@ func (n *Native) StateWithDoc(d core.Document, _ string) core.Document {
 	}
 	out := core.Document{"kimiProcess": process, "integration": integration, "profile": profile, "nativeTransport": kimi.ManagedTransportInfo(), "operation": operation, "compatibility": n.compatibilitySnapshot(), "diagnostics": core.Document{"contract": n.contract, "nativeComponents": platform.Components(), "profileReason": n.profileReason, "operationLog": operationLog}}
 	out["workCapabilities"] = n.workCapabilities
+	out["promptPrediction"] = core.Document{"enabled": core.PromptPrediction(d), "available": n.predictionAvailable && !n.controller.PredictionClaimed()}
 	if n.swarm.State == "" {
 		out["swarm"] = kimi.SwarmSnapshot{State: kimi.SwarmStateUnknown, Reason: "work_swarm_not_checked"}
 	} else {

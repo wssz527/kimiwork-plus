@@ -25,8 +25,10 @@ function usagePanelEnv() {
     },
     createElement() { return makeNode(); },
     createElementNS() { return makeNode(); },
-    querySelectorAll(selector) { return selector === '[data-usage-range]' ? [custom] : []; },
+    querySelectorAll(selector) { return selector === '[data-usage-tab]' ? [quotaTab] : selector === '[data-usage-range]' ? [custom] : []; },
   };
+  const quotaTab = document.getElementById('usage-tab-quotas');
+  quotaTab.dataset.usageTab = 'quotas';
   const custom = document.getElementById('custom-range');
   custom.dataset.usageRange = 'custom';
   const runtime = {};
@@ -67,6 +69,39 @@ test('a reset invalidates in-flight usage and quota reads and clears rendered da
   calls[3].resolve({ records: [] });
   await flush();
   assert.equal(env.nodes.get('usage-stat-input').textContent, '12');
+});
+
+test('provider accounts read once on the quota tab, show credits and keep Zen balance separate', async () => {
+  const env = usagePanelEnv();
+  const calls = [];
+  const panel = env.mount({ request: async (path, options) => {
+    if (path === '/api/usage/query') return { summary: {}, records: [], filters: {} };
+    const loaded = path === '/api/quota/refresh';
+    if (loaded) calls.push(options.body.sourceIds);
+    return {
+      sources: [{ sourceId: 'design', credentialRef: 'provider:od', status: loaded ? 'ok' : 'not_read', sourceName: 'Open Design' },
+        { sourceId: 'zen', credentialRef: 'provider:oc', status: 'ok', sourceName: 'OpenCode Zen' },
+        { sourceId: 'manual', credentialRef: 'connection:other', status: 'not_read' }],
+      records: loaded ? [
+        { sourceId: 'design', sourceName: 'Open Design', windowLabel: '5 小时', unit: 'credits', remaining: 0, limit: 12, status: 'ok', accountRefMasked: 'hidden-identity' },
+        { sourceId: 'zen', sourceName: 'OpenCode Zen · Go', providerId: 'opencode-zen', unit: '%', remaining: 75, used: 25, status: 'ok', officialUrl: 'https://opencode.ai/console' },
+      ] : [],
+      connections: [{ id: 'od', name: 'Open Design', providerPresetId: 'opendesign' }, { id: 'oc', name: 'OpenCode Zen', providerPresetId: 'opencode-zen' }],
+    };
+  } });
+  panel.show();
+  await flush();
+  assert.equal(calls.length, 0);
+  env.nodes.get('usage-tab-quotas').listeners.click();
+  await flush();
+  env.nodes.get('usage-tab-quotas').listeners.click();
+  assert.deepEqual(calls, [['design']]);
+  const textOf = node => [node.textContent, ...node.children.map(textOf)].join(' ');
+  const text = textOf(env.nodes.get('quota-list'));
+  assert.match(text, /5 小时.*剩余 0 \/ 12 积分/);
+  assert.match(text, /剩余 75%.*已用 25%.*查看 Zen 余额/);
+  assert.doesNotMatch(text, /hidden-identity/);
+  assert.equal(env.nodes.get('quota-console-links').hidden, true);
 });
 
 test('usage clear checks the receipt and replaces stale reads and bucket details', async () => {

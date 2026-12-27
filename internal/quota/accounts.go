@@ -499,6 +499,9 @@ func (a *Accounts) saveSources() {
 	}
 	rows := make([]SourceView, 0, len(a.sources))
 	for _, source := range a.sources {
+		if source.provider != nil {
+			continue
+		}
 		rows = append(rows, Describe(source))
 	}
 	a.writeJSON(a.sourcesFile, struct {
@@ -821,7 +824,20 @@ func (a *Accounts) refreshOne(ctx context.Context, source Source, force bool) Re
 		attemptedAt-*previous.LastAttemptAt < a.throttleMS {
 		return RefreshResult{SourceID: source.SourceID, Status: "throttled", Skipped: optString("throttled")}
 	}
-	secret := a.resolve(source.CredentialRef)
+	var secret, org string
+	if source.provider != nil {
+		var err error
+		secret, org, err = source.provider.Access(ctx)
+		if err != nil || secret == "" {
+			code := "provider_login_required"
+			if err != nil && err.Error() == "provider_login_unreachable" {
+				code = "network_error"
+			}
+			return a.failSource(source, attemptedAt, previous, code, nil)
+		}
+	} else {
+		secret = a.resolve(source.CredentialRef)
+	}
 	if secret == "" {
 		reading := &Reading{LastAttemptAt: &attemptedAt, ErrorReason: optString("credential_missing"),
 			Parts: []Part{}, Records: []Record{}}
@@ -837,6 +853,13 @@ func (a *Accounts) refreshOne(ctx context.Context, source Source, force bool) Re
 	}
 	var parsed Parsed
 	switch source.Adapter {
+	case "opencode-go", "opencode-zen", "opendesign":
+		var code string
+		var status *int
+		parsed, code, status = a.readProvider(ctx, source, secret, org)
+		if code != "" {
+			return a.failSource(source, attemptedAt, previous, code, status)
+		}
 	case "minimax-coding-cn", "minimax-coding-global", "openrouter", "relay-auto":
 		var code string
 		var status *int
@@ -1047,7 +1070,9 @@ func (a *Accounts) State() State {
 	for i, source := range sources {
 		reading := readings[i]
 		secret := ""
-		if source.Supported {
+		if source.provider != nil {
+			secret = source.SourceID
+		} else if source.Supported {
 			var found bool
 			secret, found = resolved[source.CredentialRef]
 			if !found {
@@ -1137,6 +1162,7 @@ type ConnectionView struct {
 	ProviderPreset *string `json:"providerPresetId,omitempty"`
 	BaseURL        string  `json:"baseUrl,omitempty"`
 	HasCredential  bool    `json:"hasCredential"`
+	AccountLogin   bool    `json:"accountLogin,omitempty"`
 }
 
 // PanelState is State decorated with the four facts the panel renders that this

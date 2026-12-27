@@ -1,0 +1,326 @@
+package kimi
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+var errPredictionUnavailable = errors.New("prediction_unavailable")
+
+// The service is private. Merely finding it in the shared kernel does not
+// establish that Work still lacks a caller. Only enable audited host builds.
+const (
+	predictionVersion    = "3.2.35"
+	predictionKernelHash = "43685769178e581f25012c8456b02be0c082d2ffa9c35221cfa0949f19c1e632"
+)
+
+var predictionHostCache fileCache[bool]
+
+func predictionHostSupported(archive string) bool {
+	info, err := os.Lstat(archive)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	if ok, found := predictionHostCache.get(archive, info); found {
+		return ok
+	}
+	a, err := openAsar(archive)
+	if err != nil {
+		return false
+	}
+	defer a.file.Close()
+	ok := archivePackageVersion(a) == predictionVersion
+	for name, digest := range map[string]string{
+		EntryPath:                                          "9eecd67d13cd20c9eb4b3c286e3140b74fc030bae2d903d70e7018f73ad96833",
+		"out/preload/preload-kimi-agent.mjs":               "239b7b0b83935a11ce99aa856dfb54486cb2795a764164f3d9298ef15bf5dc77",
+		"out/renderer/kimi-agent.html":                     "84dcd65a3c8c5daa478b4d788d1314a1adfabf9200bd8f10bedf1ba90c626c61",
+		"out/renderer/assets/ConversationView-DpKeRH7m.js": "18a78bc6740ed764555cefd3d44afb81ed6c9d0efda8f57f96b1159239b16aed",
+	} {
+		data, err := a.readEntryLimit(name, 16<<20)
+		if err != nil || sha256Hex(data) != digest {
+			ok = false
+			break
+		}
+	}
+	if current, err := os.Lstat(archive); err != nil || !sameSnapshot(info, current) {
+		return false
+	}
+	predictionHostCache.put(archive, info, ok)
+	return ok
+}
+
+type predictionRuntime struct {
+	node   conversationNodeCandidate
+	kernel string
+}
+
+func resolvePredictionRuntime(install Installation) (predictionRuntime, bool) {
+	if install.Version != predictionVersion || !filepath.IsAbs(install.Archive) || !predictionHostSupported(install.Archive) {
+		return predictionRuntime{}, false
+	}
+	resources := filepath.Join(filepath.Dir(install.Archive), "resources")
+	kernel := filepath.Join(resources, "daimon-bundle", filepath.FromSlash(capabilityKernel))
+	key, ok := capabilityBundleKey(resources, install.Version)
+	if !ok {
+		return predictionRuntime{}, false
+	}
+	if st, err := os.Lstat(kernel); err != nil || !st.Mode().IsRegular() {
+		return predictionRuntime{}, false
+	}
+	ProbeWorkCapabilities(install)
+	capabilityCache.RLock()
+	snapshot := capabilityCache.entries[resources]
+	capabilityCache.RUnlock()
+	if snapshot.key != key || snapshot.value.State != "inspected" || hex.EncodeToString(snapshot.digest[:]) != predictionKernelHash {
+		return predictionRuntime{}, false
+	}
+	for _, node := range bundledConversationNodes(install, runtime.GOOS) {
+		if info, err := os.Lstat(node.path); err == nil && info.Mode().IsRegular() {
+			return predictionRuntime{node: node, kernel: kernel}, true
+		}
+	}
+	return predictionRuntime{}, false
+}
+
+// PredictionAvailable is independent of the saved opt-in. On an update or
+// account transition the opt-in survives, but no speculative request is made.
+func (c *Controller) PredictionAvailable() bool {
+	c.mu.Lock()
+	consent := c.predictionConsent
+	c.mu.Unlock()
+	if consent != nil && !consent() {
+		return false
+	}
+	s := c.Settings()
+	if c.PredictionClaimed() || s.profileMode() == ProfileModeExistingAuthorized {
+		return false
+	}
+	if _, ok := resolvePredictionRuntime(s.Installation); !ok {
+		return false
+	}
+	home, err := c.WorkHome()
+	if err != nil {
+		return false
+	}
+	config, reason := readJSONSnapshot(filepath.Join(home, NativeWorkConfig), maxConfigBytes)
+	return reason == "" && predictionAccount(config, s.AccountScope) != "" && predictionConfigAvailable(home)
+}
+
+// Reserve before starting the worker, not after a positive answer. Empty,
+// failed and cancelled requests count too, even across renderer reloads.
+type predictionAttempts struct {
+	mu   sync.Mutex
+	seen map[[32]byte]time.Time
+}
+
+func (p *predictionAttempts) reserve(scope, session, prompt string, now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.seen == nil {
+		p.seen = make(map[[32]byte]time.Time)
+	}
+	key := sha256.Sum256([]byte(scope + "\x00" + session + "\x00" + prompt))
+	for k, until := range p.seen {
+		if !now.Before(until) {
+			delete(p.seen, k)
+		}
+	}
+	if _, exists := p.seen[key]; exists || len(p.seen) >= 1024 {
+		return false
+	}
+	p.seen[key] = now.Add(16 * time.Minute)
+	return true
+}
+
+type predictionFrame struct {
+	Turn     int64             `json:"turn"`
+	Records  []json.RawMessage `json:"records"`
+	Thinking string            `json:"thinking,omitempty"`
+	prompt   string
+	digest   [32]byte
+}
+
+// Replay raw context events; never reconstruct history from exported text or
+// copy profile/tool/plugin configuration out of an untrusted conversation.
+func predictionHistory(data []byte, alias string, now time.Time) (predictionFrame, error) {
+	var f predictionFrame
+	if len(data) == 0 || len(data) > conversationRecordsMaxBytes || data[len(data)-1] != '\n' || !utf8.Valid(data) {
+		return f, errPredictionUnavailable
+	}
+	var bound, used string
+	var ended, completed bool
+	for line := range bytes.Lines(data) {
+		// Renderer and tool metadata use different types for time and turnId.
+		// Decode the kernel schema only for the records it actually owns.
+		var header struct{ Type string }
+		if len(line) > conversationMaxLineBytes || json.Unmarshal(line, &header) != nil || header.Type == "" {
+			return f, errPredictionUnavailable
+		}
+		switch header.Type {
+		case "profile.bind", "config.update", "usage.record", "turn.prompt", "turn.ended", "prompt.completed", "turn.steer", "turn.cancel":
+		default:
+			if !strings.HasPrefix(header.Type, "context.") {
+				continue
+			}
+		}
+		var r struct {
+			Type, AgentID, ModelAlias, Model, UsageScope, ThinkingEffort, ThinkingLevel, PromptID, Reason string
+			TurnID                                                                                        *int64
+			Time                                                                                          int64
+			Origin                                                                                        struct{ Kind string }
+		}
+		if json.Unmarshal(line, &r) != nil {
+			return f, errPredictionUnavailable
+		}
+		switch r.Type {
+		case "profile.bind", "config.update":
+			if r.ModelAlias != "" {
+				bound = r.ModelAlias
+			}
+			if effort := firstNonEmpty(r.ThinkingEffort, r.ThinkingLevel); effort != "" {
+				f.Thinking = effort
+			}
+			continue
+		case "usage.record":
+			if r.UsageScope == "prediction" {
+				return f, errPredictionUnavailable
+			}
+			if r.UsageScope == "turn" || r.UsageScope == "step" {
+				used = r.Model
+			}
+			continue
+		case "turn.prompt":
+			if r.TurnID == nil || *r.TurnID < 0 || *r.TurnID > 1<<53-1 {
+				return f, errPredictionUnavailable
+			}
+			f.Turn, f.prompt, used, ended, completed = *r.TurnID, r.PromptID, "", false, false
+			if r.Origin.Kind != "user" {
+				f.prompt = ""
+			}
+		case "turn.ended":
+			age := now.Sub(time.UnixMilli(r.Time))
+			ended = r.Reason == "completed" && r.TurnID != nil && *r.TurnID == f.Turn && age >= -time.Second && age <= 15*time.Minute
+		case "prompt.completed":
+			completed = ended && r.Reason == "completed" && r.PromptID == f.prompt
+		case "context.append_message", "context.append_loop_event", "context.apply_compaction", "context.clear", "turn.steer", "turn.cancel":
+			ended, completed = false, false
+		default:
+			// Undo references original log positions, not positions in a copy.
+			if strings.HasPrefix(r.Type, "context.") {
+				return f, errPredictionUnavailable
+			}
+			continue
+		}
+		if r.AgentID != "main" {
+			return f, errPredictionUnavailable
+		}
+		f.Records = append(f.Records, json.RawMessage(bytes.TrimSpace(line)))
+	}
+	if !ended || !completed || f.prompt == "" || alias == "" || alias != bound || alias != used {
+		return f, errPredictionUnavailable
+	}
+	f.digest = sha256.Sum256(data)
+	return f, nil
+}
+
+func predictionSource(ctx context.Context, store conversationStore, key, session, alias string) (string, error) {
+	if key == "" || len(key) > 4096 || session == "" || len(session) > 256 || strings.ContainsAny(session, `/\:`) || session == "." || session == ".." || store.hasPendingJournal() {
+		return "", errPredictionUnavailable
+	}
+	result, err := store.run(ctx, conversationSQLiteRequest{Operation: "list", ConversationKeys: []string{key}, Limit: 2})
+	if err != nil || len(result.Conversations) != 1 {
+		return "", errPredictionUnavailable
+	}
+	row := result.Conversations[0]
+	if row.ConversationKey != key || row.KernelSessionID != session || row.ModelAlias != "" && row.ModelAlias != alias {
+		return "", errPredictionUnavailable
+	}
+	root := filepath.Join(store.home, "runtime", "kimi-code", "home", "sessions")
+	dir := row.KernelSessionDir
+	if filepath.Dir(filepath.Dir(dir)) != root || filepath.Base(dir) != session || row.KernelRecordsPath != filepath.Join(dir, "agents", "main", "wire.jsonl") {
+		return "", errPredictionUnavailable
+	}
+	return row.KernelRecordsPath, nil
+}
+
+func readPredictionHistory(path, alias string) (predictionFrame, error) {
+	file, err := openConversationRecordsFile(path)
+	if err != nil {
+		return predictionFrame{}, errPredictionUnavailable
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, conversationRecordsMaxBytes+1))
+	if err != nil {
+		return predictionFrame{}, errPredictionUnavailable
+	}
+	return predictionHistory(data, alias, time.Now())
+}
+
+func (c *Controller) predictPrompt(ctx context.Context, key, sessionID, model string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	s := c.Settings()
+	if !s.PromptPrediction || !c.PredictionAvailable() {
+		return "", errPredictionUnavailable
+	}
+	rt, ok := resolvePredictionRuntime(s.Installation)
+	if !ok {
+		return "", errPredictionUnavailable
+	}
+	store, err := c.conversationStore()
+	if err != nil {
+		return "", errPredictionUnavailable
+	}
+	store.nodePath = rt.node.path
+	if rt.node.electron {
+		store.nodePath = ""
+	}
+	source, err := predictionSource(ctx, store, key, sessionID, model)
+	if err != nil {
+		return "", err
+	}
+	frame, err := readPredictionHistory(source, model)
+	if err != nil {
+		return "", err
+	}
+	route, err := readPredictionRoute(store.home, s.AccountScope, model)
+	if err != nil || !c.predictionTurns.reserve(route.scope, sessionID, frame.prompt, time.Now()) {
+		return "", errPredictionUnavailable
+	}
+	current := func() bool {
+		if ctx.Err() != nil || !c.Settings().PromptPrediction || !c.PredictionAvailable() || c.Settings().Installation != s.Installation {
+			return false
+		}
+		home, err := c.WorkHome()
+		if err != nil || home != store.home {
+			return false
+		}
+		path, err := predictionSource(ctx, store, key, sessionID, model)
+		if err != nil || path != source {
+			return false
+		}
+		latest, err := readPredictionHistory(source, model)
+		if err != nil || frame.digest != latest.digest {
+			return false
+		}
+		check, err := readPredictionRoute(home, s.AccountScope, model)
+		return err == nil && check == route && ctx.Err() == nil
+	}
+	text, err := runPrediction(ctx, s.StateDir, rt, route, frame, current)
+	if err != nil || text == "" || !current() {
+		return "", errPredictionUnavailable
+	}
+	return text, nil
+}

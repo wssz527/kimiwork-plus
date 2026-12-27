@@ -6,6 +6,9 @@ import {
   applyOnboardPreset,
   applyProviderPreset,
   cancelConnectionDelete,
+  cancelOnboardLogin,
+  toggleOnboardLogin,
+  renewProviderLogin,
   closeConnectionEditor,
   closeConnectionModelPicker,
   closeProviderModal,
@@ -323,6 +326,7 @@ function adoptState(next, { initial = false, external = false } = {}) {
     if (v !== state.view) state.dirtyViews.add(v);
   }
   state.conversationsStateChanged?.(next);
+  state.whatsNewStateChanged?.(next);
 
   if (initial || !state.draft || !state.draftDirty) {
     state.draft = draftFromSaved(next);
@@ -1050,13 +1054,16 @@ function bindEvents() {
     onExtBridgeIdle: () => stateSync.flushPendingRefresh(),
   });
   whatsNew = mountWhatsNew({
-    onNavigate: (view, modal) => {
+    onNavigate: (view, modal, control) => {
+      if (view === 'models' && modal === 'add-provider') return openOnboardWizard();
       setView(view);
+      if (control) revealWorkspaceSection(control, { focusId: control });
       if (modal && typeof enhancementsPanel?.openModal === 'function') {
         enhancementsPanel.openModal(modal);
       }
     },
   });
+  state.whatsNewStateChanged = whatsNew.onState;
   $('topbar-whatsnew')?.addEventListener('click', () => whatsNew.open(0));
   $('settings-open-whatsnew')?.addEventListener('click', () => whatsNew.open(0));
 
@@ -1641,6 +1648,7 @@ function bindEvents() {
     dom.connsList.addEventListener('click', (event) => {
       const node = event.target?.closest?.('button');
       if (node) {
+        if (node.dataset.connectionLogin) { renewProviderLogin(node.dataset.connectionLogin); return; }
         if (node.dataset.connectionCheck) { void runConnectionCheck(node.dataset.connectionCheck); return; }
         if (node.dataset.connectionModels) { toggleConnectionModelPicker(node.dataset.connectionModels); return; }
         if (node.dataset.connectionEdit) {
@@ -1808,6 +1816,10 @@ function bindEvents() {
     clearOnboardSaveErrors();
     setHidden(dom.onboardErrors, true);
     renderOnboard();
+  });
+  $('ob-login')?.addEventListener('click', toggleOnboardLogin);
+  dom.onboardDisclosure?.addEventListener('toggle', () => {
+    if (!dom.onboardDisclosure.open && !state.onboard.saving) cancelOnboardLogin();
   });
   dom.onboardDiscover?.addEventListener('click', () => { void discoverOnboardModels(); });
   dom.onboardRecommended?.addEventListener('click', useRecommendedOnboardModels);
@@ -1977,6 +1989,7 @@ function adoptLocationKey() {
   state.etag = '';
   state.stateReadEpoch++;
   state.data = null;
+  state.whatsNewStateChanged?.(null);
   state.editor = null;
   state.deleteId = null;
   state.started = false;
@@ -2000,6 +2013,7 @@ function adoptLocationKey() {
   state.subagentSaving = false;
   state.subagentErrors = [];
   state.picker = { open: false, models: null, query: '', state: null, checkedAt: null, source: null, reason: null, busy: false, seq: 0, hint: null, scope: null };
+  if (state.onboard?.login) cancelOnboardLogin();
   state.onboard = { discovery: null, discoveryFor: null, seq: 0, busy: false, saving: false, touched: false, query: '', presetQuery: '', saveErrors: [], protocol: null, protocolMode: 'auto', upstreamProtocol: '', protocolTouched: false, probeResult: null };
   if (dom.onboardKey) dom.onboardKey.value = '';
   if (dom.onboardModelQuery) dom.onboardModelQuery.value = '';
@@ -2105,7 +2119,7 @@ function boot() {
     });
   }
   if (typeof globalThis.KimiWorkUsage?.mount === 'function') {
-    usagePanel = globalThis.KimiWorkUsage.mount({ request, notify: showToast });
+    usagePanel = globalThis.KimiWorkUsage.mount({ request, notify: showToast, revision: () => state.data?.revision });
   }
   mountUsageRequests();
   if (typeof globalThis.KimiWorkPlus?.mount === 'function') {
@@ -2113,7 +2127,11 @@ function boot() {
       request,
       notify: showToast,
       getState: () => state.data,
-      setState: (data, opts) => adoptState(data, { external: true, ...opts }),
+      setState: (data, opts) => {
+        adoptState(data, { external: true, ...opts });
+        // 切换账号由账号面板局部渲染，增强项也要同步新账号的可用性。
+        enhancementsPanel.render(state.data);
+      },
       onAccounts: openAccountsTab,
     });
   }

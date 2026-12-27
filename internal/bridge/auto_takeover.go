@@ -231,7 +231,8 @@ func (c *autoTakeoverCoordinator) readyToScan(ctx context.Context, enabled, unma
 }
 
 func (c *autoTakeoverCoordinator) healthyUnmanaged(ctx context.Context, d core.Document) bool {
-	if c.integrationStatus == nil || translationEnabled(d) || sidebarMenuEnabled(d) || c.native.autoSync.hasPending() {
+	if c.integrationStatus == nil || translationEnabled(d) || sidebarMenuEnabled(d) ||
+		(core.PromptPrediction(d) && c.native.controller.PredictionAvailable()) || c.native.autoSync.hasPending() {
 		return false
 	}
 	if c.native.accounts != nil && core.String(c.native.accounts.State()["pendingAccountId"]) != "" {

@@ -107,6 +107,8 @@ function listConversations(db, request, visibleWhere, columns) {
   const optionalColumn = (name) => (columns && columns.has(name)
     ? `CASE WHEN typeof(${name}) = 'text' AND length(CAST(${name} AS BLOB)) <= 8192 THEN ${name} ELSE '' END AS ${name}`
     : `'' AS ${name}`);
+  // A completion may belong to an older conversation outside the recent list.
+  const key = request.conversationKeys?.[0];
   const rows = db.prepare(`SELECT conversation_key,
     ${optionalColumn('conversation_id')},
     ${optionalColumn('kernel_session_id')},
@@ -114,8 +116,8 @@ function listConversations(db, request, visibleWhere, columns) {
     ${optionalColumn('kernel_records_path')},
     substr(CAST(title AS TEXT), 1, 1024) AS title, substr(CAST(first_user_text AS TEXT), 1, 240) AS first_user_text,
     ${optionalColumn('workspace_path')}, updated_at_ms, extra_json FROM conversations
-    WHERE ${visibleWhere}
-    ORDER BY updated_at_ms DESC, conversation_key LIMIT ?`).iterate(request.limit);
+    WHERE ${visibleWhere} ${key ? 'AND conversation_key = ?' : ''}
+    ORDER BY updated_at_ms DESC, conversation_key LIMIT ?`).iterate(...(key ? [key, request.limit] : [request.limit]));
   return { migrationCounts, conversations: Array.from(rows, row => {
     const preferences = parsePreferences(row.extra_json);
     return {

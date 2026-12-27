@@ -42,6 +42,12 @@ fi
 
 FILES=(providers/providers.json injection/translation-renderer.v1.js injection/sidebar-menu.v1.js)
 SOURCES=(internal/core/providers.json assets/injection/translation-renderer.v1.js assets/injection/sidebar-menu.v1.js)
+# Older cores reject unknown injection files. Leave their bundles unchanged.
+if [[ "$MIN_CORE_VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+) ]] &&
+   (( BASH_REMATCH[1] > 1 || (BASH_REMATCH[1] == 1 && (BASH_REMATCH[2] > 2 || (BASH_REMATCH[2] == 2 && BASH_REMATCH[3] > 3))) )); then
+  FILES+=(injection/prompt-prediction.v1.js)
+  SOURCES+=(assets/injection/prompt-prediction.v1.js)
+fi
 if [ -f internal/core/model-hints.json ]; then
   FILES+=(providers/model-hints.json)
   SOURCES+=(internal/core/model-hints.json)

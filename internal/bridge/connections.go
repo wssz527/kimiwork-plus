@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/wssz527/kimiwork-plus/internal/core"
 )
@@ -18,6 +19,9 @@ func deleteConnection(d, in core.Document) (core.ConnectionRemoval, error) {
 }
 
 func credentialReference(c map[string]any) string {
+	if providerLogin(c) {
+		return core.String(c["providerLoginRef"])
+	}
 	if ref, ok := c["apiKeyRef"]; ok {
 		return core.String(ref)
 	}
@@ -31,6 +35,10 @@ func credentialFor(c map[string]any, keys KeyStore) (string, error) {
 	ref := credentialReference(c)
 	if ref == "" {
 		return "", nil
+	}
+	if providerLogin(c) {
+		grant, err := loadGrant(c, keys)
+		return grant.Access, err
 	}
 	return keys.Get(ref)
 }
@@ -69,6 +77,7 @@ func (s *Service) stageCredentials(d core.Document, changes map[string]*string) 
 		if !changed {
 			continue
 		}
+		delete(c, "providerLoginRef")
 		c["apiKeyRef"] = ""
 		if value == nil || *value == "" {
 			continue
@@ -95,6 +104,13 @@ func (s *Service) discardStagedCredentials(refs []string) {
 func (s *Service) discardUnreferencedCredentials(refs []string, clearedTranslationEnv string) {
 	if len(refs) == 0 || s.Keys == nil {
 		return
+	}
+	for _, ref := range refs {
+		if strings.HasPrefix(ref, loginRefPrefix) {
+			providerGrantWrites.Lock()
+			defer providerGrantWrites.Unlock()
+			break
+		}
 	}
 	referenced, known := s.durableCredentialRefs(clearedTranslationEnv)
 	if !known {
@@ -186,7 +202,7 @@ func connectionRows(d core.Document, keys KeyStore) []any {
 		c := core.Object(v)
 		row := core.Document{}
 		for k, v := range c {
-			if k != "apiKeyRef" {
+			if k != "apiKeyRef" && k != "providerLoginRef" {
 				row[k] = v
 			}
 		}
@@ -200,6 +216,9 @@ func connectionRows(d core.Document, keys KeyStore) []any {
 		}
 		row["modelCount"] = modelCounts[core.String(c["id"])]
 		row["legacy"] = false
+		if providerLogin(c) {
+			row["accountLogin"] = true
+		}
 		row["apiKeySet"] = key != ""
 		row["environment"] = core.Document{"apiKeySet": key != ""}
 		rows = append(rows, row)

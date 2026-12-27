@@ -114,7 +114,7 @@ func randomCredentialRef(name string) bool {
 	}
 	prefix, suffix := name[:len(name)-64], name[len(name)-64:]
 	switch prefix {
-	case "connection-", "account-session-", "translation-", "tavily-":
+	case "connection-", loginRefPrefix, "account-session-", "translation-", "tavily-":
 		return strings.IndexFunc(suffix, func(r rune) bool {
 			return !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f')
 		}) == -1

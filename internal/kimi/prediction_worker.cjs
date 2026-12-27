@@ -1,0 +1,70 @@
+// This process owns only its temporary home. It never receives the source
+// session path, original session id, or permission to resume the user's session.
+const fs = require('node:fs');
+const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const { randomUUID } = require('node:crypto');
+const { createInterface } = require('node:readline');
+const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
+const predictionId = randomUUID();
+let active, stopped = false;
+lines.once('close', () => {
+  stopped = true;
+  active?.cancel(predictionId, 'cancelled');
+});
+
+async function run() {
+  const input = lines[Symbol.asyncIterator]();
+  const first = await input.next();
+  if (first.done || stopped) return null;
+  const p = JSON.parse(first.value);
+  const homeDir = path.resolve('home');
+  const configPath = path.join(homeDir, 'config.toml');
+  fs.mkdirSync(homeDir, { mode: 0o700 });
+  fs.writeFileSync(configPath, p.config, { mode: 0o600, flag: 'wx' });
+  const { createKernelClient, appendKernelSessionRecord, flushKernelSessionRecords } =
+    await import(pathToFileURL(p.kernel).href);
+  if (stopped) return null;
+  // This value arrives over stdin, never in argv, an inherited environment or TOML.
+  process.env.KWP_PREDICTION_KEY = p.key;
+  const client = createKernelClient({
+    homeDir, configPath,
+    identity: { productName: 'kimi-code-cli', platform: 'kimi-code-cli', version: p.version },
+  });
+  try {
+    await client.modelReady;
+    const { id } = await client.createSession({ workDir: process.cwd(), model: p.model, thinking: p.thinking });
+    for (const record of p.records) {
+      if (stopped) return null;
+      await appendKernelSessionRecord(client, id, record);
+    }
+    await flushKernelSessionRecords(client, id);
+    await client.closeSession(id);
+    if (stopped || (await client.resumeSession({ id })).id !== id) return null;
+    await client.checkSessionFreshness(id);
+    const status = await client.getStatus(id);
+    if (status.model !== p.model || status.planMode || (p.thinking && status.thinkingEffort !== p.thinking)) return null;
+    const session = [...client.app.instantiation._children].find(child => child.debugLabel === id);
+    let token;
+    session._services.forEach(key => {
+      if (String(key) === 'sessionPromptPredictionService') token = key;
+    });
+    if (!token || stopped) return null;
+    const service = client.requireLiveSession(id).accessor.get(token);
+    if (typeof service.cancel !== 'function' || typeof service.predict !== 'function') return null;
+    // Require a fresh host-side account, source, and model check before billing.
+    process.stdout.write('ready\n');
+    const permission = await input.next();
+    if (stopped || permission.value !== 'start') return null;
+    active = service;
+    return await service.predict({ predictionId, expectedTurnId: p.turn });
+  } finally {
+    active = undefined;
+    delete process.env.KWP_PREDICTION_KEY;
+    await client.close();
+  }
+}
+run().then(
+  text => process.stdout.write(JSON.stringify(stopped ? null : text) + '\n', () => process.exit(0)),
+  () => process.exit(1),
+);

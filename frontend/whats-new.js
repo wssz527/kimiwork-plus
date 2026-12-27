@@ -1,6 +1,6 @@
 import { $, setHidden, setText } from './ui-primitives.js';
 
-const WHATSNEW_VERSION = '1.2.1';
+const WHATSNEW_VERSION = '1.2.4';
 const WHATSNEW_SEEN_STORE = 'kwg.panel.whatsnew.seen';
 
 function compareSemver(a, b) {
@@ -34,7 +34,34 @@ function buildIllustration(kind) {
     'aria-hidden': 'true',
   });
 
-  if (kind === 'extbridge') {
+  if (kind === 'providers') {
+    svg.append(svgEl('rect', { x: 30, y: 10, width: 300, height: 136, rx: 15, class: 'wn-card' }));
+    ['OpenCode Go', 'OpenCode Zen', 'OpenDesign Cloud'].forEach((name, index) => {
+      const y = 23 + 39 * index;
+      svg.append(
+        svgEl('rect', { x: 44, y, width: 272, height: 32, rx: 8, class: 'wn-row' }),
+        svgEl('text', { x: 58, y: y + 21, class: 'wn-ink', 'font-size': 13, 'font-weight': 600 }, [name]),
+        svgEl('rect', { x: 247, y: y + 5, width: 58, height: 22, rx: 6, class: 'wn-accent-soft' }),
+        svgEl('text', { x: 276, y: y + 20, class: 'wn-accent', 'font-size': 12, 'text-anchor': 'middle' }, ['登录']),
+      );
+    });
+  } else if (kind === 'prediction') {
+    svg.append(svgEl('rect', { x: 26, y: 12, width: 308, height: 132, rx: 15, class: 'wn-card' }));
+    [146, 198, 112].forEach((width, index) => {
+      const y = 30 + 17 * index;
+      svg.append(
+        svgEl('circle', { cx: 54, cy: y + 3, r: 3, class: 'wn-accent' }),
+        svgEl('rect', { x: 66, y, width, height: 6, rx: 3, class: 'wn-muted' }),
+      );
+    });
+    svg.append(
+      svgEl('rect', { x: 42, y: 86, width: 276, height: 42, rx: 10, class: 'wn-row' }),
+      svgEl('rect', { x: 56, y: 98, width: 2, height: 18, rx: 1, class: 'wn-accent' }),
+      svgEl('text', { x: 62, y: 112, class: 'wn-suggestion' }, ['按这份提纲写开场白']),
+      svgEl('rect', { x: 258, y: 94, width: 48, height: 26, rx: 6, class: 'wn-accent-soft' }),
+      svgEl('text', { x: 282, y: 112, 'text-anchor': 'middle', class: 'wn-accent' }, ['Tab']),
+    );
+  } else if (kind === 'extbridge') {
     svg.append(
       svgEl('rect', { x: 20, y: 16, width: 204, height: 124, rx: 14, class: 'wn-card' }),
       svgEl('rect', { x: 20, y: 16, width: 204, height: 24, rx: 14, class: 'wn-side' }),
@@ -134,7 +161,7 @@ function buildIllustration(kind) {
   return svg;
 }
 
-const SLIDES = [
+const BASE_SLIDES = [
   {
     id: 'extbridge',
     kicker: 'Kimi 浏览器扩展一键接入',
@@ -183,7 +210,7 @@ const SLIDES = [
     bullets: [
       '多账号余量：在「账号」页直接看到每个保存账号的月度（黑/蓝双色条）与 5 小时窗口余量，挑余量足的号一键切换。',
       '第三方与中转站余额：在「用量 → 额度总览」一键启用 MiniMax、智谱、硅基流动、OpenRouter 及常见中转站的只读余额查询（绝不触发计费请求）。',
-      '跨设备搬家：在「设置 → 数据与外观」导出 .kwp 口令加密配置包，在 Mac 与 Windows 之间一次迁移全部服务商、密钥与模型参数。',
+      '在「设置 → 数据与外观」导出 .kwp 加密配置包，迁移服务商、API Key 与模型参数。用账号接入的 OpenCode 和 Open Design 需在新电脑上重新登录。',
     ],
     ctaLabel: '查看账号与余量',
     targetView: 'accounts',
@@ -200,6 +227,35 @@ const SLIDES = [
     ],
     ctaLabel: '',
     targetView: '',
+  },
+];
+
+const RELEASE_SLIDES = [
+  {
+    id: 'providers',
+    kicker: 'v1.2.4 新功能 · 服务商登录',
+    title: '用 OpenCode 或 Open Design 账号导入模型',
+    lead: '在「模型 → 添加服务商」选择上面的任一服务商，点击登录并在浏览器中授权。回来后，勾选想用的模型并保存。',
+    bullets: [
+      '在「用量 → 额度总览」查看 Go 套餐余量、Open Design 积分和美元余额。Zen 钱包可从这里打开官方控制台查看。',
+      'OpenCode 账号需要本机网关。登录信息加密保存在本机，换电脑后请重新登录。',
+    ],
+    ctaLabel: '添加服务商',
+    targetView: 'models',
+    targetModal: 'add-provider',
+  },
+  {
+    id: 'prediction',
+    kicker: '提示词预测（实验性）',
+    title: '提纲写好了，接着写开场白',
+    lead: '比如你让 Kimi 先列提纲，等你确认后再写开场白。提纲出来后，输入框里可能会出现「按这份提纲写开场白」。按 Tab 填入，还能改好再发。',
+    bullets: [
+      '想自己写就直接打字。按 Tab 只填入，不会自动发送。',
+      '默认关闭。开启后会向所用模型额外发送对话内容，即使没有采纳建议，也可能消耗额度或产生费用。',
+    ],
+    ctaLabel: '前往「增强」',
+    targetView: 'enhancements',
+    targetControl: 'enh-prediction-toggle',
   },
 ];
 
@@ -230,17 +286,37 @@ function mountWhatsNew({ onNavigate } = {}) {
   const ctaBtn = $('whatsnew-cta');
   const nextBtn = $('whatsnew-next');
 
+  let predictionAvailable = false;
+  let releaseOnly = false;
+  let slides = [];
   let index = 0;
   let autoChecked = false;
+
+  function visibleSlides() {
+    const updates = RELEASE_SLIDES.filter(slide => slide.id !== 'prediction' || predictionAvailable);
+    return releaseOnly ? updates : [...updates, ...BASE_SLIDES];
+  }
+
+  function onState(data) {
+    const available = data?.promptPrediction?.available === true;
+    if (predictionAvailable === available) return;
+    predictionAvailable = available;
+    const current = slides[index];
+    slides = visibleSlides();
+    index = Math.max(0, slides.indexOf(current));
+    if (!isOpen()) return;
+    if (slides[index] !== current) close();
+    else renderSlide();
+  }
 
   function isOpen() {
     return Boolean(backdrop && !backdrop.hidden);
   }
 
   function renderSlide() {
-    const slide = SLIDES[index] || SLIDES[0];
+    const slide = slides[index] || slides[0];
     if (stage) stage.replaceChildren(buildIllustration(slide.id));
-    setText(kicker, `${slide.kicker} · ${index + 1} / ${SLIDES.length}`);
+    setText(kicker, `${slide.kicker} · ${index + 1} / ${slides.length}`);
     setText(title, slide.title);
     setText(lead, slide.lead);
     if (bullets) {
@@ -251,7 +327,7 @@ function mountWhatsNew({ onNavigate } = {}) {
       }));
     }
     if (dots) {
-      dots.replaceChildren(...SLIDES.map((item, idx) => {
+      dots.replaceChildren(...slides.map((item, idx) => {
         const dot = document.createElement('button');
         dot.type = 'button';
         dot.className = 'whatsnew-dot';
@@ -270,13 +346,15 @@ function mountWhatsNew({ onNavigate } = {}) {
       setHidden(ctaBtn, !slide.targetView);
     }
     if (nextBtn) {
-      setText(nextBtn, index === SLIDES.length - 1 ? '开始体验' : '下一步');
+      setText(nextBtn, index === slides.length - 1 ? '开始体验' : '下一步');
     }
   }
 
-  function open(startIndex = 0) {
+  function open(startIndex = 0, updatesOnly = false) {
     if (!backdrop) return;
-    index = Math.max(0, Math.min(SLIDES.length - 1, startIndex));
+    releaseOnly = updatesOnly;
+    slides = visibleSlides();
+    index = Math.max(0, Math.min(slides.length - 1, startIndex));
     setHidden(backdrop, false);
     renderSlide();
     nextBtn?.focus?.({ preventScroll: true });
@@ -289,6 +367,7 @@ function mountWhatsNew({ onNavigate } = {}) {
   }
 
   function maybeAutoOpen(stateData, { isFreshInstall = false } = {}) {
+    onState(stateData);
     if (autoChecked || !stateData || !backdrop) return;
     autoChecked = true;
     const seen = readSeenVersion();
@@ -299,7 +378,7 @@ function mountWhatsNew({ onNavigate } = {}) {
       return;
     }
     markSeenVersion();
-    open(0);
+    open(0, true);
   }
 
   skipBtn?.addEventListener('click', close);
@@ -313,7 +392,7 @@ function mountWhatsNew({ onNavigate } = {}) {
     }
   });
   nextBtn?.addEventListener('click', () => {
-    if (index < SLIDES.length - 1) {
+    if (index < slides.length - 1) {
       index += 1;
       renderSlide();
     } else {
@@ -321,10 +400,11 @@ function mountWhatsNew({ onNavigate } = {}) {
     }
   });
   ctaBtn?.addEventListener('click', () => {
-    const slide = SLIDES[index];
+    if (!isOpen()) return;
+    const slide = slides[index];
     close();
     if (slide?.targetView && typeof onNavigate === 'function') {
-      onNavigate(slide.targetView, slide.targetModal || '');
+      onNavigate(slide.targetView, slide.targetModal || '', slide.targetControl);
     }
   });
 
@@ -336,7 +416,7 @@ function mountWhatsNew({ onNavigate } = {}) {
         close();
       } else if (event.key === 'ArrowRight') {
         event.preventDefault();
-        if (index < SLIDES.length - 1) {
+        if (index < slides.length - 1) {
           index += 1;
           renderSlide();
         }
@@ -350,7 +430,7 @@ function mountWhatsNew({ onNavigate } = {}) {
     });
   }
 
-  return { open, close, isOpen, maybeAutoOpen };
+  return { open, close, isOpen, maybeAutoOpen, onState };
 }
 
 export { WHATSNEW_SEEN_STORE, WHATSNEW_VERSION, mountWhatsNew };

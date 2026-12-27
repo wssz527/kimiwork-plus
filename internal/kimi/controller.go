@@ -79,6 +79,8 @@ type ControllerSettings struct {
 	Translation TranslationSettings
 	// SidebarMenu enables the Work-only sidebar right-click menu enhancement.
 	SidebarMenu bool
+	// PromptPrediction enables the Work-only prompt prediction renderer.
+	PromptPrediction bool
 	// Executor bounds the contract probe.
 	Executor ExecutorConfig
 	// IntegrationMode selects how models reach Kimi. Empty means the gateway,
@@ -225,6 +227,10 @@ type Controller struct {
 	loadedKnown      bool
 	// A matching catalog cannot prove a deferred credential change took effect.
 	deferredChild *Child
+	// An official takeover belongs to the managed process, not a host instance.
+	predictionClaimedBy *Child
+	predictionTurns     predictionAttempts
+	predictionConsent   func() bool
 }
 
 // ErrUnmanagedKimiRunning is returned by Start when an official Kimi this
@@ -238,6 +244,12 @@ func NewController(settings ControllerSettings) (*Controller, error) {
 		return nil, errors.New("controller_state_dir_invalid")
 	}
 	return &Controller{settings: settings, state: StateStopped, startedAt: time.Now()}, nil
+}
+
+func (c *Controller) SetPredictionConsent(fn func() bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.predictionConsent = fn
 }
 
 // SetTranslationHandler installs the caller's provider. The controller calls it
@@ -286,10 +298,12 @@ func (c *Controller) Configure(settings ControllerSettings) error {
 	previousTranslation := c.settings.Translation
 	previousEnabled := previousTranslation.Enabled
 	previousSidebar := c.settings.SidebarMenu
+	previousPrediction := c.settings.PromptPrediction
 	c.settings = settings
 	c.settingsGen++
 	actions := c.actions
 	host := c.host
+	predictionEnabled := c.predictionEnabledLocked()
 	c.mu.Unlock()
 	sourceID := c.directSourceID(settings)
 	updateActionsIntegrationRoute(actions, settings.integrationMode(), sourceID)
@@ -305,6 +319,12 @@ func (c *Controller) Configure(settings ControllerSettings) error {
 			}
 		}
 		host.ConfigureSidebar(settings.SidebarMenu, sbPayload)
+		if !previousPrediction && predictionEnabled {
+			data, _, _ := injection.PredictionRenderer()
+			host.ConfigurePrediction(true, string(data))
+		} else if !predictionEnabled {
+			host.ConfigurePrediction(false, "")
+		}
 		if settings.Translation.Enabled && previousEnabled &&
 			previousTranslation.Revision() == settings.Translation.Revision() &&
 			previousTranslation.View != settings.Translation.View && host.HasSessions() {
@@ -315,7 +335,7 @@ func (c *Controller) Configure(settings ControllerSettings) error {
 			host.ApplySettings(applyCtx)
 			cancel()
 		}
-		if !settings.Translation.Enabled && !settings.SidebarMenu && (previousEnabled || previousSidebar || host.HasSessions()) {
+		if !settings.Translation.Enabled && !settings.SidebarMenu && !predictionEnabled && (previousEnabled || previousSidebar || previousPrediction || host.HasSessions()) {
 			withdrawCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			host.WithdrawAll(withdrawCtx)
 			c.conversationRead.invalidate()
@@ -351,7 +371,7 @@ func (c *Controller) Configure(settings ControllerSettings) error {
 }
 
 // RefreshInjectionPayloads pushes a hotpatched renderer into attached pages
-// without touching the settings scope or the revision. It fetches both payloads
+// without touching the settings scope or the revision. It fetches the payloads
 // through the active asset readers (which the hotpatch override serves), keeps
 // a payload whose bytes did not change, and lets the host invalidate the
 // acknowledgements only when something actually moved.
@@ -362,17 +382,12 @@ func (c *Controller) RefreshInjectionPayloads() bool {
 	if host == nil {
 		return false
 	}
-	translationBytes, _, err := translationPayload()
-	if err != nil {
-		return false
-	}
-	sidebarBytes, _, err := sidebarPayload()
-	if err != nil {
-		// A sidebar asset that cannot be read must not block the translation
-		// update; an empty string keeps the current sidebar payload.
-		sidebarBytes = nil
-	}
-	return host.RefreshPayloads(string(translationBytes), string(sidebarBytes))
+	// A missing asset keeps that channel's current bytes. Other channels
+	// must still receive their updates, including a rollback to embedded assets.
+	translationBytes, _, _ := translationPayload()
+	sidebarBytes, _, _ := sidebarPayload()
+	predictionBytes, _, _ := injection.PredictionRenderer()
+	return host.refreshPayloads(string(translationBytes), string(sidebarBytes), string(predictionBytes))
 }
 
 // beginConfigWrite ends the previous configuration generation and waits for any
@@ -602,6 +617,7 @@ func (c *Controller) start(ctx context.Context) error {
 	generation := c.currentGeneration()
 	c.mu.Lock()
 	c.child = child
+	c.predictionClaimedBy = nil
 	c.deferredChild = nil
 	c.loadedGeneration = generation
 	c.loadedKnown = true
@@ -675,7 +691,7 @@ func (c *Controller) checkManagedChild(ctx context.Context) error {
 	c.mu.Lock()
 	bridge := c.bridge
 	host := c.host
-	enabled := c.settings.Translation.Enabled
+	enabled := c.settings.Translation.Enabled || c.settings.SidebarMenu || c.predictionEnabledLocked()
 	c.mu.Unlock()
 
 	if bridge != nil {
@@ -731,6 +747,7 @@ func (c *Controller) reapChildLocked() bool {
 	host := c.host
 	bridge := c.bridge
 	c.child = nil
+	c.predictionClaimedBy = nil
 	c.deferredChild = nil
 	c.host = nil
 	c.bridge = nil
@@ -770,26 +787,25 @@ func (c *Controller) attachChild(ctx context.Context, child *Child, translation 
 	// The host is built even when translation is off: it owns the pipe the
 	// native bridge shares, and enabling translation later must not require a
 	// restart. Page-enhancement failures stay isolated from launch and bridge.
-	payload, asset, err := translationPayload()
+	payload, _, err := translationPayload()
 	if err != nil {
 		status := TranslationStatus{State: "failed", Reason: "injection_payload_unavailable"}
 		c.mu.Lock()
 		c.translation = &status
+		predictionEnabled := c.predictionEnabledLocked()
 		c.mu.Unlock()
-		c.setState(StateReady, c.startNativeBridge(child))
-		return nil
+		if !predictionEnabled {
+			c.setState(StateReady, c.startNativeBridge(child))
+			return nil
+		}
 	}
-	_ = asset
 
 	// The host is built and published under the same lock Tick uses. Building it
 	// outside the lock lets a concurrent Tick create one first, and the
 	// unconditional assignment here would then replace it without ever detaching
 	// its event loop — two readers on one pipe for the life of the child.
-	sbBytes, _, sbErr := sidebarPayload()
-	sbPayloadStr := ""
-	if sbErr == nil {
-		sbPayloadStr = string(sbBytes)
-	}
+	sbBytes, _, _ := sidebarPayload()
+	predictionBytes, _, _ := injection.PredictionRenderer()
 	c.mu.Lock()
 	if c.child != nil && c.child != child {
 		// A child this controller does not hold must not be given a host: the
@@ -803,24 +819,17 @@ func (c *Controller) attachChild(ctx context.Context, child *Child, translation 
 	// would publish a scope a concurrent Configure already replaced.
 	translation = c.settings.Translation
 	sidebarEnabled := c.settings.SidebarMenu
+	predictionEnabled := c.predictionEnabledLocked()
 	host := c.host
 	if host == nil {
-		host = NewHost(child.Pipe(), InjectionOptions{
-			Payload:         string(payload),
-			Revision:        translation.Revision(),
-			Settings:        translationPublic(translation),
-			OnReply:         c.onReply,
-			SidebarPayload:  sbPayloadStr,
-			SidebarEnabled:  sidebarEnabled,
-			OnSidebarAction: c.onSidebarAction,
-		})
+		host = c.newInjectionHostLocked(child, payload, sbBytes, predictionBytes)
 		c.host = host
 	}
 	c.mu.Unlock()
 
-	if !translation.Enabled && !sidebarEnabled {
+	if !translation.Enabled && !sidebarEnabled && !predictionEnabled {
 		// Control-only launch keeps the host alive (not stopped) so enabling
-		// translation or sidebar menu at runtime can attach without restart.
+		// any enhancement at runtime can attach without restart.
 		status := TranslationStatus{State: "inactive", Reason: "translation_disabled"}
 		sbStatus := SidebarMenuStatus{State: "inactive", Reason: "sidebar_menu_disabled"}
 		c.mu.Lock()
@@ -1040,6 +1049,9 @@ func (c *Controller) Stop(ctx context.Context) error {
 			c.setState(StateFailed, "kimi_stop_failed")
 			return err
 		}
+		c.mu.Lock()
+		c.predictionClaimedBy = nil
+		c.mu.Unlock()
 	}
 	if err := c.restoreWorkIsolation(); err != nil {
 		reason := stableErrorCode(err, "work_storage_restore_failed")
@@ -1058,16 +1070,17 @@ func (c *Controller) Tick(ctx context.Context) TranslationStatus {
 	child := c.child
 	translation := c.settings.Translation
 	sidebarEnabled := c.settings.SidebarMenu
+	predictionEnabled := c.predictionEnabledLocked()
 	c.mu.Unlock()
 
 	if child == nil {
 		return TranslationStatus{State: "inactive", Reason: "no_managed_child"}
 	}
-	if !translation.Enabled && !sidebarEnabled {
+	if !translation.Enabled && !sidebarEnabled && !predictionEnabled {
 		if host != nil && host.HasSessions() {
 			host.WithdrawAll(ctx)
 		}
-		// Nothing is injected while both enhancements are off, and the surface report
+		// Nothing is injected while all enhancements are off, and the surface report
 		// must not claim an enhancement that was never applied.
 		status := TranslationStatus{State: "inactive", Reason: "translation_disabled"}
 		sbStatus := SidebarMenuStatus{State: "inactive", Reason: "sidebar_menu_disabled"}
@@ -1083,7 +1096,7 @@ func (c *Controller) Tick(ctx context.Context) TranslationStatus {
 	}
 	if host == nil {
 		payload, _, err := translationPayload()
-		if err != nil {
+		if err != nil && !predictionEnabled {
 			status := TranslationStatus{State: "failed", Reason: "injection_payload_unavailable"}
 			c.mu.Lock()
 			if c.child == child && c.settings.Translation.Enabled {
@@ -1092,31 +1105,16 @@ func (c *Controller) Tick(ctx context.Context) TranslationStatus {
 			c.mu.Unlock()
 			return status
 		}
-		sbBytes, _, sbErr := sidebarPayload()
-		sbPayloadStr := ""
-		if sbErr == nil {
-			sbPayloadStr = string(sbBytes)
-		}
+		sbBytes, _, _ := sidebarPayload()
+		predictionBytes, _, _ := injection.PredictionRenderer()
 		c.mu.Lock()
-		if c.child == child && c.host == nil && (c.settings.Translation.Enabled || c.settings.SidebarMenu) {
-			liveTranslation := c.settings.Translation
-			liveSidebar := c.settings.SidebarMenu
-			// NewHost must be built under the same lock that publishes it: two
-			// concurrent Ticks would otherwise both see host == nil and the loser
-			// would leave a detached host whose event loop still reads the pipe.
-			c.host = NewHost(child.Pipe(), InjectionOptions{
-				Payload:         string(payload),
-				Revision:        liveTranslation.Revision(),
-				Settings:        translationPublic(liveTranslation),
-				OnReply:         c.onReply,
-				SidebarPayload:  sbPayloadStr,
-				SidebarEnabled:  liveSidebar,
-				OnSidebarAction: c.onSidebarAction,
-			})
+		stillSameChild := c.child == child
+		stillAnyEnabled := stillSameChild && (c.settings.Translation.Enabled || c.settings.SidebarMenu || c.predictionEnabledLocked())
+		if stillAnyEnabled && c.host == nil {
+			// Only the host published here may consume events from the shared pipe.
+			c.host = c.newInjectionHostLocked(child, payload, sbBytes, predictionBytes)
 		}
 		host = c.host
-		stillSameChild := c.child == child
-		stillAnyEnabled := stillSameChild && (c.settings.Translation.Enabled || c.settings.SidebarMenu)
 		stillTransEnabled := stillSameChild && c.settings.Translation.Enabled
 		c.mu.Unlock()
 		if !stillSameChild {
@@ -1202,6 +1200,7 @@ func (c *Controller) Tick(ctx context.Context) TranslationStatus {
 	childMatch := c.child == child && c.host == host
 	transEnabledNow := c.settings.Translation.Enabled
 	sideEnabledNow := c.settings.SidebarMenu
+	predictionEnabledNow := c.predictionEnabledLocked()
 	if childMatch {
 		if transEnabledNow {
 			c.translation = &status
@@ -1220,7 +1219,7 @@ func (c *Controller) Tick(ctx context.Context) TranslationStatus {
 	if !childMatch {
 		return TranslationStatus{State: "inactive", Reason: "no_managed_child"}
 	}
-	if !transEnabledNow && !sideEnabledNow {
+	if !transEnabledNow && !sideEnabledNow && !predictionEnabledNow {
 		host.WithdrawAll(ctx)
 		return TranslationStatus{State: "inactive", Reason: "translation_disabled"}
 	}

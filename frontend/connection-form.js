@@ -139,7 +139,7 @@ const allowsOptionalApiKey = (presetOrId, baseURL, providers = null) =>
 function isProbeAuthError(resOrError) {
   if (!resOrError || typeof resOrError !== 'object') return false;
   const reason = String(resOrError.reason || resOrError.code || '').trim().toLowerCase();
-  if (/missing[_-]?key|unauth|forbid|invalid[_-]?key|credentials[_-]?unavailable|credential[_-]?keychain|auth/i.test(reason)) return true;
+  if (/missing[_-]?key|unauth|forbid|invalid[_-]?key|credentials[_-]?unavailable|credential[_-]?keychain|provider_login_(required|expired)|auth/i.test(reason)) return true;
   const status = Number(resOrError.status || resOrError.statusCode || resOrError.httpStatus || resOrError.catalog?.status || 0);
   if (status === 401 || status === 403) return true;
   const msg = String(resOrError.message || '').toLowerCase();
@@ -693,7 +693,7 @@ async function probeAndMergeCatalog({
   let res = null;
   let error = null;
   try {
-    res = await requestFn(apiProbe, { method: 'POST', body });
+    if (apiProbe) res = await requestFn(apiProbe, { method: 'POST', body });
   } catch (err) {
     error = err;
   }

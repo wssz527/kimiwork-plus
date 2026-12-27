@@ -62,8 +62,30 @@ func TestDescribeListsEveryAsset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(assets) != 2 || assets[0].Name != sidebarMenuFile || assets[1].Name != rendererFile {
+	if len(assets) != 3 || assets[0].Name != predictionFile || assets[1].Name != sidebarMenuFile || assets[2].Name != rendererFile {
 		t.Fatalf("unexpected assets: %+v", assets)
+	}
+}
+
+func TestPredictionRendererAndOverride(t *testing.T) {
+	embedded, meta, err := PredictionRenderer()
+	if err != nil || meta != describeAsset(predictionFile, predictionVersion, embedded) {
+		t.Fatalf("embedded prediction = %+v, %v", meta, err)
+	}
+	t.Cleanup(func() { SetPredictionRendererOverride(nil) })
+	patched := []byte(strings.Join(predictionRequiredMarkers, ";"))
+	SetPredictionRendererOverride(func() ([]byte, bool) { return patched, true })
+	data, asset, err := PredictionRenderer()
+	if err != nil || string(data) != string(patched) || asset != describeAsset(predictionFile, predictionVersion, patched) {
+		t.Fatalf("prediction override = %+v, %v", asset, err)
+	}
+	for _, missing := range predictionRequiredMarkers {
+		broken := []byte(strings.ReplaceAll(string(patched), missing, missing+"Invalid"))
+		SetPredictionRendererOverride(func() ([]byte, bool) { return broken, true })
+		data, asset, err := PredictionRenderer()
+		if err != nil || string(data) != string(embedded) || asset != meta {
+			t.Fatalf("missing %s did not fall back: %+v, %v", missing, asset, err)
+		}
 	}
 }
 

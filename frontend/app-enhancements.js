@@ -64,6 +64,7 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction, onExtBridgeId
   let extBridgeSetupDraft = null;
 
   let busySidebar = false;
+  let pendingPrediction = null;
   let busyResilience = false;
   let busyProxy = false;
   let busyExtBridge = false;
@@ -166,6 +167,59 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction, onExtBridgeId
       render(state.data);
     } finally {
       busySidebar = false;
+    }
+  }
+
+  function renderPromptPrediction(data) {
+    const available = data?.promptPrediction?.available === true;
+    const enabled = available && data.promptPrediction.enabled === true;
+    // 账号切换或官方接管后，迟到的保存响应不能恢复旧入口。
+    if (!available) pendingPrediction = null;
+    setHidden($('enh-prediction-row'), !available);
+    const toggle = $('enh-prediction-toggle');
+    if (toggle) {
+      toggle.checked = pendingPrediction?.enabled ?? enabled;
+      toggle.disabled = !available || Boolean(pendingPrediction);
+    }
+    const badge = $('enh-prediction-badge');
+    if (badge) {
+      setText(badge, pendingPrediction ? '正在保存…' : enabled ? '已开启' : '已关闭');
+      badge.dataset.tone = enabled && !pendingPrediction ? 'ok' : 'neutral';
+    }
+    return enabled;
+  }
+
+  async function savePromptPrediction(enabled) {
+    const snapshot = state.data;
+    if (pendingPrediction || snapshot?.promptPrediction?.available !== true) return;
+    const pending = { enabled };
+    const epoch = state.stateReadEpoch;
+    pendingPrediction = pending;
+    renderPromptPrediction(snapshot);
+    try {
+      const res = await request(API.promptPrediction, {
+        method: 'POST',
+        body: { revision: snapshot.revision, enabled },
+      });
+      if (pendingPrediction !== pending || epoch !== state.stateReadEpoch) return;
+      if (state.data !== snapshot || !res?.state) {
+        await onRefresh?.({ silent: true, force: true });
+        return;
+      }
+      applyUpdatedState(res.state);
+      const saved = res.state.promptPrediction;
+      if (saved?.available === true && saved.enabled === enabled) {
+        showToast(enabled ? '已开启提示词预测。' : '已关闭提示词预测。', 'ok');
+      }
+    } catch (error) {
+      if (pendingPrediction !== pending || epoch !== state.stateReadEpoch) return;
+      showToast(error?.message || '保存提示词预测设置失败。', 'error');
+      if (error?.status === 409) void onRefresh?.({ silent: true, force: true });
+    } finally {
+      if (pendingPrediction === pending) {
+        pendingPrediction = null;
+        renderPromptPrediction(epoch === state.stateReadEpoch ? state.data : null);
+      }
     }
   }
 
@@ -1620,6 +1674,7 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction, onExtBridgeId
   }
 
   function render(data) {
+    const predictionEnabled = renderPromptPrediction(data);
     if (!data) return;
 
     const kimiStopped = data?.kimiProcess?.running === false || data?.kimi?.running === false;
@@ -1803,6 +1858,7 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction, onExtBridgeId
     // Active enhancement count pill in sidebar nav
     const activeCount = [
       trEnabled,
+      predictionEnabled,
       sbEnabled,
       resEnabled,
       proxyEnabled,
@@ -1866,6 +1922,10 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction, onExtBridgeId
       if (!trCheckbox) return;
       trCheckbox.checked = Boolean(event.target.checked);
       trCheckbox.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+
+    $('enh-prediction-toggle')?.addEventListener('change', (event) => {
+      void savePromptPrediction(Boolean(event.target.checked));
     });
 
     // Sidebar menu instant switch
@@ -2219,6 +2279,7 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction, onExtBridgeId
     isExtBridgeBusy: () => busyExtBridge,
     resetGatewayCreds,
     reset() {
+      renderPromptPrediction(null);
       resetGatewayCreds();
       closeModal(undefined, { force: true });
     },

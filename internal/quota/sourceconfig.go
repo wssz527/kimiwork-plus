@@ -134,6 +134,7 @@ func presetFor(adapter string) *Preset { return presetIndex[adapter] }
 
 // Source is one stored quota source, in the only shape this package keeps.
 type Source struct {
+	provider      *ProviderAccount
 	generation    uint64
 	SourceID      string            `json:"sourceId"`
 	Adapter       string            `json:"adapter"`
@@ -439,6 +440,12 @@ func Describe(source Source) SourceView {
 	view := SourceView{SourceID: source.SourceID, Adapter: source.Adapter, ProviderID: source.ProviderID,
 		SourceName: source.SourceName, Kind: source.Kind, Unit: copyString(source.Unit), Supported: source.Supported,
 		CredentialRef: source.CredentialRef, AccountLabel: copyString(source.AccountLabel), Notes: []string{}}
+	if source.provider != nil {
+		view.ConsoleURL = str("https://opencode.ai/console")
+		if source.Adapter == "opendesign" {
+			view.ConsoleURL = str("https://open-design.ai/cloud")
+		}
+	}
 	if source.Adapter == "custom" || source.Adapter == "relay-auto" {
 		view.Method = source.Method
 		view.Endpoint = source.Endpoint

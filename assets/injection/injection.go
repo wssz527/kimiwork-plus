@@ -18,7 +18,7 @@ import (
 // __kwgTranslationConfig / __kwgTranslationGeneration) and any edit here is a
 // protocol change, not a tweak.
 //
-//go:embed translation-renderer.v1.js sidebar-menu.v1.js
+//go:embed translation-renderer.v1.js sidebar-menu.v1.js prompt-prediction.v1.js
 var assets embed.FS
 
 // Asset is one versioned payload.
@@ -44,6 +44,8 @@ const (
 	rendererVersion    = 1
 	sidebarMenuFile    = "sidebar-menu.v1.js"
 	sidebarMenuVersion = 1
+	predictionFile     = "prompt-prediction.v1.js"
+	predictionVersion  = 1
 )
 
 // requiredMarkers are the globals the payload must define for the CDP host to
@@ -64,6 +66,11 @@ var sidebarRequiredMarkers = []string{
 	"__kwgSidebarGeneration",
 }
 
+var predictionRequiredMarkers = []string{
+	"__kwgPrediction", "__kwgPredictionAction", "__kwgPredictionGeneration",
+	"status", "deliver", "retirePrevious",
+}
+
 func compileMarkerPatterns(markers []string) []*regexp.Regexp {
 	patterns := make([]*regexp.Regexp, 0, len(markers))
 	for _, marker := range markers {
@@ -73,8 +80,9 @@ func compileMarkerPatterns(markers []string) []*regexp.Regexp {
 }
 
 var (
-	markerPatterns        = compileMarkerPatterns(requiredMarkers)
-	sidebarMarkerPatterns = compileMarkerPatterns(sidebarRequiredMarkers)
+	markerPatterns           = compileMarkerPatterns(requiredMarkers)
+	sidebarMarkerPatterns    = compileMarkerPatterns(sidebarRequiredMarkers)
+	predictionMarkerPatterns = compileMarkerPatterns(predictionRequiredMarkers)
 )
 
 var rendererOverride struct {
@@ -85,6 +93,17 @@ var rendererOverride struct {
 var sidebarMenuOverride struct {
 	sync.RWMutex
 	read func() ([]byte, bool)
+}
+
+var predictionOverride struct {
+	sync.RWMutex
+	read func() ([]byte, bool)
+}
+
+func SetPredictionRendererOverride(read func() ([]byte, bool)) {
+	predictionOverride.Lock()
+	predictionOverride.read = read
+	predictionOverride.Unlock()
 }
 
 func SetTranslationRendererOverride(read func() ([]byte, bool)) {
@@ -156,6 +175,30 @@ func SidebarMenuRenderer() ([]byte, Asset, error) {
 	return data, describeAsset(sidebarMenuFile, sidebarMenuVersion, data), nil
 }
 
+func ValidatePredictionRenderer(data []byte) error {
+	return validateMarkers(data, predictionRequiredMarkers, predictionMarkerPatterns)
+}
+
+// PredictionRenderer returns the Work-only prompt prediction payload.
+func PredictionRenderer() ([]byte, Asset, error) {
+	predictionOverride.RLock()
+	read := predictionOverride.read
+	predictionOverride.RUnlock()
+	if read != nil {
+		if data, ok := read(); ok && ValidatePredictionRenderer(data) == nil {
+			return data, describeAsset(predictionFile, predictionVersion, data), nil
+		}
+	}
+	data, err := assets.ReadFile(predictionFile)
+	if err != nil {
+		return nil, Asset{}, fmt.Errorf("%w: %s", ErrAssetMissing, predictionFile)
+	}
+	if err := ValidatePredictionRenderer(data); err != nil {
+		return nil, Asset{}, err
+	}
+	return data, describeAsset(predictionFile, predictionVersion, data), nil
+}
+
 func describeAsset(name string, version int, data []byte) Asset {
 	digest := sha256.Sum256(data)
 	return Asset{Name: name, Version: version,
@@ -172,7 +215,11 @@ func Describe() ([]Asset, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := []Asset{translationAsset, sidebarAsset}
+	_, predictionAsset, err := PredictionRenderer()
+	if err != nil {
+		return nil, err
+	}
+	out := []Asset{translationAsset, sidebarAsset, predictionAsset}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
 }
