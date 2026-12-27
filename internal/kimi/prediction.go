@@ -269,6 +269,28 @@ func readPredictionHistory(path, alias string) (predictionFrame, error) {
 	return predictionHistory(data, alias, time.Now())
 }
 
+func readPredictionFrameWithRetry(ctx context.Context, budget time.Duration, read func() (string, predictionFrame, error)) (string, predictionFrame, error) {
+	deadline := time.Now().Add(budget)
+	var lastErr error
+	for {
+		path, frame, err := read()
+		if err == nil {
+			return path, frame, nil
+		}
+		lastErr = err
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			return "", predictionFrame{}, lastErr
+		}
+		timer := time.NewTimer(200 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", predictionFrame{}, lastErr
+		case <-timer.C:
+		}
+	}
+}
+
 func (c *Controller) predictPrompt(ctx context.Context, key, sessionID, model string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
@@ -288,13 +310,19 @@ func (c *Controller) predictPrompt(ctx context.Context, key, sessionID, model st
 	if rt.node.electron {
 		store.nodePath = ""
 	}
-	source, err := predictionSource(ctx, store, key, sessionID, model)
+	source, frame, err := readPredictionFrameWithRetry(ctx, 4*time.Second, func() (string, predictionFrame, error) {
+		path, err := predictionSource(ctx, store, key, sessionID, model)
+		if err != nil {
+			return "", predictionFrame{}, err
+		}
+		f, err := readPredictionHistory(path, model)
+		if err != nil {
+			return "", predictionFrame{}, err
+		}
+		return path, f, nil
+	})
 	if err != nil {
-		return "", err
-	}
-	frame, err := readPredictionHistory(source, model)
-	if err != nil {
-		return "", err
+		return "", errPredictionUnavailable
 	}
 	route, err := readPredictionRoute(store.home, s.AccountScope, model)
 	if err != nil || !c.predictionTurns.reserve(route.scope, sessionID, frame.prompt, time.Now()) {
@@ -320,7 +348,7 @@ func (c *Controller) predictPrompt(ctx context.Context, key, sessionID, model st
 		return err == nil && check == route && ctx.Err() == nil
 	}
 	text, err := runPrediction(ctx, s.StateDir, rt, route, frame, current)
-	if err != nil || text == "" || !current() {
+	if err != nil || !current() {
 		return "", errPredictionUnavailable
 	}
 	return text, nil

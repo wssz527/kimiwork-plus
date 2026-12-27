@@ -183,3 +183,34 @@ func TestPredictionAvailabilitySeparateFromConsent(t *testing.T) {
 		t.Fatal("unknown installation must stay unavailable")
 	}
 }
+
+func TestPredictionFrameRetryWaitsForDiskFlush(t *testing.T) {
+	calls := 0
+	start := time.Now()
+	_, frame, err := readPredictionFrameWithRetry(context.Background(), 2*time.Second, func() (string, predictionFrame, error) {
+		calls++
+		if calls < 4 {
+			return "", predictionFrame{}, errPredictionUnavailable
+		}
+		return "/tmp/wire.jsonl", predictionFrame{prompt: "done"}, nil
+	})
+	if err != nil || calls != 4 || frame.prompt != "done" {
+		t.Fatalf("calls=%d frame=%+v err=%v", calls, frame, err)
+	}
+	if time.Since(start) < 600*time.Millisecond {
+		t.Fatal("retry loop did not wait for pending flush")
+	}
+	fast := 0
+	if _, _, err := readPredictionFrameWithRetry(context.Background(), time.Second, func() (string, predictionFrame, error) {
+		fast++
+		return "p", predictionFrame{}, nil
+	}); err != nil || fast != 1 {
+		t.Fatalf("already flushed frame must not be delayed: fast=%d err=%v", fast, err)
+	}
+	_, _, err = readPredictionFrameWithRetry(context.Background(), 450*time.Millisecond, func() (string, predictionFrame, error) {
+		return "", predictionFrame{}, errPredictionUnavailable
+	})
+	if err == nil {
+		t.Fatal("persistent read failure must return error after budget")
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"sync/atomic"
 )
 
@@ -257,6 +258,9 @@ func (h *Host) syncPredictionOnSession(ctx context.Context, s *SurfaceSession, s
 		source = snap.predictionPayload
 	}
 	value, err := h.Evaluate(ctx, s.SessionID, p.syncScript(source), p.contextID)
+	if source != "" || err != nil {
+		log.Printf("prediction: sync generation=%d state=%s err=%v", p.generation, predictionState(value, p), err)
+	}
 	switch predictionState(value, p) {
 	case "official":
 		h.claimPrediction(s, p)
@@ -404,6 +408,7 @@ func (h *Host) runPrediction(ctx context.Context, s *SurfaceSession, p *predicti
 		return
 	}
 	if state != "active" || ctx.Err() != nil || !h.livePrediction(s, p) {
+		log.Printf("prediction: skipped before request state=%s", state)
 		return
 	}
 	h.optionsMu.RLock()
@@ -411,7 +416,9 @@ func (h *Host) runPrediction(ctx context.Context, s *SurfaceSession, p *predicti
 	h.optionsMu.RUnlock()
 	var suggestion string
 	if predict != nil {
-		if text, err := predict(ctx, msg.Key, msg.SessionID, msg.Model); err == nil {
+		text, err := predict(ctx, msg.Key, msg.SessionID, msg.Model)
+		log.Printf("prediction: completed suggestionRunes=%d err=%v", len([]rune(text)), err)
+		if err == nil {
 			suggestion = text
 		}
 	}
