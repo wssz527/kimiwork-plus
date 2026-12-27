@@ -111,6 +111,7 @@ type Native struct {
 	toolsPath           string
 	lastUpdates         core.Document
 	lastAccounts        core.Document
+	lastPrediction      map[string]any
 	watchWake           chan struct{}
 	predictionAvailable bool
 }
@@ -340,8 +341,10 @@ func (n *Native) refreshPredictionAvailability() {
 			return
 		}
 	}
-	if available != n.predictionAvailable {
+	diagnostics := n.controller.PredictionDiagnostics()
+	if available != n.predictionAvailable || !reflect.DeepEqual(n.lastPrediction, diagnostics) {
 		n.predictionAvailable = available
+		n.lastPrediction = diagnostics
 		n.invalidateState("integration")
 	}
 }

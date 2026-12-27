@@ -19,8 +19,20 @@ func TestPredictionWorkRuntime(t *testing.T) {
 	if archive == "" {
 		t.Skip("set KWP_TEST_WORK_ASAR to the audited Work installation")
 	}
-	install := Installation{Archive: archive, Application: ExecutableCandidates(archive, runtime.GOOS)[0], Platform: runtime.GOOS, Version: predictionVersion}
+	candidates := ExecutableCandidates(archive, runtime.GOOS)
+	if len(candidates) == 0 {
+		t.Fatal("unsupported Work installation")
+	}
+	install := Installation{Archive: archive, Application: candidates[0], Platform: runtime.GOOS, Version: predictionVersion}
+	t.Run("normalized effort", func(t *testing.T) { testPredictionWorkTurn(t, install, "on", false) })
+	t.Run("late UI metadata", func(t *testing.T) { testPredictionWorkTurn(t, install, "high", true) })
+}
+
+func testPredictionWorkTurn(t *testing.T, install Installation, effort string, lateUI bool) {
+	t.Helper()
 	store, _, _ := conversationFixture(t)
+	profile := t.TempDir()
+	conversationTestWrite(t, filepath.Join(profile, storageFileName), fmt.Sprintf(`{"version":1,"shareDir":%q}`, filepath.Dir(store.home)))
 	state := t.TempDir()
 	model := "kimi-k3-kwp-" + strings.Repeat("b", 64)
 	alias := "byok-kth-kimi/" + model
@@ -28,7 +40,7 @@ func TestPredictionWorkRuntime(t *testing.T) {
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
-		if requests.Add(1) != 1 || err != nil || r.URL.Path != "/v1/chat/completions" || r.Header.Get("Authorization") != "Bearer prediction-fixture" || !strings.Contains(string(body), "next_prompt_prediction") || !strings.Contains(string(body), "河畔星光") {
+		if requests.Add(1) != 1 || err != nil || r.URL.Path != "/v1/chat/completions" || r.Header.Get("Authorization") != "Bearer prediction-fixture" || !strings.Contains(string(body), "next_prompt_prediction") || !strings.Contains(string(body), "河畔星光") || !strings.Contains(string(body), "露营活动") || !strings.Contains(string(body), model) {
 			t.Error("unexpected prediction request")
 			w.WriteHeader(400)
 			return
@@ -65,22 +77,37 @@ default_effort = "high"
 	var history strings.Builder
 	fmt.Fprintf(&history, `{"type":"profile.bind","agentId":"main","modelAlias":%q}`+"\n", alias)
 	for turn := 0; turn <= 6; turn++ {
-		fmt.Fprintf(&history, `{"type":"config.update","agentId":"main","thinkingEffort":"high"}
+		fmt.Fprintf(&history, `{"type":"config.update","agentId":"main","thinkingEffort":%[5]q}
 {"type":"turn.prompt","agentId":"main","turnId":%[1]d,"promptId":"p%[1]d","origin":{"kind":"user"},"input":"给我两个标题"}
 {"type":"context.append_message","agentId":"main","message":{"role":"user","content":[{"type":"text","text":"给我两个标题"}]}}
-{"type":"context.append_message","agentId":"main","message":{"role":"assistant","content":[{"type":"text","text":"落日松林，河畔星光。选哪个？"}],"toolCalls":[]},"padding":%[2]q}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.begin","uuid":"a%[1]d","turnId":"%[1]d","step":1}}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"tool.call","stepUuid":"a%[1]d","toolCallId":"call%[1]d","name":"Read","args":{"path":"fixture"},"callIndex":0}}
+{"type":"interaction.request","agentId":"main"}
+{"type":"interaction.resolved","agentId":"main"}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"tool.result","stepUuid":"a%[1]d","toolCallId":"call%[1]d","result":{"output":[{"type":"text","text":"露营活动"}],"isError":false}},"padding":%[2]q}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.end","uuid":"a%[1]d","finishReason":"tool_calls"}}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.begin","uuid":"b%[1]d","turnId":"%[1]d","step":2}}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"content.part","stepUuid":"b%[1]d","part":{"type":"text","text":"落日松林，河畔星光。选哪个？"}}}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.end","uuid":"b%[1]d","finishReason":"end_turn"}}
 {"type":"usage.record","agentId":"main","usageScope":"turn","model":%[3]q}
 {"type":"turn.ended","agentId":"main","turnId":%[1]d,"reason":"completed","time":%[4]d}
 {"type":"prompt.completed","agentId":"main","reason":"completed","promptId":"p%[1]d"}
-`, turn, strings.Repeat("大", 122000), alias, time.Now().UnixMilli())
+`, turn, strings.Repeat("大", 122000), alias, time.Now().UnixMilli(), effort)
 	}
 	conversationTestWrite(t, wire, history.String())
-	c, err := NewController(ControllerSettings{UserDataDir: store.profile, StateDir: state, ProfileMode: ProfileModeIsolated, PromptPrediction: true, Installation: install})
+	c, err := NewController(ControllerSettings{UserDataDir: profile, StateDir: state, ProfileMode: ProfileModeOfficial, PromptPrediction: true, Installation: install})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if reason := c.PredictionUnavailableReason(); reason != "" {
 		t.Fatal(reason)
+	}
+	if lateUI {
+		c.SetPredictionConsent(func() bool {
+			history.WriteString(`{"type":"daimon.conversation.inlineUi.versions","turnId":"6"}` + "\n")
+			conversationTestWrite(t, wire, history.String())
+			return true
+		})
 	}
 	got, err := c.predictPrompt(t.Context(), "second", "conv-fixture", alias)
 	if err != nil || got != suggestion || requests.Load() != 1 {

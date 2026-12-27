@@ -37,6 +37,9 @@ async function run() {
     await client.modelReady;
     stage = 'create';
     const { id } = await client.createSession({ workDir: process.cwd(), model: p.model, thinking: p.thinking });
+    // Work resolves preferences such as "on" to a model-specific effort at bind time.
+    const bound = await client.getStatus(id);
+    if (bound.model !== p.model || bound.planMode || (p.thinking && !bound.thinkingEffort)) throw new Error();
     stage = 'replay';
     for (const record of p.records) {
       if (stopped) return null;
@@ -49,7 +52,7 @@ async function run() {
     await client.checkSessionFreshness(id);
     stage = 'status';
     const status = await client.getStatus(id);
-    if (status.model !== p.model || status.planMode || (p.thinking && status.thinkingEffort !== p.thinking)) throw new Error();
+    if (status.model !== p.model || status.planMode || status.thinkingEffort !== bound.thinkingEffort) throw new Error();
     stage = 'service';
     const session = [...client.app.instantiation._children].find(child => child.debugLabel === id);
     let token;

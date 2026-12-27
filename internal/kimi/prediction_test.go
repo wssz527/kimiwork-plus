@@ -54,6 +54,30 @@ func TestPredictionRequiresCurrentCompletedMainTurn(t *testing.T) {
 	}
 }
 
+func TestPredictionHistoryIgnoresOnlyLateDisplayMetadata(t *testing.T) {
+	digest := func(log string) [32]byte {
+		t.Helper()
+		frame, err := predictionHistory([]byte(log), "provider/m", time.UnixMilli(1000001))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return frame.digest
+	}
+	initial := digest(predictionLog)
+	if digest(predictionLog+`{"type":"daimon.conversation.inlineUi.versions","turnId":"0"}`+"\n") != initial {
+		t.Fatal("display metadata cancelled a completed turn")
+	}
+	for _, changed := range []string{
+		strings.Replace(predictionLog, `"go"`, `"stop"`, 1),
+		predictionLog + `{"type":"config.update","thinkingEffort":"off"}` + "\n",
+		predictionLog + `{"type":"daimon.conversation.unknown"}` + "\n",
+	} {
+		if digest(changed) == initial {
+			t.Fatal("missed a change to the source conversation")
+		}
+	}
+}
+
 func TestPredictionReservesOnceEvenWhenEmptyOrCancelled(t *testing.T) {
 	var turns predictionAttempts
 	var wg sync.WaitGroup
@@ -125,10 +149,11 @@ func TestPredictionWorkerHandshakeAndCancellation(t *testing.T) {
 const record=(n)=>fs.writeFileSync(new URL(n,import.meta.url),'ok');
 export const appendKernelSessionRecord=()=>{},flushKernelSessionRecords=()=>{};
 export function createKernelClient({configPath}) {
+ let effort;
  const key=process.env.KWP_PREDICTION_KEY;
  if (!key || fs.readFileSync(configPath,'utf8').includes(key) || process.argv.includes(key)) throw Error();
  const svc={predict(){record('started');return new Promise(resolve=>{this.finish=resolve})},cancel(){record('cancelled');this.finish(null)}};
- return {createSession:()=>({id:'copy'}),closeSession(){},resumeSession:({id})=>({id}),checkSessionFreshness(){},getStatus:()=>({model:'test'}),app:{instantiation:{_children:[{debugLabel:'copy',_services:['sessionPromptPredictionService']}]}},requireLiveSession(){return {accessor:{get:()=>svc}}},close(){}};
+ return {createSession:({thinking})=>{effort=thinking==='on'?'high':thinking;return {id:'copy'}},closeSession(){},resumeSession:({id})=>{if(effort==='medium') effort='high';return {id}},checkSessionFreshness(){},getStatus:()=>({model:'test',thinkingEffort:effort}),app:{instantiation:{_children:[{debugLabel:'copy',_services:['sessionPromptPredictionService']}]}},requireLiveSession(){return {accessor:{get:()=>svc}}},close(){}};
 }`
 	if err := os.WriteFile(kernel, []byte(source), 0600); err != nil {
 		t.Fatal(err)
@@ -136,15 +161,21 @@ export function createKernelClient({configPath}) {
 	rt := predictionRuntime{node: conversationNodeCandidate{path: node}, kernel: kernel}
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	call := func(allow bool) {
-		_, _ = runPrediction(ctx, dir, rt, predictionRoute{Model: "test", Key: "only-" + "fixture"}, predictionFrame{Records: []json.RawMessage{}}, func() bool { return allow })
+	call := func(effort string, allow bool) {
+		_, _ = runPrediction(ctx, dir, rt, predictionRoute{Model: "test", Key: "only-" + "fixture"}, predictionFrame{Thinking: effort, Records: []json.RawMessage{}}, func() bool {
+			if effort == "medium" {
+				t.Error("effort changed during replay")
+			}
+			return allow
+		})
 	}
-	call(false)
+	call("medium", false)
+	call("", false)
 	if _, err := os.Stat(filepath.Join(dir, "started")); !os.IsNotExist(err) {
 		t.Fatal("billed stale request")
 	}
 	done := make(chan struct{})
-	go func() { defer close(done); call(true) }()
+	go func() { defer close(done); call("on", true) }()
 	for {
 		if _, err := os.Stat(filepath.Join(dir, "started")); err == nil {
 			break

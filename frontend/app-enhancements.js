@@ -206,7 +206,12 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction, onExtBridgeId
         };
         const age = Date.now() - Number(diag?.lastAt);
         const fresh = age >= 0 && age < (diag?.lastStep === 'received' ? 30000 : 30 * 60 * 1000);
-        const hint = waiting ? '请在「总览」点「重启并连接 Kimi」。' : enabled && fresh ? labels[diag.lastStep] : '';
+        let hint = enabled && fresh ? labels[diag.lastStep] : '';
+        if (waiting) {
+          if (diag.hasSessions) hint = '正在连接会话，请稍候。';
+          else if (data.kimiProcess?.running === false) hint = '请从「总览」启动 Kimi Work。';
+          else hint = '请在「总览」点「重启并连接 Kimi」。';
+        }
         setText(notice, hint ? `${hint} ${DEFAULT_PREDICTION_NOTICE}` : DEFAULT_PREDICTION_NOTICE);
       }
     }

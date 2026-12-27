@@ -205,6 +205,7 @@ func predictionHistory(data []byte, alias string, now time.Time) (predictionFram
 	}
 	var bound, used string
 	var ended, completed bool
+	digest := sha256.New()
 	for line := range bytes.Lines(data) {
 		// Renderer and tool metadata use different types for time and turnId.
 		// Decode the kernel schema only for the records it actually owns.
@@ -212,6 +213,10 @@ func predictionHistory(data []byte, alias string, now time.Time) (predictionFram
 		if len(line) > conversationMaxLineBytes || json.Unmarshal(line, &header) != nil || header.Type == "" {
 			return f, errPredictionUnavailable
 		}
+		if header.Type == "daimon.conversation.inlineUi.versions" {
+			continue
+		}
+		digest.Write(line)
 		switch header.Type {
 		case "profile.bind", "config.update", "usage.record", "turn.prompt", "turn.ended", "prompt.completed", "turn.steer", "turn.cancel":
 		default:
@@ -275,7 +280,7 @@ func predictionHistory(data []byte, alias string, now time.Time) (predictionFram
 	if !ended || !completed || f.prompt == "" || alias == "" || alias != bound || alias != used {
 		return f, errPredictionUnavailable
 	}
-	f.digest = sha256.Sum256(data)
+	digest.Sum(f.digest[:0])
 	return f, nil
 }
 
