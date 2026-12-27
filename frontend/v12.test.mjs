@@ -543,6 +543,14 @@ test('prompt prediction only posts on explicit change when available and restore
     assert.match(els['enh-prediction-notice'].textContent, /本机版本为 3.2.40/);
     await toggle.fire('change');
   }
+  core.state.data.promptPrediction = { enabled: true, available: false, reason: 'Plus 尚未连接到正在运行的 Kimi Work 页面' };
+  panel.render(core.state.data);
+  assert.equal(row.hidden, false);
+  assert.equal(toggle.disabled, true);
+  assert.match(els['enh-prediction-notice'].textContent, /尚未连接到正在运行的 Kimi Work/);
+  core.state.data.promptPrediction = { available: true, diagnostics: { lastStep: 'delivered', lastAt: Date.now() } };
+  panel.render(core.state.data);
+  assert.match(els['enh-prediction-notice'].textContent, /建议已送入输入框/);
   core.state.data.promptPrediction = { available: true };
   panel.render(core.state.data);
   assert.equal(row.hidden, false);

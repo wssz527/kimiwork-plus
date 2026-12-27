@@ -251,6 +251,9 @@ type Host struct {
 	stopOnce          sync.Once
 	loopDone          chan struct{}
 	predictionWorkers sync.WaitGroup
+	predictionNoteMu  sync.Mutex
+	predictionStep    string
+	predictionStepAt  time.Time
 	// cancelBindings is closed and replaced whenever the attached pages are
 	// withdrawn. A reply in flight reads the channel before it starts, so
 	// disabling translation or retiring the host cancels an upstream request

@@ -760,15 +760,19 @@ func (n *Native) StateWithDoc(d core.Document, _ string) core.Document {
 	}
 	out := core.Document{"kimiProcess": process, "integration": integration, "profile": profile, "nativeTransport": kimi.ManagedTransportInfo(), "operation": operation, "compatibility": n.compatibilitySnapshot(), "diagnostics": core.Document{"contract": n.contract, "nativeComponents": platform.Components(), "profileReason": n.profileReason, "operationLog": operationLog}}
 	out["workCapabilities"] = n.workCapabilities
+	attached := n.controller.PredictionHostAttached()
 	available := n.predictionAvailable && !n.controller.PredictionClaimed()
 	predReason := ""
-	if !available {
+	if available && !attached {
+		available = false
+		predReason = "Plus 尚未连接到正在运行的 Kimi Work 页面（后台重启后常见）。请重启 Kimi Work（或在「总览」点「重启并连接 Kimi」），重连后会自动恢复开启"
+	} else if !available {
 		predReason = n.controller.PredictionUnavailableReason()
 		if predReason == "" {
 			predReason = "当前环境暂不可用，稍后将重新检查"
 		}
 	}
-	out["promptPrediction"] = core.Document{"enabled": core.PromptPrediction(d), "available": available, "reason": predReason}
+	out["promptPrediction"] = core.Document{"enabled": core.PromptPrediction(d), "available": available, "reason": predReason, "diagnostics": n.controller.PredictionDiagnostics()}
 	if n.swarm.State == "" {
 		out["swarm"] = kimi.SwarmSnapshot{State: kimi.SwarmStateUnknown, Reason: "work_swarm_not_checked"}
 	} else {

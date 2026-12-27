@@ -410,3 +410,16 @@ func TestPredictionHostSynchronousOfficialDuringInstall(t *testing.T) {
 		t.Fatalf("official takeover left a live page: %v %v", sessions, err)
 	}
 }
+
+func TestPredictionDiagnosticsSnapshot(t *testing.T) {
+	h := &Host{}
+	if got := h.predictionSnapshot(); got["hasSessions"] != false || got["lastStep"] != "" {
+		t.Fatalf("zero host snapshot: %v", got)
+	}
+	h.notePredictionStep("received")
+	h.notePredictionStep("delivered")
+	got := h.predictionSnapshot()
+	if got["lastStep"] != "delivered" || got["lastAt"] == 0 || got["pageStates"] == nil {
+		t.Fatalf("unexpected snapshot: %v", got)
+	}
+}
