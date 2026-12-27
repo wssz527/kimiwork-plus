@@ -83,6 +83,32 @@ func predictionConfigAvailable(home string) bool {
 	return err == nil
 }
 
+func safePredictionHeaders(raw any) bool {
+	if raw == nil {
+		return true
+	}
+	headers, ok := raw.(map[string]any)
+	if !ok {
+		return false
+	}
+	for key, value := range headers {
+		name := strings.ToLower(strings.TrimSpace(key))
+		if name == "" || len(name) > 128 || strings.ContainsAny(name, "\r\n\x00") {
+			return false
+		}
+		for _, marker := range []string{"auth", "token", "secret", "key", "cookie", "session"} {
+			if strings.Contains(name, marker) {
+				return false
+			}
+		}
+		s, ok := value.(string)
+		if !ok || len(s) > 2048 || strings.ContainsAny(s, "\r\n\x00") {
+			return false
+		}
+	}
+	return true
+}
+
 func predictionModelConfig(raw string, d map[string]any, expected, alias string) (predictionRoute, error) {
 	var empty predictionRoute
 	scope := predictionAccount(d, expected)
@@ -113,10 +139,13 @@ func predictionModelConfig(raw string, d map[string]any, expected, alias string)
 	// tools and external paths from being written to the worker's config.
 	for k := range provider {
 		switch k {
-		case "type", "base_url", "api_key", "display_name", "search_url", "feedback_url":
+		case "type", "base_url", "api_key", "display_name", "search_url", "feedback_url", "custom_headers":
 		default:
 			return empty, errPredictionUnavailable
 		}
+	}
+	if !safePredictionHeaders(provider["custom_headers"]) {
+		return empty, errPredictionUnavailable
 	}
 	for k, v := range model {
 		switch k {

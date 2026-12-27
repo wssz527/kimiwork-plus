@@ -80,6 +80,10 @@ api_key = "not-selected"
 type = "openai"
 base_url = "https://example.invalid/v1"
 api_key = %q
+[providers.test.custom_headers]
+R-Timezone = "Asia/Shanghai"
+User-Agent = "Desktop Kimi Work"
+X-Msh-Version = "3.2.35"
 [models."test/m"]
 model = "m"
 provider = "test"
@@ -91,7 +95,7 @@ capabilities = ["tool_use", "image_in"]
 	if err != nil || strings.Contains(route.Config, key) || strings.Contains(route.Config, "not-selected") || !strings.Contains(route.Config, "234567") || !strings.Contains(route.Config, "api_key_env") || !strings.Contains(route.Config, "image_in") {
 		t.Fatal("unexpected worker configuration")
 	}
-	for _, bad := range []string{strings.Replace(raw, key, "mismatch", 1), strings.Replace(raw, "example.invalid", "other.invalid", 1), raw + "api_key = 'unsafe'\n", raw + "[experimental]\nprompt_prediction = false\n"} {
+	for _, bad := range []string{strings.Replace(raw, key, "mismatch", 1), strings.Replace(raw, "example.invalid", "other.invalid", 1), raw + "api_key = 'unsafe'\n", raw + "[experimental]\nprompt_prediction = false\n", strings.Replace(raw, "R-Timezone", "Authorization", 1), strings.Replace(raw, "R-Timezone", "X-Custom-Token", 1), strings.Replace(raw, `R-Timezone = "Asia/Shanghai"`, `R-Timezone = "bad\nvalue"`, 1)} {
 		if _, err := predictionModelConfig(bad, d, "", "test/m"); err == nil {
 			t.Fatal("ambiguous route accepted")
 		}
