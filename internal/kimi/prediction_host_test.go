@@ -143,6 +143,10 @@ func TestPredictionHostModelAndEmptyReplies(t *testing.T) {
 	for i, want := range []string{`api.deliver("id1","\"hello\"\n")`, `api.deliver("id2","")`, `api.deliver("id3","")`} {
 		h.handleEvent(s, predictionEvent(page.generation.Load(), "predict", fmt.Sprintf("id%d", i+1)))
 		eventually(t, want, func() bool { return strings.Contains(strings.Join(page.snapshotEvaluations(), "\n"), want) })
+		h.predictionWorkers.Wait()
+		if step := h.predictionSnapshot()["lastStep"]; step != []string{"deliver_rejected", "empty_suggestion", "predict_error"}[i] {
+			t.Fatalf("unexpected step for reply %d: %v", i+1, step)
+		}
 	}
 	if text := strings.Join(page.snapshotEvaluations(), "\n"); strings.Contains(text, "partial answer") || strings.Contains(text, "sensitive diagnostic") {
 		t.Fatal("failed prediction leaked to the page")

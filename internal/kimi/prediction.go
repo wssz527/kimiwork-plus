@@ -399,7 +399,11 @@ func (c *Controller) predictPrompt(ctx context.Context, key, sessionID, model st
 		rt.kernel = kernel
 	}
 	text, err := runPrediction(ctx, s.StateDir, rt, route, frame, current)
-	if err != nil || !current() {
+	if err != nil {
+		return "", err
+	}
+	if !current() {
+		log.Print("prediction: result expired")
 		return "", errPredictionUnavailable
 	}
 	return text, nil

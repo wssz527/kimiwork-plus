@@ -6,6 +6,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -65,6 +66,7 @@ func runPrediction(ctx context.Context, stateDir string, rt predictionRuntime, r
 	cmd.Cancel = in.Close
 	cmd.WaitDelay = time.Second
 	if cmd.Start() != nil {
+		log.Print("prediction: worker failed stage=launch")
 		return "", errPredictionUnavailable
 	}
 	input := struct {
@@ -75,13 +77,26 @@ func runPrediction(ctx context.Context, stateDir string, rt predictionRuntime, r
 	}{route, frame, rt.kernel, predictionVersion}
 	lines := bufio.NewScanner(io.LimitReader(out, 32<<10))
 	var answer string
-	ok := json.NewEncoder(in).Encode(input) == nil && lines.Scan() && lines.Text() == "ready" && current()
+	stage := "handshake"
+	ok := json.NewEncoder(in).Encode(input) == nil && lines.Scan() && lines.Text() == "ready"
 	if ok {
+		stage = "recheck"
+		ok = current()
+	}
+	if ok {
+		stage = "response"
 		_, err = io.WriteString(in, "start\n")
 		ok = err == nil && lines.Scan() && json.Unmarshal(lines.Bytes(), &answer) == nil
 	}
 	_ = in.Close()
 	if cmd.Wait() != nil || !ok || ctx.Err() != nil {
+		if ctx.Err() == nil {
+			switch lines.Text() {
+			case "input", "import", "client", "create", "replay", "resume", "status", "service", "predict":
+				stage = lines.Text()
+			}
+			log.Printf("prediction: worker failed stage=%s exit=%d", stage, cmd.ProcessState.ExitCode())
+		}
 		return "", errPredictionUnavailable
 	}
 	return answer, nil

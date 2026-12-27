@@ -1,0 +1,95 @@
+package kimi
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestPredictionWorkRuntime(t *testing.T) {
+	archive := os.Getenv("KWP_TEST_WORK_ASAR")
+	if archive == "" {
+		t.Skip("set KWP_TEST_WORK_ASAR to the audited Work installation")
+	}
+	install := Installation{Archive: archive, Application: ExecutableCandidates(archive, runtime.GOOS)[0], Platform: runtime.GOOS, Version: predictionVersion}
+	store, _, _ := conversationFixture(t)
+	state := t.TempDir()
+	model := "kimi-k3-kwp-" + strings.Repeat("b", 64)
+	alias := "byok-kth-kimi/" + model
+	const suggestion = "用第二个标题写一段开场白。"
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if requests.Add(1) != 1 || err != nil || r.URL.Path != "/v1/chat/completions" || r.Header.Get("Authorization") != "Bearer prediction-fixture" || !strings.Contains(string(body), "next_prompt_prediction") || !strings.Contains(string(body), "河畔星光") {
+			t.Error("unexpected prediction request")
+			w.WriteHeader(400)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, `data: {"id":"fixture","object":"chat.completion.chunk","model":%q,"choices":[{"index":0,"delta":{"role":"assistant","content":"{\"show\":\"yes\",\"message\":\"%s\"}"},"finish_reason":null}]}`+"\n\n", model, suggestion)
+		fmt.Fprintf(w, `data: {"id":"fixture","object":"chat.completion.chunk","model":%q,"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}`+"\n\ndata: [DONE]\n\n", model)
+	}))
+	defer server.Close()
+	base := server.URL + "/v1"
+	conversationTestWrite(t, filepath.Join(store.home, NativeWorkConfig), fmt.Sprintf(`{"credentials":{"kimiWeb":{"userId":"test-account"},"local":{"apiKey":"prediction-fixture"}},"model":{"current":"k3d1-agent","providers":{"byok-kth-kimi":{"type":"kimi","baseUrl":%q,"credential":"local"}},"models":{%q:{"provider":"byok-kth-kimi","model":%q}}}}`, base, alias, model))
+	session := filepath.Join(store.home, "runtime", "kimi-code", "home", "sessions", "wd_fixture", "conv-fixture")
+	wire := filepath.Join(session, "agents", "main", "wire.jsonl")
+	if err := os.MkdirAll(filepath.Dir(wire), 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeConfig(t, store.home, fmt.Sprintf(`[providers.byok-kth-kimi]
+type = "kimi"
+base_url = %q
+api_key = "prediction-fixture"
+[providers.byok-kth-kimi.custom_headers]
+R-Timezone = "Asia/Shanghai"
+[models.%q]
+provider = "byok-kth-kimi"
+model = %q
+max_context_size = 262144
+capabilities = ["tool_use", "thinking", "image_in"]
+support_efforts = ["medium", "high"]
+default_effort = "high"
+`, base, alias, model))
+	conversationTestSQL(t, store, fmt.Sprintf(`
+		db.exec('ALTER TABLE conversations ADD COLUMN kernel_session_id TEXT; ALTER TABLE conversations ADD COLUMN kernel_session_dir TEXT');
+		db.prepare("UPDATE conversations SET kernel_session_id='conv-fixture', kernel_session_dir=?, kernel_records_path=?, extra_json=? WHERE conversation_key='second'").run(%q, %q, JSON.stringify({runtimePreferences:{modelAlias:%q}}));`, session, wire, alias))
+	var history strings.Builder
+	fmt.Fprintf(&history, `{"type":"profile.bind","agentId":"main","modelAlias":%q}`+"\n", alias)
+	for turn := 0; turn <= 6; turn++ {
+		fmt.Fprintf(&history, `{"type":"config.update","agentId":"main","thinkingEffort":"high"}
+{"type":"turn.prompt","agentId":"main","turnId":%[1]d,"promptId":"p%[1]d","origin":{"kind":"user"},"input":"给我两个标题"}
+{"type":"context.append_message","agentId":"main","message":{"role":"user","content":[{"type":"text","text":"给我两个标题"}]}}
+{"type":"context.append_message","agentId":"main","message":{"role":"assistant","content":[{"type":"text","text":"落日松林，河畔星光。选哪个？"}],"toolCalls":[]},"padding":%[2]q}
+{"type":"usage.record","agentId":"main","usageScope":"turn","model":%[3]q}
+{"type":"turn.ended","agentId":"main","turnId":%[1]d,"reason":"completed","time":%[4]d}
+{"type":"prompt.completed","agentId":"main","reason":"completed","promptId":"p%[1]d"}
+`, turn, strings.Repeat("大", 122000), alias, time.Now().UnixMilli())
+	}
+	conversationTestWrite(t, wire, history.String())
+	c, err := NewController(ControllerSettings{UserDataDir: store.profile, StateDir: state, ProfileMode: ProfileModeIsolated, PromptPrediction: true, Installation: install})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reason := c.PredictionUnavailableReason(); reason != "" {
+		t.Fatal(reason)
+	}
+	got, err := c.predictPrompt(t.Context(), "second", "conv-fixture", alias)
+	if err != nil || got != suggestion || requests.Load() != 1 {
+		t.Fatalf("prediction failed: requests=%d, suggestion=%q, err=%v", requests.Load(), got, err)
+	}
+	if _, err := c.predictPrompt(t.Context(), "second", "conv-fixture", alias); err == nil || requests.Load() != 1 {
+		t.Fatal("duplicate prediction accepted")
+	}
+	if paths, _ := filepath.Glob(filepath.Join(state, ".prediction-*")); len(paths) != 0 {
+		t.Fatal("prediction home retained")
+	}
+}

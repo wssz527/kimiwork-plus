@@ -421,18 +421,12 @@ func (h *Host) runPrediction(ctx context.Context, s *SurfaceSession, p *predicti
 	h.optionsMu.RLock()
 	predict := h.options.OnPredict
 	h.optionsMu.RUnlock()
-	var suggestion string
+	suggestion, err := "", errPredictionUnavailable
 	if predict != nil {
-		text, err := predict(ctx, msg.Key, msg.SessionID, msg.Model)
-		log.Printf("prediction: completed suggestionRunes=%d err=%v", len([]rune(text)), err)
-		if err != nil {
-			h.notePredictionStep("predict_error")
-			return
-		}
-		suggestion = text
-	} else {
-		h.notePredictionStep("predict_error")
-		return
+		suggestion, err = predict(ctx, msg.Key, msg.SessionID, msg.Model)
+	}
+	if err != nil {
+		suggestion = ""
 	}
 	if ctx.Err() != nil || !h.livePrediction(s, p) {
 		h.notePredictionStep("cancelled")
@@ -456,7 +450,9 @@ func (h *Host) runPrediction(ctx context.Context, s *SurfaceSession, p *predicti
 	}
 	m, _ := result.(map[string]any)
 	delivered, _ := m["delivered"].(bool)
-	if isEmpty {
+	if err != nil {
+		h.notePredictionStep("predict_error")
+	} else if isEmpty {
 		h.notePredictionStep("empty_suggestion")
 	} else if delivered {
 		h.notePredictionStep("delivered")
@@ -501,13 +497,6 @@ func (h *Host) predictionSnapshot() map[string]any {
 		"lastStep":    step,
 		"lastAt":      at,
 	}
-}
-
-func (c *Controller) PredictionHostAttached() bool {
-	c.mu.Lock()
-	host := c.host
-	c.mu.Unlock()
-	return host != nil && host.HasSessions()
 }
 
 func (c *Controller) PredictionDiagnostics() map[string]any {

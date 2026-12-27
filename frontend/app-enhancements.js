@@ -182,30 +182,32 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction, onExtBridgeId
       toggle.checked = available && (pendingPrediction?.enabled ?? enabled);
       toggle.disabled = !available || Boolean(pendingPrediction);
     }
+    const diag = data?.promptPrediction?.diagnostics;
+    const waiting = enabled && diag && !diag.pageStates?.includes('active');
     const badge = $('enh-prediction-badge');
     if (badge) {
-      setText(badge, !available ? '暂不可用' : pendingPrediction ? '正在保存…' : enabled ? '已开启' : '已关闭');
-      badge.dataset.tone = enabled && !pendingPrediction ? 'ok' : 'neutral';
+      setText(badge, !available ? '暂不可用' : pendingPrediction ? '正在保存…' : waiting ? '等待连接' : enabled ? '已开启' : '已关闭');
+      badge.dataset.tone = enabled && !waiting && !pendingPrediction ? 'ok' : 'neutral';
     }
     const notice = $('enh-prediction-notice');
     if (notice) {
       if (!available) {
         setText(notice, data?.promptPrediction?.reason || '当前环境暂不支持提示词预测。');
       } else {
-        const diag = data?.promptPrediction?.diagnostics || {};
         const labels = {
-          delivered: '最近一次：建议已送入输入框（切走窗口或 30 秒后自动清除）',
-          empty_suggestion: '最近一次：模型未给出建议（本轮主动留空）',
-          predict_error: '最近一次：预测请求未成功返回',
-          received: '最近一次：已收到请求，正在生成预测…',
-          cancelled: '最近一次：预测已取消或过期',
-          deliver_rejected: '最近一次：建议未能填入（窗口或输入框状态变化）',
-          page_not_active: '最近一次：页面状态未就绪（需在输入框空闲的会话中）',
-          official: '最近一次：检测到官方预测，已让位',
+          delivered: '上次建议已送入输入框。',
+          empty_suggestion: '上次预测没有返回建议。',
+          predict_error: '上次预测失败。',
+          received: '正在生成建议…',
+          cancelled: '上次预测已取消或过期。',
+          deliver_rejected: '输入框未接收上次建议。',
+          page_not_active: '请保持会话可见并留空输入框。',
+          official: '已切换到官方预测。',
         };
-        const fresh = diag.lastAt && (Date.now() - Number(diag.lastAt) < 30 * 60 * 1000);
-        const hint = fresh ? (labels[diag.lastStep] || '') : '';
-        setText(notice, hint ? DEFAULT_PREDICTION_NOTICE + ' ' + hint : DEFAULT_PREDICTION_NOTICE);
+        const age = Date.now() - Number(diag?.lastAt);
+        const fresh = age >= 0 && age < (diag?.lastStep === 'received' ? 30000 : 30 * 60 * 1000);
+        const hint = waiting ? '请在「总览」点「重启并连接 Kimi」。' : enabled && fresh ? labels[diag.lastStep] : '';
+        setText(notice, hint ? `${hint} ${DEFAULT_PREDICTION_NOTICE}` : DEFAULT_PREDICTION_NOTICE);
       }
     }
     return enabled;

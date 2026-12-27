@@ -7,7 +7,7 @@ const { randomUUID } = require('node:crypto');
 const { createInterface } = require('node:readline');
 const lines = createInterface({ input: process.stdin, crlfDelay: Infinity });
 const predictionId = randomUUID();
-let active, stopped = false;
+let active, stopped = false, stage = 'input';
 lines.once('close', () => {
   stopped = true;
   active?.cancel(predictionId, 'cancelled');
@@ -22,9 +22,11 @@ async function run() {
   const configPath = path.join(homeDir, 'config.toml');
   fs.mkdirSync(homeDir, { mode: 0o700 });
   fs.writeFileSync(configPath, p.config, { mode: 0o600, flag: 'wx' });
+  stage = 'import';
   const { createKernelClient, appendKernelSessionRecord, flushKernelSessionRecords } =
     await import(pathToFileURL(p.kernel).href);
   if (stopped) return null;
+  stage = 'client';
   // This value arrives over stdin, never in argv, an inherited environment or TOML.
   process.env.KWP_PREDICTION_KEY = p.key;
   const client = createKernelClient({
@@ -33,29 +35,35 @@ async function run() {
   });
   try {
     await client.modelReady;
+    stage = 'create';
     const { id } = await client.createSession({ workDir: process.cwd(), model: p.model, thinking: p.thinking });
+    stage = 'replay';
     for (const record of p.records) {
       if (stopped) return null;
       await appendKernelSessionRecord(client, id, record);
     }
     await flushKernelSessionRecords(client, id);
     await client.closeSession(id);
-    if (stopped || (await client.resumeSession({ id })).id !== id) return null;
+    stage = 'resume';
+    if (stopped || (await client.resumeSession({ id })).id !== id) throw new Error();
     await client.checkSessionFreshness(id);
+    stage = 'status';
     const status = await client.getStatus(id);
-    if (status.model !== p.model || status.planMode || (p.thinking && status.thinkingEffort !== p.thinking)) return null;
+    if (status.model !== p.model || status.planMode || (p.thinking && status.thinkingEffort !== p.thinking)) throw new Error();
+    stage = 'service';
     const session = [...client.app.instantiation._children].find(child => child.debugLabel === id);
     let token;
     session._services.forEach(key => {
       if (String(key) === 'sessionPromptPredictionService') token = key;
     });
-    if (!token || stopped) return null;
+    if (!token || stopped) throw new Error();
     const service = client.requireLiveSession(id).accessor.get(token);
-    if (typeof service.cancel !== 'function' || typeof service.predict !== 'function') return null;
+    if (typeof service.cancel !== 'function' || typeof service.predict !== 'function') throw new Error();
     // Require a fresh host-side account, source, and model check before billing.
     process.stdout.write('ready\n');
     const permission = await input.next();
     if (stopped || permission.value !== 'start') return null;
+    stage = 'predict';
     active = service;
     return await service.predict({ predictionId, expectedTurnId: p.turn });
   } finally {
@@ -66,5 +74,5 @@ async function run() {
 }
 run().then(
   text => process.stdout.write(JSON.stringify(stopped ? null : text) + '\n', () => process.exit(0)),
-  () => process.exit(1),
+  () => process.stdout.write(stage + '\n', () => process.exit(1)),
 );
