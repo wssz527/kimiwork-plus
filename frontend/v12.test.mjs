@@ -552,6 +552,9 @@ test('prompt prediction only posts on explicit change when available and restore
   assert.equal(toggle.checked, true);
   assert.equal(els['enh-prediction-badge'].textContent, '等待连接');
   assert.match(els['enh-prediction-notice'].textContent, /重启并连接 Kimi/);
+  core.state.data.promptPrediction.diagnostics = { hasSessions: true, mounted: 1, pageStates: ['unknown'] };
+  panel.render(core.state.data);
+  assert.match(els['enh-prediction-notice'].textContent, /会话尚未就绪/);
   core.state.data.promptPrediction = { available: true, enabled: true, diagnostics: { pageStates: ['active'], lastStep: 'delivered', lastAt: Date.now() } };
   panel.render(core.state.data);
   assert.match(els['enh-prediction-notice'].textContent, /建议已送入输入框/);

@@ -20,6 +20,11 @@ import (
 
 var errPredictionUnavailable = errors.New("prediction_unavailable")
 
+type predictionFailure string
+
+func (predictionFailure) Error() string { return errPredictionUnavailable.Error() }
+func (predictionFailure) Unwrap() error { return errPredictionUnavailable }
+
 // The service is private. Merely finding it in the shared kernel does not
 // establish that Work still lacks a caller. Only enable audited host builds.
 const (
@@ -370,11 +375,14 @@ func (c *Controller) predictPrompt(ctx context.Context, key, sessionID, model st
 		return path, f, nil
 	})
 	if err != nil {
-		return "", errPredictionUnavailable
+		return "", predictionFailure("history_error")
 	}
 	route, err := readPredictionRoute(store.home, s.AccountScope, model)
-	if err != nil || !c.predictionTurns.reserve(route.scope, sessionID, frame.prompt, time.Now()) {
-		return "", errPredictionUnavailable
+	if err != nil {
+		return "", predictionFailure("model_error")
+	}
+	if !c.predictionTurns.reserve(route.scope, sessionID, frame.prompt, time.Now()) {
+		return "", predictionFailure("cancelled")
 	}
 	current := func() bool {
 		if ctx.Err() != nil || !c.Settings().PromptPrediction || !predictionConsentAllows(c) || !c.PredictionAvailable() || c.Settings().Installation != s.Installation {
@@ -398,8 +406,8 @@ func (c *Controller) predictPrompt(ctx context.Context, key, sessionID, model st
 	if rt.kernel == "" {
 		kernel, kerr := preparePredictionKernel(s.StateDir, s.Installation)
 		if kerr != nil {
-			log.Printf("prediction: kernel prepare failed")
-			return "", errPredictionUnavailable
+			log.Print("prediction: kernel prepare failed")
+			return "", predictionFailure("runtime_error")
 		}
 		rt.kernel = kernel
 	}
@@ -409,7 +417,7 @@ func (c *Controller) predictPrompt(ctx context.Context, key, sessionID, model st
 	}
 	if !current() {
 		log.Print("prediction: result expired")
-		return "", errPredictionUnavailable
+		return "", predictionFailure("cancelled")
 	}
 	return text, nil
 }

@@ -67,7 +67,7 @@ func runPrediction(ctx context.Context, stateDir string, rt predictionRuntime, r
 	cmd.WaitDelay = time.Second
 	if cmd.Start() != nil {
 		log.Print("prediction: worker failed stage=launch")
-		return "", errPredictionUnavailable
+		return "", predictionFailure("runtime_error")
 	}
 	input := struct {
 		predictionRoute
@@ -96,6 +96,16 @@ func runPrediction(ctx context.Context, stateDir string, rt predictionRuntime, r
 				stage = lines.Text()
 			}
 			log.Printf("prediction: worker failed stage=%s exit=%d", stage, cmd.ProcessState.ExitCode())
+			switch stage {
+			case "replay", "resume":
+				return "", predictionFailure("replay_error")
+			case "status":
+				return "", predictionFailure("model_error")
+			case "recheck":
+				return "", predictionFailure("cancelled")
+			case "input", "import", "client", "create", "service", "handshake":
+				return "", predictionFailure("runtime_error")
+			}
 		}
 		return "", errPredictionUnavailable
 	}

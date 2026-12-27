@@ -341,9 +341,17 @@ func (n *Native) refreshPredictionAvailability() {
 			return
 		}
 	}
-	diagnostics := n.controller.PredictionDiagnostics()
-	if available != n.predictionAvailable || !reflect.DeepEqual(n.lastPrediction, diagnostics) {
+	if available != n.predictionAvailable {
 		n.predictionAvailable = available
+		n.invalidateState("integration")
+	}
+}
+
+func (n *Native) refreshPredictionDiagnostics() {
+	diagnostics := n.controller.PredictionDiagnostics()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !reflect.DeepEqual(n.lastPrediction, diagnostics) {
 		n.lastPrediction = diagnostics
 		n.invalidateState("integration")
 	}
@@ -419,6 +427,7 @@ func (n *Native) watchStep(ctx context.Context, configObserved os.FileInfo) os.F
 	n.refreshPredictionAvailability()
 	before := n.controller.Status(ctx)
 	n.controller.Tick(ctx)
+	n.refreshPredictionDiagnostics()
 	if !modelBlocked && !restarting {
 		// The readback answers for the document it was made against. Two saves
 		// can land between it and the read below, so the store revision has to be

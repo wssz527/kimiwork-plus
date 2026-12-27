@@ -198,6 +198,11 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction, onExtBridgeId
           delivered: '上次建议已送入输入框。',
           empty_suggestion: '上次预测没有返回建议。',
           predict_error: '上次预测失败。',
+          runtime_error: '预测服务启动失败。',
+          history_error: '未能读取已完成的主会话。',
+          replay_error: '预测服务未能恢复会话上下文。',
+          model_error: '预测服务未能确认当前模型或思考设置。',
+          page_error: '未能确认输入框是否收到建议。',
           received: '正在生成建议…',
           cancelled: '上次预测已取消或过期。',
           deliver_rejected: '输入框未接收上次建议。',
@@ -208,8 +213,9 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction, onExtBridgeId
         const fresh = age >= 0 && age < (diag?.lastStep === 'received' ? 30000 : 30 * 60 * 1000);
         let hint = enabled && fresh ? labels[diag.lastStep] : '';
         if (waiting) {
-          if (diag.hasSessions) hint = '正在连接会话，请稍候。';
-          else if (data.kimiProcess?.running === false) hint = '请从「总览」启动 Kimi Work。';
+          if (data.kimiProcess?.running === false) hint = '请从「总览」启动 Kimi Work。';
+          else if (diag.pageStates?.includes('unknown')) hint = '会话尚未就绪，请打开主会话并留空输入框。';
+          else if (diag.mounted > 0) hint = '正在连接会话，请稍候。';
           else hint = '请在「总览」点「重启并连接 Kimi」。';
         }
         setText(notice, hint ? `${hint} ${DEFAULT_PREDICTION_NOTICE}` : DEFAULT_PREDICTION_NOTICE);

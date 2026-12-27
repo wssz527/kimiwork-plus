@@ -99,6 +99,14 @@ default_effort = "high"
 	if err != nil {
 		t.Fatal(err)
 	}
+	if runtime.GOOS == "windows" {
+		t.Setenv("PATH", t.TempDir())
+		rt, ok := resolvePredictionRuntime(install)
+		if !ok || !rt.node.electron || !equalPath(rt.node.path, install.Application) {
+			t.Fatal("expected Work's Electron executable as the only runtime")
+		}
+		t.Log("using Kimi.exe without system Node on PATH")
+	}
 	if reason := c.PredictionUnavailableReason(); reason != "" {
 		t.Fatal(reason)
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"slices"
 	"sync/atomic"
 	"time"
 )
@@ -288,7 +289,11 @@ func predictionState(value any, p *predictionMount) string {
 	if generation, ok := numberField(status["generation"]); !ok || generation != float64(p.generation) {
 		return ""
 	}
-	return stringField(status, "state")
+	switch state := stringField(status, "state"); state {
+	case "active", "official", "unknown":
+		return state
+	}
+	return ""
 }
 
 func (h *Host) livePrediction(s *SurfaceSession, p *predictionMount) bool {
@@ -390,12 +395,14 @@ func (h *Host) deliverPredictionBinding(s *SurfaceSession, event Event) {
 	ctx, cancel := context.WithTimeout(context.Background(), h.replyTimeout())
 	request := &predictionRequest{id: msg.ID, cancel: cancel}
 	p.request = request
-	h.notePredictionStep("received")
+	h.notePredictionStep(request, "received")
 	h.predictionWorkers.Go(func() { h.runPrediction(ctx, s, p, request, msg) })
 }
 
 func (h *Host) runPrediction(ctx context.Context, s *SurfaceSession, p *predictionMount, req *predictionRequest, msg predictionAction) {
+	step := "cancelled"
 	defer func() {
+		h.notePredictionStep(req, step)
 		s.mu.Lock()
 		if p.request == req {
 			p.cancelRequest()
@@ -410,12 +417,15 @@ func (h *Host) runPrediction(ctx context.Context, s *SurfaceSession, p *predicti
 	status, _ := h.Evaluate(context.Background(), s.SessionID, "if ("+p.pageGuard()+"){globalThis.__kwgPrediction?.status()}", p.contextID)
 	state := predictionState(status, p)
 	if state == "official" {
+		step = "official"
 		h.claimPrediction(s, p)
 		return
 	}
-	if state != "active" || ctx.Err() != nil || !h.livePrediction(s, p) {
-		log.Printf("prediction: skipped before request state=%s", state)
-		h.notePredictionStep("page_not_active")
+	if ctx.Err() != nil || !h.livePrediction(s, p) {
+		return
+	}
+	if state != "active" {
+		step = "page_not_active"
 		return
 	}
 	h.optionsMu.RLock()
@@ -429,10 +439,8 @@ func (h *Host) runPrediction(ctx context.Context, s *SurfaceSession, p *predicti
 		suggestion = ""
 	}
 	if ctx.Err() != nil || !h.livePrediction(s, p) {
-		h.notePredictionStep("cancelled")
 		return
 	}
-	isEmpty := suggestion == ""
 	id, _ := json.Marshal(msg.ID)
 	answer, _ := json.Marshal(suggestion)
 	expression := fmt.Sprintf(`(async () => {
@@ -440,29 +448,47 @@ func (h *Host) runPrediction(ctx context.Context, s *SurfaceSession, p *predicti
 		const api = globalThis.__kwgPrediction, status = api?.status();
 		let delivered = false;
 		if (status?.generation === %d && status.state === 'active') delivered = await api.deliver(%s,%s);
-		return { state: status?.state, generation: status?.generation, delivered };
+		const after = globalThis.__kwgPrediction?.status();
+		return { state: after?.state, generation: after?.generation, delivered };
 	})()`, p.pageGuard(), p.generation, id, answer)
-	result, _ := h.Evaluate(context.Background(), s.SessionID, expression, p.contextID)
-	if predictionState(result, p) == "official" {
-		h.notePredictionStep("official")
-		h.claimPrediction(s, p)
-		return
-	}
+	result, deliveryErr := h.Evaluate(context.Background(), s.SessionID, expression, p.contextID)
+	state = predictionState(result, p)
 	m, _ := result.(map[string]any)
-	delivered, _ := m["delivered"].(bool)
-	if err != nil {
-		h.notePredictionStep("predict_error")
-	} else if isEmpty {
-		h.notePredictionStep("empty_suggestion")
-	} else if delivered {
-		h.notePredictionStep("delivered")
-	} else {
-		h.notePredictionStep("deliver_rejected")
+	delivered, confirmed := m["delivered"].(bool)
+	switch {
+	case state == "official":
+		step = "official"
+		h.claimPrediction(s, p)
+	case ctx.Err() != nil || !h.livePrediction(s, p):
+		return
+	case err != nil:
+		step = "predict_error"
+		if failure, ok := err.(predictionFailure); ok {
+			step = string(failure)
+		}
+	case suggestion == "":
+		step = "empty_suggestion"
+	case deliveryErr != nil || !confirmed || state == "":
+		step = "page_error"
+	case state != "active":
+		step = "page_not_active"
+	case delivered:
+		step = "delivered"
+	default:
+		step = "deliver_rejected"
 	}
 }
 
-func (h *Host) notePredictionStep(step string) {
+func (h *Host) notePredictionStep(req *predictionRequest, step string) {
 	h.predictionNoteMu.Lock()
+	if step == "received" {
+		h.predictionLatest = req
+	} else if h.predictionLatest != req {
+		h.predictionNoteMu.Unlock()
+		return
+	} else {
+		h.predictionLatest = nil
+	}
 	h.predictionStep = step
 	h.predictionStepAt = time.Now()
 	h.predictionNoteMu.Unlock()
@@ -478,21 +504,23 @@ func (h *Host) predictionSnapshot() map[string]any {
 		at = 0
 	}
 	sessions := h.predictionSessions()
-	var states []string
+	states := make([]string, 0, len(sessions))
+	mounted := 0
 	for _, s := range sessions {
 		s.mu.Lock()
 		p := s.prediction
-		if p != nil && !p.retired && p.lastState != "" {
-			states = append(states, p.lastState)
+		if p != nil && !p.retired {
+			mounted++
+			if p.lastState != "" {
+				states = append(states, p.lastState)
+			}
 		}
 		s.mu.Unlock()
 	}
-	if states == nil {
-		states = []string{}
-	}
+	slices.Sort(states)
 	return map[string]any{
 		"hasSessions": len(sessions) > 0,
-		"mounted":     len(states),
+		"mounted":     mounted,
 		"pageStates":  states,
 		"lastStep":    step,
 		"lastAt":      at,

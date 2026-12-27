@@ -162,12 +162,15 @@ export function createKernelClient({configPath}) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	call := func(effort string, allow bool) {
-		_, _ = runPrediction(ctx, dir, rt, predictionRoute{Model: "test", Key: "only-" + "fixture"}, predictionFrame{Thinking: effort, Records: []json.RawMessage{}}, func() bool {
+		_, err := runPrediction(ctx, dir, rt, predictionRoute{Model: "test", Key: "only-" + "fixture"}, predictionFrame{Thinking: effort, Records: []json.RawMessage{}}, func() bool {
 			if effort == "medium" {
 				t.Error("effort changed during replay")
 			}
 			return allow
 		})
+		if effort == "medium" && err != predictionFailure("model_error") || effort == "" && err != predictionFailure("cancelled") {
+			t.Errorf("unexpected failure for %q: %#v", effort, err)
+		}
 	}
 	call("medium", false)
 	call("", false)

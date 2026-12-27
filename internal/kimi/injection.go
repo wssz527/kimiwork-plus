@@ -252,6 +252,7 @@ type Host struct {
 	loopDone          chan struct{}
 	predictionWorkers sync.WaitGroup
 	predictionNoteMu  sync.Mutex
+	predictionLatest  *predictionRequest
 	predictionStep    string
 	predictionStepAt  time.Time
 	// cancelBindings is closed and replaced whenever the attached pages are

@@ -49,7 +49,11 @@ func newPredictionPage(t *testing.T) *predictionPage {
 			p.retired.Add(1)
 			return nil
 		}
-		return map[string]any{"state": p.state.Load(), "generation": p.generation.Load()}
+		result := map[string]any{"state": p.state.Load(), "generation": p.generation.Load()}
+		if strings.Contains(expr, "await api.deliver(") {
+			result["delivered"] = !strings.Contains(expr, `api.deliver("id4",`)
+		}
+		return result
 	}
 	return p
 }
@@ -135,16 +139,18 @@ func TestPredictionHostModelAndEmptyReplies(t *testing.T) {
 			return "\"hello\"\n", nil
 		case 2:
 			return "", nil
+		case 4:
+			return "expired", nil
 		default:
 			return "partial answer", errors.New("sensitive diagnostic")
 		}
 	})
 	s := syncPredictionPage(t, h)
-	for i, want := range []string{`api.deliver("id1","\"hello\"\n")`, `api.deliver("id2","")`, `api.deliver("id3","")`} {
+	for i, want := range []string{`api.deliver("id1","\"hello\"\n")`, `api.deliver("id2","")`, `api.deliver("id3","")`, `api.deliver("id4","expired")`} {
 		h.handleEvent(s, predictionEvent(page.generation.Load(), "predict", fmt.Sprintf("id%d", i+1)))
 		eventually(t, want, func() bool { return strings.Contains(strings.Join(page.snapshotEvaluations(), "\n"), want) })
 		h.predictionWorkers.Wait()
-		if step := h.predictionSnapshot()["lastStep"]; step != []string{"deliver_rejected", "empty_suggestion", "predict_error"}[i] {
+		if step := h.predictionSnapshot()["lastStep"]; step != []string{"delivered", "empty_suggestion", "predict_error", "deliver_rejected"}[i] {
 			t.Fatalf("unexpected step for reply %d: %v", i+1, step)
 		}
 	}
@@ -159,7 +165,7 @@ func TestPredictionHostModelAndEmptyReplies(t *testing.T) {
 		defer s.mu.Unlock()
 		return s.prediction != nil && s.prediction.request == nil
 	})
-	if calls.Load() != 3 {
+	if calls.Load() != 4 {
 		t.Fatal("unknown state called prediction provider")
 	}
 }
@@ -416,12 +422,18 @@ func TestPredictionHostSynchronousOfficialDuringInstall(t *testing.T) {
 }
 
 func TestPredictionDiagnosticsSnapshot(t *testing.T) {
+	if predictionState(map[string]any{"state": "untrusted", "generation": float64(1)}, &predictionMount{generation: 1}) != "" {
+		t.Fatal("unexpected renderer status accepted")
+	}
 	h := &Host{}
 	if got := h.predictionSnapshot(); got["hasSessions"] != false || got["lastStep"] != "" {
 		t.Fatalf("zero host snapshot: %v", got)
 	}
-	h.notePredictionStep("received")
-	h.notePredictionStep("delivered")
+	older, current := &predictionRequest{}, &predictionRequest{}
+	h.notePredictionStep(older, "received")
+	h.notePredictionStep(current, "received")
+	h.notePredictionStep(current, "delivered")
+	h.notePredictionStep(older, "cancelled")
 	got := h.predictionSnapshot()
 	if got["lastStep"] != "delivered" || got["lastAt"] == 0 || got["pageStates"] == nil {
 		t.Fatalf("unexpected snapshot: %v", got)
