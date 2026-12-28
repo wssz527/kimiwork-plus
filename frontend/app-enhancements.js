@@ -199,8 +199,6 @@ function mountEnhancements({ onAdoptState, onRefresh, onRunAction, onExtBridgeId
           empty_suggestion: '上次预测没有返回建议。',
           predict_error: '上次预测失败。',
           runtime_error: '预测服务启动失败。',
-          shell_missing: '未找到 Git Bash，请检查 Kimi Work 安装是否完整。',
-          undo_error: '未能确认撤销后的会话内容，已跳过本次预测。',
           history_error: '未能读取已完成的主会话。',
           replay_error: '预测服务未能恢复会话上下文。',
           model_error: '预测服务未能确认当前模型或思考设置。',

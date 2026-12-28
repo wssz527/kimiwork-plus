@@ -558,12 +558,6 @@ test('prompt prediction only posts on explicit change when available and restore
   core.state.data.promptPrediction = { available: true, enabled: true, diagnostics: { pageStates: ['active'], lastStep: 'delivered', lastAt: Date.now() } };
   panel.render(core.state.data);
   assert.match(els['enh-prediction-notice'].textContent, /建议已送入输入框/);
-  for (const [step, hint] of [['shell_missing', /未找到 Git Bash/], ['undo_error', /撤销后的会话内容/]]) {
-    core.state.data.promptPrediction.diagnostics.lastStep = step;
-    panel.render(core.state.data);
-    assert.match(els['enh-prediction-notice'].textContent, hint);
-    assert.equal(toggle.checked, true);
-  }
   core.state.data.promptPrediction = { available: true };
   panel.render(core.state.data);
   assert.equal(row.hidden, false);
