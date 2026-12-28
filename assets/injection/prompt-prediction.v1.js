@@ -198,10 +198,8 @@
       // Work releases streaming/busy in its own completion handler and Vue flush.
       await Promise.resolve();
       if (current !== ticket) return;
-      if (ticket.i.props.busy || ticket.i.props.streaming) {
-        await ticket.i.proxy?.$nextTick?.();
-        if (current !== ticket) return;
-      }
+      await ticket.i.proxy?.$nextTick?.();
+      if (current !== ticket) return;
       observer.observe(document.body, {
         childList: true, subtree: true, characterData: true,
         attributeFilter: ['class', 'style', 'hidden', 'contenteditable'],
@@ -214,8 +212,8 @@
       ticket.timeout = setTimeout(() => { if (current === ticket) clear(); }, 30000);
       if (!await verify(ticket) || current !== ticket) return;
       const { id, sessionID, model } = ticket;
-      ticket.sent = true;
-      if (!send('predict', { id, key, sessionID, model })) pause();
+      ticket.sent = send('predict', { id, key, sessionID, model });
+      if (!ticket.sent) pause();
     } catch { if (current === ticket) pause(); }
   }
 
@@ -281,7 +279,11 @@
   globalThis.__kwgPrediction = {
     status() {
       sync();
-      if (live() && typeof globalThis.__kwgPredictionAction !== 'function') return null;
+      if (retired) return null;
+      if (live() && typeof globalThis.__kwgPredictionAction !== 'function') {
+        disconnect();
+        return null;
+      }
       return { state, generation };
     },
     deliver,

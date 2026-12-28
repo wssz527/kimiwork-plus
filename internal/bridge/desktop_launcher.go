@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"errors"
+	"log"
 	"runtime"
 	"sync"
 	"time"
@@ -26,6 +27,9 @@ func (s *Service) AttachDesktopLauncher(selfExe string, kimiExeFn func() string)
 		DesktopExe:       launcher.DesktopExecutableFromSibling(selfExe),
 		KimiExecutableFn: kimiExeFn,
 	})
+	if err := mgr.RefreshManagedShortcut(); err != nil {
+		log.Printf("desktop shortcut refresh failed: %s", core.ErrorCode(err))
+	}
 	s.mu.Lock()
 	s.DesktopLauncher = mgr
 	s.mu.Unlock()

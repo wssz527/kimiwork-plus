@@ -65,8 +65,8 @@ func TestPredictionSavedOptInAfterWorkStartup(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.n.refreshPredictionAvailability()
-	if f.c.attemptedSig != "ready" || f.c.lastAttemptAt.IsZero() {
-		t.Fatal("stable availability retried the same takeover")
+	if f.c.attemptedSig != "ready" || f.c.lastAttemptAt.IsZero() || !f.n.controller.Settings().PromptPrediction {
+		t.Fatal("temporary config change lost prediction or rearmed the same takeover")
 	}
 }
 

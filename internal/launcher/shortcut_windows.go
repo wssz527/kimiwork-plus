@@ -153,6 +153,15 @@ func (m *Manager) Inspect() Status {
 	return inspectWindowsShortcutCore(m.opts.StateDir, m.opts.DesktopExe, realWindowsShortcutBackend{})
 }
 
+func (m *Manager) RefreshManagedShortcut() error {
+	manifest, ok := readWinShortcutManifest(m.opts.StateDir)
+	if !ok || !manifest.Enabled || manifest.OptedOut || manifest.LaunchArguments != "--launch-kimi" {
+		return nil
+	}
+	_, err := writeWindowsShortcutCore(m.opts.StateDir, m.opts.DesktopExe, realWindowsShortcutBackend{}, true)
+	return err
+}
+
 // Enable takes over the Windows desktop Kimi.lnk safely and reversibly.
 func (m *Manager) Enable() (Status, error) {
 	return enableWindowsShortcutCore(m.opts.StateDir, m.opts.DesktopExe, realWindowsShortcutBackend{})

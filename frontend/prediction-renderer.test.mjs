@@ -138,8 +138,22 @@ test('lost host binding signals remount and an old preload cannot revive retired
   assert.deepEqual(h.actions.map(a => a.action), ['predict', 'cancel']);
   delete h.world.__kwgPredictionAction;
   assert.equal(h.engine.status(), null);
-  h.engine.retirePrevious();
   assert.equal(h.events.size, 0);
+  h.engine.retirePrevious();
+  assert.equal(h.engine.status(), null);
+});
+
+test('failed listener setup allows the host to remount the saved opt-in', async t => {
+  const h = harness(t);
+  const add = h.document.addEventListener;
+  h.document.addEventListener = () => { throw Error('page initializing'); };
+  assert.equal(h.install(4).status(), null);
+  assert.equal(h.events.size, 0);
+  h.document.addEventListener = add;
+  const next = h.install(5);
+  await tick();
+  assert.equal(next.status().state, 'active');
+  assert.equal(h.events.size, 1);
 });
 
 test('host sync retries a startup probe without a new status event or completion', async t => {
@@ -162,11 +176,17 @@ test('startup subscription before the Work completion handler waits for the Comp
   queueMicrotask(() => { h.props.busy = h.props.streaming = false; });
   await tick();
   assert.deepEqual(h.actions.map(a => a.action), ['predict']);
+  await h.engine.deliver(h.actions[0].id, '');
   h.props.busy = true;
   h.complete('second');
   queueMicrotask(() => { h.input('input'); h.props.busy = false; });
   await tick();
-  assert.deepEqual(h.actions.map(a => a.action), ['predict', 'cancel']);
+  assert.deepEqual(h.actions.map(a => a.action), ['predict']);
+  h.props.sendBlocked = true;
+  h.complete('third');
+  queueMicrotask(() => { h.props.sendBlocked = false; });
+  await tick();
+  assert.deepEqual(h.actions.map(a => a.action), ['predict', 'predict']);
 });
 
 test('only a new main completion requests a prediction, with the active session and model', async t => {

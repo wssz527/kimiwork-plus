@@ -301,7 +301,7 @@ func (n *Native) Configure(d core.Document) error {
 	if e := n.controller.Configure(settings); e != nil {
 		return e
 	}
-	n.predictionStarted = n.predictionStarted || nextPrediction
+	n.predictionStarted = core.PromptPrediction(d) && (n.predictionStarted || nextPrediction)
 	if enablingInjection {
 		if n.autoTakeover != nil {
 			n.autoTakeover.forgetAttempt()

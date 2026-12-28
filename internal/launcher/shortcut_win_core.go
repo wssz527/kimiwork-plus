@@ -167,7 +167,16 @@ func readShortcutBytes(path string) ([]byte, error) {
 }
 
 func sameWinPath(a, b string) bool {
-	return strings.EqualFold(filepath.Clean(strings.TrimSpace(a)), filepath.Clean(strings.TrimSpace(b)))
+	if strings.EqualFold(filepath.Clean(strings.TrimSpace(a)), filepath.Clean(strings.TrimSpace(b))) {
+		return true
+	}
+	// Explorer expands 8.3 paths such as RUNNER~1 when saving a link.
+	left, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	right, err := os.Stat(b)
+	return err == nil && os.SameFile(left, right)
 }
 
 func windowsShortcutArguments(stateDir string) string {
@@ -230,9 +239,12 @@ func inspectWindowsShortcutCore(stateDir, desktopExe string, backend WindowsShor
 		st.Enabled = true
 		st.State = StateActive
 		st.CanRestore = true
-		if desktopExe != "" && !sameWinPath(desktopExe, manifest.DesktopExe) {
+		if desktopExe == "" {
+			return st
+		}
+		if !sameWinPath(desktopExe, manifest.DesktopExe) {
 			st.Detail = "desktop_exe_changed"
-		} else if manifest.LaunchArguments != windowsShortcutArguments(stateDir) {
+		} else if !strings.EqualFold(manifest.LaunchArguments, windowsShortcutArguments(stateDir)) {
 			st.Detail = "shortcut_arguments_changed"
 		}
 		st.CanEnable = st.Detail != ""
@@ -260,6 +272,10 @@ func inspectWindowsShortcutCore(stateDir, desktopExe string, backend WindowsShor
 }
 
 func enableWindowsShortcutCore(stateDir, desktopExe string, backend WindowsShortcutBackend) (Status, error) {
+	return writeWindowsShortcutCore(stateDir, desktopExe, backend, false)
+}
+
+func writeWindowsShortcutCore(stateDir, desktopExe string, backend WindowsShortcutBackend, refreshOnly bool) (Status, error) {
 	if strings.TrimSpace(stateDir) == "" {
 		return Status{}, errors.New("launcher_state_dir_missing")
 	}
@@ -274,8 +290,16 @@ func enableWindowsShortcutCore(stateDir, desktopExe string, backend WindowsShort
 		return Status{}, errors.New("desktop_dir_unavailable")
 	}
 
+	lock, err := platform.AcquireLock(winShortcutDir(stateDir))
+	if err != nil {
+		return Status{}, err
+	}
+	defer lock.Release()
 	cur := inspectWindowsShortcutCore(stateDir, desktopExe, backend)
 	manifest, hasManifest := readWinShortcutManifest(stateDir)
+	if refreshOnly && (cur.State != StateActive || !hasManifest || manifest.OptedOut || manifest.LaunchArguments != "--launch-kimi" || !sameWinPath(manifest.OriginalPath, cur.TargetPath)) {
+		return cur, nil
+	}
 
 	// Already active and pointing at the same executable: idempotent no-op.
 	if cur.State == StateActive && cur.Detail == "" {
@@ -327,7 +351,7 @@ func enableWindowsShortcutCore(stateDir, desktopExe string, backend WindowsShort
 		}
 	}
 
-	tmpPath := filepath.Join(filepath.Dir(lnkPath), fmt.Sprintf(".Kimi.kwp-%d.lnk", time.Now().UnixNano()))
+	tmpPath := filepath.Join(winShortcutDir(stateDir), fmt.Sprintf(".Kimi.kwp-%d.lnk", time.Now().UnixNano()))
 	defer func() { _ = os.Remove(tmpPath) }()
 
 	args := windowsShortcutArguments(stateDir)
@@ -349,12 +373,8 @@ func enableWindowsShortcutCore(stateDir, desktopExe string, backend WindowsShort
 	if current, err := readShortcutBytes(lnkPath); err != nil || sha256Hex(current) != liveSHA {
 		return cur, errors.New("shortcut_modified_conflict")
 	}
-	if err := os.Rename(tmpPath, lnkPath); err != nil {
-		// Windows os.Rename may fail if destination exists on older filesystems/locks;
-		// fall back to direct atomic write only after backup is safely on disk.
-		if err2 := writeFileAtomic(lnkPath, managedBytes, 0o644); err2 != nil {
-			return cur, fmt.Errorf("shortcut_replace_failed: %w", err)
-		}
+	if err := writeFileAtomic(lnkPath, managedBytes, 0o644); err != nil {
+		return cur, fmt.Errorf("shortcut_replace_failed: %w", err)
 	}
 
 	nextManifest := WindowsShortcutManifest{
@@ -377,6 +397,14 @@ func enableWindowsShortcutCore(stateDir, desktopExe string, backend WindowsShort
 }
 
 func restoreWindowsShortcutCore(stateDir, desktopExe string, backend WindowsShortcutBackend, userOptOut bool) (Status, error) {
+	if winShortcutDir(stateDir) == "" {
+		return Status{}, errors.New("launcher_state_dir_missing")
+	}
+	lock, err := platform.AcquireLock(winShortcutDir(stateDir))
+	if err != nil {
+		return Status{}, err
+	}
+	defer lock.Release()
 	manifest, hasManifest := readWinShortcutManifest(stateDir)
 	if !hasManifest || !manifest.Enabled {
 		if userOptOut && stateDir != "" {

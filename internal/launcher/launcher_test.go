@@ -136,7 +136,10 @@ func TestWindowsShortcutTakeoverAndRestoreLifecycle(t *testing.T) {
 	if st := inspectWindowsShortcutCore(stateDir, desktopExe, backend); !st.Enabled || !st.CanEnable || !st.CanRestore {
 		t.Fatalf("legacy managed link cannot refresh: %+v", st)
 	}
-	if st, err := enableWindowsShortcutCore(stateDir, desktopExe, backend); err != nil || !st.Enabled || st.CanEnable || backend.notified != 2 {
+	if st := inspectWindowsShortcutCore(stateDir, "", backend); st.CanEnable || !st.CanRestore {
+		t.Fatal("restore-only operation offered an upgrade")
+	}
+	if st, err := writeWindowsShortcutCore(stateDir, desktopExe, backend, true); err != nil || !st.Enabled || st.CanEnable || backend.notified != 2 {
 		t.Fatalf("legacy refresh failed: %+v %v", st, err)
 	}
 
@@ -151,6 +154,10 @@ func TestWindowsShortcutTakeoverAndRestoreLifecycle(t *testing.T) {
 	restoredBytes, err := os.ReadFile(lnkPath)
 	if err != nil || !bytes.Equal(restoredBytes, origBytes) {
 		t.Fatalf("restored bytes do not match original .lnk")
+	}
+
+	if st, err := writeWindowsShortcutCore(stateDir, desktopExe, backend, true); err != nil || st.Enabled || !st.OptedOut {
+		t.Fatalf("automatic refresh reverted user opt-out: %+v %v", st, err)
 	}
 
 	// 5. Re-enable, then simulate user manually modifying Kimi.lnk -> conflict, refuse overwrite!
@@ -205,8 +212,8 @@ func TestWindowsShortcutAmbiguousAndOfficialOverwrite(t *testing.T) {
 	freshOfficialBytes := append(buildTestLnk(newOfficialTarget), 0x00, 0x00)
 	_ = os.WriteFile(filepath.Join(desktopDir, "Kimi.lnk"), freshOfficialBytes, 0o644)
 
-	st = inspectWindowsShortcutCore(stateDir, desktopExe, backend)
-	if st.State != StateAvailable || !st.CanEnable || st.Detail != "overwritten_by_official" {
+	st, err := writeWindowsShortcutCore(stateDir, desktopExe, backend, true)
+	if err != nil || st.State != StateAvailable || !st.CanEnable || st.Detail != "overwritten_by_official" || backend.notified != 1 {
 		t.Fatalf("expected available/overwritten_by_official after official update, got %+v", st)
 	}
 }

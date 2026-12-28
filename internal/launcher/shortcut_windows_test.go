@@ -16,6 +16,27 @@ import (
 	"github.com/wssz527/kimiwork-plus/internal/platform"
 )
 
+func TestMain(m *testing.M) {
+	if fixture := os.Getenv("KWP_SHORTCUT_TEST_FIXTURE"); fixture != "" {
+		switch filepath.Base(os.Args[0]) {
+		case "gateway-daemon.exe":
+			if len(os.Args) != 5 || os.Args[1] != "--state-dir" || os.Args[2] != fixture || os.Args[3] != "--port" || os.Args[4] != "" {
+				os.Exit(2)
+			}
+			if err := os.Rename(filepath.Join(fixture, "fixture.json"), filepath.Join(fixture, "desktop-endpoint.json")); err != nil {
+				os.Exit(3)
+			}
+			os.Exit(0)
+		case "Kimi.exe":
+			if err := os.WriteFile(filepath.Join(fixture, "official-opened"), nil, 0600); err != nil {
+				os.Exit(4)
+			}
+			os.Exit(0)
+		}
+	}
+	os.Exit(m.Run())
+}
+
 type testDesktop struct {
 	realWindowsShortcutBackend
 	dir string
@@ -36,8 +57,19 @@ func TestWindowsShortcutShellLaunch(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(official, []byte("fixture"), 0600); err != nil {
+	t.Setenv("KWP_SHORTCUT_TEST_FIXTURE", state)
+	exe, err := os.Executable()
+	if err != nil {
 		t.Fatal(err)
+	}
+	stub, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{official, filepath.Join(filepath.Dir(app), "gateway-daemon.exe")} {
+		if err := os.WriteFile(path, stub, 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	oldScript := `$ErrorActionPreference = 'Stop'; (New-Object -ComObject WScript.Shell).CreateShortcut(` + platform.PowerShellLiteral(filepath.Join(root, "Kimi.lnk.tmp")) + `)`
 	if err := platform.WindowsPowerShellCommand(oldScript).Run(); err == nil {
@@ -82,7 +114,7 @@ func TestWindowsShortcutShellLaunch(t *testing.T) {
 	}))
 	defer server.Close()
 	endpoint := fmt.Sprintf(`{"url":%q,"key":%q,"version":"1.0.0","buildId":"development","pid":1}`, server.URL, key)
-	if err := os.WriteFile(filepath.Join(state, "desktop-endpoint.json"), []byte(endpoint), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(state, "fixture.json"), []byte(endpoint), 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("KIMI_WORK_PLUS_STATE_DIR", filepath.Join(root, "unused default"))
@@ -91,21 +123,44 @@ func TestWindowsShortcutShellLaunch(t *testing.T) {
 		$file = %s
 		$folder = (New-Object -ComObject Shell.Application).NameSpace([IO.Path]::GetDirectoryName($file))
 		$s = $folder.ParseName('Kimi.lnk').GetLink
-		if ($s.Path -ne %s) { throw "Unexpected target $($s.Path)" }
-		if ($s.WorkingDirectory -ne %s) { throw "Unexpected directory $($s.WorkingDirectory)" }
-		if ($s.Arguments -cne %s) { throw "Unexpected arguments $($s.Arguments)" }
 		$icon = ''; $index = $s.GetIconLocation([ref]$icon)
-		if ("$icon,$index" -ne %s) { throw "Unexpected icon $icon,$index" }
-		$p = Start-Process -FilePath $file -PassThru
-		if (!$p.WaitForExit(15000) -or $p.ExitCode -ne 0) { throw 'Desktop launch failed' }`,
-		q(link), q(app), q(filepath.Dir(app)), q(`--launch-kimi --state-dir "`+state+`"`), q(official+",0"))
-	if out, err := platform.WindowsPowerShellCommand(script).CombinedOutput(); err != nil || opens.Load() != 1 {
-		t.Fatalf(".lnk launch: %v %s, open-work calls: %d", err, out, opens.Load())
+		[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+		@{target=$s.Path; working=$s.WorkingDirectory; arguments=$s.Arguments; icon=$icon; index=$index} | ConvertTo-Json -Compress`, q(link))
+	out, err := platform.WindowsPowerShellCommand(script).Output()
+	if err != nil {
+		if exit, ok := err.(*exec.ExitError); ok {
+			t.Logf("read shell properties: %s", exit.Stderr)
+		}
+		t.Fatal(err)
+	}
+	var props struct {
+		Target, Working, Arguments, Icon string
+		Index                            int
+	}
+	if err := json.Unmarshal(out, &props); err != nil || !sameWinPath(props.Target, app) || !sameWinPath(props.Working, filepath.Dir(app)) || props.Arguments != `--launch-kimi --state-dir "`+state+`"` || !sameWinPath(props.Icon, official) || props.Index != 0 {
+		t.Fatalf("read shell properties: %v %s", err, out)
+	}
+	launch := `$ErrorActionPreference = 'Stop'; $p = Start-Process -FilePath ` + q(link) + ` -PassThru; if (!$p.WaitForExit(15000) -or $p.ExitCode -ne 0) { throw 'Desktop launch failed' }`
+	for _, mode := range []string{"cold", "warm"} {
+		want := opens.Load() + 1
+		if out, err := platform.WindowsPowerShellCommand(launch).CombinedOutput(); err != nil || opens.Load() != want {
+			t.Fatalf("%s .lnk launch: %v %s, open-work calls: %d", mode, err, out, opens.Load())
+		}
+		t.Logf("%s launch requested open-work once", mode)
+	}
+	if _, err := os.Stat(filepath.Join(state, "official-opened")); !os.IsNotExist(err) {
+		t.Fatal("managed shortcut unexpectedly invoked the fallback")
 	}
 	if st, err := restoreWindowsShortcutCore(state, app, backend, true); err != nil || !st.OptedOut {
 		t.Fatalf("restore: %+v %v", st, err)
 	}
 	if data, err := os.ReadFile(link); err != nil || !bytes.Equal(data, original) {
 		t.Fatal("original shortcut was not restored verbatim")
+	}
+	if out, err := platform.WindowsPowerShellCommand(launch).CombinedOutput(); err != nil || opens.Load() != 2 {
+		t.Fatalf("restored launch: %v %s, open-work calls: %d", err, out, opens.Load())
+	}
+	if _, err := os.Stat(filepath.Join(state, "official-opened")); err != nil {
+		t.Fatal("restored link did not open the original target")
 	}
 }
