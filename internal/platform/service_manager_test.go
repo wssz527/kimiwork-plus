@@ -559,8 +559,8 @@ func TestQuoteWindowsFollowsCommandLineRules(t *testing.T) {
 		// the parser hands back exactly three backslashes and a quote.
 		{`a\\\"`, `"a\\\\\\\""`},
 	} {
-		if got := quoteWindows(tc.in); got != tc.want {
-			t.Fatalf("quoteWindows(%q) = %s, want %s", tc.in, got, tc.want)
+		if got := QuoteWindows(tc.in); got != tc.want {
+			t.Fatalf("QuoteWindows(%q) = %s, want %s", tc.in, got, tc.want)
 		}
 	}
 }

@@ -53,6 +53,9 @@ func (f *fakeWinBackend) DesktopDir() (string, error) { return f.desktopDir, nil
 func (f *fakeWinBackend) NotifyShell()                { f.notified++ }
 func (f *fakeWinBackend) EnvMap() map[string]string   { return f.env }
 func (f *fakeWinBackend) WriteShortcut(lnkPath, targetExe, args, workDir, iconLocation, description string) error {
+	if filepath.Ext(lnkPath) != ".lnk" {
+		return os.ErrInvalid
+	}
 	f.lastArgs = args
 	f.lastIcon = iconLocation
 	return os.WriteFile(lnkPath, buildTestLnk(targetExe), 0o644)
@@ -110,7 +113,7 @@ func TestWindowsShortcutTakeoverAndRestoreLifecycle(t *testing.T) {
 	if !st.Enabled || st.State != StateActive || !st.CanRestore {
 		t.Fatalf("expected active state after enable, got %+v", st)
 	}
-	if backend.lastArgs != "--launch-kimi" || backend.lastIcon != origTarget+",0" {
+	if backend.lastArgs != `--launch-kimi --state-dir "`+stateDir+`"` || backend.lastIcon != origTarget+",0" {
 		t.Fatalf("unexpected shortcut args/icon: args=%q icon=%q", backend.lastArgs, backend.lastIcon)
 	}
 	if RecordedOriginalKimiExecutable(stateDir) != origTarget {
@@ -120,6 +123,24 @@ func TestWindowsShortcutTakeoverAndRestoreLifecycle(t *testing.T) {
 	// Idempotent re-enable does not corrupt backup.
 	if _, err := enableWindowsShortcutCore(stateDir, desktopExe, backend); err != nil {
 		t.Fatalf("idempotent enable failed: %v", err)
+	}
+
+	manifest, ok := readWinShortcutManifest(stateDir)
+	if !ok || backend.notified != 1 {
+		t.Fatal("unchanged shortcut was rewritten")
+	}
+	manifest.LaunchArguments = "--launch-kimi"
+	if err := writeWinShortcutManifest(stateDir, manifest); err != nil {
+		t.Fatal(err)
+	}
+	if st := inspectWindowsShortcutCore(stateDir, desktopExe, backend); !st.Enabled || !st.CanEnable || !st.CanRestore {
+		t.Fatalf("legacy managed link cannot refresh: %+v", st)
+	}
+	if st := inspectWindowsShortcutCore(stateDir, "", backend); st.CanEnable || !st.CanRestore {
+		t.Fatal("restore-only operation offered an upgrade")
+	}
+	if st, err := writeWindowsShortcutCore(stateDir, desktopExe, backend, true); err != nil || !st.Enabled || st.CanEnable || backend.notified != 2 {
+		t.Fatalf("legacy refresh failed: %+v %v", st, err)
 	}
 
 	// 4. User disables -> restores verbatim original bytes & records opt-out.
@@ -133,6 +154,10 @@ func TestWindowsShortcutTakeoverAndRestoreLifecycle(t *testing.T) {
 	restoredBytes, err := os.ReadFile(lnkPath)
 	if err != nil || !bytes.Equal(restoredBytes, origBytes) {
 		t.Fatalf("restored bytes do not match original .lnk")
+	}
+
+	if st, err := writeWindowsShortcutCore(stateDir, desktopExe, backend, true); err != nil || st.Enabled || !st.OptedOut {
+		t.Fatalf("automatic refresh reverted user opt-out: %+v %v", st, err)
 	}
 
 	// 5. Re-enable, then simulate user manually modifying Kimi.lnk -> conflict, refuse overwrite!
@@ -187,8 +212,8 @@ func TestWindowsShortcutAmbiguousAndOfficialOverwrite(t *testing.T) {
 	freshOfficialBytes := append(buildTestLnk(newOfficialTarget), 0x00, 0x00)
 	_ = os.WriteFile(filepath.Join(desktopDir, "Kimi.lnk"), freshOfficialBytes, 0o644)
 
-	st = inspectWindowsShortcutCore(stateDir, desktopExe, backend)
-	if st.State != StateAvailable || !st.CanEnable || st.Detail != "overwritten_by_official" {
+	st, err := writeWindowsShortcutCore(stateDir, desktopExe, backend, true)
+	if err != nil || st.State != StateAvailable || !st.CanEnable || st.Detail != "overwritten_by_official" || backend.notified != 1 {
 		t.Fatalf("expected available/overwritten_by_official after official update, got %+v", st)
 	}
 }

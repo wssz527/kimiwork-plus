@@ -7,10 +7,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
+	"unsafe"
 
-	"github.com/wssz527/kimiwork-plus/internal/platform"
+	"golang.org/x/sys/windows"
 )
 
 var (
@@ -21,12 +23,9 @@ var (
 type realWindowsShortcutBackend struct{}
 
 func (realWindowsShortcutBackend) DesktopDir() (string, error) {
-	out, err := platform.WindowsPowerShellCommand(`[Environment]::GetFolderPath('DesktopDirectory')`).Output()
-	if err == nil {
-		if dir := strings.TrimSpace(string(out)); dir != "" {
-			if info, statErr := os.Stat(dir); statErr == nil && info.IsDir() {
-				return dir, nil
-			}
+	if dir, err := windows.KnownFolderPath(windows.FOLDERID_Desktop, 0); err == nil && dir != "" {
+		if info, statErr := os.Stat(dir); statErr == nil && info.IsDir() {
+			return dir, nil
 		}
 	}
 	if profile := strings.TrimSpace(os.Getenv("USERPROFILE")); profile != "" {
@@ -44,21 +43,91 @@ func (realWindowsShortcutBackend) DesktopDir() (string, error) {
 	return "", fmt.Errorf("desktop_dir_unavailable")
 }
 
-func (realWindowsShortcutBackend) WriteShortcut(lnkPath, targetExe, args, workDir, iconLocation, description string) error {
-	ps := fmt.Sprintf(
-		`$s = (New-Object -ComObject WScript.Shell).CreateShortcut(%s); $s.TargetPath = %s; $s.Arguments = %s; $s.WorkingDirectory = %s; $s.IconLocation = %s; $s.Description = %s; $s.Save()`,
-		platform.PowerShellLiteral(lnkPath),
-		platform.PowerShellLiteral(targetExe),
-		platform.PowerShellLiteral(args),
-		platform.PowerShellLiteral(workDir),
-		platform.PowerShellLiteral(iconLocation),
-		platform.PowerShellLiteral(description),
-	)
-	out, err := platform.WindowsPowerShellCommand(ps).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out)))
+// IShellLinkW and IPersistFile keep both the link path and arguments in UTF-16.
+// The legacy WScript shortcut writer loses characters outside the system code page.
+type shellLinkW struct {
+	vtbl *struct {
+		queryInterface, addRef, release              uintptr
+		getPath, getIDList, setIDList                uintptr
+		getDescription, setDescription               uintptr
+		getWorkingDirectory, setWorkingDirectory     uintptr
+		getArguments, setArguments                   uintptr
+		getHotkey, setHotkey, getShowCmd, setShowCmd uintptr
+		getIconLocation, setIconLocation             uintptr
+		setRelativePath, resolve, setPath            uintptr
+	}
+}
+
+type persistFile struct {
+	vtbl *struct {
+		queryInterface, addRef, release uintptr
+		getClassID, isDirty, load, save uintptr
+	}
+}
+
+func shellResult(operation string, hr uintptr) error {
+	if int32(hr) < 0 {
+		return fmt.Errorf("%s: HRESULT %#x", operation, uint32(hr))
 	}
 	return nil
+}
+
+func (realWindowsShortcutBackend) WriteShortcut(lnkPath, targetExe, args, workDir, iconLocation, description string) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := windows.CoInitializeEx(0, windows.COINIT_APARTMENTTHREADED); err != nil && err != syscall.Errno(1) {
+		return err
+	}
+	defer windows.CoUninitialize()
+	classID, _ := windows.GUIDFromString("{00021401-0000-0000-C000-000000000046}")
+	linkID, _ := windows.GUIDFromString("{000214F9-0000-0000-C000-000000000046}")
+	persistID, _ := windows.GUIDFromString("{0000010B-0000-0000-C000-000000000046}")
+	var link *shellLinkW
+	create := windows.NewLazySystemDLL("ole32.dll").NewProc("CoCreateInstance")
+	hr, _, _ := create.Call(uintptr(unsafe.Pointer(&classID)), 0, windows.CLSCTX_INPROC_SERVER, uintptr(unsafe.Pointer(&linkID)), uintptr(unsafe.Pointer(&link)))
+	if err := shellResult("CoCreateInstance", hr); err != nil {
+		return err
+	}
+	defer syscall.SyscallN(link.vtbl.release, uintptr(unsafe.Pointer(link)))
+	for _, field := range []struct {
+		name   string
+		setter uintptr
+		value  string
+	}{
+		{"SetPath", link.vtbl.setPath, targetExe},
+		{"SetArguments", link.vtbl.setArguments, args},
+		{"SetWorkingDirectory", link.vtbl.setWorkingDirectory, workDir},
+		{"SetDescription", link.vtbl.setDescription, description},
+	} {
+		value, err := windows.UTF16PtrFromString(field.value)
+		if err != nil {
+			return err
+		}
+		hr, _, _ = syscall.SyscallN(field.setter, uintptr(unsafe.Pointer(link)), uintptr(unsafe.Pointer(value)))
+		if err := shellResult(field.name, hr); err != nil {
+			return err
+		}
+	}
+	icon, err := windows.UTF16PtrFromString(strings.TrimSuffix(iconLocation, ",0"))
+	if err != nil {
+		return err
+	}
+	hr, _, _ = syscall.SyscallN(link.vtbl.setIconLocation, uintptr(unsafe.Pointer(link)), uintptr(unsafe.Pointer(icon)), 0)
+	if err := shellResult("SetIconLocation", hr); err != nil {
+		return err
+	}
+	var file *persistFile
+	hr, _, _ = syscall.SyscallN(link.vtbl.queryInterface, uintptr(unsafe.Pointer(link)), uintptr(unsafe.Pointer(&persistID)), uintptr(unsafe.Pointer(&file)))
+	if err := shellResult("IPersistFile", hr); err != nil {
+		return err
+	}
+	defer syscall.SyscallN(file.vtbl.release, uintptr(unsafe.Pointer(file)))
+	path, err := windows.UTF16PtrFromString(lnkPath)
+	if err != nil {
+		return err
+	}
+	hr, _, _ = syscall.SyscallN(file.vtbl.save, uintptr(unsafe.Pointer(file)), uintptr(unsafe.Pointer(path)), 1)
+	return shellResult("Save", hr)
 }
 
 func (realWindowsShortcutBackend) NotifyShell() {
@@ -82,6 +151,15 @@ func (realWindowsShortcutBackend) EnvMap() map[string]string {
 // Inspect returns the current Windows desktop Kimi.lnk takeover status.
 func (m *Manager) Inspect() Status {
 	return inspectWindowsShortcutCore(m.opts.StateDir, m.opts.DesktopExe, realWindowsShortcutBackend{})
+}
+
+func (m *Manager) RefreshManagedShortcut() error {
+	manifest, ok := readWinShortcutManifest(m.opts.StateDir)
+	if !ok || !manifest.Enabled || manifest.OptedOut || manifest.LaunchArguments != "--launch-kimi" {
+		return nil
+	}
+	_, err := writeWindowsShortcutCore(m.opts.StateDir, m.opts.DesktopExe, realWindowsShortcutBackend{}, true)
+	return err
 }
 
 // Enable takes over the Windows desktop Kimi.lnk safely and reversibly.

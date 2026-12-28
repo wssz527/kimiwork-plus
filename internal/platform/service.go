@@ -282,9 +282,9 @@ func windowsCommandLine(options ServiceOptions) string {
 	if logPath := windowsLogPath(options); logPath != "" {
 		arguments = append(arguments, "--log-path", logPath)
 	}
-	commandLine := quoteWindows(options.Binary)
+	commandLine := QuoteWindows(options.Binary)
 	for _, argument := range arguments {
-		commandLine += " " + quoteWindows(argument)
+		commandLine += " " + QuoteWindows(argument)
 	}
 	return commandLine
 }
@@ -312,7 +312,7 @@ func boolTag(value bool) string {
 	return "false"
 }
 
-// quoteWindows quotes one argument for a Windows command line, following the
+// QuoteWindows quotes one argument for a Windows command line, following the
 // CommandLineToArgvW rules both Explorer and CreateProcess apply:
 //
 //   - the value is wrapped in double quotes;
@@ -321,7 +321,7 @@ func boolTag(value bool) string {
 //
 // The product's own path contains a space and a "+", which is exactly the case an
 // unquoted value breaks.
-func quoteWindows(value string) string {
+func QuoteWindows(value string) string {
 	var out strings.Builder
 	out.WriteByte('"')
 	backslashes := 0

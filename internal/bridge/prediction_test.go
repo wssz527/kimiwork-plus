@@ -2,10 +2,73 @@ package bridge
 
 import (
 	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/wssz527/kimiwork-plus/internal/core"
+	"github.com/wssz527/kimiwork-plus/internal/kimi"
 )
+
+func TestPredictionSavedOptInAfterWorkStartup(t *testing.T) {
+	archive := os.Getenv("KWP_TEST_WORK_ASAR")
+	if archive == "" {
+		t.Skip("requires the verified Work installation")
+	}
+	f := newTakeoverFixture(t, true)
+	s := f.n.controller.Settings()
+	s.Installation = kimi.Installation{Archive: archive, Platform: runtime.GOOS, Version: "3.2.35", Application: kimi.ExecutableCandidates(archive, runtime.GOOS)[0]}
+	if err := f.n.controller.Configure(s); err != nil {
+		t.Fatal(err)
+	}
+	_, rev, err := f.n.service.Store.Read()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.n.service.Store.Update(rev, func(d core.Document) error {
+		d[core.PromptPredictionKey] = core.Document{"enabled": true}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.c.attemptedSig, f.c.lastAttemptAt = "starting", f.now
+	f.n.refreshPredictionAvailability()
+	if f.n.controller.Settings().PromptPrediction || f.c.attemptedSig != "starting" {
+		t.Fatal("prediction enabled before Work was ready")
+	}
+	dir := filepath.Join(f.home, "runtime", "kimi-code", "home")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte("[models]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.home, kimi.NativeWorkConfig), []byte(`{"credentials":{"kimiWeb":{"userId":"test-account"}}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.n.refreshPredictionAvailability()
+	if !f.n.controller.Settings().PromptPrediction {
+		t.Fatalf("opt-in not restored: %s", f.n.controller.PredictionUnavailableReason())
+	}
+	if f.c.attemptedSig != "" || !f.c.lastAttemptAt.IsZero() {
+		t.Fatal("startup attempt still blocks prediction takeover")
+	}
+	f.c.attemptedSig, f.c.lastAttemptAt = "ready", f.now
+	f.n.refreshPredictionAvailability()
+	config := filepath.Join(dir, "config.toml")
+	if err := os.WriteFile(config, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.n.refreshPredictionAvailability()
+	if err := os.WriteFile(config, []byte("[models]\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.n.refreshPredictionAvailability()
+	if f.c.attemptedSig != "ready" || f.c.lastAttemptAt.IsZero() || !f.n.controller.Settings().PromptPrediction {
+		t.Fatal("temporary config change lost prediction or rearmed the same takeover")
+	}
+}
 
 func TestPredictionPreferenceExplicitAndIndependent(t *testing.T) {
 	svc, _, _, _ := newV12TestService(t)

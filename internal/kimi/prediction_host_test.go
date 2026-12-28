@@ -262,6 +262,26 @@ func TestPredictionHostReusedContextCannotClaimNewDocument(t *testing.T) {
 	}
 }
 
+func TestPredictionHostRecoversMissingBinding(t *testing.T) {
+	page := newPredictionPage(t)
+	c, err := NewController(ControllerSettings{StateDir: t.TempDir(), PromptPrediction: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.child = &Child{pipe: newHarness(t, page.fakePage).pipe, exitWait: make(chan struct{})}
+	t.Cleanup(func() { c.DetachInjection(context.Background()) })
+	c.Tick(t.Context())
+	first := page.generation.Load()
+	page.state.Store("")
+	c.Tick(t.Context())
+	page.state.Store("active")
+	c.Tick(t.Context())
+	c.Tick(t.Context())
+	if first == 0 || first == page.generation.Load() || page.mounts.Load() != 2 || page.retired.Load() != 1 || len(page.predictionBindings) != 2 {
+		t.Fatalf("expected exactly one remount, mounts=%d retired=%d bindings=%d", page.mounts.Load(), page.retired.Load(), len(page.predictionBindings))
+	}
+}
+
 func TestPredictionHostRuntimeTogglePreservesOtherScripts(t *testing.T) {
 	page := newPredictionPage(t)
 	c, err := NewController(ControllerSettings{StateDir: t.TempDir(), SidebarMenu: true,

@@ -114,6 +114,7 @@ type Native struct {
 	lastPrediction      map[string]any
 	watchWake           chan struct{}
 	predictionAvailable bool
+	predictionStarted   bool
 }
 
 func AttachNative(ctx context.Context, s *Service, gateway *Runtime) (*Native, error) {
@@ -300,6 +301,7 @@ func (n *Native) Configure(d core.Document) error {
 	if e := n.controller.Configure(settings); e != nil {
 		return e
 	}
+	n.predictionStarted = core.PromptPrediction(d) && (n.predictionStarted || nextPrediction)
 	if enablingInjection {
 		if n.autoTakeover != nil {
 			n.autoTakeover.forgetAttempt()
@@ -339,6 +341,13 @@ func (n *Native) refreshPredictionAvailability() {
 		settings.PromptPrediction = enabled
 		if n.controller.Configure(settings) != nil {
 			return
+		}
+		// Re-arm once for a saved opt-in that became usable after startup.
+		if enabled && !n.predictionStarted {
+			n.predictionStarted = true
+			if n.autoTakeover != nil {
+				n.autoTakeover.forgetAttempt()
+			}
 		}
 	}
 	if available != n.predictionAvailable {

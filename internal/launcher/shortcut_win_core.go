@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wssz527/kimiwork-plus/internal/platform"
 	"github.com/wssz527/kimiwork-plus/internal/winlnk"
 )
 
@@ -23,17 +24,17 @@ const (
 // Kimi.lnk so inspection, idempotent upgrades, and verbatim restoration all
 // verify SHA-256 digests before touching the desktop file.
 type WindowsShortcutManifest struct {
-	Version          int    `json:"version"`
-	Enabled          bool   `json:"enabled"`
-	OptedOut         bool   `json:"optedOut,omitempty"`
-	OriginalPath     string `json:"originalPath,omitempty"`
-	OriginalTarget   string `json:"originalTarget,omitempty"`
-	OriginalIcon     string `json:"originalIcon,omitempty"`
-	OriginalSHA256   string `json:"originalSha256,omitempty"`
-	ManagedSHA256    string `json:"managedSha256,omitempty"`
-	DesktopExe       string `json:"desktopExe,omitempty"`
-	LaunchArguments  string `json:"launchArguments,omitempty"`
-	UpdatedAtUnixMS  int64  `json:"updatedAt,omitempty"`
+	Version         int    `json:"version"`
+	Enabled         bool   `json:"enabled"`
+	OptedOut        bool   `json:"optedOut,omitempty"`
+	OriginalPath    string `json:"originalPath,omitempty"`
+	OriginalTarget  string `json:"originalTarget,omitempty"`
+	OriginalIcon    string `json:"originalIcon,omitempty"`
+	OriginalSHA256  string `json:"originalSha256,omitempty"`
+	ManagedSHA256   string `json:"managedSha256,omitempty"`
+	DesktopExe      string `json:"desktopExe,omitempty"`
+	LaunchArguments string `json:"launchArguments,omitempty"`
+	UpdatedAtUnixMS int64  `json:"updatedAt,omitempty"`
 }
 
 // WindowsShortcutBackend abstracts OS-specific Desktop directory resolution,
@@ -166,7 +167,20 @@ func readShortcutBytes(path string) ([]byte, error) {
 }
 
 func sameWinPath(a, b string) bool {
-	return strings.EqualFold(filepath.Clean(strings.TrimSpace(a)), filepath.Clean(strings.TrimSpace(b)))
+	if strings.EqualFold(filepath.Clean(strings.TrimSpace(a)), filepath.Clean(strings.TrimSpace(b))) {
+		return true
+	}
+	// Explorer expands 8.3 paths such as RUNNER~1 when saving a link.
+	left, err := os.Stat(a)
+	if err != nil {
+		return false
+	}
+	right, err := os.Stat(b)
+	return err == nil && os.SameFile(left, right)
+}
+
+func windowsShortcutArguments(stateDir string) string {
+	return "--launch-kimi --state-dir " + platform.QuoteWindows(stateDir)
 }
 
 func inspectWindowsShortcutCore(stateDir, desktopExe string, backend WindowsShortcutBackend) Status {
@@ -225,12 +239,15 @@ func inspectWindowsShortcutCore(stateDir, desktopExe string, backend WindowsShor
 		st.Enabled = true
 		st.State = StateActive
 		st.CanRestore = true
-		if sameWinPath(desktopExe, manifest.DesktopExe) || desktopExe == "" {
+		if desktopExe == "" {
 			return st
 		}
-		// Installed path moved (e.g. directory change); still active & restorable, and can re-enable to refresh.
-		st.Detail = "desktop_exe_changed"
-		st.CanEnable = true
+		if !sameWinPath(desktopExe, manifest.DesktopExe) {
+			st.Detail = "desktop_exe_changed"
+		} else if !strings.EqualFold(manifest.LaunchArguments, windowsShortcutArguments(stateDir)) {
+			st.Detail = "shortcut_arguments_changed"
+		}
+		st.CanEnable = st.Detail != ""
 		return st
 	}
 
@@ -255,6 +272,10 @@ func inspectWindowsShortcutCore(stateDir, desktopExe string, backend WindowsShor
 }
 
 func enableWindowsShortcutCore(stateDir, desktopExe string, backend WindowsShortcutBackend) (Status, error) {
+	return writeWindowsShortcutCore(stateDir, desktopExe, backend, false)
+}
+
+func writeWindowsShortcutCore(stateDir, desktopExe string, backend WindowsShortcutBackend, refreshOnly bool) (Status, error) {
 	if strings.TrimSpace(stateDir) == "" {
 		return Status{}, errors.New("launcher_state_dir_missing")
 	}
@@ -269,8 +290,16 @@ func enableWindowsShortcutCore(stateDir, desktopExe string, backend WindowsShort
 		return Status{}, errors.New("desktop_dir_unavailable")
 	}
 
+	lock, err := platform.AcquireLock(winShortcutDir(stateDir))
+	if err != nil {
+		return Status{}, err
+	}
+	defer lock.Release()
 	cur := inspectWindowsShortcutCore(stateDir, desktopExe, backend)
 	manifest, hasManifest := readWinShortcutManifest(stateDir)
+	if refreshOnly && (cur.State != StateActive || !hasManifest || manifest.OptedOut || manifest.LaunchArguments != "--launch-kimi" || !sameWinPath(manifest.OriginalPath, cur.TargetPath)) {
+		return cur, nil
+	}
 
 	// Already active and pointing at the same executable: idempotent no-op.
 	if cur.State == StateActive && cur.Detail == "" {
@@ -301,8 +330,9 @@ func enableWindowsShortcutCore(stateDir, desktopExe string, backend WindowsShort
 		origSHA    string
 	)
 	if cur.State == StateActive && hasManifest && manifest.OriginalSHA256 != "" && ValidateOfficialKimiExecutable("windows", manifest.OriginalTarget) {
-		// Refreshing an already-taken-over shortcut to a new KimiWorkPlus.exe path:
-		// preserve the existing verified backup rather than overwriting it with our shim.
+		if manifest.ManagedSHA256 != liveSHA {
+			return cur, errors.New("shortcut_modified_conflict")
+		}
 		backupBytes, bErr := os.ReadFile(winShortcutBackupPath(stateDir))
 		if bErr != nil || sha256Hex(backupBytes) != manifest.OriginalSHA256 {
 			return cur, errors.New("shortcut_backup_missing")
@@ -321,10 +351,10 @@ func enableWindowsShortcutCore(stateDir, desktopExe string, backend WindowsShort
 		}
 	}
 
-	tmpPath := filepath.Join(filepath.Dir(lnkPath), fmt.Sprintf(".Kimi.lnk.kwp-%d.tmp", time.Now().UnixNano()))
+	tmpPath := filepath.Join(winShortcutDir(stateDir), fmt.Sprintf(".Kimi.kwp-%d.lnk", time.Now().UnixNano()))
 	defer func() { _ = os.Remove(tmpPath) }()
 
-	args := "--launch-kimi"
+	args := windowsShortcutArguments(stateDir)
 	iconLoc := origTarget + ",0"
 	workDir := filepath.Dir(desktopExe)
 	if err := backend.WriteShortcut(tmpPath, desktopExe, args, workDir, iconLoc, "Kimi"); err != nil {
@@ -340,12 +370,11 @@ func enableWindowsShortcutCore(stateDir, desktopExe string, backend WindowsShort
 	}
 	managedSHA := sha256Hex(managedBytes)
 
-	if err := os.Rename(tmpPath, lnkPath); err != nil {
-		// Windows os.Rename may fail if destination exists on older filesystems/locks;
-		// fall back to direct atomic write only after backup is safely on disk.
-		if err2 := writeFileAtomic(lnkPath, managedBytes, 0o644); err2 != nil {
-			return cur, fmt.Errorf("shortcut_replace_failed: %w", err)
-		}
+	if current, err := readShortcutBytes(lnkPath); err != nil || sha256Hex(current) != liveSHA {
+		return cur, errors.New("shortcut_modified_conflict")
+	}
+	if err := writeFileAtomic(lnkPath, managedBytes, 0o644); err != nil {
+		return cur, fmt.Errorf("shortcut_replace_failed: %w", err)
 	}
 
 	nextManifest := WindowsShortcutManifest{
@@ -368,6 +397,14 @@ func enableWindowsShortcutCore(stateDir, desktopExe string, backend WindowsShort
 }
 
 func restoreWindowsShortcutCore(stateDir, desktopExe string, backend WindowsShortcutBackend, userOptOut bool) (Status, error) {
+	if winShortcutDir(stateDir) == "" {
+		return Status{}, errors.New("launcher_state_dir_missing")
+	}
+	lock, err := platform.AcquireLock(winShortcutDir(stateDir))
+	if err != nil {
+		return Status{}, err
+	}
+	defer lock.Release()
 	manifest, hasManifest := readWinShortcutManifest(stateDir)
 	if !hasManifest || !manifest.Enabled {
 		if userOptOut && stateDir != "" {
