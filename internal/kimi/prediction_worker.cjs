@@ -76,10 +76,14 @@ async function run() {
     await client.close();
   }
 }
+function fail(err) {
+  const probing = stage === 'client' || stage === 'create';
+  const failure = probing && err?.code === 'shell.git_bash_not_found' ? 'shell_missing' : stage;
+  process.stdout.write(failure + '\n', () => process.exit(1));
+}
+// The host probe runs concurrently with modelReady and can reject first.
+process.once('unhandledRejection', fail);
 run().then(
   text => process.stdout.write(JSON.stringify(stopped ? null : text) + '\n', () => process.exit(0)),
-  err => {
-    const failure = stage === 'create' && err?.code === 'shell.git_bash_not_found' ? 'shell_missing' : stage;
-    process.stdout.write(failure + '\n', () => process.exit(1));
-  },
+  fail,
 );

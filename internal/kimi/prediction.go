@@ -209,7 +209,7 @@ func predictionHistory(data []byte, alias string, now time.Time) (predictionFram
 	if len(data) == 0 || len(data) > conversationRecordsMaxBytes || data[len(data)-1] != '\n' || !utf8.Valid(data) {
 		return f, errPredictionUnavailable
 	}
-	var bound, used string
+	var used string
 	var ended, completed bool
 	digest := sha256.New()
 	undo := predictionUndo{branch: "main", seen: map[string]bool{"main": true}}
@@ -245,12 +245,11 @@ func predictionHistory(data []byte, alias string, now time.Time) (predictionFram
 		}
 		switch r.Type {
 		case "profile.bind", "config.update":
-			if r.ModelAlias != "" {
-				bound = r.ModelAlias
-			}
-			if effort := firstNonEmpty(r.ThinkingEffort, r.ThinkingLevel); effort != "" {
-				f.Thinking = effort
-			}
+			last := undo.binding()
+			undo.bindings = append(undo.bindings, predictionBinding{
+				line: lineNo, model: firstNonEmpty(r.ModelAlias, last.model),
+				thinking: firstNonEmpty(r.ThinkingEffort, r.ThinkingLevel, last.thinking),
+			})
 			continue
 		case "usage.record":
 			if r.UsageScope == "prediction" {
@@ -287,7 +286,9 @@ func predictionHistory(data []byte, alias string, now time.Time) (predictionFram
 		undo.add(r, lineNo)
 		f.Records = append(f.Records, json.RawMessage(bytes.TrimSpace(line)))
 	}
-	if !ended || !completed || f.prompt == "" || alias == "" || alias != bound || alias != used {
+	binding := undo.binding()
+	f.Thinking = binding.thinking
+	if !ended || !completed || f.prompt == "" || alias == "" || alias != binding.model || alias != used {
 		return f, errPredictionUnavailable
 	}
 	digest.Sum(f.digest[:0])

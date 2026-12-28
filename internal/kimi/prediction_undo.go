@@ -13,7 +13,13 @@ type predictionAnchor struct {
 	turn           *int64
 }
 
+type predictionBinding struct {
+	line            int
+	model, thinking string
+}
+
 type predictionUndo struct {
+	bindings    []predictionBinding
 	branch      string
 	seen        map[string]bool
 	anchors     []predictionAnchor
@@ -29,6 +35,13 @@ type predictionRecord struct {
 	Time                                                                                          int64
 	Origin                                                                                        struct{ Kind, Trigger string }
 	Trigger, MessageID                                                                            string
+}
+
+func (u *predictionUndo) binding() predictionBinding {
+	if len(u.bindings) == 0 {
+		return predictionBinding{}
+	}
+	return u.bindings[len(u.bindings)-1]
 }
 
 func (u *predictionUndo) add(r predictionRecord, line int) {
@@ -88,7 +101,8 @@ func (u *predictionUndo) apply(f *predictionFrame, line int, data []byte) bool {
 		cut := a.index
 		// A prompt can own messages injected just before turn.prompt. Include
 		// those in the cut even for older logs with only the undo pair.
-		for cut > 0 && a.prompt != "" {
+		injected := false
+		for cursor := cut - 1; cursor >= 0 && a.prompt != ""; cursor-- {
 			var prev struct {
 				Type    string
 				Message struct {
@@ -96,21 +110,35 @@ func (u *predictionUndo) apply(f *predictionFrame, line int, data []byte) bool {
 					Origin   struct{ Kind, OwnerPromptID string }
 				}
 			}
-			if json.Unmarshal(f.Records[cut-1], &prev) != nil || prev.Type != "context.append_message" {
+			if json.Unmarshal(f.Records[cursor], &prev) != nil {
+				return false
+			}
+			if prev.Type == "turn.prompt" || prev.Type == "turn.steer" || prev.Type == "context.clear" || prev.Type == "context.apply_compaction" {
 				break
+			}
+			if prev.Type != "context.append_message" {
+				continue
 			}
 			m := prev.Message
-			if !(m.Role == "user" && m.ID == a.prompt || m.Origin.Kind == "injection" && m.Origin.OwnerPromptID == a.prompt) {
+			owned := m.Role == "user" && m.ID == a.prompt
+			injection := m.Origin.Kind == "injection" && m.Origin.OwnerPromptID == a.prompt
+			if owned && injected || !owned && !injection {
 				break
 			}
-			cut--
+			injected = injected || injection
+			cut = cursor
 		}
+		base := u.lines[cut] - 1
 		if u.switchTo != "" {
 			if n, _ := slices.BinarySearch(u.lines, u.base+1); n != cut {
 				return false
 			}
+			base = u.base
 			u.branch = u.switchTo
 			u.seen[u.branch] = true
+		}
+		for len(u.bindings) > 0 && u.binding().line > base {
+			u.bindings = u.bindings[:len(u.bindings)-1]
 		}
 		f.Records = f.Records[:cut]
 		u.lines, u.anchors = u.lines[:cut], u.anchors[:i]

@@ -95,25 +95,30 @@ func extractPredictionBash(archive, dir string) string {
 	if os.MkdirAll(bin, 0700) != nil {
 		return ""
 	}
-	remaining := 2
+	needed := map[string]string{
+		"runtime/git/usr/bin/bash.exe":     predictionBashHash,
+		"runtime/git/usr/bin/msys-2.0.dll": predictionMSYSHash,
+	}
 	for range 6000 {
 		h, err := tr.Next()
 		if err != nil {
 			return ""
 		}
-		if h.Name != "runtime/git/usr/bin/bash.exe" && h.Name != "runtime/git/usr/bin/msys-2.0.dll" {
+		name := strings.TrimPrefix(h.Name, "./")
+		hash, ok := needed[name]
+		if !ok {
 			continue
 		}
 		if h.Typeflag != tar.TypeReg || h.Size <= 0 || h.Size > 4<<20 {
 			return ""
 		}
 		data, err := io.ReadAll(tr)
-		if err != nil || os.WriteFile(filepath.Join(bin, filepath.Base(h.Name)), data, 0600) != nil {
+		if err != nil || sha256Hex(string(data)) != hash || os.WriteFile(filepath.Join(bin, filepath.Base(name)), data, 0600) != nil {
 			return ""
 		}
-		remaining--
-		if remaining == 0 {
-			return predictionBundledBash(bin)
+		delete(needed, name)
+		if len(needed) == 0 {
+			return filepath.Join(bin, "bash.exe")
 		}
 	}
 	return ""

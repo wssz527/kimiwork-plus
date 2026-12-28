@@ -95,6 +95,39 @@ func TestPredictionHistoryUndo(t *testing.T) {
 	}
 }
 
+func TestPredictionHistoryUndoOwnedMessages(t *testing.T) {
+	wire := predictionLog + `{"type":"context.append_message","agentId":"main","message":{"role":"user","origin":{"kind":"injection","ownerPromptId":"p1"}}}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.begin"}}
+{"type":"context.append_message","agentId":"main","message":{"role":"user","id":"p1"}}
+{"type":"turn.prompt","agentId":"main","turnId":1,"promptId":"p1","origin":{"kind":"user"}}
+{"type":"agent.switched","agentId":"main","branch":"b1","reason":"undo","base":{"branch":"main","line":8},"turns":1,"legacyUndoLine":14}
+{"type":"context.undo","agentId":"main","count":1}
+{"type":"context.undone","agentId":"main","turns":1,"fromTurnId":1}
+` + strings.NewReplacer(`"turnId":0`, `"turnId":2`, `"p0"`, `"p2"`).Replace(predictionLog)
+	f, err := predictionHistory([]byte(wire), "provider/m", time.UnixMilli(1000001))
+	if err != nil || len(f.Records) != 10 || f.prompt != "p2" {
+		t.Fatal("did not remove pre-prompt records owned by a retracted turn")
+	}
+}
+
+func TestPredictionHistoryUndoRestoresPreferences(t *testing.T) {
+	before := strings.Replace(predictionLog, `"max"`, `"high"`, 1)
+	next := strings.NewReplacer(`"turnId":0`, `"turnId":3`, `"p0"`, `"p3"`).Replace(before[strings.IndexByte(before, '\n')+1:])
+	for _, change := range []string{`"thinkingLevel":"low"`, `"modelAlias":"other/m"`} {
+		log := before + `{"type":"turn.prompt","agentId":"main","turnId":1,"promptId":"p1","origin":{"kind":"user"}}
+{"type":"context.append_message","agentId":"main","message":{"role":"user"}}
+{"type":"config.update","agentId":"main",` + change + `}
+{"type":"agent.switched","agentId":"main","branch":"b1","reason":"undo","base":{"branch":"main","line":8},"turns":1,"legacyUndoLine":13}
+{"type":"context.undo","agentId":"main","count":1}
+{"type":"context.undone","agentId":"main","turns":1,"fromTurnId":1}
+` + next
+		f, err := predictionHistory([]byte(log), "provider/m", time.UnixMilli(1000001))
+		if err != nil || f.Thinking != "high" || f.Turn != 3 {
+			t.Errorf("retained a reverted setting: %s, thinking=%s err=%v", change, f.Thinking, err)
+		}
+	}
+}
+
 func TestPredictionHistoryRepeatedUndo(t *testing.T) {
 	turn := func(n int) string {
 		return strings.NewReplacer(`"turnId":0`, fmt.Sprintf(`"turnId":%d`, n), `"p0"`, fmt.Sprintf(`"p%d"`, n)).Replace(predictionLog)
@@ -210,6 +243,7 @@ export function createKernelClient({configPath}) {
  let effort;
  const key=process.env.KWP_PREDICTION_KEY;
  if (!key || fs.readFileSync(configPath,'utf8').includes(key) || process.argv.includes(key)) throw Error();
+ if (key==='probe') { Promise.reject(Object.assign(Error('private'), {code:'shell.git_bash_not_found'}));return {modelReady:new Promise(()=>{})} }
  const svc={predict(){record('started');return new Promise(resolve=>{this.finish=resolve})},cancel(){record('cancelled');this.finish(null)}};
  return {createSession:({thinking})=>{if(thinking==='missing')throw Object.assign(Error('private'),{code:'shell.git_bash_not_found'});effort=thinking==='on'?'high':thinking;return {id:'copy'}},closeSession(){},resumeSession:({id})=>{if(effort==='medium') effort='high';return {id}},checkSessionFreshness(){},getStatus:()=>({model:'test',thinkingEffort:effort}),app:{instantiation:{_children:[{debugLabel:'copy',_services:['sessionPromptPredictionService']}]}},requireLiveSession(){return {accessor:{get:()=>svc}}},close(){}};
 }`
@@ -229,6 +263,10 @@ export function createKernelClient({configPath}) {
 		if effort == "medium" && err != predictionFailure("model_error") || effort == "" && err != predictionFailure("cancelled") || effort == "missing" && err != predictionFailure("shell_missing") {
 			t.Errorf("unexpected failure for %q: %#v", effort, err)
 		}
+	}
+	_, err = runPrediction(ctx, dir, rt, predictionRoute{Model: "test", Key: "probe"}, predictionFrame{}, func() bool { return false })
+	if err != predictionFailure("shell_missing") {
+		t.Fatalf("lost early Git Bash probe failure: %#v", err)
 	}
 	call("missing", false)
 	call("medium", false)
