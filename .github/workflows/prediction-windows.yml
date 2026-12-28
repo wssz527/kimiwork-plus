@@ -39,5 +39,5 @@ jobs:
           node -e "require('node:sqlite')"
           if ($LASTEXITCODE -ne 0) { throw 'Node SQLite unavailable' }
           if (!(Test-Path $env:KWP_TEST_WORK_ASAR -PathType Leaf)) { throw 'Missing Work archive' }
-          go test -count=1 -v -run '^TestPrediction(WorkRuntime|HistoryIgnoresOnlyLateDisplayMetadata|WorkerHandshakeAndCancellation|HostModelAndEmptyReplies)$' ./internal/kimi | Tee-Object -Variable results
+          go test -count=1 -v -run '^TestPrediction(WorkRuntime|WindowsShell|History.*|WorkerHandshakeAndCancellation|HostModelAndEmptyReplies|FrameRetryWaitsForDiskFlush)$' ./internal/kimi | Tee-Object -Variable results
           if ($LASTEXITCODE -ne 0 -or ($results -match '^\s*--- SKIP:')) { throw 'Prediction checks failed or skipped' }

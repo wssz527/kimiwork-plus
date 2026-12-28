@@ -54,6 +54,97 @@ func TestPredictionRequiresCurrentCompletedMainTurn(t *testing.T) {
 	}
 }
 
+func TestPredictionHistoryUndo(t *testing.T) {
+	const edge = `{"type":"agent.switched","agentId":"main","branch":"b1","reason":"undo","base":{"branch":"main","line":1},"turns":1,"legacyUndoLine":10}` + "\n"
+	const pair = `{"type":"context.undo","agentId":"main","count":1}
+{"type":"context.undone","agentId":"main","turns":1,"fromTurnId":0}
+`
+	read := func(wire string) (predictionFrame, error) {
+		return predictionHistory([]byte(wire), "provider/m", time.UnixMilli(1000001))
+	}
+	next := strings.NewReplacer(`"turnId":0`, `"turnId":1`, `"p0"`, `"p1"`, `"go"`, `"active"`).Replace(predictionLog)
+	for _, undo := range []string{edge + pair, pair} {
+		wire := predictionLog + undo + next
+		f, err := read(wire)
+		if err != nil || f.Turn != 1 || f.prompt != "p1" || len(f.Records) != 5 || !strings.Contains(string(f.Records[1]), "active") {
+			t.Fatalf("failed to isolate the surviving turn: records=%d err=%v", len(f.Records), err)
+		}
+		changed, err := read(strings.Replace(wire, `"go"`, `"changed"`, 1))
+		if err != nil || f.digest == changed.digest {
+			t.Fatal("source digest lost the original undo history")
+		}
+	}
+	for _, bad := range []string{
+		edge, pair[:strings.IndexByte(pair, '\n')+1], pair[strings.IndexByte(pair, '\n')+1:],
+		strings.Replace(edge, `"line":1`, `"line":5`, 1) + pair,
+		strings.Replace(edge, `"legacyUndoLine":10`, `"legacyUndoLine":8`, 1) + pair,
+		strings.Replace(edge, `"branch":"main"`, `"branch":"missing"`, 1) + pair,
+		strings.Replace(pair, `"count":1`, `"count":2`, 1),
+		strings.Replace(pair, `"fromTurnId":0`, `"fromTurnId":3`, 1),
+		strings.Replace(pair, `"main"`, `"sub"`, 1),
+		`{"type":"context.clear","agentId":"main"}` + "\n" + pair,
+		`{"type":"context.apply_compaction","agentId":"main"}` + "\n" + pair,
+		`{"type":"context.future","agentId":"main"}` + "\n",
+	} {
+		if _, err := read(predictionLog + bad + next); err == nil {
+			t.Fatalf("unsafe undo accepted: %s", bad)
+		}
+	}
+	if _, err := read(predictionLog + edge + pair); err == nil {
+		t.Fatal("predicted without a newly completed user turn")
+	}
+}
+
+func TestPredictionHistoryUndoOwnedMessages(t *testing.T) {
+	wire := predictionLog + `{"type":"context.append_message","agentId":"main","message":{"role":"user","origin":{"kind":"injection","ownerPromptId":"p1"}}}
+{"type":"context.append_loop_event","agentId":"main","event":{"type":"step.begin"}}
+{"type":"context.append_message","agentId":"main","message":{"role":"user","id":"p1"}}
+{"type":"turn.prompt","agentId":"main","turnId":1,"promptId":"p1","origin":{"kind":"user"}}
+{"type":"agent.switched","agentId":"main","branch":"b1","reason":"undo","base":{"branch":"main","line":8},"turns":1,"legacyUndoLine":14}
+{"type":"context.undo","agentId":"main","count":1}
+{"type":"context.undone","agentId":"main","turns":1,"fromTurnId":1}
+` + strings.NewReplacer(`"turnId":0`, `"turnId":2`, `"p0"`, `"p2"`).Replace(predictionLog)
+	f, err := predictionHistory([]byte(wire), "provider/m", time.UnixMilli(1000001))
+	if err != nil || len(f.Records) != 10 || f.prompt != "p2" {
+		t.Fatal("did not remove pre-prompt records owned by a retracted turn")
+	}
+}
+
+func TestPredictionHistoryUndoRestoresPreferences(t *testing.T) {
+	before := strings.Replace(predictionLog, `"max"`, `"high"`, 1)
+	next := strings.NewReplacer(`"turnId":0`, `"turnId":3`, `"p0"`, `"p3"`).Replace(before[strings.IndexByte(before, '\n')+1:])
+	for _, change := range []string{`"thinkingLevel":"low"`, `"modelAlias":"other/m"`} {
+		log := before + `{"type":"turn.prompt","agentId":"main","turnId":1,"promptId":"p1","origin":{"kind":"user"}}
+{"type":"context.append_message","agentId":"main","message":{"role":"user"}}
+{"type":"config.update","agentId":"main",` + change + `}
+{"type":"agent.switched","agentId":"main","branch":"b1","reason":"undo","base":{"branch":"main","line":8},"turns":1,"legacyUndoLine":13}
+{"type":"context.undo","agentId":"main","count":1}
+{"type":"context.undone","agentId":"main","turns":1,"fromTurnId":1}
+` + next
+		f, err := predictionHistory([]byte(log), "provider/m", time.UnixMilli(1000001))
+		if err != nil || f.Thinking != "high" || f.Turn != 3 {
+			t.Errorf("retained a reverted setting: %s, thinking=%s err=%v", change, f.Thinking, err)
+		}
+	}
+}
+
+func TestPredictionHistoryRepeatedUndo(t *testing.T) {
+	turn := func(n int) string {
+		return strings.NewReplacer(`"turnId":0`, fmt.Sprintf(`"turnId":%d`, n), `"p0"`, fmt.Sprintf(`"p%d"`, n)).Replace(predictionLog)
+	}
+	undo := func(branch, base, line, id int) string {
+		return fmt.Sprintf(`{"type":"agent.switched","agentId":"main","branch":"b%d","reason":"undo","base":{"branch":"main","line":%d},"turns":1,"legacyUndoLine":%d}
+{"type":"context.undo","agentId":"main","count":1}
+{"type":"context.undone","agentId":"main","turns":1,"fromTurnId":%d}
+`, branch, base, line, id)
+	}
+	wire := turn(0) + turn(1) + turn(2) + undo(1, 17, 26, 2) + undo(2, 9, 29, 1) + turn(3)
+	f, err := predictionHistory([]byte(wire), "provider/m", time.UnixMilli(1000001))
+	if err != nil || f.Turn != 3 || f.prompt != "p3" || len(f.Records) != 10 || !strings.Contains(string(f.Records[5]), `"p3"`) {
+		t.Fatal("failed to return to an earlier branch")
+	}
+}
+
 func TestPredictionHistoryIgnoresOnlyLateDisplayMetadata(t *testing.T) {
 	digest := func(log string) [32]byte {
 		t.Helper()
@@ -152,8 +243,9 @@ export function createKernelClient({configPath}) {
  let effort;
  const key=process.env.KWP_PREDICTION_KEY;
  if (!key || fs.readFileSync(configPath,'utf8').includes(key) || process.argv.includes(key)) throw Error();
+ if (key==='probe') { Promise.reject(Object.assign(Error('private'), {code:'shell.git_bash_not_found'}));return {modelReady:new Promise(()=>{})} }
  const svc={predict(){record('started');return new Promise(resolve=>{this.finish=resolve})},cancel(){record('cancelled');this.finish(null)}};
- return {createSession:({thinking})=>{effort=thinking==='on'?'high':thinking;return {id:'copy'}},closeSession(){},resumeSession:({id})=>{if(effort==='medium') effort='high';return {id}},checkSessionFreshness(){},getStatus:()=>({model:'test',thinkingEffort:effort}),app:{instantiation:{_children:[{debugLabel:'copy',_services:['sessionPromptPredictionService']}]}},requireLiveSession(){return {accessor:{get:()=>svc}}},close(){}};
+ return {createSession:({thinking})=>{if(thinking==='missing')throw Object.assign(Error('private'),{code:'shell.git_bash_not_found'});effort=thinking==='on'?'high':thinking;return {id:'copy'}},closeSession(){},resumeSession:({id})=>{if(effort==='medium') effort='high';return {id}},checkSessionFreshness(){},getStatus:()=>({model:'test',thinkingEffort:effort}),app:{instantiation:{_children:[{debugLabel:'copy',_services:['sessionPromptPredictionService']}]}},requireLiveSession(){return {accessor:{get:()=>svc}}},close(){}};
 }`
 	if err := os.WriteFile(kernel, []byte(source), 0600); err != nil {
 		t.Fatal(err)
@@ -168,10 +260,15 @@ export function createKernelClient({configPath}) {
 			}
 			return allow
 		})
-		if effort == "medium" && err != predictionFailure("model_error") || effort == "" && err != predictionFailure("cancelled") {
+		if effort == "medium" && err != predictionFailure("model_error") || effort == "" && err != predictionFailure("cancelled") || effort == "missing" && err != predictionFailure("shell_missing") {
 			t.Errorf("unexpected failure for %q: %#v", effort, err)
 		}
 	}
+	_, err = runPrediction(ctx, dir, rt, predictionRoute{Model: "test", Key: "probe"}, predictionFrame{}, func() bool { return false })
+	if err != predictionFailure("shell_missing") {
+		t.Fatalf("lost early Git Bash probe failure: %#v", err)
+	}
+	call("missing", false)
 	call("medium", false)
 	call("", false)
 	if _, err := os.Stat(filepath.Join(dir, "started")); !os.IsNotExist(err) {
@@ -223,6 +320,14 @@ func TestPredictionAvailabilitySeparateFromConsent(t *testing.T) {
 
 func TestPredictionFrameRetryWaitsForDiskFlush(t *testing.T) {
 	calls := 0
+	_, _, undoErr := readPredictionFrameWithRetry(t.Context(), time.Second, func() (string, predictionFrame, error) {
+		calls++
+		return "", predictionFrame{}, predictionFailure("undo_error")
+	})
+	if calls != 1 || undoErr != predictionFailure("undo_error") {
+		t.Fatal("retried a contradictory undo record")
+	}
+	calls = 0
 	start := time.Now()
 	_, frame, err := readPredictionFrameWithRetry(context.Background(), 2*time.Second, func() (string, predictionFrame, error) {
 		calls++

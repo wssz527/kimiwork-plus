@@ -154,7 +154,8 @@ Go + Wails 原生桌面应用 · 不修改官方程序包体 · 国内 CNB 镜�
 正式版首次启动会自动检测旧预览版数据与钥匙串凭据并安全迁移至新加密存储，迁移读回确认一致前不删除旧数据。
 
 ### 近期里程碑摘要
-- **v1.2.10（最新）** 修复 Kimi Work 将思考设置解析为具体档位、或稍后保存界面显示记录时，提示词预测被提前取消的问题。「增强」页会显示会话连接状态和最近一次预测结果。
+- **v1.2.11（最新）** Windows 上的提示词预测可直接使用 Kimi Work 自带的 Git Bash。修复了撤销消息后继续对话时预测一直失败的问题，预测时会排除已撤销的对话。
+- **v1.2.10** 修复 Kimi Work 将思考设置解析为具体档位、或稍后保存界面显示记录时，提示词预测被提前取消的问题。「增强」页会显示会话连接状态和最近一次预测结果。
 - **v1.2.9** 适配 Windows 版 Kimi Work 3.2.35 的预测安装包哈希与打包内核目录（`daimon-core.tar.gz` 安全解压到 Plus 私有目录运行），Windows 在已验证环境下可直接开启提示词预测。
 - **v1.2.8** 提示词预测入口不再因环境不兼容而整行隐藏，不可用时会显示开关置灰状态和具体原因说明（如本机 Kimi Work 版本号不匹配）。
 - **v1.2.7** 提示词预测在回答结束时等待会话记录落盘并重试读取，区分模型主动留空与读取失败，提升首次触发成功率。
@@ -193,10 +194,10 @@ go test -count=1 ./...
 go test -race -count=1 ./...
 
 # 构建 macOS 分架构应用与 DMG（ARCH 可选 arm64 / amd64 / universal）
-VERSION=1.2.10 BUILD_ID=1.2.10-local ARCH=arm64 bash build/macos-dmg.sh
+VERSION=1.2.11 BUILD_ID=1.2.11-local ARCH=arm64 bash build/macos-dmg.sh
 
 # 交叉构建 Windows amd64 便携包与用户级安装程序
-VERSION=1.2.10 BUILD_ID=1.2.10-local bash build/windows.sh
+VERSION=1.2.11 BUILD_ID=1.2.11-local bash build/windows.sh
 ```
 
 更多关于证书管理、签名工具（`cmd/signrelease`）、开发态参数与内部架构契约，请查阅 [BUILDING.md](BUILDING.md) 与 [internal/kimi/INTERFACE.md](internal/kimi/INTERFACE.md)。

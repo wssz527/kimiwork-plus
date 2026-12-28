@@ -86,8 +86,9 @@ func predictionHostSupported(archive string) bool {
 }
 
 type predictionRuntime struct {
-	node   conversationNodeCandidate
-	kernel string
+	node                     conversationNodeCandidate
+	kernel                   string
+	profile, home, resources string
 }
 
 func resolvePredictionRuntime(install Installation) (predictionRuntime, bool) {
@@ -208,20 +209,29 @@ func predictionHistory(data []byte, alias string, now time.Time) (predictionFram
 	if len(data) == 0 || len(data) > conversationRecordsMaxBytes || data[len(data)-1] != '\n' || !utf8.Valid(data) {
 		return f, errPredictionUnavailable
 	}
-	var bound, used string
+	var used string
 	var ended, completed bool
 	digest := sha256.New()
+	undo := predictionUndo{branch: "main", seen: map[string]bool{"main": true}}
+	lineNo := 0
 	for line := range bytes.Lines(data) {
+		lineNo++
 		// Renderer and tool metadata use different types for time and turnId.
 		// Decode the kernel schema only for the records it actually owns.
 		var header struct{ Type string }
 		if len(line) > conversationMaxLineBytes || json.Unmarshal(line, &header) != nil || header.Type == "" {
 			return f, errPredictionUnavailable
 		}
-		if header.Type == "daimon.conversation.inlineUi.versions" {
+		if header.Type != "daimon.conversation.inlineUi.versions" {
+			digest.Write(line)
+		}
+		if undo.waiting != "" || header.Type == "agent.switched" || header.Type == "context.undo" || header.Type == "context.undone" {
+			if !undo.apply(&f, lineNo, line) {
+				return f, predictionFailure("undo_error")
+			}
+			f.prompt, used, ended, completed = "", "", false, false
 			continue
 		}
-		digest.Write(line)
 		switch header.Type {
 		case "profile.bind", "config.update", "usage.record", "turn.prompt", "turn.ended", "prompt.completed", "turn.steer", "turn.cancel":
 		default:
@@ -229,23 +239,17 @@ func predictionHistory(data []byte, alias string, now time.Time) (predictionFram
 				continue
 			}
 		}
-		var r struct {
-			Type, AgentID, ModelAlias, Model, UsageScope, ThinkingEffort, ThinkingLevel, PromptID, Reason string
-			TurnID                                                                                        *int64
-			Time                                                                                          int64
-			Origin                                                                                        struct{ Kind string }
-		}
+		var r predictionRecord
 		if json.Unmarshal(line, &r) != nil {
 			return f, errPredictionUnavailable
 		}
 		switch r.Type {
 		case "profile.bind", "config.update":
-			if r.ModelAlias != "" {
-				bound = r.ModelAlias
-			}
-			if effort := firstNonEmpty(r.ThinkingEffort, r.ThinkingLevel); effort != "" {
-				f.Thinking = effort
-			}
+			last := undo.binding()
+			undo.bindings = append(undo.bindings, predictionBinding{
+				line: lineNo, model: firstNonEmpty(r.ModelAlias, last.model),
+				thinking: firstNonEmpty(r.ThinkingEffort, r.ThinkingLevel, last.thinking),
+			})
 			continue
 		case "usage.record":
 			if r.UsageScope == "prediction" {
@@ -271,18 +275,20 @@ func predictionHistory(data []byte, alias string, now time.Time) (predictionFram
 		case "context.append_message", "context.append_loop_event", "context.apply_compaction", "context.clear", "turn.steer", "turn.cancel":
 			ended, completed = false, false
 		default:
-			// Undo references original log positions, not positions in a copy.
 			if strings.HasPrefix(r.Type, "context.") {
-				return f, errPredictionUnavailable
+				return f, predictionFailure("history_error")
 			}
 			continue
 		}
 		if r.AgentID != "main" {
 			return f, errPredictionUnavailable
 		}
+		undo.add(r, lineNo)
 		f.Records = append(f.Records, json.RawMessage(bytes.TrimSpace(line)))
 	}
-	if !ended || !completed || f.prompt == "" || alias == "" || alias != bound || alias != used {
+	binding := undo.binding()
+	f.Thinking = binding.thinking
+	if !ended || !completed || f.prompt == "" || alias == "" || alias != binding.model || alias != used {
 		return f, errPredictionUnavailable
 	}
 	digest.Sum(f.digest[:0])
@@ -331,7 +337,7 @@ func readPredictionFrameWithRetry(ctx context.Context, budget time.Duration, rea
 			return path, frame, nil
 		}
 		lastErr = err
-		if time.Now().After(deadline) || ctx.Err() != nil {
+		if _, permanent := err.(predictionFailure); permanent || time.Now().After(deadline) || ctx.Err() != nil {
 			return "", predictionFrame{}, lastErr
 		}
 		timer := time.NewTimer(200 * time.Millisecond)
@@ -375,6 +381,9 @@ func (c *Controller) predictPrompt(ctx context.Context, key, sessionID, model st
 		return path, f, nil
 	})
 	if err != nil {
+		if failure, ok := err.(predictionFailure); ok {
+			return "", failure
+		}
 		return "", predictionFailure("history_error")
 	}
 	route, err := readPredictionRoute(store.home, s.AccountScope, model)
@@ -410,6 +419,10 @@ func (c *Controller) predictPrompt(ctx context.Context, key, sessionID, model st
 			return "", predictionFailure("runtime_error")
 		}
 		rt.kernel = kernel
+	}
+	if runtime.GOOS == "windows" {
+		rt.profile, rt.home = s.UserDataDir, store.home
+		rt.resources = filepath.Join(filepath.Dir(s.Installation.Archive), "resources")
 	}
 	text, err := runPrediction(ctx, s.StateDir, rt, route, frame, current)
 	if err != nil {

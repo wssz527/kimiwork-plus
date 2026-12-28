@@ -19,7 +19,7 @@ import (
 //go:embed prediction_worker.cjs
 var predictionWorker string
 
-func predictionEnv(dir string, node conversationNodeCandidate) []string {
+func predictionEnv(dir string, rt predictionRuntime) []string {
 	env := []string{"DO_NOT_TRACK=1", "KIMI_CODE_EXPERIMENTAL_PROMPT_PREDICTION=1"}
 	for _, name := range []string{"HOME", "CFFIXED_USER_HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TMPDIR", "TEMP", "TMP", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "KIMI_HOME", "KIMI_CODE_HOME", "KIMI_SHARE_DIR"} {
 		env = append(env, name+"="+dir)
@@ -27,10 +27,13 @@ func predictionEnv(dir string, node conversationNodeCandidate) []string {
 	if runtime.GOOS == "windows" {
 		system := os.Getenv("SystemRoot")
 		env = append(env, "SystemRoot="+system, "WINDIR="+system, "ComSpec="+filepath.Join(system, "System32", "cmd.exe"), "PATH="+filepath.Join(system, "System32"))
+		if shell := predictionWindowsShell(rt.profile, rt.home, rt.resources, dir); shell != "" {
+			env = append(env, "KIMI_SHELL_PATH="+shell)
+		}
 	} else {
 		env = append(env, "PATH=/usr/bin:/bin:/usr/sbin:/sbin")
 	}
-	return node.environment(env)
+	return rt.node.environment(env)
 }
 
 func runPrediction(ctx context.Context, stateDir string, rt predictionRuntime, route predictionRoute, frame predictionFrame, current func() bool) (string, error) {
@@ -50,7 +53,7 @@ func runPrediction(ctx context.Context, stateDir string, rt predictionRuntime, r
 	cmd := exec.CommandContext(ctx, rt.node.path, "-e", predictionWorker)
 	hideBackgroundCommand(cmd)
 	cmd.Dir = dir
-	cmd.Env = predictionEnv(dir, rt.node)
+	cmd.Env = predictionEnv(dir, rt)
 	// stdin is a private, cross-platform control pipe. EOF cancels the
 	// native request first. Kill only if the child fails to close promptly.
 	in, err := cmd.StdinPipe()
@@ -92,14 +95,16 @@ func runPrediction(ctx context.Context, stateDir string, rt predictionRuntime, r
 	if cmd.Wait() != nil || !ok || ctx.Err() != nil {
 		if ctx.Err() == nil {
 			switch lines.Text() {
-			case "input", "import", "client", "create", "replay", "resume", "status", "service", "predict":
+			case "input", "import", "client", "create", "shell_missing", "bind", "replay", "resume", "status", "service", "predict":
 				stage = lines.Text()
 			}
 			log.Printf("prediction: worker failed stage=%s exit=%d", stage, cmd.ProcessState.ExitCode())
 			switch stage {
 			case "replay", "resume":
 				return "", predictionFailure("replay_error")
-			case "status":
+			case "shell_missing":
+				return "", predictionFailure("shell_missing")
+			case "bind", "status":
 				return "", predictionFailure("model_error")
 			case "recheck":
 				return "", predictionFailure("cancelled")
