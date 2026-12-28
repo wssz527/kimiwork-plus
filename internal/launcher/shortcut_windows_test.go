@@ -39,7 +39,8 @@ func TestWindowsShortcutShellLaunch(t *testing.T) {
 	if err := os.WriteFile(official, []byte("fixture"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := backend.WriteShortcut(link+".tmp", official, "", root, official+",0", "Kimi"); err == nil {
+	oldScript := `$ErrorActionPreference = 'Stop'; (New-Object -ComObject WScript.Shell).CreateShortcut(` + platform.PowerShellLiteral(filepath.Join(root, "Kimi.lnk.tmp")) + `)`
+	if err := platform.WindowsPowerShellCommand(oldScript).Run(); err == nil {
 		t.Fatal("WScript unexpectedly accepted the old .tmp extension")
 	}
 	if err := backend.WriteShortcut(link, official, "", root, official+",0", "Kimi"); err != nil {
@@ -88,8 +89,13 @@ func TestWindowsShortcutShellLaunch(t *testing.T) {
 	q := platform.PowerShellLiteral
 	script := fmt.Sprintf(`$ErrorActionPreference = 'Stop'
 		$file = %s
-		$s = (New-Object -ComObject WScript.Shell).CreateShortcut($file)
-		if ($s.TargetPath -ne %s -or $s.WorkingDirectory -ne %s -or $s.Arguments -cne %s -or $s.IconLocation.Replace(', ', ',') -ne %s) { throw 'Invalid shortcut properties' }
+		$folder = (New-Object -ComObject Shell.Application).NameSpace([IO.Path]::GetDirectoryName($file))
+		$s = $folder.ParseName('Kimi.lnk').GetLink
+		if ($s.Path -ne %s) { throw "Unexpected target $($s.Path)" }
+		if ($s.WorkingDirectory -ne %s) { throw "Unexpected directory $($s.WorkingDirectory)" }
+		if ($s.Arguments -cne %s) { throw "Unexpected arguments $($s.Arguments)" }
+		$icon = ''; $index = $s.GetIconLocation([ref]$icon)
+		if ("$icon,$index" -ne %s) { throw "Unexpected icon $icon,$index" }
 		$p = Start-Process -FilePath $file -PassThru
 		if (!$p.WaitForExit(15000) -or $p.ExitCode -ne 0) { throw 'Desktop launch failed' }`,
 		q(link), q(app), q(filepath.Dir(app)), q(`--launch-kimi --state-dir "`+state+`"`), q(official+",0"))
