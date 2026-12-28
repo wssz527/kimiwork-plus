@@ -96,6 +96,79 @@ function harness(t, overrides = {}) {
   };
 }
 
+test('saved opt-in recovers when the Work preload arrives after mount or its first subscription fails', async t => {
+  for (const failure of ['missing', 'throw', 'replaced']) {
+    const h = harness(t);
+    const subscribe = h.api.onEvent;
+    if (failure === 'missing') delete h.world.kimiAgentAPI;
+    if (failure === 'throw') h.api.onEvent = () => { throw Error('preload starting'); };
+    const engine = h.install(4);
+    await tick();
+    h.api.onEvent = subscribe;
+    h.world.kimiAgentAPI = failure === 'replaced' ? { ...h.api } : h.api;
+    engine.status();
+    await tick();
+    assert.equal(engine.status().state, 'active', failure);
+    assert.equal(h.events.size, 1);
+    assert.equal(h.listeners.size, 7);
+    assert.deepEqual(h.actions, []);
+    const id = await h.request('first');
+    assert.equal(await engine.deliver(id, '继续'), true);
+    h.complete('first');
+    await tick();
+    assert.equal(h.actions.length, 1);
+    engine.retirePrevious();
+    engine.status();
+    assert.equal(h.events.size, 0);
+    assert.equal(h.listeners.size, 0);
+  }
+});
+
+test('lost host binding signals remount and an old preload cannot revive retired requests', async t => {
+  const h = harness(t);
+  await tick();
+  const oldCallback = [...h.events][0];
+  const id = await h.request('before');
+  h.world.kimiAgentAPI = { ...h.api };
+  h.engine.status();
+  oldCallback({ t: 'prompt-prediction' });
+  await tick();
+  assert.equal(h.engine.status().state, 'active');
+  assert.equal(await h.engine.deliver(id, '旧建议'), false);
+  assert.deepEqual(h.actions.map(a => a.action), ['predict', 'cancel']);
+  delete h.world.__kwgPredictionAction;
+  assert.equal(h.engine.status(), null);
+  h.engine.retirePrevious();
+  assert.equal(h.events.size, 0);
+});
+
+test('host sync retries a startup probe without a new status event or completion', async t => {
+  const h = harness(t, { getStatus: async () => { throw Error('starting'); } });
+  await tick();
+  h.api.getStatus = async () => ({ state: 'ready' });
+  h.engine.status();
+  h.engine.status();
+  await tick();
+  assert.equal(h.engine.status().state, 'active');
+  assert.deepEqual(h.calls.map(([method]) => method), ['capabilities.get']);
+  assert.deepEqual(h.actions, []);
+});
+
+test('startup subscription before the Work completion handler waits for the Composer update', async t => {
+  const h = harness(t);
+  await tick();
+  h.props.busy = h.props.streaming = true;
+  h.complete('first');
+  queueMicrotask(() => { h.props.busy = h.props.streaming = false; });
+  await tick();
+  assert.deepEqual(h.actions.map(a => a.action), ['predict']);
+  h.props.busy = true;
+  h.complete('second');
+  queueMicrotask(() => { h.input('input'); h.props.busy = false; });
+  await tick();
+  assert.deepEqual(h.actions.map(a => a.action), ['predict', 'cancel']);
+});
+
 test('only a new main completion requests a prediction, with the active session and model', async t => {
   const h = harness(t);
   await tick();

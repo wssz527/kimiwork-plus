@@ -53,6 +53,9 @@ func (f *fakeWinBackend) DesktopDir() (string, error) { return f.desktopDir, nil
 func (f *fakeWinBackend) NotifyShell()                { f.notified++ }
 func (f *fakeWinBackend) EnvMap() map[string]string   { return f.env }
 func (f *fakeWinBackend) WriteShortcut(lnkPath, targetExe, args, workDir, iconLocation, description string) error {
+	if filepath.Ext(lnkPath) != ".lnk" {
+		return os.ErrInvalid
+	}
 	f.lastArgs = args
 	f.lastIcon = iconLocation
 	return os.WriteFile(lnkPath, buildTestLnk(targetExe), 0o644)
@@ -110,7 +113,7 @@ func TestWindowsShortcutTakeoverAndRestoreLifecycle(t *testing.T) {
 	if !st.Enabled || st.State != StateActive || !st.CanRestore {
 		t.Fatalf("expected active state after enable, got %+v", st)
 	}
-	if backend.lastArgs != "--launch-kimi" || backend.lastIcon != origTarget+",0" {
+	if backend.lastArgs != `--launch-kimi --state-dir "`+stateDir+`"` || backend.lastIcon != origTarget+",0" {
 		t.Fatalf("unexpected shortcut args/icon: args=%q icon=%q", backend.lastArgs, backend.lastIcon)
 	}
 	if RecordedOriginalKimiExecutable(stateDir) != origTarget {
@@ -120,6 +123,21 @@ func TestWindowsShortcutTakeoverAndRestoreLifecycle(t *testing.T) {
 	// Idempotent re-enable does not corrupt backup.
 	if _, err := enableWindowsShortcutCore(stateDir, desktopExe, backend); err != nil {
 		t.Fatalf("idempotent enable failed: %v", err)
+	}
+
+	manifest, ok := readWinShortcutManifest(stateDir)
+	if !ok || backend.notified != 1 {
+		t.Fatal("unchanged shortcut was rewritten")
+	}
+	manifest.LaunchArguments = "--launch-kimi"
+	if err := writeWinShortcutManifest(stateDir, manifest); err != nil {
+		t.Fatal(err)
+	}
+	if st := inspectWindowsShortcutCore(stateDir, desktopExe, backend); !st.Enabled || !st.CanEnable || !st.CanRestore {
+		t.Fatalf("legacy managed link cannot refresh: %+v", st)
+	}
+	if st, err := enableWindowsShortcutCore(stateDir, desktopExe, backend); err != nil || !st.Enabled || st.CanEnable || backend.notified != 2 {
+		t.Fatalf("legacy refresh failed: %+v %v", st, err)
 	}
 
 	// 4. User disables -> restores verbatim original bytes & records opt-out.

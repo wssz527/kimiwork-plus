@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"github.com/wssz527/kimiwork-plus/internal/platform"
+	"golang.org/x/sys/windows"
 )
 
 var (
@@ -21,12 +22,9 @@ var (
 type realWindowsShortcutBackend struct{}
 
 func (realWindowsShortcutBackend) DesktopDir() (string, error) {
-	out, err := platform.WindowsPowerShellCommand(`[Environment]::GetFolderPath('DesktopDirectory')`).Output()
-	if err == nil {
-		if dir := strings.TrimSpace(string(out)); dir != "" {
-			if info, statErr := os.Stat(dir); statErr == nil && info.IsDir() {
-				return dir, nil
-			}
+	if dir, err := windows.KnownFolderPath(windows.FOLDERID_Desktop, 0); err == nil && dir != "" {
+		if info, statErr := os.Stat(dir); statErr == nil && info.IsDir() {
+			return dir, nil
 		}
 	}
 	if profile := strings.TrimSpace(os.Getenv("USERPROFILE")); profile != "" {
@@ -46,7 +44,7 @@ func (realWindowsShortcutBackend) DesktopDir() (string, error) {
 
 func (realWindowsShortcutBackend) WriteShortcut(lnkPath, targetExe, args, workDir, iconLocation, description string) error {
 	ps := fmt.Sprintf(
-		`$s = (New-Object -ComObject WScript.Shell).CreateShortcut(%s); $s.TargetPath = %s; $s.Arguments = %s; $s.WorkingDirectory = %s; $s.IconLocation = %s; $s.Description = %s; $s.Save()`,
+		`$ErrorActionPreference = 'Stop'; $s = (New-Object -ComObject WScript.Shell).CreateShortcut(%s); $s.TargetPath = %s; $s.Arguments = %s; $s.WorkingDirectory = %s; $s.IconLocation = %s; $s.Description = %s; $s.Save()`,
 		platform.PowerShellLiteral(lnkPath),
 		platform.PowerShellLiteral(targetExe),
 		platform.PowerShellLiteral(args),

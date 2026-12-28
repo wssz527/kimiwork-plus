@@ -4,7 +4,7 @@
   'use strict';
   globalThis.__kwgPrediction?.retirePrevious();
   const generation = globalThis.__kwgPredictionGeneration;
-  const api = globalThis.kimiAgentAPI;
+  let api, subscription, probing = false;
   const listeners = new AbortController();
   const completed = new Set();
   let state = 'unknown', retired = false, unsubscribe, current, serial = 0, probe = 0;
@@ -39,12 +39,17 @@
     } catch { /* The component was removed while the host was retiring. */ }
   }
 
-  function detach() {
+  function disconnect() {
     ++probe;
+    probing = false;
+    subscription = null;
     clear();
-    listeners.abort();
     try { unsubscribe?.(); } catch { /* Preload is unloading. */ }
     unsubscribe = null;
+  }
+  function detach() {
+    listeners.abort();
+    disconnect();
   }
   function official() {
     if (!live()) return;
@@ -141,6 +146,7 @@
 
   async function checkSupport() {
     const token = ++probe;
+    probing = true;
     try {
       const status = await api.getStatus();
       if (token !== probe || !live()) return false;
@@ -156,7 +162,8 @@
         else pause();
       }
     } catch { if (token === probe) pause(); }
-    return state === 'active' && live();
+    finally { if (token === probe) probing = false; }
+    return token === probe && state === 'active' && live();
   }
 
   async function verify(ticket) {
@@ -191,6 +198,10 @@
       // Work releases streaming/busy in its own completion handler and Vue flush.
       await Promise.resolve();
       if (current !== ticket) return;
+      if (ticket.i.props.busy || ticket.i.props.streaming) {
+        await ticket.i.proxy?.$nextTick?.();
+        if (current !== ticket) return;
+      }
       observer.observe(document.body, {
         childList: true, subtree: true, characterData: true,
         attributeFilter: ['class', 'style', 'hidden', 'contenteditable'],
@@ -246,8 +257,33 @@
   function onEntry(event) {
     if (current?.editor.contains(event.target)) clear();
   }
+  function sync() {
+    if (!live()) return;
+    try {
+      if (api !== globalThis.kimiAgentAPI) {
+        pause();
+        disconnect();
+        api = globalThis.kimiAgentAPI;
+      }
+      if (!inspect() || typeof api?.onEvent !== 'function') return;
+      if (!unsubscribe) {
+        const token = subscription = {};
+        const off = api.onEvent(event => {
+          if (subscription === token && api === globalThis.kimiAgentAPI) onEvent(event);
+        });
+        if (typeof off !== 'function') throw Error('subscription unavailable');
+        if (!live() || subscription !== token) { off(); return; }
+        unsubscribe = off;
+      }
+      if (state === 'unknown' && !current && !probing) void checkSupport();
+    } catch { pause(); disconnect(); }
+  }
   globalThis.__kwgPrediction = {
-    status() { inspect(); return { state, generation }; },
+    status() {
+      sync();
+      if (live() && typeof globalThis.__kwgPredictionAction !== 'function') return null;
+      return { state, generation };
+    },
     deliver,
     retirePrevious() {
       if (retired) return;
@@ -258,9 +294,7 @@
   };
   try {
     if (!Number.isSafeInteger(generation) || (globalThis.top && globalThis.top !== globalThis) ||
-        !/\/kimi-agent\.html$/.test(globalThis.location?.pathname) || !inspect()) return;
-    unsubscribe = api.onEvent(onEvent);
-    if (typeof unsubscribe !== 'function') { retired = true; return; }
+        !/\/kimi-agent\.html$/.test(globalThis.location?.pathname)) { retired = true; return; }
     const options = { capture: true, signal: listeners.signal };
     for (const name of ['beforeinput', 'input', 'compositionstart', 'paste', 'drop']) {
       document.addEventListener(name, onEntry, options);
@@ -269,6 +303,6 @@
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState !== 'visible') clear();
     }, options);
-    void checkSupport();
-  } catch { pause(); detach(); }
+    sync();
+  } catch { retired = true; detach(); }
 })();
