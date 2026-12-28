@@ -37,6 +37,7 @@ async function run() {
     await client.modelReady;
     stage = 'create';
     const { id } = await client.createSession({ workDir: process.cwd(), model: p.model, thinking: p.thinking });
+    stage = 'bind';
     // Work resolves preferences such as "on" to a model-specific effort at bind time.
     const bound = await client.getStatus(id);
     if (bound.model !== p.model || bound.planMode || (p.thinking && !bound.thinkingEffort)) throw new Error();
@@ -77,5 +78,8 @@ async function run() {
 }
 run().then(
   text => process.stdout.write(JSON.stringify(stopped ? null : text) + '\n', () => process.exit(0)),
-  () => process.stdout.write(stage + '\n', () => process.exit(1)),
+  err => {
+    const failure = stage === 'create' && err?.code === 'shell.git_bash_not_found' ? 'shell_missing' : stage;
+    process.stdout.write(failure + '\n', () => process.exit(1));
+  },
 );
