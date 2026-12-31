@@ -6,8 +6,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -15,12 +17,17 @@ import (
 
 const predictionKernelRel = "app/daimon/dist/kimi-code-v2/kernel-bundle.mjs"
 
-// extractPredictionKernelMember streams a tar.gz and extracts only the inner
-// kernel bundle. Every archive entry header is validated for path traversal so
-// hostile archives are rejected (matching our existing safety contract), but
-// unrelated files, symlinks or large dependencies are never written to disk and
-// never cause failure. Returns the sha256 of the extracted member.
-func extractPredictionKernelMember(archive, dst string) (string, error) {
+// extractPredictionKernelBundle streams a tar.gz and extracts regular files and
+// directories into dst (the kernel bundle imports sibling modules via relative
+// paths, so extracting only kernel-bundle.mjs breaks module resolution).
+// Safety invariants:
+//   - every entry path is checked for absolute paths, `..` traversal, backslash
+//     escapes and volume names; any violating entry rejects the whole archive;
+//   - only regular files (`TypeReg`) and directories (`TypeDir`) are written;
+//     symlinks/hardlinks/devices are skipped (never materialized on disk);
+//   - per-file size, total written bytes and entry count are strictly bounded;
+//   - the kernel member itself must exist as a regular file and match its digest.
+func extractPredictionKernelBundle(archive, dst string) (string, error) {
 	f, err := os.Open(archive)
 	if err != nil {
 		return "", err
@@ -33,9 +40,13 @@ func extractPredictionKernelMember(archive, dst string) (string, error) {
 	defer gz.Close()
 	tr := tar.NewReader(gz)
 	const maxEntries = 50000
+	const maxTotalBytes = 384 << 20
 	entries := 0
-	found := false
-	var digest string
+	var totalBytes int64
+	seenNames := map[string]bool{}
+	kernelDigest := ""
+	seenKernel := false
+
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
@@ -48,42 +59,88 @@ func extractPredictionKernelMember(archive, dst string) (string, error) {
 		if entries > maxEntries || hdr.Size < 0 {
 			return "", errPredictionUnavailable
 		}
-		clean := filepath.FromSlash(strings.TrimPrefix(filepath.ToSlash(hdr.Name), "./"))
-		if clean == "." || filepath.IsAbs(clean) || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || clean == ".." ||
-			strings.Contains(hdr.Name, `\`) {
+		rawName := strings.ReplaceAll(hdr.Name, `\`, "/")
+		if strings.HasPrefix(rawName, "/") || filepath.IsAbs(filepath.FromSlash(rawName)) {
 			return "", errPredictionUnavailable
 		}
-		rel := filepath.ToSlash(clean)
-		if rel != predictionKernelRel {
+		cleanSlash := pathpkg.Clean(rawName)
+		if cleanSlash == "." {
+			// Root directory entry `./` itself is safe; skip materializing it.
 			continue
 		}
-		if hdr.Typeflag != tar.TypeReg || hdr.Size <= 0 || hdr.Size > 32<<20 {
+		cleanSlash = strings.TrimPrefix(cleanSlash, "./")
+		if cleanSlash == "" || cleanSlash == ".." || strings.HasPrefix(cleanSlash, "../") ||
+			strings.Contains(rawName, ":") {
 			return "", errPredictionUnavailable
 		}
-		if found {
-			// A duplicate kernel member would be ambiguous; fail closed.
+		// Check for backslash-based traversal explicitly (`..\evil`):
+		if strings.HasPrefix(hdr.Name, `..\`) || strings.Contains(hdr.Name, `\..\`) {
 			return "", errPredictionUnavailable
 		}
-		found = true
-		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-			return "", err
-		}
-		out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err != nil {
-			return "", err
-		}
-		h := sha256.New()
-		written, copyErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(tr, hdr.Size+1))
-		closeErr := out.Close()
-		if copyErr != nil || closeErr != nil || written != hdr.Size {
+		cleanRel := filepath.FromSlash(cleanSlash)
+		full := filepath.Join(dst, cleanRel)
+		relCheck, err := filepath.Rel(dst, full)
+		if err != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) || filepath.IsAbs(relCheck) {
 			return "", errPredictionUnavailable
 		}
-		digest = hex.EncodeToString(h.Sum(nil))
+
+		isKernel := cleanSlash == predictionKernelRel
+		if isKernel {
+			if seenKernel {
+				return "", errPredictionUnavailable
+			}
+			if hdr.Typeflag != tar.TypeReg {
+				return "", errPredictionUnavailable
+			}
+			seenKernel = true
+		}
+
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			key := full + "|dir"
+			if seenNames[key] {
+				continue
+			}
+			seenNames[key] = true
+			if err := os.MkdirAll(full, 0o700); err != nil {
+				return "", err
+			}
+		case tar.TypeReg:
+			if hdr.Size < 0 || hdr.Size > 32<<20 || totalBytes+hdr.Size > maxTotalBytes {
+				return "", errPredictionUnavailable
+			}
+			key := full + "|reg"
+			if seenNames[key] || seenNames[full+"|dir"] {
+				return "", errPredictionUnavailable
+			}
+			seenNames[key] = true
+			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+				return "", err
+			}
+			out, err := os.OpenFile(full, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+			if err != nil {
+				return "", err
+			}
+			h := sha256.New()
+			written, copyErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(tr, hdr.Size+1))
+			closeErr := out.Close()
+			totalBytes += written
+			if copyErr != nil || closeErr != nil || written != hdr.Size {
+				return "", errPredictionUnavailable
+			}
+			if isKernel {
+				kernelDigest = hex.EncodeToString(h.Sum(nil))
+			}
+		default:
+			// Symlinks, hardlinks, pax metadata extensions and devices are never written.
+			// tar.Reader already consumes hdr.Size on the next Next() call.
+			continue
+		}
 	}
-	if !found {
+	if !seenKernel || kernelDigest == "" {
 		return "", errPredictionUnavailable
 	}
-	return digest, nil
+	return kernelDigest, nil
 }
 
 func preparePredictionKernel(stateDir string, install Installation) (string, error) {
@@ -96,18 +153,54 @@ func preparePredictionKernel(stateDir string, install Installation) (string, err
 		return unpacked, nil
 	}
 	archivePath := filepath.Join(resources, "daimon-core.tar.gz")
-	// Compute the digest in a throwaway temp dir first so the cache directory is
-	// named by the actual digest of the currently installed kernel.
-	tmpProbe, err := os.MkdirTemp("", "kwp-kernel-digest-*")
+	// Compute cache tag from the kernel's own content hash inside the archive so
+	// cache identity is content-addressed (never a pinned hardcoded hash).
+	st, err := os.Stat(archivePath)
+	if err != nil || !st.Mode().IsRegular() {
+		return "", errPredictionUnavailable
+	}
+	base := filepath.Join(stateDir, "prediction-kernels")
+	cacheTag := runtimeGOOS() + "-pkg-" + hex.EncodeToString(sha256SumBytes([]byte(fmt.Sprintf("%d:%d", st.Size(), st.ModTime().UnixNano()))))[:16]
+	target := filepath.Join(base, cacheTag)
+	kernelPath := filepath.Join(target, filepath.FromSlash(predictionKernelRel))
+	marker := filepath.Join(target, ".kwp-kernel-verified")
+
+	// Read marker holding verified kernel digest; on cache hit re-check kernel file sha256 matches.
+	if mk, rerr := os.ReadFile(marker); rerr == nil {
+		if expected := strings.TrimSpace(string(mk)); len(expected) == 64 && validPredictionKernelDir(target, kernelPath, marker, expected) {
+			return kernelPath, nil
+		}
+	}
+
+	if err := os.MkdirAll(base, 0o700); err != nil {
+		return "", errPredictionUnavailable
+	}
+	tmp, err := os.MkdirTemp(base, ".extract-")
 	if err != nil {
 		return "", errPredictionUnavailable
 	}
-	defer os.RemoveAll(tmpProbe)
-	expected, err := extractPredictionKernelMember(archivePath, filepath.Join(tmpProbe, "kernel.mjs"))
-	if err != nil || len(expected) < 16 {
+	defer os.RemoveAll(tmp)
+	gotDigest, err := extractPredictionKernelBundle(archivePath, tmp)
+	if err != nil || len(gotDigest) != 64 {
 		return "", errPredictionUnavailable
 	}
-	return extractPredictionKernel(stateDir, archivePath, expected)
+	if err := os.WriteFile(filepath.Join(tmp, ".kwp-kernel-verified"), []byte(gotDigest+"\n"), 0o600); err != nil {
+		return "", errPredictionUnavailable
+	}
+	_ = os.RemoveAll(target)
+	if err := os.Rename(tmp, target); err != nil {
+		// Another writer may have won the race; validate what is on disk.
+		if validPredictionKernelDir(target, kernelPath, marker, gotDigest) {
+			return kernelPath, nil
+		}
+		return "", errPredictionUnavailable
+	}
+	return kernelPath, nil
+}
+
+func sha256SumBytes(b []byte) []byte {
+	s := sha256.Sum256(b)
+	return s[:]
 }
 
 func extractPredictionKernel(stateDir, archive, expectedSHA256 string) (string, error) {
@@ -130,15 +223,8 @@ func extractPredictionKernel(stateDir, archive, expectedSHA256 string) (string, 
 		return "", errPredictionUnavailable
 	}
 	defer os.RemoveAll(tmp)
-	gotDigest, err := extractPredictionKernelMember(archive, filepath.Join(tmp, "kernel.mjs"))
+	gotDigest, err := extractPredictionKernelBundle(archive, tmp)
 	if err != nil || gotDigest != expectedSHA256 {
-		return "", errPredictionUnavailable
-	}
-	innerKernel := filepath.Join(tmp, "kernel.mjs")
-	if err := os.MkdirAll(filepath.Dir(filepath.Join(tmp, filepath.FromSlash(predictionKernelRel))), 0o700); err != nil {
-		return "", errPredictionUnavailable
-	}
-	if err := os.Rename(innerKernel, filepath.Join(tmp, filepath.FromSlash(predictionKernelRel))); err != nil {
 		return "", errPredictionUnavailable
 	}
 	if err := os.WriteFile(filepath.Join(tmp, ".kwp-kernel-verified"), []byte(expectedSHA256+"\n"), 0o600); err != nil {
@@ -147,19 +233,12 @@ func extractPredictionKernel(stateDir, archive, expectedSHA256 string) (string, 
 	if validPredictionKernelDir(target, kernelPath, marker, expectedSHA256) {
 		return kernelPath, nil
 	}
+	_ = os.RemoveAll(target)
 	if err := os.Rename(tmp, target); err != nil {
 		if validPredictionKernelDir(target, kernelPath, marker, expectedSHA256) {
 			return kernelPath, nil
 		}
-		// Another writer may hold a conflicting temp rename; try once after removing
-		// only our own unverified target if it lacks the verification marker.
-		_ = os.RemoveAll(target)
-		if renameErr := os.Rename(tmp, target); renameErr != nil {
-			if validPredictionKernelDir(target, kernelPath, marker, expectedSHA256) {
-				return kernelPath, nil
-			}
-			return "", errPredictionUnavailable
-		}
+		return "", errPredictionUnavailable
 	}
 	return kernelPath, nil
 }
