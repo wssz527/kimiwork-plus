@@ -1,4 +1,4 @@
-// Work 3.2.35. The host checks the package and the completed turn on disk.
+// Work prediction hook. The host checks renderer/preload/kernel contracts and the completed turn on disk.
 // Only Work's Composer handles accepting a hint and editing/sending its text.
 (() => {
   'use strict';

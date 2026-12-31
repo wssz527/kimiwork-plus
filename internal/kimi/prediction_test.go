@@ -357,14 +357,21 @@ func TestPredictionFrameRetryWaitsForDiskFlush(t *testing.T) {
 	}
 }
 
-func TestPredictionUnavailableReasonVersion(t *testing.T) {
+func TestPredictionUnavailableReasonContract(t *testing.T) {
 	c, err := NewController(ControllerSettings{StateDir: t.TempDir(), Installation: Installation{Version: "3.2.40", Archive: "/nonexistent/app.asar"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	reason := c.PredictionUnavailableReason()
-	if !strings.Contains(reason, "3.2.35") || !strings.Contains(reason, "3.2.40") {
-		t.Fatalf("unexpected version reason: %q", reason)
+	if !strings.Contains(reason, "兼容性校验") {
+		t.Fatalf("unreadable archive must report failed compatibility check, got %q", reason)
+	}
+	cNone, err := NewController(ControllerSettings{StateDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := cNone.PredictionUnavailableReason(); r == "" {
+		t.Fatal("missing installation must report a reason")
 	}
 	c2, err := NewController(ControllerSettings{StateDir: t.TempDir(), ProfileMode: ProfileModeExistingAuthorized})
 	if err != nil {

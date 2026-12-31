@@ -58,6 +58,13 @@ func runCombinedProbe(job Job, budget time.Duration) Outcome {
 	return Outcome{Contract: &contract, Launch: &launch}
 }
 
+type moduleLookup map[string]string
+
+func (m moduleLookup) read(p string) (string, bool) {
+	s, ok := m[p]
+	return s, ok
+}
+
 func writeOutcome(out io.Writer, outcome Outcome) {
 	encoder := json.NewEncoder(out)
 	encoder.SetEscapeHTML(false)
@@ -233,7 +240,11 @@ func runContractWithDecoder(job Job, budget time.Duration, plan bundleDecoderPla
 	sources := make([]string, 0, len(closure))
 	for name := range closure {
 		if source, ok := functionAt(index, text, name); ok {
-			sources = append(sources, decode(source))
+			ds := decode(source)
+			if cleaned, ok := neutralizeDeadDecoderBindings(ds, plan.aliases); ok {
+				ds = cleaned
+			}
+			sources = append(sources, ds)
 		}
 	}
 
@@ -246,9 +257,37 @@ func runContractWithDecoder(job Job, budget time.Duration, plan bundleDecoderPla
 	}
 
 	pending := map[string]bool{}
-	declared := map[string]bool{}
-	assembled := strings.Join(sources, "\n")
-	declaredAliases := aliasDeclarations(plan.aliases)
+	reserved := make(map[string]bool, len(index)+len(plan.aliases))
+	for name := range index {
+		reserved[name] = true
+	}
+	for name := range plan.aliases {
+		reserved[name] = true
+	}
+	entryPath := job.EntryPath
+	if entryPath == "" {
+		entryPath = EntryPath
+	}
+	modules := moduleLookup{}
+	for k, v := range job.Modules {
+		modules[k] = v
+	}
+	if _, ok := modules[entryPath]; !ok {
+		modules[entryPath] = job.Source
+	}
+	reserved[parserName] = true
+	reserved[plan.table] = true
+	reserved[plan.decoder] = true
+	for aliasName := range plan.aliases {
+		reserved[aliasName] = true
+	}
+	resolver := newClosureCollector(entryPath, modules.read, reserved, budget)
+	// Track entry decoder aliases so they are never resolved as ordinary functions.
+	resolver.entryAliases = plan.aliases
+	for an := range plan.aliases {
+		resolver.allKnownAliases[an] = true
+	}
+	assembledRaw := strings.Join(sources, "\n")
 
 	var result goja.Value
 	for attempt := 0; attempt < maxRetries; attempt++ {
@@ -263,11 +302,12 @@ func runContractWithDecoder(job Job, budget time.Duration, plan bundleDecoderPla
 			}
 		}
 		failure := ""
+		freshDecl := resolver.Commit()
+		if freshDecl != "" {
+			assembledRaw += "\n" + freshDecl + "\n"
+		}
 		if err := guard(run, budget, func() error {
-			if _, err := run.RunString(declaredAliases); err != nil {
-				return err
-			}
-			if _, err := run.RunString(assembled); err != nil {
+			if _, err := run.RunString(assembledRaw); err != nil {
 				return err
 			}
 			if err := run.Set("__catalog", string(catalogJSON)); err != nil {
@@ -310,28 +350,12 @@ func runContractWithDecoder(job Job, budget time.Duration, plan bundleDecoderPla
 			return Outcome{Error: "closure_failed:" + trimText(failure)}
 		}
 		pending[missing] = true
-		groups := collectConstants(text, []string{missing}, decode)
-		var fresh [][]declaration
-		for _, group := range groups {
-			for _, item := range group {
-				if !declared[item.name] {
-					fresh = append(fresh, group)
-					break
-				}
-			}
-		}
-		for _, group := range fresh {
-			for _, item := range group {
-				declared[item.name] = true
-			}
-		}
-		if rendered := renderConstants(fresh); rendered != "" {
-			assembled += "\n" + rendered + "\n"
-		} else {
-			// An unresolvable symbol keeps the failure visible: the probe must
-			// never invent behaviour for something it could not read.
-			assembled += "\nconst " + missing + ` = (() => { throw Error("compat_unknown_symbol:` + missing + `"); })();`
-			declared[missing] = true
+		_, resolved := resolver.resolveMissingForName(missing)
+		if !resolved {
+			// An unresolvable symbol keeps the failure visible: never substitute
+			// identity functions or dummy values for unknown behavior.
+			resolver.appendDecl("const " + missing + ` = (() => { throw Error("compat_unknown_symbol:` + missing + `"); })();`)
+			resolver.usedJS[missing] = true
 		}
 	}
 	return Outcome{Error: "closure_unstable"}

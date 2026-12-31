@@ -23,7 +23,7 @@ func TestPredictionWorkRuntime(t *testing.T) {
 	if len(candidates) == 0 {
 		t.Fatal("unsupported Work installation")
 	}
-	install := Installation{Archive: archive, Application: candidates[0], Platform: runtime.GOOS, Version: predictionVersion}
+	install := Installation{Archive: archive, Application: candidates[0], Platform: runtime.GOOS, Version: InstalledVersion(archive)}
 	t.Run("normalized effort", func(t *testing.T) { testPredictionWorkTurn(t, install, "on", false, false) })
 	t.Run("late UI metadata", func(t *testing.T) { testPredictionWorkTurn(t, install, "high", true, false) })
 	t.Run("undo and continue", func(t *testing.T) { testPredictionWorkTurn(t, install, "low", false, true) })

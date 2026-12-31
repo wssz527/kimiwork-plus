@@ -77,7 +77,7 @@ func runPrediction(ctx context.Context, stateDir string, rt predictionRuntime, r
 		predictionFrame
 		Kernel  string `json:"kernel"`
 		Version string `json:"version"`
-	}{route, frame, rt.kernel, predictionVersion}
+	}{route, frame, rt.kernel, firstNonEmpty(rt.version, "1.0.0")}
 	lines := bufio.NewScanner(io.LimitReader(out, 32<<10))
 	var answer string
 	stage := "handshake"

@@ -232,7 +232,7 @@ func (e errorString) Error() string { return string(e) }
 // builds chain thousands of assignments, so the expansion is a fixed point over
 // one pass per round rather than a name list.
 func aliases(text, decoderName string) map[string]bool {
-	set := map[string]bool{decoderName: true, "_0x59c770": true}
+	set := map[string]bool{decoderName: true}
 	pairs := reAliasPair.FindAllStringSubmatch(text, -1)
 	for round := 0; round < maxAliasRounds; round++ {
 		grew := false
@@ -263,53 +263,92 @@ func aliasNames(set map[string]bool) []string {
 // alias names: on a real 3.2.x build the alternation is 15k branches and costs
 // seconds per pass, while the scan is linear.
 func decodeSource(source string, set map[string]bool, lookup func(int) (string, bool)) string {
-	if !strings.Contains(source, "_0x") {
+	if !strings.Contains(source, "_0x") || len(set) == 0 {
 		return source
 	}
+	// Lexeme scan skips comments, strings and regex bodies accurately and allows
+	// whitespace between function name and `(`. Any alias call that is not a single
+	// numeric literal lookup is left as an explicit throwing expression so it
+	// can NEVER fall through to an identity function or wrong constant binding.
+	tokens := scanJSLexemes(source)
 	var out strings.Builder
-	out.Grow(len(source))
-	for at := 0; at < len(source); {
-		relative := strings.Index(source[at:], "_0x")
-		if relative < 0 {
-			out.WriteString(source[at:])
-			break
+	out.Grow(len(source) + len(source)/8)
+	cursor := 0
+	aliasNames := make(map[string]bool, len(set))
+	for k := range set {
+		if isJSIdentifier(k) {
+			aliasNames[k] = true
 		}
-		start := at + relative
-		end := start + 3
-		for end < len(source) && isLowerHex(source[end]) {
-			end++
-		}
-		if end == start+3 || end >= len(source) || source[end] != '(' {
-			out.WriteString(source[at : start+3])
-			at = start + 3
-			continue
-		}
-		digitsEnd := end + 1
-		for digitsEnd < len(source) && source[digitsEnd] >= '0' && source[digitsEnd] <= '9' {
-			digitsEnd++
-		}
-		if digitsEnd == end+1 || digitsEnd >= len(source) || source[digitsEnd] != ')' {
-			out.WriteString(source[at : end+1])
-			at = end + 1
-			continue
-		}
-		name := source[start:end]
-		value, err := parseSmallInt(source[end+1 : digitsEnd])
-		if err != nil || !set[name] {
-			out.WriteString(source[at : digitsEnd+1])
-			at = digitsEnd + 1
-			continue
-		}
-		decoded, ok := lookup(value)
-		if !ok {
-			out.WriteString(source[at : digitsEnd+1])
-			at = digitsEnd + 1
-			continue
-		}
-		out.WriteString(source[at:start])
-		out.WriteString(quoteJS(decoded))
-		at = digitsEnd + 1
 	}
+	for i := 0; i < len(tokens); i++ {
+		tok := tokens[i]
+		if tok.kind != jsTokIdent || !aliasNames[tok.text] {
+			continue
+		}
+		// Skip member property names like `obj._0x...` or object keys `{ _0x...: ... }`
+		if i > 0 && (tokens[i-1].text == "." || tokens[i-1].text == "?.") {
+			continue
+		}
+		if i+1 < len(tokens) && tokens[i+1].text == ":" && i > 0 && (tokens[i-1].text == "{" || tokens[i-1].text == ",") {
+			continue
+		}
+		// Check call shape: `alias ( <int> )` with nothing else inside parens.
+		openIdx := i + 1
+		optionalChain := false
+		if openIdx < len(tokens) && tokens[openIdx].text == "?." {
+			optionalChain = true
+			openIdx++
+		}
+		if openIdx >= len(tokens) || tokens[openIdx].text != "(" {
+			continue
+		}
+		// Find matching close paren.
+		depth := 0
+		closeIdx := -1
+		for j := openIdx; j < len(tokens); j++ {
+			if tokens[j].kind == jsTokPunct {
+				if tokens[j].text == "(" {
+					depth++
+				} else if tokens[j].text == ")" {
+					depth--
+					if depth == 0 {
+						closeIdx = j
+						break
+					}
+				}
+			}
+		}
+		if closeIdx < 0 {
+			continue
+		}
+		endPos := tokens[closeIdx].end
+		// Only pure numeric single argument is statically decodable.
+		if closeIdx == openIdx+2 && tokens[openIdx+1].kind == jsTokNumber {
+			arg := tokens[openIdx+1].text
+			if !optionalChain {
+				if value, err := parseSmallInt(arg); err == nil {
+					if decoded, ok := lookup(value); ok {
+						out.WriteString(source[cursor:tok.start])
+						out.WriteString(quoteJS(decoded))
+						cursor = endPos
+						i = closeIdx
+						continue
+					}
+				}
+			}
+		}
+		// Non-static / out-of-range / optional decoder call: emit an explicit thrower
+		// so behavior cannot silently become an identity function or default value.
+		// Skip plain alias declarations `const x = alias, y = 2` (not followed by `(`).
+		out.WriteString(source[cursor:tok.start])
+		out.WriteString(`(() => { throw new Error("compat_unresolved_decoder_call"); })()`)
+		cursor = endPos
+		i = closeIdx
+	}
+	if cursor == 0 {
+		return source
+	}
+	out.WriteString(source[cursor:])
 	return out.String()
 }
 

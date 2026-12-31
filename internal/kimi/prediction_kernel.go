@@ -15,8 +15,79 @@ import (
 
 const predictionKernelRel = "app/daimon/dist/kimi-code-v2/kernel-bundle.mjs"
 
+// extractPredictionKernelMember streams a tar.gz and extracts only the inner
+// kernel bundle. Every archive entry header is validated for path traversal so
+// hostile archives are rejected (matching our existing safety contract), but
+// unrelated files, symlinks or large dependencies are never written to disk and
+// never cause failure. Returns the sha256 of the extracted member.
+func extractPredictionKernelMember(archive, dst string) (string, error) {
+	f, err := os.Open(archive)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return "", err
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	const maxEntries = 50000
+	entries := 0
+	found := false
+	var digest string
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+		entries++
+		if entries > maxEntries || hdr.Size < 0 {
+			return "", errPredictionUnavailable
+		}
+		clean := filepath.FromSlash(strings.TrimPrefix(filepath.ToSlash(hdr.Name), "./"))
+		if clean == "." || filepath.IsAbs(clean) || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || clean == ".." ||
+			strings.Contains(hdr.Name, `\`) {
+			return "", errPredictionUnavailable
+		}
+		rel := filepath.ToSlash(clean)
+		if rel != predictionKernelRel {
+			continue
+		}
+		if hdr.Typeflag != tar.TypeReg || hdr.Size <= 0 || hdr.Size > 32<<20 {
+			return "", errPredictionUnavailable
+		}
+		if found {
+			// A duplicate kernel member would be ambiguous; fail closed.
+			return "", errPredictionUnavailable
+		}
+		found = true
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			return "", err
+		}
+		out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			return "", err
+		}
+		h := sha256.New()
+		written, copyErr := io.Copy(io.MultiWriter(out, h), io.LimitReader(tr, hdr.Size+1))
+		closeErr := out.Close()
+		if copyErr != nil || closeErr != nil || written != hdr.Size {
+			return "", errPredictionUnavailable
+		}
+		digest = hex.EncodeToString(h.Sum(nil))
+	}
+	if !found {
+		return "", errPredictionUnavailable
+	}
+	return digest, nil
+}
+
 func preparePredictionKernel(stateDir string, install Installation) (string, error) {
-	if filepath.IsAbs(stateDir) == false || filepath.IsAbs(install.Archive) == false {
+	if !filepath.IsAbs(stateDir) || !filepath.IsAbs(install.Archive) {
 		return "", errPredictionUnavailable
 	}
 	resources := filepath.Join(filepath.Dir(install.Archive), "resources")
@@ -24,14 +95,25 @@ func preparePredictionKernel(stateDir string, install Installation) (string, err
 	if st, err := os.Lstat(unpacked); err == nil && st.Mode().IsRegular() {
 		return unpacked, nil
 	}
-	expected := predictionKernelHashes[runtimeGOOS()]
-	if expected == "" {
+	archivePath := filepath.Join(resources, "daimon-core.tar.gz")
+	// Compute the digest in a throwaway temp dir first so the cache directory is
+	// named by the actual digest of the currently installed kernel.
+	tmpProbe, err := os.MkdirTemp("", "kwp-kernel-digest-*")
+	if err != nil {
 		return "", errPredictionUnavailable
 	}
-	return extractPredictionKernel(stateDir, filepath.Join(resources, "daimon-core.tar.gz"), expected)
+	defer os.RemoveAll(tmpProbe)
+	expected, err := extractPredictionKernelMember(archivePath, filepath.Join(tmpProbe, "kernel.mjs"))
+	if err != nil || len(expected) < 16 {
+		return "", errPredictionUnavailable
+	}
+	return extractPredictionKernel(stateDir, archivePath, expected)
 }
 
 func extractPredictionKernel(stateDir, archive, expectedSHA256 string) (string, error) {
+	if len(expectedSHA256) != 64 {
+		return "", errPredictionUnavailable
+	}
 	base := filepath.Join(stateDir, "prediction-kernels")
 	tag := runtimeGOOS() + "-" + expectedSHA256[:16]
 	target := filepath.Join(base, tag)
@@ -48,11 +130,15 @@ func extractPredictionKernel(stateDir, archive, expectedSHA256 string) (string, 
 		return "", errPredictionUnavailable
 	}
 	defer os.RemoveAll(tmp)
-	if err := unpackPredictionTarGz(archive, tmp); err != nil {
+	gotDigest, err := extractPredictionKernelMember(archive, filepath.Join(tmp, "kernel.mjs"))
+	if err != nil || gotDigest != expectedSHA256 {
 		return "", errPredictionUnavailable
 	}
-	innerKernel := filepath.Join(tmp, filepath.FromSlash(predictionKernelRel))
-	if sha256FileHex(innerKernel) != expectedSHA256 {
+	innerKernel := filepath.Join(tmp, "kernel.mjs")
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(tmp, filepath.FromSlash(predictionKernelRel))), 0o700); err != nil {
+		return "", errPredictionUnavailable
+	}
+	if err := os.Rename(innerKernel, filepath.Join(tmp, filepath.FromSlash(predictionKernelRel))); err != nil {
 		return "", errPredictionUnavailable
 	}
 	if err := os.WriteFile(filepath.Join(tmp, ".kwp-kernel-verified"), []byte(expectedSHA256+"\n"), 0o600); err != nil {
@@ -61,90 +147,34 @@ func extractPredictionKernel(stateDir, archive, expectedSHA256 string) (string, 
 	if validPredictionKernelDir(target, kernelPath, marker, expectedSHA256) {
 		return kernelPath, nil
 	}
-	_ = os.RemoveAll(target)
 	if err := os.Rename(tmp, target); err != nil {
 		if validPredictionKernelDir(target, kernelPath, marker, expectedSHA256) {
 			return kernelPath, nil
 		}
-		return "", errPredictionUnavailable
-	}
-	if entries, err := os.ReadDir(base); err == nil {
-		for _, e := range entries {
-			if e.IsDir() && !strings.HasPrefix(e.Name(), ".") && e.Name() != tag {
-				_ = os.RemoveAll(filepath.Join(base, e.Name()))
+		// Another writer may hold a conflicting temp rename; try once after removing
+		// only our own unverified target if it lacks the verification marker.
+		_ = os.RemoveAll(target)
+		if renameErr := os.Rename(tmp, target); renameErr != nil {
+			if validPredictionKernelDir(target, kernelPath, marker, expectedSHA256) {
+				return kernelPath, nil
 			}
+			return "", errPredictionUnavailable
 		}
 	}
 	return kernelPath, nil
 }
 
 func validPredictionKernelDir(dir, kernelPath, marker, expected string) bool {
+	_ = dir
 	st, err := os.Lstat(marker)
 	if err != nil || !st.Mode().IsRegular() {
 		return false
 	}
+	data, err := os.ReadFile(marker)
+	if err != nil || strings.TrimSpace(string(data)) != expected {
+		return false
+	}
 	return sha256FileHex(kernelPath) == expected
-}
-
-func unpackPredictionTarGz(archive, dst string) error {
-	f, err := os.Open(archive)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	gz, err := gzip.NewReader(io.LimitReader(f, 96<<20))
-	if err != nil {
-		return err
-	}
-	defer gz.Close()
-	tr := tar.NewReader(gz)
-	const maxEntries = 10000
-	var totalBytes int64
-	entries := 0
-	for {
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		entries++
-		if entries > maxEntries || hdr.Size < 0 || totalBytes+hdr.Size > 256<<20 {
-			return errPredictionUnavailable
-		}
-		clean := filepath.FromSlash(strings.TrimPrefix(filepath.ToSlash(hdr.Name), "./"))
-		if clean == "." || filepath.IsAbs(clean) || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || clean == ".." {
-			return errPredictionUnavailable
-		}
-		full := filepath.Join(dst, clean)
-		rel, err := filepath.Rel(dst, full)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return errPredictionUnavailable
-		}
-		switch hdr.Typeflag {
-		case tar.TypeDir:
-			if err := os.MkdirAll(full, 0o700); err != nil {
-				return err
-			}
-		case tar.TypeReg:
-			if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
-				return err
-			}
-			out, err := os.OpenFile(full, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-			if err != nil {
-				return err
-			}
-			written, copyErr := io.Copy(out, io.LimitReader(tr, hdr.Size+1))
-			closeErr := out.Close()
-			totalBytes += written
-			if copyErr != nil || closeErr != nil || written != hdr.Size || totalBytes > 256<<20 {
-				return errPredictionUnavailable
-			}
-		default:
-			return errPredictionUnavailable
-		}
-	}
 }
 
 func sha256FileHex(path string) string {

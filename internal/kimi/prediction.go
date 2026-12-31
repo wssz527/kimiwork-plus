@@ -4,13 +4,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -20,104 +22,171 @@ import (
 
 var errPredictionUnavailable = errors.New("prediction_unavailable")
 
+var predictionHostCache fileCache[bool]
+
 type predictionFailure string
 
 func (predictionFailure) Error() string { return errPredictionUnavailable.Error() }
 func (predictionFailure) Unwrap() error { return errPredictionUnavailable }
 
-// The service is private. Merely finding it in the shared kernel does not
-// establish that Work still lacks a caller. Only enable audited host builds.
-const (
-	predictionVersion = "3.2.35"
-)
-
-var predictionKernelHashes = map[string]string{
-	"darwin":  "43685769178e581f25012c8456b02be0c082d2ffa9c35221cfa0949f19c1e632",
-	"windows": "92af6143b19b2b7b23788d7437ab0a86394647f5f6db03c5a5350da1dedacb1e",
-}
-
-var predictionHostDigests = map[string]map[string]string{
-	"darwin": {
-		EntryPath:                                          "9eecd67d13cd20c9eb4b3c286e3140b74fc030bae2d903d70e7018f73ad96833",
-		"out/preload/preload-kimi-agent.mjs":               "239b7b0b83935a11ce99aa856dfb54486cb2795a764164f3d9298ef15bf5dc77",
-		"out/renderer/kimi-agent.html":                     "84dcd65a3c8c5daa478b4d788d1314a1adfabf9200bd8f10bedf1ba90c626c61",
-		"out/renderer/assets/ConversationView-DpKeRH7m.js": "18a78bc6740ed764555cefd3d44afb81ed6c9d0efda8f57f96b1159239b16aed",
-	},
-	"windows": {
-		EntryPath:                                          "9acbe78ff605947f66c7169234c02b2d223876cf49696d9c46bb313077111d08",
-		"out/preload/preload-kimi-agent.mjs":               "2b6f432e3db571342048985b7d70f0143afd737be09ebb129b9f3f86951fb0d4",
-		"out/renderer/kimi-agent.html":                     "93774a4bfcb05b7590ff14e5c47a55a6e48ba78a57d39565794c332645cca203",
-		"out/renderer/assets/ConversationView-B0QnDjde.js": "fb5a405ca859d5ac3c131a520e064b2ba9edd7d63c1dcf9055ba760077dd26df",
-	},
-}
-
-var predictionHostCache fileCache[bool]
-
+// The host contract is verified structurally on each installation (page shell,
+// preload bridge, Vue renderer entry) and again at runtime inside the worker.
+// Pinning archive file hashes or a single version string breaks on every
+// official repack even when the prediction contract is unchanged.
 func predictionHostSupported(archive string) bool {
-	digests := predictionHostDigests[runtime.GOOS]
-	if len(digests) == 0 {
-		return false
-	}
 	info, err := os.Lstat(archive)
 	if err != nil || !info.Mode().IsRegular() {
 		return false
 	}
-	if ok, found := predictionHostCache.get(archive, info); found {
+	// Include kernel manifest/directory stamps so replacing kernel files on the
+	// same asar invalidates cached results immediately.
+	resources := filepath.Join(filepath.Dir(archive), "resources")
+	kernelTag := kernelResourcesStamp(resources)
+	cacheKey := archive + "|" + kernelTag
+	if ok, found := predictionHostCache.get(cacheKey, info); found {
 		return ok
 	}
+	ok := inspectPredictionHostArchive(archive)
+	if current, err := os.Lstat(archive); err != nil || !sameSnapshot(info, current) || kernelResourcesStamp(resources) != kernelTag {
+		return false
+	}
+	predictionHostCache.put(cacheKey, info, ok)
+	return ok
+}
+
+func kernelResourcesStamp(resources string) string {
+	tag := ""
+	for _, p := range []string{
+		filepath.Join(resources, "daimon-bundle", "bundle.json"),
+		filepath.Join(resources, "daimon-bundle", filepath.FromSlash(capabilityKernel)),
+		filepath.Join(resources, "daimon-core.tar.gz"),
+	} {
+		if st, err := os.Stat(p); err == nil {
+			tag += fmt.Sprintf("%s:%d:%d;", p, st.Size(), st.ModTime().UnixNano())
+		} else {
+			tag += p + ":absent;"
+		}
+	}
+	return sha256Hex(tag)[:24]
+}
+
+func inspectPredictionHostArchive(archive string) bool {
 	a, err := openAsar(archive)
 	if err != nil {
 		return false
 	}
 	defer a.file.Close()
-	ok := archivePackageVersion(a) == predictionVersion
-	for name, digest := range digests {
-		data, err := a.readEntryLimit(name, 16<<20)
-		if err != nil || sha256Hex(data) != digest {
-			ok = false
+
+	// 1. Work renderer page exists and loads a local module script.
+	html, err := a.readEntryLimit("out/renderer/kimi-agent.html", 2<<20)
+	if err != nil || !strings.Contains(html, "<html") || !strings.Contains(html, "id=") {
+		return false
+	}
+	scriptMatch := regexp.MustCompile(`src=["']([^"']+\.js)["']`).FindStringSubmatch(html)
+	if scriptMatch == nil {
+		return false
+	}
+	scriptPath := path.Clean(path.Join("out/renderer", scriptMatch[1]))
+	if !strings.HasPrefix(scriptPath, "out/renderer/") {
+		return false
+	}
+	script, err := a.readEntryLimit(scriptPath, 8<<20)
+	if err != nil || !strings.Contains(script, "__name") {
+		return false
+	}
+
+	// 2. Agent preload bridge is wired from its entry module (following imports).
+	entries, err := a.ListEntries("out/preload")
+	if err != nil {
+		return false
+	}
+	agentEntry := ""
+	for _, entry := range entries {
+		base := strings.ToLower(filepath.Base(entry))
+		if strings.HasPrefix(base, "preload-kimi-agent.") && isScriptEntry(base) {
+			agentEntry = entry
 			break
 		}
 	}
-	if current, err := os.Lstat(archive); err != nil || !sameSnapshot(info, current) {
+	if agentEntry == "" {
 		return false
 	}
-	predictionHostCache.put(archive, info, ok)
-	return ok
+	agentText := joinPreloadRecordTexts(buildPreloadRecords(a, "preload-kimi-agent."))
+	if agentText == "" {
+		if raw, readErr := a.readEntryLimit(agentEntry, maxPreloadInspectBytes); readErr == nil {
+			agentText = raw
+		}
+	}
+	if !strings.Contains(agentText, "kimiAgentAPI") {
+		return false
+	}
+	for _, method := range []string{"getStatus", "onEvent", "rpc"} {
+		if !containsMethodToken(agentText, method) {
+			return false
+		}
+	}
+
+	// 3. Kernel exposes the embedded prediction service token and client helpers.
+	resources := filepath.Join(filepath.Dir(archive), "resources")
+	_, kernel, err := readCapabilityBundle(resources)
+	return err == nil && predictionKernelSupportedBytes(kernel)
+}
+
+func containsMethodToken(text, name string) bool {
+	if containsPropertyName(text, name) {
+		return true
+	}
+	tokens := scanJSLexemes(text)
+	for i := 0; i+2 < len(tokens); i++ {
+		if jsTokenMatchesName(tokens[i], name) && (tokens[i-1].text == "." || tokens[i+1].text == "(") {
+			if tokens[i-1].text == "." || i > 1 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func predictionKernelSupportedBytes(kernel []byte) bool {
+	return bytes.Contains(kernel, []byte("createKernelClient")) &&
+		bytes.Contains(kernel, []byte("sessionPromptPredictionService")) &&
+		bytes.Contains(kernel, []byte("appendKernelSessionRecord"))
+}
+
+func predictionNodes(install Installation) []conversationNodeCandidate {
+	if runtime.GOOS == "darwin" {
+		resources := filepath.Join(filepath.Dir(install.Archive), "resources")
+		return []conversationNodeCandidate{{path: filepath.Join(resources, "runtime", "node")}}
+	}
+	return bundledConversationNodes(install, runtime.GOOS)
 }
 
 type predictionRuntime struct {
 	node                     conversationNodeCandidate
 	kernel                   string
+	version                  string
 	profile, home, resources string
 }
 
 func resolvePredictionRuntime(install Installation) (predictionRuntime, bool) {
-	if install.Version != predictionVersion || !filepath.IsAbs(install.Archive) || !predictionHostSupported(install.Archive) {
+	if !filepath.IsAbs(install.Archive) || !predictionHostSupported(install.Archive) {
 		return predictionRuntime{}, false
 	}
-	wantKernel := predictionKernelHashes[runtime.GOOS]
-	if wantKernel == "" {
-		return predictionRuntime{}, false
+	version := install.Version
+	if version == "" {
+		version = InstalledVersion(install.Archive)
 	}
 	resources := filepath.Join(filepath.Dir(install.Archive), "resources")
-	key, ok := capabilityBundleKey(resources, install.Version)
-	if !ok {
-		return predictionRuntime{}, false
-	}
-	ProbeWorkCapabilities(install)
-	capabilityCache.RLock()
-	snapshot := capabilityCache.entries[resources]
-	capabilityCache.RUnlock()
-	if snapshot.key != key || snapshot.value.State != "inspected" || hex.EncodeToString(snapshot.digest[:]) != wantKernel {
+	if _, kernelBytes, err := readCapabilityBundle(resources); err != nil || !predictionKernelSupportedBytes(kernelBytes) {
 		return predictionRuntime{}, false
 	}
 	kernel := filepath.Join(resources, "daimon-bundle", filepath.FromSlash(capabilityKernel))
 	if st, err := os.Lstat(kernel); err != nil || !st.Mode().IsRegular() {
 		kernel = ""
 	}
-	for _, node := range bundledConversationNodes(install, runtime.GOOS) {
+	for _, node := range predictionNodes(install) {
 		if info, err := os.Lstat(node.path); err == nil && info.Mode().IsRegular() {
-			return predictionRuntime{node: node, kernel: kernel}, true
+			return predictionRuntime{node: node, kernel: kernel, version: version}, true
 		}
 	}
 	return predictionRuntime{}, false
@@ -144,12 +213,8 @@ func (c *Controller) PredictionUnavailableReason() string {
 	if s.profileMode() == ProfileModeExistingAuthorized {
 		return "当前登录档案模式暂不支持提示词预测"
 	}
-	if s.Installation.Version != predictionVersion {
-		version := s.Installation.Version
-		if version == "" {
-			version = "未识别"
-		}
-		return "当前已适配 Kimi Work " + predictionVersion + "，本机版本为 " + version
+	if s.Installation.Archive == "" {
+		return "未检测到官方 Kimi 安装"
 	}
 	if _, ok := resolvePredictionRuntime(s.Installation); !ok {
 		return "当前 Kimi Work 安装包未通过提示词预测兼容性校验"

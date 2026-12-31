@@ -8,9 +8,11 @@ import (
 	"io"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 )
 
@@ -146,16 +148,28 @@ func inspectStatic(ctx context.Context, options ProbeOptions, wantContract, want
 	needContract := wantContract && result.Contract.State == "" && invalidModels == ""
 	needLaunch := wantLaunch && (result.Launch.State == "" || result.Launch == unavailableLaunch())
 	if needContract || needLaunch {
-		text, err := opened.readEntryLimit(EntryPath, maxWorkerInput)
+		entryPath := entryArchivePath(opened)
+		text, err := opened.readEntryLimit(entryPath, maxWorkerInput)
 		if err != nil {
 			if needContract {
 				result.Contract = withState(base, StateUnavailable, "archive_unreadable")
 			}
 		} else {
 			if needContract {
+				markers := RuntimeContracts(text)
+				if entryPath != EntryPath && !markers["catalog_parser"] {
+					if fallback, ferr := opened.readEntryLimit(EntryPath, maxWorkerInput); ferr == nil {
+						fmarkers := RuntimeContracts(fallback)
+						if fmarkers["catalog_parser"] || fmarkers["skippedModels"] {
+							entryPath, text = EntryPath, fallback
+						}
+					}
+				}
 				base.Contracts = RuntimeContracts(text)
+				result.run(ctx, options, entryPath, text, readReachableModules(opened, entryPath), catalog, base, validated, needContract, needLaunch)
+			} else {
+				result.run(ctx, options, entryPath, text, nil, catalog, base, validated, needContract, needLaunch)
 			}
-			result.run(ctx, options, text, catalog, base, validated, needContract, needLaunch)
 		}
 	}
 	after, err := os.Stat(archive)
@@ -183,7 +197,42 @@ func inspectStatic(ctx context.Context, options ProbeOptions, wantContract, want
 	return result
 }
 
-func (s *staticCompatibility) run(ctx context.Context, opts ProbeOptions, source string, catalog json.RawMessage,
+func entryArchivePath(a *asarArchive) string {
+	if data, err := a.readEntryLimit("package.json", 64<<10); err == nil {
+		var pkg struct {
+			Main string `json:"main"`
+		}
+		if json.Unmarshal([]byte(data), &pkg) == nil {
+			mainPath := path.Clean(strings.TrimPrefix(strings.TrimSpace(pkg.Main), "./"))
+			if mainPath != "." && mainPath != "" && !strings.HasPrefix(mainPath, "..") &&
+				(strings.HasSuffix(mainPath, ".js") || strings.HasSuffix(mainPath, ".mjs") || strings.HasSuffix(mainPath, ".cjs")) {
+				if a.find(mainPath) != nil {
+					return mainPath
+				}
+			}
+		}
+	}
+	return EntryPath
+}
+
+func readReachableModules(a *asarArchive, entryPath string) map[string]string {
+	paths := reachableModulePaths(entryPath, func(p string) (string, bool) {
+		text, err := a.readEntryLimit(p, maxSingleModuleBytes)
+		return text, err == nil
+	})
+	if len(paths) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(paths))
+	for _, p := range paths {
+		if text, err := a.readEntryLimit(p, maxSingleModuleBytes); err == nil {
+			out[p] = text
+		}
+	}
+	return out
+}
+
+func (s *staticCompatibility) run(ctx context.Context, opts ProbeOptions, entryPath, source string, modules map[string]string, catalog json.RawMessage,
 	base ContractResult, models []Model, contract, launch bool) {
 	kind := "launch"
 	if contract && launch {
@@ -191,7 +240,7 @@ func (s *staticCompatibility) run(ctx context.Context, opts ProbeOptions, source
 	} else if contract {
 		kind = "contract"
 	}
-	out, err := executeJob(ctx, Job{Kind: kind, Source: source, Catalog: catalog}, opts)
+	out, err := executeJob(ctx, Job{Kind: kind, Source: source, Modules: modules, EntryPath: entryPath, Catalog: catalog}, opts)
 	contractOutcome, launchOutcome := &out, &out
 	if kind == "combined" {
 		contractOutcome, launchOutcome = out.Contract, out.Launch

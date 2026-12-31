@@ -69,7 +69,12 @@ type Job struct {
 	// (bundle-override reader).
 	Kind string `json:"kind"`
 	// Source is the bundle text. It never leaves this machine.
-	Source string `json:"source"`
+	Source    string `json:"source"`
+	EntryPath string `json:"entryPath,omitempty"`
+	// Modules carries relative ESM chunks reachable from the entry bundle so
+	// cross-chunk helper functions can be inspected inside the same sandbox.
+	// Keys are archive-relative paths (for example "out/main/chunks/x.js").
+	Modules map[string]string `json:"modules,omitempty"`
 	// Catalog is the api.json body the parser receives, already rendered as
 	// JSON text. It is carried as raw bytes so member order survives the trip:
 	// the parser builds its list with Object.values, so order is behaviour.
@@ -121,7 +126,8 @@ func RunJob(ctx context.Context, job Job, config ExecutorConfig) (Outcome, error
 	var stdout, stderr bytes.Buffer
 	command.Stdout = &stdout
 	command.Stderr = &stderr
-	command.Env = workerEnvironment()
+	// Reclaim parser buffers before transient allocations hit the independent RSS watchdog.
+	command.Env = append(workerEnvironment(), "GOMEMLIMIT=192MiB")
 	configureChild(command)
 
 	if err := command.Start(); err != nil {

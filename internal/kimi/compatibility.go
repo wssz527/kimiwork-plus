@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -502,6 +504,102 @@ func InspectPreloadAPIs(archive string) AccountAPICompatCheck {
 	return cachedPreloadAPIs(archive)
 }
 
+// preloadModuleRecord holds one module's decoded text and decoded token stream.
+type preloadModuleRecord struct {
+	path   string
+	text   string
+	tokens []jsLexeme
+}
+
+func buildPreloadRecords(archive *asarArchive, entryPrefix string) map[string]*preloadModuleRecord {
+	entries, err := archive.ListEntries("out/preload")
+	if err != nil || len(entries) == 0 {
+		return nil
+	}
+	var roots []string
+	for _, entry := range entries {
+		base := strings.ToLower(filepath.Base(entry))
+		if strings.HasPrefix(base, entryPrefix) && isScriptEntry(base) {
+			roots = append(roots, entry)
+		}
+	}
+	if len(roots) == 0 {
+		return nil
+	}
+	slices.Sort(roots)
+	cache := map[string]*preloadModuleRecord{}
+	load := func(p string) (*preloadModuleRecord, bool) {
+		if rec, ok := cache[p]; ok {
+			return rec, rec != nil
+		}
+		raw, err := archive.readEntryLimit(p, 4<<20)
+		if err != nil {
+			cache[p] = nil
+			return nil, false
+		}
+		dec, _ := moduleStringDecoder(raw)
+		text := dec(raw)
+		rec := &preloadModuleRecord{path: p, text: text, tokens: scanJSLexemes(text)}
+		cache[p] = rec
+		return rec, true
+	}
+	type bfsItem struct {
+		mod string
+		rec *preloadModuleRecord
+	}
+	queue := []string{}
+	for _, r := range roots {
+		if rec, ok := load(r); ok {
+			queue = append(queue, r)
+			_ = rec
+		}
+	}
+	seen := map[string]bool{}
+	for _, r := range queue {
+		seen[r] = true
+	}
+	out := map[string]*preloadModuleRecord{}
+	for len(queue) > 0 && len(out) < 64 {
+		cur := queue[0]
+		queue = queue[1:]
+		rec, ok := load(cur)
+		if !ok {
+			continue
+		}
+		out[cur] = rec
+		info := scanModuleDecls(rec.text)
+		for _, spec := range info.importSpecs {
+			next, ok := resolveModulePath(cur, spec, func(p string) (string, bool) {
+				_, ok := load(p)
+				return "", ok
+			})
+			if ok && !seen[next] && strings.HasPrefix(next, "out/preload/") {
+				seen[next] = true
+				queue = append(queue, next)
+			}
+		}
+	}
+	return out
+}
+
+func joinPreloadRecordTexts(modules map[string]*preloadModuleRecord) string {
+	keys := make([]string, 0, len(modules))
+	for k := range modules {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		b.WriteString(modules[k].text)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func isScriptEntry(base string) bool {
+	return strings.HasSuffix(base, ".mjs") || strings.HasSuffix(base, ".js") || strings.HasSuffix(base, ".cjs")
+}
+
 func inspectPreloadArchive(archive *asarArchive, rules *CompatRulesOverride) AccountAPICompatCheck {
 	if archive == nil {
 		return AccountAPICompatCheck{Status: CheckStatusFail, Source: "preload", Reason: "preload_entries_missing"}
@@ -511,55 +609,84 @@ func inspectPreloadArchive(archive *asarArchive, rules *CompatRulesOverride) Acc
 		return AccountAPICompatCheck{Status: CheckStatusFail, Source: "preload", Reason: "preload_entries_missing"}
 	}
 
-	var agentText, clawText, sharedText strings.Builder
+	agentRecords := buildPreloadRecords(archive, "preload-kimi-agent.")
+	clawRecords := buildPreloadRecords(archive, "preload-claw.")
+	sharedRecords := map[string]*preloadModuleRecord{}
 	for _, entry := range entries {
 		base := strings.ToLower(filepath.Base(entry))
-		if !strings.HasSuffix(base, ".mjs") && !strings.HasSuffix(base, ".js") && !strings.HasSuffix(base, ".cjs") {
-			continue
+		if strings.HasPrefix(base, "ipc-subscribe") && isScriptEntry(base) {
+			for _, rec := range clawRecords {
+				if rec.path == entry {
+					sharedRecords[entry] = rec
+				}
+			}
 		}
-		var target *strings.Builder
-		switch {
-		case strings.HasPrefix(base, "preload-kimi-agent."):
-			target = &agentText
-		case strings.HasPrefix(base, "preload-claw."):
-			target = &clawText
-		case strings.HasPrefix(base, "ipc-subscribe"):
-			target = &sharedText
-		default:
-			continue
-		}
-		content, err := archive.readEntryLimit(entry, maxPreloadInspectBytes)
-		if err != nil {
-			continue
-		}
-		target.WriteString(content)
-		target.WriteByte('\n')
 	}
+	// Also collect ipc-subscribe shared modules imported by claw (buildPreloadRecords already traverses them).
 
-	agent := agentText.String()
-	claw := clawText.String()
-	shared := sharedText.String()
-	if agent == "" && claw == "" {
+	if len(agentRecords) == 0 && len(clawRecords) == 0 {
 		return AccountAPICompatCheck{Status: CheckStatusFail, Source: "preload", Reason: "preload_scripts_not_found"}
 	}
 
-	hasAgentAPI := hasPreloadAPIAlias(agent, []string{"kimiAgentAPI"})
-	hasClawAPI := hasPreloadAPIAlias(claw, []string{"clawBridgeAPI"})
-	if rules != nil {
-		hasAgentAPI = hasAgentAPI || hasPreloadAPIAlias(agent, rules.ExtraAgentAPISymbols)
-		hasClawAPI = hasClawAPI || hasPreloadAPIAlias(claw, rules.ExtraClawAPISymbols)
+	// Resolve exact objects passed to contextBridge.exposeInMainWorld("kimiAgentAPI" | "clawBridgeAPI", obj).
+	agentBridgeObjs := exposedBridgeObjects(agentRecords, "preload-kimi-agent.", "kimiAgentAPI")
+	clawBridgeObjs := exposedBridgeObjects(clawRecords, "preload-claw.", "clawBridgeAPI")
+
+	hasAgentAPI := len(agentBridgeObjs) > 0
+	hasClawAPI := len(clawBridgeObjs) > 0
+	if !hasAgentAPI || !hasClawAPI {
+		// Allow ExtraAgentAPISymbols / ExtraClawAPISymbols configured via signed compat override.
+		if rules != nil {
+			if !hasAgentAPI {
+				for _, sym := range rules.ExtraAgentAPISymbols {
+					objs := exposedBridgeObjects(agentRecords, "preload-kimi-agent.", sym)
+					if len(objs) > 0 {
+						agentBridgeObjs = append(agentBridgeObjs, objs...)
+						hasAgentAPI = true
+						break
+					}
+				}
+			}
+			if !hasClawAPI {
+				for _, sym := range rules.ExtraClawAPISymbols {
+					objs := exposedBridgeObjects(clawRecords, "preload-claw.", sym)
+					if len(objs) > 0 {
+						clawBridgeObjs = append(clawBridgeObjs, objs...)
+						hasClawAPI = true
+						break
+					}
+				}
+			}
+		}
 	}
-	getUserProfile := hasAgentAPI && strings.Contains(agent, "getUserProfile")
-	getByokProfile := hasAgentAPI && strings.Contains(agent, "getByokProfile")
 
-	agentByokSources := hasAgentAPI && strings.Contains(agent, "byokSources") && (strings.Contains(agent, "list") || strings.Contains(shared, "BYOK_SOURCES_LIST"))
-	clawByokSources := hasClawAPI && strings.Contains(claw, "byokSources") && (strings.Contains(claw, "list") || strings.Contains(shared, "list") || strings.Contains(shared, "BYOK_SOURCES_LIST"))
+	// Top-level own keys of bridge objects (following top-level `...ident` object
+	// spreads in assignment order, ignoring nested objects and method bodies).
+	agentSummary := summarizeObjectsWithByok(agentRecords, agentBridgeObjs)
+	clawSummary := summarizeObjectsWithByok(clawRecords, clawBridgeObjs)
+
+	if len(agentBridgeObjs) == 0 {
+		hasAgentAPI = false
+	}
+
+	getUserProfile := hasAgentAPI && agentSummary.keys["getUserProfile"]
+	getByokProfile := hasAgentAPI && agentSummary.keys["getByokProfile"]
+
+	agentByokSources := hasAgentAPI && agentSummary.keys["byokSources"] &&
+		objectListsHaveKey(agentRecords, resolveObjectLists(agentSummary.byokLists), "list")
+
+	clawByokSources := hasClawAPI && clawSummary.keys["byokSources"] &&
+		objectListsHaveKey(clawRecords, resolveObjectLists(clawSummary.byokLists), "list")
+
+	v3Import := false
+	legacyImport := hasClawAPI && clawSummary.keys["importByokModels"]
+	for _, sub := range resolveObjectLists(clawSummary.byokLists) {
+		subKeys := topLevelBridgeKeys(clawRecords, sub, 0)
+		if subKeys["preview"] && subKeys["save"] {
+			v3Import = true
+		}
+	}
 	byokSourcesList := agentByokSources || clawByokSources
-
-	legacyImport := hasClawAPI && strings.Contains(claw, "importByokModels")
-	v3Import := clawByokSources &&
-		(strings.Contains(claw, "preview") || strings.Contains(shared, "preview")) &&
-		(strings.Contains(claw, "save") || strings.Contains(shared, "save"))
 	modelImportAPI := legacyImport || v3Import
 
 	out := AccountAPICompatCheck{
@@ -585,6 +712,403 @@ func inspectPreloadArchive(archive *asarArchive, rules *CompatRulesOverride) Acc
 		out.Reason = "missing:" + strings.Join(missing, ",")
 	}
 	return out
+}
+
+// tokenObjRef references a specific object literal inside a specific module's tokens.
+type tokenObjRef struct {
+	mod    string
+	tokens []jsLexeme
+	open   int // index of `{` token
+	close  int // index of matching `}` token
+}
+
+func matchingDelim(tokens []jsLexeme, openIdx int) int {
+	if openIdx < 0 || openIdx >= len(tokens) {
+		return -1
+	}
+	open := tokens[openIdx].text
+	close := ""
+	switch open {
+	case "{":
+		close = "}"
+	case "(":
+		close = ")"
+	case "[":
+		close = "]"
+	default:
+		return -1
+	}
+	depth := 0
+	for i := openIdx; i < len(tokens); i++ {
+		if tokens[i].kind != jsTokPunct {
+			continue
+		}
+		if tokens[i].text == open {
+			depth++
+		} else if tokens[i].text == close {
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+// exposedBridgeObjects finds `exposeInMainWorld("apiName", <value>)` calls in
+// entry modules (decoded so string-table keys are visible) and resolves `<value>`
+// through real ESM imports and const bindings to object literals.
+func exposedBridgeObjects(modules map[string]*preloadModuleRecord, entryPrefix, apiName string) []tokenObjRef {
+	if len(modules) == 0 {
+		return nil
+	}
+	var roots []string
+	for p := range modules {
+		if strings.HasPrefix(strings.ToLower(path.Base(p)), entryPrefix) {
+			roots = append(roots, p)
+		}
+	}
+	slices.Sort(roots)
+
+	var out []tokenObjRef
+	seenOut := map[string]bool{}
+
+	for _, root := range roots {
+		rec := modules[root]
+		tokens := rec.tokens
+		for i := 0; i+2 < len(tokens); i++ {
+			// Find the `(` token that opens the call argument list for exposeInMainWorld.
+			if !jsTokenMatchesName(tokens[i], "exposeInMainWorld") {
+				continue
+			}
+			var openParen int
+			if i >= 1 && (tokens[i-1].text == "." || tokens[i-1].text == "?.") && tokens[i+1].text == "(" {
+				openParen = i + 1
+			} else if i >= 1 && tokens[i-1].text == "[" && tokens[i+1].text == "]" && i+2 < len(tokens) && tokens[i+2].text == "(" {
+				openParen = i + 2
+			} else if tokens[i+1].text == "(" {
+				openParen = i + 1
+			} else {
+				continue
+			}
+			if openParen+2 >= len(tokens) {
+				continue
+			}
+			if tokens[openParen+1].kind != jsTokString {
+				continue
+			}
+			nameVal, ok := jsUnquoteToken(tokens[openParen+1].text)
+			if !ok || nameVal != apiName {
+				continue
+			}
+			commaIdx := openParen + 2
+			if tokens[commaIdx].text != "," {
+				continue
+			}
+			refs := resolveModuleExprTokens(modules, root, tokens, commaIdx+1, 0)
+			for _, r := range refs {
+				key := r.mod + ":" + strconv.Itoa(r.open) + ":" + strconv.Itoa(r.close)
+				if !seenOut[key] {
+					seenOut[key] = true
+					out = append(out, r)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func skipExprToComma(tokens []jsLexeme, from, endLimit int) int {
+	depth := 0
+	for i := from; i < endLimit; i++ {
+		t := tokens[i]
+		if t.kind != jsTokPunct {
+			continue
+		}
+		switch t.text {
+		case "{", "(", "[":
+			depth++
+		case "}", ")", "]":
+			if depth == 0 {
+				return i
+			}
+			depth--
+		case ",":
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return endLimit
+}
+
+// resolveObjectPropertyValues finds `name: <value>` at the top level of an object
+// literal and resolves `<value>` to concrete object literal(s).
+// resolveObjectPropertyValues finds `name: <value>` at the top level of an object
+// literal (and shorthand `{ name }`) and resolves `<value>` through real ESM
+// imports and local bindings to concrete object literals within `modules`.
+func resolveModuleExprTokens(modules map[string]*preloadModuleRecord, modPath string, tokens []jsLexeme, idx, depth int) []tokenObjRef {
+	if depth > 12 || idx < 0 || idx >= len(tokens) {
+		return nil
+	}
+	t := tokens[idx]
+	if t.text == "{" {
+		closeIdx := matchingDelim(tokens, idx)
+		if closeIdx > idx {
+			return []tokenObjRef{{mod: modPath, tokens: tokens, open: idx, close: closeIdx}}
+		}
+	}
+	if t.text == "(" {
+		return resolveModuleExprTokens(modules, modPath, tokens, idx+1, depth+1)
+	}
+	if t.kind == jsTokIdent {
+		return resolveModuleObjectBinding(modules, modPath, t.text, depth+1)
+	}
+	return nil
+}
+
+func resolveModuleObjectBinding(modules map[string]*preloadModuleRecord, modPath, local string, depth int) []tokenObjRef {
+	if depth > 14 || !isJSIdentifier(local) {
+		return nil
+	}
+	rec, ok := modules[modPath]
+	if !ok {
+		return nil
+	}
+	info := scanModuleDecls(rec.text)
+	if imp, isImport := info.imports[local]; isImport {
+		targetPath, ok := resolveModulePath(modPath, imp.specifier, func(p string) (string, bool) {
+			_, ok := modules[p]
+			return "", ok
+		})
+		if !ok {
+			return nil
+		}
+		tRec, ok := modules[targetPath]
+		if !ok {
+			return nil
+		}
+		tInfo := scanModuleDecls(tRec.text)
+		if exp, exists := tInfo.exports[imp.exported]; exists {
+			if exp.specifier != "" {
+				nextPath, ok := resolveModulePath(targetPath, exp.specifier, func(p string) (string, bool) {
+					_, ok := modules[p]
+					return "", ok
+				})
+				if ok {
+					return resolveModuleObjectBinding(modules, nextPath, exp.local, depth+1)
+				}
+				return nil
+			}
+			return resolveModuleObjectBinding(modules, targetPath, exp.local, depth+1)
+		}
+		return resolveModuleObjectBinding(modules, targetPath, imp.exported, depth+1)
+	}
+	tokens := rec.tokens
+	var out []tokenObjRef
+	for i := 0; i+3 < len(tokens); i++ {
+		if (tokens[i].text == "const" || tokens[i].text == "let" || tokens[i].text == "var") &&
+			tokens[i+1].kind == jsTokIdent && tokens[i+1].text == local && tokens[i+2].text == "=" {
+			out = append(out, resolveModuleExprTokens(modules, modPath, tokens, i+3, depth+1)...)
+		}
+	}
+	// Also direct reassignment `local = {...}`
+	for i := 0; i+2 < len(tokens); i++ {
+		if tokens[i].kind == jsTokIdent && tokens[i].text == local && tokens[i+1].text == "=" {
+			out = append(out, resolveModuleExprTokens(modules, modPath, tokens, i+2, depth+1)...)
+		}
+	}
+	return dedupObjRefs(out)
+}
+
+func dedupObjRefs(in []tokenObjRef) []tokenObjRef {
+	seen := map[string]bool{}
+	var out []tokenObjRef
+	for _, r := range in {
+		key := r.mod + ":" + strconv.Itoa(r.open) + ":" + strconv.Itoa(r.close)
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// containsPropertyName is retained for simple structural checks (prediction preload methods).
+func containsPropertyName(text, name string) bool {
+	tokens := scanJSLexemes(text)
+	for i, tok := range tokens {
+		if !jsTokenMatchesName(tok, name) {
+			continue
+		}
+		next := ""
+		if i+1 < len(tokens) {
+			next = tokens[i+1].text
+		}
+		prev := ""
+		if i > 0 {
+			prev = tokens[i-1].text
+		}
+		if next == ":" && (prev == "{" || prev == ",") {
+			return true
+		}
+		if next == "(" && (prev == "{" || prev == "," || prev == "async") {
+			return true
+		}
+	}
+	return false
+}
+
+type bridgeObjSummary struct {
+	keys      map[string]bool
+	byokLists []objectValueRef // last bound `byokSources` value(s) on this object
+}
+
+type objectValueRef struct {
+	mod    string
+	isObj  bool
+	tokens []jsLexeme
+	open   int
+	close  int
+	ident  string // unresolved identifier if not directly an object literal
+}
+
+func summarizeObjectsWithByok(modules map[string]*preloadModuleRecord, objs []tokenObjRef) bridgeObjSummary {
+	out := bridgeObjSummary{keys: map[string]bool{}}
+	for _, obj := range objs {
+		ks, byok := mergeTopLevelBridgeObject(modules, obj, 0)
+		for k := range ks {
+			out.keys[k] = true
+		}
+		if byok != nil {
+			out.byokLists = byok
+		}
+	}
+	return out
+}
+
+func mergeTopLevelBridgeObject(modules map[string]*preloadModuleRecord, obj tokenObjRef, depth int) (map[string]bool, []objectValueRef) {
+	keys := map[string]bool{}
+	var byokVal []objectValueRef
+	if depth > 8 || obj.open < 0 || obj.close <= obj.open || obj.close >= len(obj.tokens) {
+		return keys, nil
+	}
+	tokens := obj.tokens
+	i := obj.open + 1
+	for i < obj.close {
+		if tokens[i].text == "," || tokens[i].text == ";" {
+			i++
+			continue
+		}
+		if tokens[i].text == "..." {
+			// Follow top-level `...<ident>` spread (pure identifier only; skip function calls/expressions).
+			if i+1 < obj.close && tokens[i+1].kind == jsTokIdent {
+				afterSpread := i + 2
+				if afterSpread >= obj.close || tokens[afterSpread].text == "," {
+					spreads := resolveObjectValueRefs(modules, obj.mod, tokens[i+1].text, depth+1)
+					for _, sp := range spreads {
+						if sp.isObj {
+							subKeys, subByok := mergeTopLevelBridgeObject(modules, tokenObjRef{mod: sp.mod, tokens: sp.tokens, open: sp.open, close: sp.close}, depth+1)
+							for k := range subKeys {
+								keys[k] = true
+							}
+							if subByok != nil {
+								byokVal = subByok
+							}
+						}
+					}
+					if len(spreads) == 0 {
+						// Unknown spread binding: do not invent keys.
+					}
+				}
+			}
+			i = skipExprToComma(tokens, i+1, obj.close)
+			continue
+		}
+		// Determine key name
+		ktIdx := i
+		for {
+			txt := tokens[ktIdx].text
+			if (txt == "async" || txt == "get" || txt == "set" || txt == "static" || txt == "*") && ktIdx+1 < obj.close {
+				nt := tokens[ktIdx+1]
+				if nt.text != "(" && nt.text != ":" && nt.text != "," {
+					ktIdx++
+					continue
+				}
+			}
+			break
+		}
+		kt := tokens[ktIdx]
+		name := ""
+		if kt.kind == jsTokIdent || kt.kind == jsTokKeyword {
+			name = kt.text
+		} else if kt.kind == jsTokString {
+			if v, ok := jsUnquoteToken(kt.text); ok {
+				name = v
+			}
+		}
+		if name != "" {
+			keys[name] = true
+			if name == "byokSources" {
+				vals := []objectValueRef(nil)
+				if ktIdx+1 < obj.close && tokens[ktIdx+1].text == ":" {
+					vIdx := ktIdx + 2
+					if vIdx < obj.close && tokens[vIdx].text == "{" {
+						cIdx := matchingDelim(tokens, vIdx)
+						if cIdx > vIdx {
+							vals = append(vals, objectValueRef{mod: obj.mod, isObj: true, tokens: tokens, open: vIdx, close: cIdx})
+						}
+					} else if vIdx < obj.close && tokens[vIdx].kind == jsTokIdent {
+						vals = resolveObjectValueRefs(modules, obj.mod, tokens[vIdx].text, depth+1)
+					}
+				} else if kt.kind == jsTokIdent {
+					// Shorthand `{ byokSources }`
+					vals = resolveObjectValueRefs(modules, obj.mod, name, depth+1)
+				}
+				// Only override byokVal when this property explicitly assigns byokSources (not spread).
+				byokVal = vals
+			}
+		}
+		i = skipExprToComma(tokens, ktIdx+1, obj.close)
+	}
+	return keys, byokVal
+}
+
+func resolveObjectValueRefs(modules map[string]*preloadModuleRecord, modPath, local string, depth int) []objectValueRef {
+	if depth > 12 || !isJSIdentifier(local) {
+		return nil
+	}
+	objs := resolveModuleObjectBinding(modules, modPath, local, depth+1)
+	// Also distinguish non-object assignments so a later `getUserProfile: null` cannot be shadowed by an older object.
+	var out []objectValueRef
+	for _, o := range objs {
+		out = append(out, objectValueRef{mod: o.mod, isObj: true, tokens: o.tokens, open: o.open, close: o.close})
+	}
+	return out
+}
+
+func resolveObjectLists(refs []objectValueRef) []tokenObjRef {
+	var out []tokenObjRef
+	for _, r := range refs {
+		if r.isObj {
+			out = append(out, tokenObjRef{mod: r.mod, tokens: r.tokens, open: r.open, close: r.close})
+		}
+	}
+	return out
+}
+
+func objectListsHaveKey(modules map[string]*preloadModuleRecord, objs []tokenObjRef, key string) bool {
+	for _, obj := range objs {
+		if topLevelBridgeKeys(modules, obj, 0)[key] {
+			return true
+		}
+	}
+	return false
+}
+
+func topLevelBridgeKeys(modules map[string]*preloadModuleRecord, obj tokenObjRef, depth int) map[string]bool {
+	keys, _ := mergeTopLevelBridgeObject(modules, obj, depth)
+	return keys
 }
 
 func hasPreloadAPIAlias(source string, aliases []string) bool {

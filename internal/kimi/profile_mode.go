@@ -264,14 +264,56 @@ func (c *Controller) restoreWorkIsolation() error {
 	return nil
 }
 
+var existingLoginStorageCache fileCache[bool]
+
 func verifyExistingLoginStorage(installation Installation) error {
-	source, err := ReadAsarEntry(installation.Archive, EntryPath)
-	if err == nil {
-		switch sha256Hex(source) {
-		case "04556e91118cab7a2ead8e7e4aaf308ca3f8e0f7dfdb231ec512fb639a0ec5b6",
-			"581d239df2b6174651baae70cb2a694a8aecd8786600e3386df0059d6e3d6394":
+	info, statErr := os.Stat(installation.Archive)
+	if statErr != nil || !info.Mode().IsRegular() {
+		return errors.New("work_storage_contract_unverified")
+	}
+	win := runtime.GOOS == "windows" || installation.Platform == "win32" || installation.Platform == "windows"
+	cacheKey := installation.Archive + "|storage-contract"
+	if win {
+		cacheKey += "|win"
+	}
+	if ok, found := existingLoginStorageCache.get(cacheKey, info); found {
+		if ok {
 			return nil
 		}
+		return errors.New("work_storage_contract_unverified")
 	}
-	return errors.New("work_storage_contract_unverified")
+	archive, err := openAsar(installation.Archive)
+	if err != nil {
+		return errors.New("work_storage_contract_unverified")
+	}
+	entryPath := entryArchivePath(archive)
+	_ = archive.file.Close()
+
+	archive, err = openAsar(installation.Archive)
+	if err != nil {
+		return errors.New("work_storage_contract_unverified")
+	}
+	defer archive.file.Close()
+	source, err := archive.readEntryLimit(entryPath, maxWorkerInput)
+	if err != nil {
+		return errors.New("work_storage_contract_unverified")
+	}
+	modules := map[string]string{entryPath: source}
+	for _, p := range reachableModulePaths(entryPath, func(p string) (string, bool) {
+		text, err := archive.readEntryLimit(p, maxSingleModuleBytes)
+		return text, err == nil
+	}) {
+		if text, rerr := archive.readEntryLimit(p, maxSingleModuleBytes); rerr == nil {
+			modules[p] = text
+		}
+	}
+	ok := verifyWorkStoragePointerModules(entryPath, modules, win)
+	if current, err := os.Stat(installation.Archive); err != nil || !sameSnapshot(info, current) {
+		return errors.New("work_storage_contract_unverified")
+	}
+	existingLoginStorageCache.put(cacheKey, info, ok)
+	if !ok {
+		return errors.New("work_storage_contract_unverified")
+	}
+	return nil
 }
